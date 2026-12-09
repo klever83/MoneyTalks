@@ -53,7 +53,8 @@ public enum TransferMatcher {
                 && transaction.transferPairID == nil
                 && !transaction.transferDeclined
                 && !transaction.categoryLocked
-                && (transaction.kind != .transfer || isCurrencyPurchase(transaction))
+                && (transaction.kind != .transfer || isCurrencyPurchase(transaction)
+                    || (!transaction.amount.isNegative && OwnTransfers.matches(transaction)))
                 && !transaction.amount.isZero
                 && looksLikeTransfer(transaction)
         }
@@ -77,10 +78,16 @@ public enum TransferMatcher {
         // Даже подтверждённая сумма обмена может повториться. Не выбираем одну из нескольких пар.
         let outgoingCounts = edges.reduce(into: [Int: Int]()) { $0[$1.outgoing, default: 0] += 1 }
         let incomingCounts = edges.reduce(into: [Int: Int]()) { $0[$1.incoming, default: 0] += 1 }
-        edges.removeAll { edge in
-            outgoing[edge.outgoing].amount.currency != incoming[edge.incoming].amount.currency
-                && (outgoingCounts[edge.outgoing] != 1 || incomingCounts[edge.incoming] != 1)
+        var ambiguousOutgoing = Set<Int>()
+        var ambiguousIncoming = Set<Int>()
+        for edge in edges where outgoing[edge.outgoing].amount.currency != incoming[edge.incoming].amount.currency {
+            if outgoingCounts[edge.outgoing] != 1 || incomingCounts[edge.incoming] != 1 {
+                ambiguousOutgoing.insert(edge.outgoing)
+                ambiguousIncoming.insert(edge.incoming)
+            }
         }
+        // Удаляем и конкурирующие одновалютные связи с теми же сторонами.
+        edges.removeAll { ambiguousOutgoing.contains($0.outgoing) || ambiguousIncoming.contains($0.incoming) }
         edges.sort { $0.distance < $1.distance }
 
         var usedOutgoing = Set<Int>()
@@ -132,6 +139,10 @@ public enum TransferMatcher {
         distance: TimeInterval,
         window: TimeInterval
     ) -> Bool {
+        if into.kind == .transfer {
+            guard isCurrencyPurchase(out), out.accountID != into.accountID,
+                  out.amount.currency != into.amount.currency else { return false }
+        }
         if out.accountID == into.accountID {
             // Покупка валюты уходит на другой контракт: в том же счёте её сумма совпадает
             // с зарплатой того же дня, и это не пара (у Приорбанка «Поступление на контракт

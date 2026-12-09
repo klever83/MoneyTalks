@@ -76,6 +76,8 @@ struct TransferMatcherTests {
         for out in [purchase, OwnTransfers.marked(purchase)] {
             #expect(TransferMatcher.pairs(in: [interest, out]).isEmpty)
             #expect(TransferMatcher.pairs(in: [actual, out, salary, interest]) == [pair])
+            let otherCard = transaction(deposit, -10_000, "Перевод P2P", currency: .usd)
+            #expect(TransferMatcher.pairs(in: [out, actual, otherCard]).isEmpty)
             var conflicting = actual
             conflicting.originalAmount = Money(minorUnits: 99, currency: .byn)
             #expect(TransferMatcher.pairs(in: [out, conflicting]).isEmpty)
