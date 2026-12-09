@@ -197,10 +197,18 @@ struct QuickReviewView: View {
     }
 
     private func paymentRow(_ item: FinanceTransaction) -> some View {
-        HStack {
-            Text(item.bookedAt, format: .dateTime.day().month().year())
-            Spacer()
-            MoneyText(item.amount)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(item.bookedAt, format: .dateTime.day().month().year().hour().minute())
+                Spacer()
+                MoneyText(item.amount)
+            }
+            if let account = model.account(for: item) {
+                Text(account.name).font(.subheadline)
+            }
+            Text(item.merchantRaw)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 

@@ -227,6 +227,18 @@ struct TransactionsViewModelTests {
         #expect(saved.first { $0.id == payment.id }?.kind == .transfer)
     }
 
+    @Test("При ошибке записи операции правило мерчанта тоже откатывается")
+    func rollbackMerchantAnswer() async throws {
+        let missingAccount = Account(name: "Карта", kind: .card, currency: .byn)
+        let item = imported("KOFEMANIYA", account: missingAccount)
+        let group = try #require(UncategorizedReview.groups([item]).first)
+        let saved = await model.review.assign(group, to: gifts, always: true)
+        #expect(!saved)
+        #expect(model.review.errorMessage != nil)
+        #expect(try await rules.rules().isEmpty)
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+    }
+
     @Test("Сохранение ответа: при ошибке можно повторить выбор, другие платежи не меняются")
     func retryMixedPayment() async throws {
         let account = Account(name: "Карта", kind: .card, currency: .byn)

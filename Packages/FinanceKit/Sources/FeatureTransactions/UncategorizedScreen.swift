@@ -108,9 +108,10 @@ final class UncategorizedViewModel {
                 rules: try await ruleRepository.rules()
             )
             if let rule = assignment.rule {
-                try await ruleRepository.save(rule)
+                try await transactionRepository.save(assignment.updated, with: rule)
+            } else {
+                try await transactionRepository.save(assignment.updated)
             }
-            try await transactionRepository.save(assignment.updated)
             return true
         } catch {
             errorMessage = error.localizedDescription

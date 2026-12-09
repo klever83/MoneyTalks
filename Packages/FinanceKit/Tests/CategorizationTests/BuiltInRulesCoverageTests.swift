@@ -113,6 +113,9 @@ struct CategoryBackfillTests {
                 if let index = stored.firstIndex(where: { $0.id == transaction.id }) { stored[index] = transaction }
             }
         }
+        func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws {
+            Issue.record("Backfill не должен создавать правила")
+        }
         func delete(_ id: FinanceTransaction.ID) async throws {}
         func fillCategories(_ categories: [FinanceTransaction.ID: FinanceCategory.ID]) async throws -> Int {
             var count = 0
