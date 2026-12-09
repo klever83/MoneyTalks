@@ -115,6 +115,17 @@ struct QuickReviewTests {
         #expect(QuickReview.suggestions(for: group, index: index, categories: categories) == ids)
     }
 
+    @Test("Первый импорт: пять вопросов и до трёх доступных вариантов без истории")
+    func firstImport() throws {
+        let items = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"].map { transaction($0) }
+        let queue = QuickReview.queue(UncategorizedReview.groups(items))
+        #expect(queue.count == 5)
+        let group = try #require(queue.first)
+        let visible = ["taxi", "cafes", "health", "gifts"].map { category($0) }
+        let ids = QuickReview.suggestions(for: group, transactions: items, categories: visible)
+        #expect(ids == [cafes, taxi, FinanceCategory.systemID(for: "health")])
+    }
+
     @Test("Прогресс: доля расходов с категорией в основной валюте, без переводов и поступлений")
     func progress() throws {
         let items = [

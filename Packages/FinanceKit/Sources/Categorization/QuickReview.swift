@@ -6,7 +6,7 @@ import Foundation
 /// (`UncategorizedReview.assign`), поэтому один и тот же мерчант не спрашивается дважды.
 public enum QuickReview {
     /// Сколько вопросов за один заход: дольше минуты анкету не проходят.
-    public static let defaultLimit = 20
+    public static let defaultLimit = 5
     /// На сколько «Не знаю» убирает мерчанта из анкеты. На экране «Без категории» он остаётся.
     public static let snoozeInterval: TimeInterval = 30 * 24 * 3600
 
@@ -129,7 +129,7 @@ public enum QuickReview {
         for group: UncategorizedReview.Group,
         index: SuggestionIndex,
         categories: [FinanceCategory],
-        limit: Int = 5
+        limit: Int = 3
     ) -> [FinanceCategory.ID] {
         let allowed = Set(categories.map(\.id))
         var result: [FinanceCategory.ID] = []
@@ -152,8 +152,13 @@ public enum QuickReview {
         for transaction in sameMerchant where transaction.mcc != nil {
             add(byMCC.suggest(for: transaction)?.categoryID)
         }
-        // 3. Частые категории пользователя.
+        // 3. Частые категории пользователя. На первом импорте истории может ещё не быть.
         frequent.forEach(add)
+        if group.isExpense {
+            for key in ["groceries", "cafes", "transport"] { add(FinanceCategory.systemID(for: key)) }
+            // Базовые категории могли скрыть. Список для выбора уже отфильтрован экраном.
+            categories.filter { $0.kind == .expense }.forEach { add($0.id) }
+        }
         return result
     }
 
@@ -162,7 +167,7 @@ public enum QuickReview {
         for group: UncategorizedReview.Group,
         transactions: [FinanceTransaction],
         categories: [FinanceCategory],
-        limit: Int = 5
+        limit: Int = 3
     ) -> [FinanceCategory.ID] {
         suggestions(for: group, index: SuggestionIndex(transactions), categories: categories, limit: limit)
     }

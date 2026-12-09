@@ -405,6 +405,16 @@
         }
       }
     },
+    "Без категории осталось операций: %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transactions still uncategorized: %lld"
+          }
+        }
+      }
+    },
     "Без категории": {
       "localizations": {
         "en": {

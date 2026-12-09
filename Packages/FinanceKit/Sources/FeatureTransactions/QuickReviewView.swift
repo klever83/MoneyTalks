@@ -110,7 +110,7 @@ struct QuickReviewView: View {
     private var done: some View {
         ContentUnavailableView {
             Label(
-                steps?.isEmpty == true ? String(localized: "Всё разложено") : String(localized: "Готово"),
+                review.count == 0 ? String(localized: "Всё разложено") : String(localized: "Готово"),
                 systemImage: "checkmark.circle"
             )
         } description: {
@@ -120,6 +120,9 @@ struct QuickReviewView: View {
                 } else {
                     Text("Разобрано \(percent(share)) трат.")
                 }
+            }
+            if review.count > 0 {
+                Text("Без категории осталось операций: \(review.count)")
             }
         } actions: {
             Button("Готово") { dismiss() }
@@ -237,7 +240,7 @@ struct QuickReviewView: View {
     private func start() {
         guard steps == nil, review.isLoaded else { return }
         startShare = review.progress?.categorizedShare
-        steps = review.channels.map(Step.channel) + review.quickQueue().map(Step.merchant)
+        steps = Array((review.channels.map(Step.channel) + review.quickQueue().map(Step.merchant)).prefix(QuickReview.defaultLimit))
         updateChips()
     }
 
