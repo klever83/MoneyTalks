@@ -66,6 +66,9 @@ struct TransferMatcherTests {
     @Test("Обмен не связывается с зарплатой или процентами без подтверждения суммы")
     func currencyPurchaseEvidence() {
         let salary = transaction(card, 30_000, "Поступление на контракт клиента")
+        let savings = transaction(deposit, -30_000, "Перевод на копилку")
+        #expect(TransferMatcher.pairs(in: [salary, savings]).isEmpty)
+        #expect(TransferMatcher.pairs(in: [salary, OwnTransfers.marked(savings)]).isEmpty)
         let interest = transaction(usd, 200, "Поступление на контракт клиента", currency: .usd)
         var purchase = transaction(card, -30_000, "Payment From Client Contract")
         let actual = transaction(usd, 10_000, "Перевод", currency: .usd, hours: 49)

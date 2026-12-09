@@ -87,13 +87,14 @@ public enum TransferMatcher {
         }
         // Удаляем и конкурирующие одновалютные связи с теми же сторонами.
         edges.removeAll { ambiguousOutgoing.contains($0.outgoing) || ambiguousIncoming.contains($0.incoming) }
-        // Общее P2P-списание может быть переводом человеку. Оно конкурирует с обменом,
-        // но не подтверждает зачисление, явно обозначенное как перевод между своими счетами.
+        // Общее зачисление или списание другому человеку не подтверждает собственный перевод.
+        // В том числе учитываем их как конкурентов покупке валюты до этого фильтра.
         edges.removeAll { edge in
             let out = outgoing[edge.outgoing], into = incoming[edge.incoming]
-            return out.amount.currency == into.amount.currency
-                && OwnTransfers.matches(into) && !OwnTransfers.matches(out)
-                && out.merchantRaw.localizedCaseInsensitiveContains("P2P")
+            guard out.amount.currency == into.amount.currency, out.accountID != into.accountID,
+                  OwnTransfers.matches(out) != OwnTransfers.matches(into) else { return false }
+            // У кошелька Оплати и на карте разные названия операции, обе стороны указывают кошелёк.
+            return !(mentionsWallet(out) && mentionsWallet(into))
         }
         edges.sort { $0.distance < $1.distance }
 
@@ -171,6 +172,12 @@ public enum TransferMatcher {
             confirmed = true
         }
         return confirmed
+    }
+
+    private static func mentionsWallet(_ transaction: FinanceTransaction) -> Bool {
+        let words = transaction.merchantRaw.lowercased().replacingOccurrences(of: "ё", with: "е")
+            .split { !$0.isLetter }
+        return words.contains { ["кошелек", "кошелька", "кошельку", "кошельком"].contains($0) }
     }
 
     /// Списание на покупку валюты: «Payment From Client Contract» (контракт) и «Перевод с продажей

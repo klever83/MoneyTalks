@@ -106,15 +106,17 @@ struct ImportPlannerTests {
             #expect(pairIDs.count == 1)
         }
         let third = Account(name: "Другой счёт", kind: .card, currency: .usd)
-        let p2p = ParsedRow(bookedAt: start, amount: Money(minorUnits: -10_000, currency: .usd), description: "Перевод P2P")
-        debit.description = "Payment From Client Contract"
-        for order in [[(debit, rubles), (p2p, third), (credit, dollars)],
-                      [(credit, dollars), (p2p, third), (debit, rubles)]] {
-            var saved: [FinanceTransaction] = []
-            for (row, account) in order {
-                let plan = importRow(row, into: account, saved: saved)
-                #expect(plan.links.isEmpty && plan.updatedTransactions.isEmpty)
-                saved += plan.newTransactions
+        for text in ["Перевод P2P", "Перевод между счетами физических лиц"] {
+            let p2p = ParsedRow(bookedAt: start, amount: Money(minorUnits: -10_000, currency: .usd), description: text)
+            debit.description = "Payment From Client Contract"
+            for order in [[(debit, rubles), (p2p, third), (credit, dollars)],
+                          [(credit, dollars), (p2p, third), (debit, rubles)]] {
+                var saved: [FinanceTransaction] = []
+                for (row, account) in order {
+                    let plan = importRow(row, into: account, saved: saved)
+                    #expect(plan.links.isEmpty && plan.updatedTransactions.isEmpty)
+                    saved += plan.newTransactions
+                }
             }
         }
     }
