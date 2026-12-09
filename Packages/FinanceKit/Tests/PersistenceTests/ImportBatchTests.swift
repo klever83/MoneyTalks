@@ -22,6 +22,25 @@ struct ImportBatchTests {
         return nil
     }
 
+    @Test("Откат второй выписки возвращает покупке валюты её исходный тип перевода без пары")
+    func rollbackCurrencyPurchase() async throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let usd = Account(name: "Доллары", kind: .card, currency: .usd)
+        try await accounts.save(card)
+        let out = FinanceTransaction(accountID: card.id, bookedAt: .now, amount: Money(minorUnits: -30000, currency: .byn),
+                                     merchantRaw: "Payment From Client Contract", kind: .transfer, source: .imported)
+        try await transactions.save([out])
+        let batch = ImportBatch(id: UUID(), accountID: usd.id, bankName: "Банк", fileName: "test", transactionCount: 1)
+        let pair = UUID()
+        let income = FinanceTransaction(accountID: usd.id, bookedAt: .now, amount: Money(minorUnits: 10000, currency: .usd),
+                                        merchantRaw: "Перевод", kind: .transfer, transferPairID: pair, source: .imported, importBatchID: batch.id)
+        try await imports.commitImport(batch: batch, accounts: [usd], transactions: [income],
+                                       links: [TransferLink(transactionID: out.id, pairID: pair)])
+        let restored = try #require(try await imports.rollback(batch.id).first)
+        #expect(restored.id == out.id && restored.kind == .transfer && restored.transferPairID == nil)
+        #expect(try await transactions.transactions(TransactionQuery()).first?.kind == .transfer)
+    }
+
     @Test("Откат удаляет операции партии, снимает переводы и возвращает остаток")
     func rollback() async throws {
         // Сохранённое ранее пополнение другого счёта: импорт свяжет его переводом.

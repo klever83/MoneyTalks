@@ -339,6 +339,13 @@ public struct GRDBImportRepository: ImportRepository {
                 try record.save(db)
             }
             for link in links {
+                if let batch {
+                    // Если это уже был отдельный перевод, откат должен вернуть именно этот тип.
+                    try db.execute(sql: """
+                        INSERT INTO importPriorTransfers (batchID, transactionID, pairID)
+                        SELECT ?, id, ? FROM transactions WHERE id = ? AND kind = ?
+                        """, arguments: [batch.id, link.pairID, link.transactionID.rawValue, FinanceTransaction.Kind.transfer.rawValue])
+                }
                 let changed = try TransactionRecord
                     .filter(key: link.transactionID.rawValue)
                     .filter(deletedAt == nil && Column("transferPairID") == nil && Column("categoryLocked") == false)
@@ -430,12 +437,19 @@ public struct GRDBImportRepository: ImportRepository {
                 for var partner in partners {
                     partner.kind = (partner.amountMinor < 0
                         ? FinanceTransaction.Kind.expense : FinanceTransaction.Kind.income).rawValue
+                    if try Bool.fetchOne(db, sql: """
+                        SELECT EXISTS(SELECT 1 FROM importPriorTransfers
+                          WHERE batchID = ? AND transactionID = ? AND pairID = ?)
+                        """, arguments: [batchID, partner.id, partner.transferPairID]) == true {
+                        partner.kind = FinanceTransaction.Kind.transfer.rawValue
+                    }
                     partner.transferPairID = nil
                     partner.updatedAt = now
                     try partner.update(db)
                     released.append(partner.domain)
                 }
             }
+            try db.execute(sql: "DELETE FROM importPriorTransfers WHERE batchID = ?", arguments: [batchID])
             // Прежний остаток возвращается, только если с импорта он не менялся. Если его поменял более
             // поздний импорт или пользователь, это значение новее, и возврат его бы испортил.
             // Партии до миграции v5 поставленный остаток не хранят: для них возврат как раньше.
