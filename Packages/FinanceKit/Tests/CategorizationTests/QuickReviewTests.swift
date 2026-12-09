@@ -72,6 +72,25 @@ struct QuickReviewTests {
         #expect(assigned.allSatisfy { $0.categoryID == cafes && $0.categoryLocked })
     }
 
+    @Test("БСБ: интернет-банкинг без магазина разбирается как канал")
+    func bsbChannel() throws {
+        let raw = "Оплата товаров и услуг в устройствах Банка INTERNET-BANKING BSB"
+        let anonymous = transaction(raw)
+        let shop = transaction(raw + " МАГАЗИН РОМАШКА")
+        let incoming = transaction(raw, minor: 500)
+        let shopAfterPlace = transaction(raw + " BLR MINSK МАГАЗИН РОМАШКА")
+        let withPlace = transaction(raw + " BLR, MINSK")
+        let channels = QuickReview.channelGroups([anonymous, withPlace, shop, shopAfterPlace, incoming])
+        // Если нормализатор потерял магазин, не создаём общее правило по ключу канала.
+        #expect(AlwaysRule.make(for: shopAfterPlace, categoryID: cafes, existing: []) == nil)
+        #expect(UncategorizedReview.groups([shopAfterPlace]).first?.canCreateRule == false)
+        let channel = try #require(channels.first)
+        #expect(channels.count == 1)
+        #expect(Set(channel.transactions.map(\.id)) == [anonymous.id, withPlace.id])
+        #expect(AlwaysRule.make(for: anonymous, categoryID: cafes, existing: []) == nil)
+        #expect(AlwaysRule.make(for: shop, categoryID: groceries, existing: []) != nil)
+    }
+
     @Test("Смешанный канал: ответ и сумма относятся только к отмеченным операциям")
     func selectedPayments() throws {
         let own = transaction("MOBILE BANK MINSK", minor: -2500)
