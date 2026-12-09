@@ -194,6 +194,15 @@ extension AppDatabase {
             try MerchantKeyMigration.migrate(db, from: MerchantKeyV2.key, to: MerchantNormalizer.key)
         }
 
+        migrator.registerMigration("v14-import-prior-transfers") { db in
+            try db.create(table: "importPriorTransfers") { t in
+                t.column("batchID", .blob).notNull().references("importBatches", onDelete: .cascade)
+                t.column("transactionID", .blob).notNull().references("transactions", onDelete: .cascade)
+                t.column("pairID", .blob).notNull()
+                t.primaryKey(["batchID", "transactionID"])
+            }
+        }
+
         return migrator
     }
 

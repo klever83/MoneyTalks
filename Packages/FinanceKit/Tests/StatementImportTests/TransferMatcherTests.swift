@@ -63,40 +63,30 @@ struct TransferMatcherTests {
         #expect(TransferMatcher.pairs(in: [into, other, out]) == [TransferMatcher.Pair(outgoing: out.id, incoming: into.id)])
     }
 
-    @Test("Покупка валюты Приорбанка: пара с долларовым контрактом, а не с зарплатой того же дня")
-    func currencyPurchaseWithoutRate() {
-        // Зарплата пришла на рублёвый контракт и в тот же день целиком ушла на покупку долларов.
-        let salary = transaction(card, 302_000, "Поступление на контракт клиента 000000-00000-000001")
-        let purchase = transaction(card, -302_000, "Payment From Client Contract 000000-00000-000001", hours: 1)
-        let dollars = transaction(usd, 100_000, "Поступление на контракт клиента 000000-00000-000009", currency: .usd, hours: 1)
-        #expect(TransferMatcher.pairs(in: [salary, purchase, dollars]) == [
-            TransferMatcher.Pair(outgoing: purchase.id, incoming: dollars.id),
-        ])
-        // При раздельном импорте рублёвое списание уже стало переводом без пары.
-        var saved = OwnTransfers.marked(purchase)
-        #expect(saved.kind == .transfer)
-        #expect(TransferMatcher.pairs(in: [salary, saved, dollars]) == [
-            TransferMatcher.Pair(outgoing: saved.id, incoming: dollars.id),
-        ])
-        #expect(TransferMatcher.pairs(in: [saved, salary]).isEmpty)
-        saved.transferDeclined = true
-        #expect(TransferMatcher.pairs(in: [saved, dollars]).isEmpty)
-        // Та же операция в выписке по счёту.
-        let fromAccount = transaction(deposit, -302_000, "Перевод с продажей валюты по списку ПДПП между счетами клиента")
-        #expect(TransferMatcher.pairs(in: [fromAccount, dollars]) == [
-            TransferMatcher.Pair(outgoing: fromAccount.id, incoming: dollars.id),
-        ])
-        // Без курса нельзя выбрать одно из двух долларовых зачислений, даже на одном счёте.
-        let otherCredit = transaction(usd, 900, "Поступление на контракт клиента", currency: .usd, hours: 2)
-        #expect(TransferMatcher.pairs(in: [purchase, dollars, otherCredit]).isEmpty)
-        let otherDebit = transaction(card, -2700, "Payment From Client Contract", hours: 2)
-        #expect(TransferMatcher.pairs(in: [otherDebit, purchase, dollars]).isEmpty)
-        #expect(TransferMatcher.pairs(in: [transaction(card, -100, "Перевод между счетами клиента"), dollars]).isEmpty)
-        // Через два дня это уже не та покупка.
-        let later = transaction(usd, 100_000, "Поступление на контракт клиента 000000-00000-000009", currency: .usd, hours: 49)
-        #expect(TransferMatcher.pairs(in: [purchase, later]).isEmpty)
-        // Без покупки валюты разные валюты по-прежнему не сравниваются.
-        #expect(TransferMatcher.pairs(in: [transaction(card, -302_000, "Перевод"), dollars]).isEmpty)
+    @Test("Обмен не связывается с зарплатой или процентами без подтверждения суммы")
+    func currencyPurchaseEvidence() {
+        let salary = transaction(card, 30_000, "Поступление на контракт клиента")
+        let savings = transaction(deposit, -30_000, "Перевод на копилку")
+        #expect(TransferMatcher.pairs(in: [salary, savings]).isEmpty)
+        #expect(TransferMatcher.pairs(in: [salary, OwnTransfers.marked(savings)]).isEmpty)
+        let interest = transaction(usd, 200, "Поступление на контракт клиента", currency: .usd)
+        var purchase = transaction(card, -30_000, "Payment From Client Contract")
+        let actual = transaction(usd, 10_000, "Перевод", currency: .usd, hours: 49)
+        #expect(TransferMatcher.pairs(in: [salary, purchase, interest]).isEmpty)
+        #expect(TransferMatcher.pairs(in: [OwnTransfers.marked(purchase), interest]).isEmpty)
+        purchase.originalAmount = Money(minorUnits: -10_000, currency: .usd)
+        let pair = TransferMatcher.Pair(outgoing: purchase.id, incoming: actual.id)
+        for out in [purchase, OwnTransfers.marked(purchase)] {
+            #expect(TransferMatcher.pairs(in: [interest, out]).isEmpty)
+            #expect(TransferMatcher.pairs(in: [actual, out, salary, interest]) == [pair])
+            let otherCard = transaction(deposit, -10_000, "Перевод P2P", currency: .usd)
+            #expect(TransferMatcher.pairs(in: [out, actual, otherCard]).isEmpty)
+            var conflicting = actual
+            conflicting.originalAmount = Money(minorUnits: 99, currency: .byn)
+            #expect(TransferMatcher.pairs(in: [out, conflicting]).isEmpty)
+            let duplicate = transaction(usd, 10_000, currency: .usd)
+            #expect(TransferMatcher.pairs(in: [out, actual, duplicate]).isEmpty)
+        }
     }
 
     @Test("Обмен валют: сумма в валюте операции совпадает со второй стороной")
