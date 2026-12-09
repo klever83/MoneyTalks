@@ -78,10 +78,15 @@ struct QuickReviewTests {
         let anonymous = transaction(raw)
         let shop = transaction(raw + " МАГАЗИН РОМАШКА")
         let incoming = transaction(raw, minor: 500)
-        let channels = QuickReview.channelGroups([anonymous, shop, incoming])
+        let shopAfterPlace = transaction(raw + " BLR MINSK МАГАЗИН РОМАШКА")
+        let withPlace = transaction(raw + " BLR, MINSK")
+        let channels = QuickReview.channelGroups([anonymous, withPlace, shop, shopAfterPlace, incoming])
+        // Если нормализатор потерял магазин, не создаём общее правило по ключу канала.
+        #expect(AlwaysRule.make(for: shopAfterPlace, categoryID: cafes, existing: []) == nil)
+        #expect(UncategorizedReview.groups([shopAfterPlace]).first?.canCreateRule == false)
         let channel = try #require(channels.first)
         #expect(channels.count == 1)
-        #expect(channel.transactions.map(\.id) == [anonymous.id])
+        #expect(Set(channel.transactions.map(\.id)) == [anonymous.id, withPlace.id])
         #expect(AlwaysRule.make(for: anonymous, categoryID: cafes, existing: []) == nil)
         #expect(AlwaysRule.make(for: shop, categoryID: groceries, existing: []) != nil)
     }

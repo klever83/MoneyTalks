@@ -44,9 +44,13 @@ public enum QuickReview {
         let pending = transactions
             .filter { UncategorizedReview.isPending($0) && $0.amount.isNegative }
             .sorted { $0.bookedAt > $1.bookedAt }
-        let byKey = Dictionary(grouping: pending) { MerchantNormalizer.key($0.merchantRaw) }
+        var byKey: [String: [FinanceTransaction]] = [:]
+        for item in pending {
+            if let key = AlwaysRule.channelKey(for: item.merchantRaw) {
+                byKey[key, default: []].append(item)
+            }
+        }
         return byKey
-            .filter { AlwaysRule.channelKeys.contains($0.key) }
             .map { key, items in
                 ChannelGroup(id: key, title: items.first?.merchantNormalized ?? key, transactions: items, totals: totals(of: items))
             }

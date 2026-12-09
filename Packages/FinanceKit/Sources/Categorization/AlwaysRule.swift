@@ -33,12 +33,28 @@ public enum AlwaysRule {
         return key
     }
 
+    private static let bsbDescription = "Оплата товаров и услуг в устройствах Банка INTERNET-BANKING BSB"
+
+    /// Проверяем слова исходной строки БСБ: нормализатор может удалить название магазина после BLR.
+    static func channelKey(for raw: String) -> String? {
+        let key = MerchantNormalizer.key(raw)
+        guard channelKeys.contains(key) else { return nil }
+        if key == bsbKey {
+            let words = raw.uppercased().split { !$0.isLetter && !$0.isNumber }
+            let prefix = bsbDescription.uppercased().split { !$0.isLetter && !$0.isNumber }
+            guard words.starts(with: prefix) else { return nil }
+            let suffix = Array(words.dropFirst(prefix.count))
+            guard suffix.isEmpty || suffix == ["BLR", "MINSK"] else { return nil }
+        }
+        return key
+    }
+
+    private static let bsbKey = MerchantNormalizer.key(bsbDescription)
+
     /// Ключи каналов, а не мерчантов: платежи из приложения или интернет-банка (у Приорбанка
     /// «MOBILE BANK») бывают за что угодно, и одно правило на них разложило бы все такие платежи в одну категорию.
     static let channelKeys: Set<String> = [
-        // БСБ добавляет к интернет-банкингу описание операции. Сравниваем весь ключ,
-        // чтобы платежи с указанным магазином не попали в общую группу.
-        MerchantNormalizer.key("Оплата товаров и услуг в устройствах Банка INTERNET-BANKING BSB"),
+        bsbKey,
         "mobile", "mobile banking", "internet", "internet banking", "sms",
         "мобильный", "мобильный банк", "интернет", "интернет банк", "интернет банкинг",
     ]
