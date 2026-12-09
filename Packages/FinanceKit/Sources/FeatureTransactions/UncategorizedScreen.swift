@@ -55,7 +55,8 @@ final class UncategorizedViewModel {
         defaults.set(stored, forKey: Self.snoozeKey)
     }
 
-    func markAsTransfers(_ channel: QuickReview.ChannelGroup) async {
+    @discardableResult
+    func markAsTransfers(_ channel: QuickReview.ChannelGroup) async -> Bool {
         await save(QuickReview.markAsTransfers(channel))
     }
 
@@ -65,15 +66,18 @@ final class UncategorizedViewModel {
         return String(localized: "Операций: \(channel.transactions.count), на сумму \(sum). Они не попадут в расходы. Отметку можно снять в карточке операции: «Это не перевод».")
     }
 
-    func assign(_ channel: QuickReview.ChannelGroup, to categoryID: FinanceCategory.ID) async {
+    @discardableResult
+    func assign(_ channel: QuickReview.ChannelGroup, to categoryID: FinanceCategory.ID) async -> Bool {
         await save(QuickReview.assign(channel, to: categoryID))
     }
 
-    private func save(_ transactions: [FinanceTransaction]) async {
+    private func save(_ transactions: [FinanceTransaction]) async -> Bool {
         do {
             try await transactionRepository.save(transactions)
+            return true
         } catch {
             errorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -96,7 +100,8 @@ final class UncategorizedViewModel {
         }
     }
 
-    func assign(_ group: UncategorizedReview.Group, to categoryID: FinanceCategory.ID, always: Bool) async {
+    @discardableResult
+    func assign(_ group: UncategorizedReview.Group, to categoryID: FinanceCategory.ID, always: Bool) async -> Bool {
         do {
             let assignment = UncategorizedReview.assign(
                 group, to: categoryID, always: always,
@@ -106,8 +111,10 @@ final class UncategorizedViewModel {
                 try await ruleRepository.save(rule)
             }
             try await transactionRepository.save(assignment.updated)
+            return true
         } catch {
             errorMessage = error.localizedDescription
+            return false
         }
     }
 }

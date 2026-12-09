@@ -1,6 +1,56 @@
 {
   "sourceLanguage": "ru",
   "strings": {
+    "Выбрано": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selected"
+          }
+        }
+      }
+    },
+    "Пропустить": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip"
+          }
+        }
+      }
+    },
+    "Разные — выбрать операции": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mixed payments — select transactions"
+          }
+        }
+      }
+    },
+    "Банк указал только канал платежа. Ответ изменит текущие операции. Для будущих платежей правило не создаётся.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The bank only provided the payment channel. Your answer applies to these transactions and will not create a rule for future payments."
+          }
+        }
+      }
+    },
+    "Назначить категорию": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Assign a category"
+          }
+        }
+      }
+    },
     "category.cafes": {
       "localizations": {
         "en": {
