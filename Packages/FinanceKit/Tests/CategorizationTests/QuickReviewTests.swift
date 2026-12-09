@@ -72,6 +72,20 @@ struct QuickReviewTests {
         #expect(assigned.allSatisfy { $0.categoryID == cafes && $0.categoryLocked })
     }
 
+    @Test("БСБ: интернет-банкинг без магазина разбирается как канал")
+    func bsbChannel() throws {
+        let raw = "Оплата товаров и услуг в устройствах Банка INTERNET-BANKING BSB"
+        let anonymous = transaction(raw)
+        let shop = transaction(raw + " МАГАЗИН РОМАШКА")
+        let incoming = transaction(raw, minor: 500)
+        let channels = QuickReview.channelGroups([anonymous, shop, incoming])
+        let channel = try #require(channels.first)
+        #expect(channels.count == 1)
+        #expect(channel.transactions.map(\.id) == [anonymous.id])
+        #expect(AlwaysRule.make(for: anonymous, categoryID: cafes, existing: []) == nil)
+        #expect(AlwaysRule.make(for: shop, categoryID: groceries, existing: []) != nil)
+    }
+
     @Test("«Это не перевод»: непарный перевод возвращается в расходы без категории, парный не трогается")
     func undoTransfer() throws {
         let channel = try #require(QuickReview.channelGroups([transaction("MOBILE BANK BLR, MINSK", minor: -2000)]).first)
