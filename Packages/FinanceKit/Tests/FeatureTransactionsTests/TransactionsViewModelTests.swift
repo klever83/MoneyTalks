@@ -227,6 +227,41 @@ struct TransactionsViewModelTests {
         #expect(saved.first { $0.id == payment.id }?.kind == .transfer)
     }
 
+    @Test("При ошибке записи операции правило мерчанта тоже откатывается")
+    func rollbackMerchantAnswer() async throws {
+        let missingAccount = Account(name: "Карта", kind: .card, currency: .byn)
+        let item = imported("KOFEMANIYA", account: missingAccount)
+        let group = try #require(UncategorizedReview.groups([item]).first)
+        let saved = await model.review.assign(group, to: gifts, always: true)
+        #expect(!saved)
+        #expect(model.review.errorMessage != nil)
+        #expect(try await rules.rules().isEmpty)
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+    }
+
+    @Test("Сохранение ответа: при ошибке можно повторить выбор, другие платежи не меняются")
+    func retryMixedPayment() async throws {
+        let account = Account(name: "Карта", kind: .card, currency: .byn)
+        let own = imported("MOBILE BANK MINSK", account: account)
+        let purchase = imported("MOBILE BANK MINSK", account: account)
+        let channel = try #require(QuickReview.channelGroups([own, purchase]).first)
+        let selected = try #require(channel.selecting([own.id]))
+        // Запись со ссылкой на отсутствующий счёт отклоняется базой.
+        let failed = await model.review.markAsTransfers(selected)
+        #expect(!failed)
+        #expect(model.review.errorMessage != nil)
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+
+        try await accounts.save(account)
+        try await transactions.save([own, purchase])
+        let saved = await model.review.markAsTransfers(selected)
+        #expect(saved)
+        let rows = try await transactions.transactions(TransactionQuery())
+        #expect(rows.first { $0.id == own.id }?.kind == .transfer)
+        #expect(rows.first { $0.id == purchase.id }?.kind == .expense)
+        #expect(try await rules.rules().isEmpty)
+    }
+
     @Test("«Это не перевод» в карточке: операция снова расход и возвращается в «Без категории»")
     func undoTransfer() async throws {
         let observing = Task { await model.observe() }

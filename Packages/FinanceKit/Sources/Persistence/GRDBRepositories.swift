@@ -107,6 +107,14 @@ public struct GRDBTransactionRepository: TransactionRepository {
     }
 
     public func save(_ transactions: [FinanceTransaction]) async throws {
+        try await persist(transactions, rule: nil)
+    }
+
+    public func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws {
+        try await persist(transactions, rule: rule)
+    }
+
+    private func persist(_ transactions: [FinanceTransaction], rule: CategoryRule?) async throws {
         let now = Date.now
         let records = transactions.map { transaction in
             var transaction = transaction
@@ -114,6 +122,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
             return TransactionRecord(transaction)
         }
         try await database.writer.write { db in
+            if let rule { try saveCategoryRule(rule, at: now, in: db) }
             for record in records {
                 try record.save(db)
             }
@@ -268,6 +277,11 @@ public struct GRDBCategoryRepository: CategoryRepository {
     }
 }
 
+private func saveCategoryRule(_ rule: CategoryRule, at now: Date, in db: Database) throws {
+    let createdAt = try CategoryRuleRecord.fetchOne(db, key: rule.id.rawValue)?.createdAt ?? now
+    try CategoryRuleRecord(rule, createdAt: createdAt, updatedAt: now).save(db)
+}
+
 public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
     private let database: AppDatabase
 
@@ -288,8 +302,7 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
     public func save(_ rule: CategoryRule) async throws {
         let now = Date.now
         try await database.writer.write { db in
-            let createdAt = try CategoryRuleRecord.fetchOne(db, key: rule.id.rawValue)?.createdAt ?? now
-            try CategoryRuleRecord(rule, createdAt: createdAt, updatedAt: now).save(db)
+            try saveCategoryRule(rule, at: now, in: db)
         }
     }
 

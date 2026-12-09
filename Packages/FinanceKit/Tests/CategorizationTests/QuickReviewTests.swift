@@ -91,6 +91,18 @@ struct QuickReviewTests {
         #expect(AlwaysRule.make(for: shop, categoryID: groceries, existing: []) != nil)
     }
 
+    @Test("Смешанный канал: ответ и сумма относятся только к отмеченным операциям")
+    func selectedPayments() throws {
+        let own = transaction("MOBILE BANK MINSK", minor: -2500)
+        let purchase = transaction("MOBILE BANK MINSK", minor: -450)
+        let channel = try #require(QuickReview.channelGroups([own, purchase]).first)
+        #expect(channel.selecting([]) == nil)
+        let selected = try #require(channel.selecting([own.id, FinanceTransaction.ID()]))
+        #expect(selected.totals == [own.amount])
+        #expect(QuickReview.markAsTransfers(selected).map(\.id) == [own.id])
+        #expect(QuickReview.assign(selected, to: groceries).map(\.id) == [own.id])
+    }
+
     @Test("«Это не перевод»: непарный перевод возвращается в расходы без категории, парный не трогается")
     func undoTransfer() throws {
         let channel = try #require(QuickReview.channelGroups([transaction("MOBILE BANK BLR, MINSK", minor: -2000)]).first)
@@ -132,6 +144,17 @@ struct QuickReviewTests {
         #expect(QuickReview.suggestions(for: group, transactions: items, categories: categories, limit: 1) == [taxi])
         let index = QuickReview.SuggestionIndex(items)
         #expect(QuickReview.suggestions(for: group, index: index, categories: categories) == ids)
+    }
+
+    @Test("Первый импорт: пять вопросов и до трёх доступных вариантов без истории")
+    func firstImport() throws {
+        let items = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot"].map { transaction($0) }
+        let queue = QuickReview.queue(UncategorizedReview.groups(items))
+        #expect(queue.count == 5)
+        let group = try #require(queue.first)
+        let visible = ["taxi", "cafes", "health", "gifts"].map { category($0) }
+        let ids = QuickReview.suggestions(for: group, transactions: items, categories: visible)
+        #expect(ids == [cafes, taxi, FinanceCategory.systemID(for: "health")])
     }
 
     @Test("Прогресс: доля расходов с категорией в основной валюте, без переводов и поступлений")
