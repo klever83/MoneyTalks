@@ -53,7 +53,7 @@ public enum TransferMatcher {
                 && transaction.transferPairID == nil
                 && !transaction.transferDeclined
                 && !transaction.categoryLocked
-                && transaction.kind != .transfer
+                && (transaction.kind != .transfer || isCurrencyPurchase(transaction))
                 && !transaction.amount.isZero
                 && looksLikeTransfer(transaction)
         }
@@ -125,6 +125,12 @@ public enum TransferMatcher {
         distance: TimeInterval,
         window: TimeInterval
     ) -> Bool {
+        // Первую выписку могли сохранить раньше второй. Тогда покупка валюты уже
+        // отмечена непарным переводом. Не связываем её с обычным зачислением.
+        if out.kind == .transfer {
+            return out.accountID != into.accountID && out.amount.currency != into.amount.currency
+                && distance <= sameAccountWindow && isCurrencyPurchaseIncoming(into)
+        }
         if out.accountID == into.accountID {
             // Покупка валюты уходит на другой контракт: в том же счёте её сумма совпадает
             // с зарплатой того же дня, и это не пара (у Приорбанка «Поступление на контракт

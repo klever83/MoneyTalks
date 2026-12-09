@@ -72,6 +72,15 @@ struct TransferMatcherTests {
         #expect(TransferMatcher.pairs(in: [salary, purchase, dollars]) == [
             TransferMatcher.Pair(outgoing: purchase.id, incoming: dollars.id),
         ])
+        // При раздельном импорте рублёвое списание уже стало переводом без пары.
+        var saved = OwnTransfers.marked(purchase)
+        #expect(saved.kind == .transfer)
+        #expect(TransferMatcher.pairs(in: [salary, saved, dollars]) == [
+            TransferMatcher.Pair(outgoing: saved.id, incoming: dollars.id),
+        ])
+        #expect(TransferMatcher.pairs(in: [saved, salary]).isEmpty)
+        saved.transferDeclined = true
+        #expect(TransferMatcher.pairs(in: [saved, dollars]).isEmpty)
         // Та же операция в выписке по счёту.
         let fromAccount = transaction(deposit, -302_000, "Перевод с продажей валюты по списку ПДПП между счетами клиента")
         #expect(TransferMatcher.pairs(in: [fromAccount, dollars]) == [
