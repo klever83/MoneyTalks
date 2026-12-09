@@ -237,8 +237,10 @@ struct TransactionsViewModelTests {
         try await waitUntil { model.review.channels.count == 1 }
 
         await model.review.markAsTransfers(try #require(model.review.channels.first))
-        try await waitUntil { model.transaction(id: payment.id)?.kind == .transfer }
-        #expect(model.review.count == 0)
+        // Список операций и разбор категорий получают изменения из независимых наблюдений.
+        try await waitUntil {
+            model.transaction(id: payment.id)?.kind == .transfer && model.review.count == 0
+        }
 
         await model.undoTransfer(try #require(model.transaction(id: payment.id)))
         try await waitUntil { model.transaction(id: payment.id)?.kind == .expense }
