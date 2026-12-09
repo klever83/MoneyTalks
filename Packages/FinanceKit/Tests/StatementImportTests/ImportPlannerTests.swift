@@ -92,16 +92,31 @@ struct ImportPlannerTests {
                                existingAccounts: [rubles, dollars], earliestTransactionDate: nil, recentTransactions: saved,
                                walletName: "Наличные")
         }
-        var pairIDs = Set<UUID>()
-        for (first, a, second, b) in [(debit, rubles, credit, dollars), (credit, dollars, debit, rubles)] {
-            let previous = importRow(first, into: a, saved: []).newTransactions
-            #expect(previous.first?.kind == .transfer && previous.first?.transferPairID == nil)
-            let current = importRow(second, into: b, saved: previous)
-            let pairID = try #require(current.newTransactions.first?.transferPairID)
-            #expect(current.updatedTransactions.first?.transferPairID == pairID)
-            pairIDs.insert(pairID)
+        for description in ["Payment From Client Contract", "Перевод"] {
+            debit.description = description
+            var pairIDs = Set<UUID>()
+            for (first, a, second, b) in [(debit, rubles, credit, dollars), (credit, dollars, debit, rubles)] {
+                let previous = importRow(first, into: a, saved: []).newTransactions
+                #expect(previous.first?.transferPairID == nil)
+                let current = importRow(second, into: b, saved: previous)
+                let pairID = try #require(current.newTransactions.first?.transferPairID)
+                #expect(current.updatedTransactions.first?.transferPairID == pairID)
+                pairIDs.insert(pairID)
+            }
+            #expect(pairIDs.count == 1)
         }
-        #expect(pairIDs.count == 1)
+        let third = Account(name: "Другой счёт", kind: .card, currency: .usd)
+        let p2p = ParsedRow(bookedAt: start, amount: Money(minorUnits: -10_000, currency: .usd), description: "Перевод P2P")
+        debit.description = "Payment From Client Contract"
+        for order in [[(debit, rubles), (p2p, third), (credit, dollars)],
+                      [(credit, dollars), (p2p, third), (debit, rubles)]] {
+            var saved: [FinanceTransaction] = []
+            for (row, account) in order {
+                let plan = importRow(row, into: account, saved: saved)
+                #expect(plan.links.isEmpty && plan.updatedTransactions.isEmpty)
+                saved += plan.newTransactions
+            }
+        }
     }
 
     @Test("Дубли, снятие наличных и перевод на другой счёт")

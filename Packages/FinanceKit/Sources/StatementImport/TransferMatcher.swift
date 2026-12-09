@@ -53,8 +53,7 @@ public enum TransferMatcher {
                 && transaction.transferPairID == nil
                 && !transaction.transferDeclined
                 && !transaction.categoryLocked
-                && (transaction.kind != .transfer || isCurrencyPurchase(transaction)
-                    || (!transaction.amount.isNegative && OwnTransfers.matches(transaction)))
+                && (transaction.kind != .transfer || OwnTransfers.matches(transaction))
                 && !transaction.amount.isZero
                 && looksLikeTransfer(transaction)
         }
@@ -88,6 +87,14 @@ public enum TransferMatcher {
         }
         // Удаляем и конкурирующие одновалютные связи с теми же сторонами.
         edges.removeAll { ambiguousOutgoing.contains($0.outgoing) || ambiguousIncoming.contains($0.incoming) }
+        // Общее P2P-списание может быть переводом человеку. Оно конкурирует с обменом,
+        // но не подтверждает зачисление, явно обозначенное как перевод между своими счетами.
+        edges.removeAll { edge in
+            let out = outgoing[edge.outgoing], into = incoming[edge.incoming]
+            return out.amount.currency == into.amount.currency
+                && OwnTransfers.matches(into) && !OwnTransfers.matches(out)
+                && out.merchantRaw.localizedCaseInsensitiveContains("P2P")
+        }
         edges.sort { $0.distance < $1.distance }
 
         var usedOutgoing = Set<Int>()
@@ -139,10 +146,6 @@ public enum TransferMatcher {
         distance: TimeInterval,
         window: TimeInterval
     ) -> Bool {
-        if into.kind == .transfer {
-            guard isCurrencyPurchase(out), out.accountID != into.accountID,
-                  out.amount.currency != into.amount.currency else { return false }
-        }
         if out.accountID == into.accountID {
             // Покупка валюты уходит на другой контракт: в том же счёте её сумма совпадает
             // с зарплатой того же дня, и это не пара (у Приорбанка «Поступление на контракт
