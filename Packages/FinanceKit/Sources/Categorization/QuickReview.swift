@@ -37,6 +37,13 @@ public enum QuickReview {
         /// Операции, новые сверху.
         public let transactions: [FinanceTransaction]
         public let totals: [Money]
+
+        /// Ограничивает ответ отмеченными строками. Пустой выбор нельзя сохранить.
+        public func selecting(_ ids: Set<FinanceTransaction.ID>) -> Self? {
+            let items = transactions.filter { ids.contains($0.id) }
+            guard !items.isEmpty else { return nil }
+            return Self(id: id, title: title, transactions: items, totals: QuickReview.totals(of: items))
+        }
     }
 
     /// Расходы без категории через канал платежа, по одному на канал, самые крупные первыми.

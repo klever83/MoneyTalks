@@ -20,6 +20,10 @@ struct QuickReviewView: View {
     /// Канал, для которого ждём подтверждения «Переводы на свои карты».
     @State private var confirmingTransfers: QuickReview.ChannelGroup?
 
+    @State private var choosingRows = false
+    @State private var selectedRows: Set<FinanceTransaction.ID> = []
+    @State private var saving = false
+
     private var review: UncategorizedViewModel { model.review }
 
     enum Step: Identifiable {
@@ -55,6 +59,7 @@ struct QuickReviewView: View {
                         }
                     }
                     .padding()
+                    .disabled(saving)
                 } else {
                     done
                 }
@@ -65,10 +70,11 @@ struct QuickReviewView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Закрыть") { dismiss() }
+                    Button("Закрыть") { dismiss() }.disabled(saving)
                 }
             }
         }
+        .interactiveDismissDisabled(saving)
         .onAppear(perform: start)
         .onChange(of: review.isLoaded) { start() }
         .onChange(of: index) { updateChips() }
@@ -84,8 +90,7 @@ struct QuickReviewView: View {
             presenting: confirmingTransfers
         ) { channel in
             Button("Да, это переводы") {
-                Task { await review.markAsTransfers(channel) }
-                next()
+                persist { await review.markAsTransfers(channel) }
             }
             Button("Отмена", role: .cancel) {}
         } message: { channel in
@@ -163,49 +168,90 @@ struct QuickReviewView: View {
         case .channel(let channel):
             VStack(alignment: .leading, spacing: 16) {
                 header(title: channel.title, count: channel.transactions.count, totals: channel.totals)
-                Text("Это платежи из приложения банка: по выписке не видно, за что они. Ответ применится ко всем сразу, поэтому если среди них есть ЕРИП или оплата, выбери «Разные».")
-                Button {
-                    confirmingTransfers = channel
-                } label: {
-                    VStack(alignment: .leading) {
-                        Text("Переводы на свои карты")
-                        Text("Не попадут в доходы и расходы")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.bordered)
-                if let people = transfersToPeople {
-                    Button {
-                        answer(step, with: people.id)
-                    } label: {
-                        VStack(alignment: .leading) {
-                            Text("Переводы другим людям")
-                            Text("Расход в категории «\(people.displayName)»")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                Text("Банк указал только канал платежа. Ответ изменит текущие операции. Для будущих платежей правило не создаётся.")
+                if choosingRows {
+                    LazyVStack(alignment: .leading) {
+                        ForEach(channel.transactions) { item in
+                            Toggle(isOn: Binding(
+                                get: { selectedRows.contains(item.id) },
+                                set: { on in
+                                    if on { selectedRows.insert(item.id) } else { selectedRows.remove(item.id) }
+                                }
+                            )) { paymentRow(item) }
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .buttonStyle(.bordered)
+                } else {
+                    ForEach(channel.transactions.prefix(2)) { item in paymentRow(item) }
+                    Button("Разные — выбрать операции") { choosingRows = true }
                 }
-                Button {
-                    pickingCategoryFor = step
-                } label: {
-                    VStack(alignment: .leading) {
-                        Text("Оплата или что-то одно")
-                        Text("Выбрать одну категорию для всех")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                if let target = choosingRows ? channel.selecting(selectedRows) : channel {
+                    if choosingRows {
+                        header(title: String(localized: "Выбрано"), count: target.transactions.count, totals: target.totals)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    channelActions(target)
                 }
-                .buttonStyle(.bordered)
-                Button("Разные, разберу сам на экране «Без категории»") { next() }
+                Button("Пропустить") { next() }
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func paymentRow(_ item: FinanceTransaction) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(item.bookedAt, format: .dateTime.day().month().year().hour().minute())
+                Spacer()
+                MoneyText(item.amount)
+            }
+            if let account = model.account(for: item) {
+                Text(account.name).font(.subheadline)
+            }
+            Text(item.merchantRaw)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func channelActions(_ target: QuickReview.ChannelGroup) -> some View {
+        Button {
+            confirmingTransfers = target
+        } label: {
+            VStack(alignment: .leading) {
+                Text("Переводы на свои карты")
+                Text("Не попадут в доходы и расходы")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.bordered)
+        if let people = transfersToPeople {
+            Button {
+                answer(.channel(target), with: people.id)
+            } label: {
+                VStack(alignment: .leading) {
+                    Text("Переводы другим людям")
+                    Text("Расход в категории «\(people.displayName)»")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.bordered)
+        }
+        Button {
+            pickingCategoryFor = .channel(target)
+        } label: {
+            VStack(alignment: .leading) {
+                Text("Оплата или что-то одно")
+                Text("Назначить категорию")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .buttonStyle(.bordered)
     }
 
     private func header(title: String, count: Int, totals: [Money]) -> some View {
@@ -245,16 +291,28 @@ struct QuickReviewView: View {
     }
 
     private func answer(_ step: Step, with categoryID: FinanceCategory.ID) {
-        switch step {
-        case .merchant(let group):
-            Task { await review.assign(group, to: categoryID, always: true) }
-        case .channel(let channel):
-            Task { await review.assign(channel, to: categoryID) }
+        persist {
+            switch step {
+            case .merchant(let group):
+                return await review.assign(group, to: categoryID, always: true)
+            case .channel(let channel):
+                return await review.assign(channel, to: categoryID)
+            }
         }
-        next()
+    }
+
+    private func persist(_ action: @escaping @MainActor () async -> Bool) {
+        guard !saving else { return }
+        saving = true
+        Task { @MainActor in
+            defer { saving = false }
+            if await action() { next() }
+        }
     }
 
     private func next() {
+        choosingRows = false
+        selectedRows.removeAll()
         index += 1
     }
 

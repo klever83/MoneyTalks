@@ -72,6 +72,18 @@ struct QuickReviewTests {
         #expect(assigned.allSatisfy { $0.categoryID == cafes && $0.categoryLocked })
     }
 
+    @Test("Смешанный канал: ответ и сумма относятся только к отмеченным операциям")
+    func selectedPayments() throws {
+        let own = transaction("MOBILE BANK MINSK", minor: -2500)
+        let purchase = transaction("MOBILE BANK MINSK", minor: -450)
+        let channel = try #require(QuickReview.channelGroups([own, purchase]).first)
+        #expect(channel.selecting([]) == nil)
+        let selected = try #require(channel.selecting([own.id, FinanceTransaction.ID()]))
+        #expect(selected.totals == [own.amount])
+        #expect(QuickReview.markAsTransfers(selected).map(\.id) == [own.id])
+        #expect(QuickReview.assign(selected, to: groceries).map(\.id) == [own.id])
+    }
+
     @Test("«Это не перевод»: непарный перевод возвращается в расходы без категории, парный не трогается")
     func undoTransfer() throws {
         let channel = try #require(QuickReview.channelGroups([transaction("MOBILE BANK BLR, MINSK", minor: -2000)]).first)
