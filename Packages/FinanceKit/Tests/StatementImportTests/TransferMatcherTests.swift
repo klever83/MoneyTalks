@@ -86,6 +86,12 @@ struct TransferMatcherTests {
         #expect(TransferMatcher.pairs(in: [fromAccount, dollars]) == [
             TransferMatcher.Pair(outgoing: fromAccount.id, incoming: dollars.id),
         ])
+        // Без курса нельзя выбрать одно из двух долларовых зачислений, даже на одном счёте.
+        let otherCredit = transaction(usd, 900, "Поступление на контракт клиента", currency: .usd, hours: 2)
+        #expect(TransferMatcher.pairs(in: [purchase, dollars, otherCredit]).isEmpty)
+        let otherDebit = transaction(card, -2700, "Payment From Client Contract", hours: 2)
+        #expect(TransferMatcher.pairs(in: [otherDebit, purchase, dollars]).isEmpty)
+        #expect(TransferMatcher.pairs(in: [transaction(card, -100, "Перевод между счетами клиента"), dollars]).isEmpty)
         // Через два дня это уже не та покупка.
         let later = transaction(usd, 100_000, "Поступление на контракт клиента 000000-00000-000009", currency: .usd, hours: 49)
         #expect(TransferMatcher.pairs(in: [purchase, later]).isEmpty)

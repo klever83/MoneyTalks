@@ -74,6 +74,17 @@ public enum TransferMatcher {
                 }
             }
         }
+        // Если банк не дал сумму в другой валюте, по времени нельзя выбрать между
+        // несколькими зачислениями или списаниями, даже на одном и том же счёте.
+        let outgoingCounts = edges.reduce(into: [Int: Int]()) { $0[$1.outgoing, default: 0] += 1 }
+        let incomingCounts = edges.reduce(into: [Int: Int]()) { $0[$1.incoming, default: 0] += 1 }
+        edges.removeAll { edge in
+            let out = outgoing[edge.outgoing], into = incoming[edge.incoming]
+            return out.amount.currency != into.amount.currency
+                && out.originalAmount?.absolute != into.amount
+                && into.originalAmount?.absolute != out.amount.absolute
+                && (outgoingCounts[edge.outgoing] != 1 || incomingCounts[edge.incoming] != 1)
+        }
         edges.sort { $0.distance < $1.distance }
 
         var usedOutgoing = Set<Int>()
@@ -159,7 +170,7 @@ public enum TransferMatcher {
     static func isCurrencyPurchase(_ transaction: FinanceTransaction) -> Bool {
         let text = transaction.merchantRaw.lowercased()
         return transaction.amount.isNegative
-            && (text.contains("payment from client contract") || text.contains("между счетами клиента"))
+            && (text.contains("payment from client contract") || (text.contains("продажей валюты") && text.contains("между счетами клиента")))
     }
 
     /// Зачисление на контракт: у валютного контракта это вторая сторона покупки валюты.
