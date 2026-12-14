@@ -6,16 +6,19 @@ import Testing
 
 @Suite("БСБ Банк")
 struct BSBBankParserTests {
-    /// Разметка как у выписки по счёту клиента, данные выдуманные. Суммы без знака,
-    /// ячейки по центру строки: часть описания выше строки с датой, часть ниже.
-    static func statement(debited: String = "124.0") -> PDFFixture {
+    private static func header(period: String) -> PDFFixture {
         var pdf = PDFFixture()
         pdf.pageSize = CGSize(width: 1191, height: 1684)
         pdf.fontSize = 11
         pdf.text("ЗАО «БСБ-Банк»", x: 60, y: 126)
-        pdf.text("ВЫПИСКА ПО СЧЕТУ КЛИЕНТА с 2026-10-09 по 2026-11-07", x: 60, y: 187)
+        pdf.text("ВЫПИСКА ПО СЧЕТУ КЛИЕНТА с \(period)", x: 60, y: 187)
         pdf.text("Валюта карт-счета: BYN", x: 60, y: 248)
 
+        addTableHeader(to: &pdf)
+        return pdf
+    }
+
+    private static func addTableHeader(to pdf: inout PDFFixture) {
         let header: [(String, CGFloat, CGFloat)] = [
             ("4 последние", 282, 307), ("Сумма в", 947, 307),
             ("Валюта", 726, 315), ("Сумма", 836, 315), ("Остаток карт-", 1051, 315),
@@ -25,7 +28,12 @@ struct BSBBankParserTests {
             ("карточки", 282, 339), ("счета", 947, 339),
         ]
         for (text, x, y) in header { pdf.text(text, x: x, y: y) }
+    }
 
+    /// Разметка как у выписки по счёту клиента, данные выдуманные. Суммы без знака,
+    /// ячейки по центру строки: часть описания выше строки с датой, часть ниже.
+    static func statement(debited: String = "124.0") -> PDFFixture {
+        var pdf = header(period: "2026-10-09 по 2026-11-07")
         func row(
             _ y: CGFloat, _ date: String, _ transaction: String, card: String?, description: [String],
             place: String, currency: String = "BYN", amount: String, account: String, balance: String
@@ -95,6 +103,70 @@ struct BSBBankParserTests {
         #expect(rows[0].originalAmount == nil)
         let day = Self.minsk.dateComponents([.year, .month, .day], from: rows[0].bookedAt)
         #expect(day == DateComponents(year: 2026, month: 10, day: 10))
+    }
+
+    /// Три операции на двух страницах. На первой странице вторая операция заканчивается
+    /// на y = 437. Первая строка следующего листа может оказаться даже ниже неё.
+    private static func twoPages(
+        secondPageY: CGFloat, wrapAmount: Bool, wrapPlace: Bool = false
+    ) -> PDFFixture {
+        var pdf = header(period: "2024-02-28 по 2024-03-01")
+        func operation(_ y: CGFloat, _ date: String, _ place: String, _ balance: String, refund: Bool = false) {
+            let amount = refund ? "12.34" : "0.01"
+            pdf.text(date, x: 64, y: y)
+            pdf.text(date, x: 172, y: y)
+            pdf.text("1234", x: 282, y: y)
+            pdf.text(refund ? "Возврат" : "Оплата", x: 387, y: y)
+            pdf.text(place, x: 531, y: y)
+            if !refund || !wrapPlace { pdf.text("PART-" + place, x: 531, y: y + 15) }
+            pdf.text("BYN", x: 726, y: y)
+            pdf.text(amount, x: 836, y: y)
+            pdf.text(refund && wrapAmount ? "12." : amount, x: 947, y: y)
+            if refund && wrapAmount { pdf.text("34", x: 947, y: y + 15) }
+            pdf.text(balance, x: 1051, y: y)
+        }
+        operation(390, "28-02-2024", "NORTH", "99.99")
+        operation(wrapPlace ? 1500 : 422, "29-02-2024", "EAST", "112.33", refund: true)
+        pdf.newPage()
+        addTableHeader(to: &pdf)
+        if wrapPlace { pdf.text("PART-EAST", x: 531, y: 380) }
+        operation(secondPageY, "01-03-2024", "SOUTH", "112.32")
+        pdf.text("Обороты за период:", x: 1028, y: 860)
+        pdf.text("Поступило (+): 12.34", x: 1026, y: 890)
+        pdf.text("Списано (-): 0.02", x: 1042, y: 920)
+        return pdf
+    }
+
+    @Test("На границе страниц суммы и места остаются у своих операций", arguments: [390, 437, 440], [false, true])
+    func pageBoundary(secondPageY: Int, wrapAmount: Bool) throws {
+        let pdf = Self.twoPages(secondPageY: CGFloat(secondPageY), wrapAmount: wrapAmount)
+        try checkPageBoundary(pdf)
+    }
+
+    @Test("Продолжение места операции после повторной шапки относится к предыдущей странице")
+    func pageWrap() throws {
+        try checkPageBoundary(Self.twoPages(secondPageY: 390, wrapAmount: false, wrapPlace: true))
+    }
+
+    private func checkPageBoundary(_ pdf: PDFFixture) throws {
+        let statement = try Self.parse(pdf)
+        #expect(statement.rows.map(\.amount.minorUnits) == [-1, 1_234, -1])
+        #expect(statement.rows.map(\.description) == [
+            "Оплата NORTH PART-NORTH", "Возврат EAST PART-EAST", "Оплата SOUTH PART-SOUTH",
+        ])
+        #expect(statement.rows.map { Self.minsk.component(.day, from: $0.bookedAt) } == [28, 29, 1])
+        #expect(statement.openingBalance == Money(minorUnits: 10_000, currency: .byn))
+        #expect(statement.closingBalance == Money(minorUnits: 11_232, currency: .byn))
+        #expect(statement.warnings.isEmpty)
+    }
+
+    @Test("Отдельные цифры перед суммой на новом листе не увеличивают её")
+    func ambiguousAmount() throws {
+        var pdf = Self.twoPages(secondPageY: 390, wrapAmount: false)
+        pdf.text("34", x: 947, y: 380)
+        let statement = try Self.parse(pdf)
+        #expect(statement.rows.map(\.amount.minorUnits) == [-1, 1_234])
+        #expect(statement.warnings.contains { $0.message.contains("операцию №3") })
     }
 
     @Test("Сводка: карта, валюта, период; обороты сходятся без погашения овердрафта")

@@ -68,12 +68,13 @@ public struct BSBBankParser: StatementParser {
         let boundaries = TableExtractor.columnBoundaries(for: Array(lines[headerStart...headerEnd]), minGap: 6)
         guard boundaries.count == Self.columnCount - 1 else { throw .missingColumn("Шапка таблицы") }
 
-        let tableLines = TableExtractor.tableLines(
+        let pages = TableExtractor.tablePages(
             in: layout,
             isHeader: { line in line.words.contains { $0.text == "карточки" } },
             isFooter: { $0.words.first?.text == "Обороты" }
         )
-        let table = TableExtractor.rows(tableLines, boundaries: boundaries) { cells in
+        // Между листами может продолжаться только место проведения операции.
+        let table = TableExtractor.rows(in: pages, boundaries: boundaries, continuingColumn: 4) { cells in
             cells[0].wholeMatch(of: /\d{2}-\d{2}-\d{4}/) != nil
         }
 
@@ -84,10 +85,11 @@ public struct BSBBankParser: StatementParser {
         var previousBalance: Decimal?
         var lastBalance: Decimal?
         var overdraftRepayments = 0
-        for (index, cells) in table.enumerated() {
+        for (index, row) in table.enumerated() {
+            let cells = row.cells
             guard let bookedAt = Self.date(cells[1]) ?? Self.date(cells[0]),
-                  let amount = AmountParser.decimal(from: cells[7]),
-                  let balance = AmountParser.decimal(from: cells[8])
+                  let amount = Self.decimal(row.columns[7]),
+                  let balance = Self.decimal(row.columns[8])
             else {
                 warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
                 continue
@@ -112,7 +114,7 @@ public struct BSBBankParser: StatementParser {
             }
             var original: Money?
             if cells[5].wholeMatch(of: /[A-Z]{3}/) != nil, cells[5] != currency.code,
-               let value = AmountParser.decimal(from: cells[6]) {
+               let value = Self.decimal(row.columns[6]) {
                 original = Money(isCredit ? value : -value, currency: Currency(code: cells[5]))
             }
             rows.append(ParsedRow(
@@ -159,6 +161,17 @@ public struct BSBBankParser: StatementParser {
             rows: rows,
             warnings: warnings
         )
+    }
+
+    /// В одной строке допустимы пробелы между разрядами. На отдельной строке
+    /// принимаем только дробную часть после явного разделителя, иначе «34» и «0.01»
+    /// превратились бы в «340.01». Неоднозначную сумму пропускаем с предупреждением.
+    private static func decimal(_ parts: [String]) -> Decimal? {
+        guard let first = parts.first else { return nil }
+        if parts.count == 1 { return AmountParser.decimal(from: first) }
+        guard parts.count == 2, first.hasSuffix(".") || first.hasSuffix(","),
+              parts[1].wholeMatch(of: /\d{1,2}/) != nil else { return nil }
+        return AmountParser.decimal(from: first + parts[1])
     }
 
     /// `14-10-2026` или `2026-10-14`
