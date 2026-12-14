@@ -351,6 +351,11 @@ final class ImportModel {
                 invalidatePreview()
                 return
             }
+            // Сравниваем с исходным счётом: в plan.account уже может быть остаток из выписки.
+            if let original = plan?.snapshot.account, original.id == id, original != existing {
+                invalidatePreview()
+                return
+            }
             account = existing
             isNew = false
         }

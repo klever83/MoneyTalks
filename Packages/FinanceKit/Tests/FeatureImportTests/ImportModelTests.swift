@@ -12,12 +12,15 @@ struct FakeParser: StatementParser {
     var bank = BankInfo(id: "test.bank", name: "Тестбанк", country: "BY")
     var formats: Set<StatementFormat> = [.csv]
     var score = 1.0
+    var openingBalance: Money?
     var rows: [ParsedRow]
 
     func confidence(for document: StatementDocument) -> Double { score }
 
     func parse(_ document: StatementDocument) throws(ParseError) -> ParsedStatement {
-        ParsedStatement(accountHint: AccountHint(maskedNumber: "1234", currency: .byn), rows: rows)
+        ParsedStatement(
+            accountHint: AccountHint(maskedNumber: "1234", currency: .byn), openingBalance: openingBalance, rows: rows
+        )
     }
 }
 
@@ -138,6 +141,61 @@ final class ImportModelTests {
         if change == "delete" {
             #expect(try await accounts.deletedAccountIDs().contains(card.id))
         }
+    }
+
+    @Test("Пересчёт ранней выписки защищает исправленный остаток и разрешает выбор другого счёта", arguments: [false, true])
+    func replanAfterBalanceCorrection(switchAccount: Bool) async throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "test.bank", maskedNumber: "1234")
+        let other = Account(name: "Другая карта", kind: .card, currency: .byn, bankID: "test.bank", maskedNumber: "5678")
+        try await accounts.save(card)
+        try await accounts.save(other)
+        let later = FinanceTransaction(
+            accountID: card.id, bookedAt: Self.day.addingTimeInterval(86_400), amount: Self.rows[1].amount,
+            merchantRaw: Self.rows[1].description, source: .manual
+        )
+        try await transactions.save([later])
+        let opening = Money(minorUnits: 10_000, currency: .byn)
+        let model = makeModel(FakeParser(openingBalance: opening, rows: [Self.rows[0]]))
+        let observing = Task { await model.observeAccounts() }
+        defer { observing.cancel() }
+        try await waitUntil { model.accounts.count == 2 }
+        await model.open(try file())
+        try #require(model.target == .existing(card.id))
+        try #require(model.plan?.updatesOpeningBalance == true)
+
+        let corrected = try card.withCurrentBalance(Money(minorUnits: 7_777, currency: .byn), current: later.amount)
+        try await accounts.save(corrected)
+        try await waitUntil {
+            model.accounts.contains { $0.id == card.id && $0.openingBalance == corrected.openingBalance }
+        }
+        if switchAccount {
+            await model.setTarget(.existing(other.id))
+            try #require(model.plan?.snapshot.account?.id == other.id)
+        }
+
+        let categories = Task { await model.observePreviewCategories() }
+        defer { categories.cancel() }
+        var hidden = try #require(model.categories.all.first { $0.systemKey == "taxi" })
+        hidden.isHidden = true
+        try await GRDBCategoryRepository(database: database).save(hidden)
+        try await waitUntil {
+            model.phase != .preview || model.categories.all.contains { $0.id == hidden.id && $0.isHidden }
+        }
+        if !switchAccount {
+            #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+            #expect(model.plan == nil && !model.isPlanning)
+        }
+        await model.confirm()
+        if switchAccount {
+            #expect(model.phase == .done(imported: 1))
+        }
+        for try await saved in accounts.observeAccounts() {
+            #expect(saved.first { $0.id == card.id }?.openingBalance == corrected.openingBalance)
+            #expect(saved.first { $0.id == other.id }?.openingBalance == (switchAccount ? opening : other.openingBalance))
+            break
+        }
+        let saved = try await transactions.transactions(TransactionQuery(accountID: card.id))
+        #expect(saved.map(\.id) == [later.id])
     }
 
     @Test("Два превью одной выписки не создают дубли или вторую партию", arguments: [true, false])
