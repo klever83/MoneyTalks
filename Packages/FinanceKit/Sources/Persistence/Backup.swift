@@ -129,7 +129,11 @@ extension AppDatabase {
             }
         }
         try decode(CategoryRuleRecord.self)
-        try decode(ImportBatchRecord.self)
+        let batches = try ImportBatchRecord.fetchCursor(db)
+        while let batch = try batches.next() {
+            guard batch.previousOpeningBalanceMinor != Int64.min,
+                  batch.appliedOpeningBalanceMinor != Int64.min else { throw BackupError.notBackup }
+        }
         struct Rate: Decodable, FetchableRecord, TableRecord {
             static let databaseTableName = "exchangeRates"
             let currencyCode: String

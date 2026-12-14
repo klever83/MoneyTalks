@@ -124,6 +124,20 @@ final class BackupTests: Sendable {
         #expect(current.map(\.accountID) == [account.id])
     }
 
+    @Test("Недопустимый остаток старой партии не попадёт в рабочую базу при откате")
+    func unsafeBatchBalance() async throws {
+        let (source, account) = try await seeded()
+        let batch = ImportBatch(id: UUID(), accountID: account.id, bankName: "Тест", fileName: "test.pdf",
+                                transactionCount: 0, previousOpeningBalanceMinor: Int64.min)
+        try await source.writer.write { db in try ImportBatchRecord(batch).insert(db) }
+        let file = folder.appendingPathComponent("invalid-batch.sqlite")
+        try source.exportBackup(to: file)
+        let (target, previous) = try await seeded()
+        #expect(throws: BackupError.notBackup) { try target.restoreBackup(from: file) }
+        let rows = try await GRDBTransactionRepository(database: target).transactions(TransactionQuery())
+        #expect(rows.map(\.accountID) == [previous.id])
+    }
+
     @Test("Повреждение схемы, ссылок или истории миграций не меняет рабочие данные", arguments: [
         "DROP TABLE exchangeRates",
         "CREATE UNIQUE INDEX grdb_legacy ON accounts(currencyCode)",
