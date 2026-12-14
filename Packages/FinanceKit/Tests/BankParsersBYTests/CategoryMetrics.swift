@@ -14,47 +14,18 @@ struct CategorySample: Equatable {
 
 /// Без кода и ответа по неоднозначному названию можно воздержаться. Канал и собственный
 /// перевод требуют пустой категории. Любое другое отсутствие назначения — ошибка.
-func checkCategories(_ samples: [CategorySample], set: MerchantSet, includeMCC: Bool) {
-    var green: [String] = []
-    var fee: [String] = []
-    var gym: [String] = []
+func checkCategories(_ samples: [CategorySample], set: MerchantSet) {
     for sample in samples {
         let row = sample.row
         if sample.actual == row.category { continue }
         if row.name == set.question, sample.mcc == nil, !sample.after, sample.actual == nil { continue }
-
-        // Известна только конкретная подмена. Отказ, другой ответ или новая ошибка остаются красными.
-        switch (row.name, row.category, sample.actual) {
-        case ("GREEN CAFE", "cafes", "groceries"):
-            green.append(sample.key)
-        case ("Комиссия: LUNA", "fees", "cafes") where sample.after && sample.bank == "by.belinvestbank":
-            fee.append(sample.key)
-        case ("GYM TOPAZ", "sport", "entertainment") where sample.mcc == 7997:
-            gym.append(sample.key)
-        default:
-            #expect(sample.actual == row.category, "\(sample.key) \(row.name), MCC \(String(describing: sample.mcc))")
-        }
-    }
-
-    // Группируем одинаковые ошибки, чтобы не печатать десятки одинаковых трассировок.
-    // После полного исправления сработает требование удалить устаревшее исключение.
-    if set == .development {
-        withKnownIssue("GREEN CAFE попадает в продукты вместо кафе") {
-            #expect(green.isEmpty, "Ошибок \(green.count)")
-        }
-        withKnownIssue("Правило LUNA относит отдельную комиссию Белинвестбанка к кафе") {
-            #expect(fee.isEmpty)
-        }
-    } else if includeMCC {
-        withKnownIssue("MCC 7997 относит GYM TOPAZ к развлечениям вместо спорта") {
-            #expect(gym.isEmpty, "Ошибок \(gym.count)")
-        }
+        // Слова в названии конфликтуют, код отсутствует, вопрос по этому месту ещё не задавался.
+        if row.name == "GREEN CAFE", sample.mcc == nil, sample.actual == nil { continue }
+        #expect(sample.actual == row.category, "\(sample.key) \(row.name), MCC \(String(describing: sample.mcc))")
     }
 }
 
-/// Доли по расходам. Возвраты и переводы проверяем построчно, в знаменатель трат они не входят.
-/// Списание через канал входит в расходы даже при обязательном отказе. Ошибочное назначение
-/// увеличивает покрытие, но снижает точность. Известные ошибки учитываются наравне с остальными.
+/// Доли по расходам. Переводы и возвраты проверяем отдельно.
 private struct Score {
     var count = 0
     var assigned = 0

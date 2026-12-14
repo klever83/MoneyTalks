@@ -61,7 +61,7 @@ struct CategoryImportTests {
         for (lhs, rhs) in zip(forward, backward) {
             #expect(lhs == rhs, "Изменение результата при перестановке банков")
         }
-        checkCategories(forward, set: set, includeMCC: includeMCC)
+        checkCategories(forward, set: set)
         print(categoryReport(forward, set: set, includeMCC: includeMCC))
     }
 }
