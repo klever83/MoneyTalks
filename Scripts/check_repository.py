@@ -14,7 +14,7 @@ def forbidden(path):
         return False
     if parts[:3] == ("Packages", "FinanceKit", "Tests") and "Fixtures" in parts[3:-1]:
         return False
-    return not (suffix == ".pdf" and any(p.endswith(".xcassets") for p in parts[:-1]))
+    return True
 
 
 def pins(path):

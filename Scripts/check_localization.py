@@ -15,6 +15,22 @@ def extracted(directory):
     return keys
 
 
+def translated(entry, allow_empty=False):
+    """Каждый вариант, включая формы множественного числа, должен быть готов."""
+    unit = entry.get("stringUnit")
+    if unit is not None and not (
+        unit.get("state") == "translated" and (unit.get("value") or allow_empty)
+    ):
+        return False
+    variants = entry.get("variations", {})
+    if not variants:
+        return unit is not None
+    return all(
+        options and all(translated(child, allow_empty) for child in options.values())
+        for options in variants.values()
+    )
+
+
 if __name__ == "__main__":
     build = Path(sys.argv[1]) / "Build/Intermediates.noindex"
     keys = extracted(build / "MoneyTalks.build") | extracted(build / "FinanceKit.build")
@@ -26,10 +42,7 @@ if __name__ == "__main__":
             issues += 1
             continue
         english = catalog[key].get("localizations", {}).get("en", {})
-        unit = english.get("stringUnit", {})
-        if not english.get("variations") and not (
-            unit.get("state") == "translated" and (unit.get("value") or not key)
-        ):
+        if not translated(english, allow_empty=not key):
             print(f"Нет завершённого перевода на английский для {key!r}")
             issues += 1
     print(f"Проверено ключей — {len(keys)}, замечаний — {issues}")

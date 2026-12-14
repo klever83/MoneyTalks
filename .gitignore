@@ -19,5 +19,3 @@ statements-private/
 *.[xX][lL][sS]
 *.[pP][dD][fF]
 !Packages/FinanceKit/Tests/**/Fixtures/**
-# Векторные картинки в asset catalog Xcode хранит как .pdf.
-!**/*.xcassets/**/*.[pP][dD][fF]

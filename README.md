@@ -58,7 +58,7 @@ xcodebuild build -project MoneyTalks.xcodeproj -scheme MoneyTalks \
 Оба задания используют Xcode 26.3. При смене GRDB обновляйте обе копии `Package.resolved`
 в FinanceKit и в `MoneyTalks.xcodeproj/project.xcworkspace/xcshareddata/swiftpm`.
 Команда `python3 Scripts/check_repository.py` сравнивает версии и проверяет индекс Git
-на наличие выписок вне каталогов синтетических фикстур. В каталоге ресурсов допускается векторная графика PDF.
+на наличие выписок вне каталогов синтетических фикстур.
 Имена найденных файлов в логи не попадают.
 
 Для проверки локализации соберите схему с `SWIFT_EMIT_LOC_STRINGS=YES` и отдельным чистым
