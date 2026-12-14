@@ -173,7 +173,7 @@ struct BNBBankParserTests {
     }
 
     @Test("Минусы над описанием сохраняются в обеих суммах первой операции",
-          arguments: ["-", "−"], [(110, 110, false), (110, 110, true), (106, 106, true), (90, 100, true)])
+          arguments: ["-", "−"], [(110, 110, false), (110, 110, true), (106, 106, true), (90, 100, true), (90, 100, false)])
     func signsAboveDate(sign: String, placement: (operationY: Int, accountY: Int, withShop: Bool)) throws {
         var pdf = Self.continuation(netZero: false)
         for i in pdf.pages[2].indices where pdf.pages[2][i].text == "- 0.01" {
@@ -186,6 +186,27 @@ struct BNBBankParserTests {
         #expect(statement.rows.map(\.amount.minorUnits) == [-1, 1_234, -1])
         #expect(statement.rows.last?.description == (placement.withShop ? "SHOP SOUTH PART-SOUTH" : "SOUTH PART-SOUTH"))
         #expect(statement.warnings.isEmpty)
+    }
+
+    @Test("Название над первой датой сохраняется и при обычной записи сумм")
+    func placeAboveDate() throws {
+        var pdf = Self.continuation(netZero: false)
+        pdf.text("SHOP", x: 263, y: 110)
+        let statement = try Self.parse(pdf)
+        #expect(statement.rows.last?.description == "SHOP SOUTH PART-SOUTH")
+        #expect(statement.warnings.isEmpty)
+    }
+
+    @Test("Отдельный далёкий знак не превращает расход в доход")
+    func distantSign() throws {
+        var pdf = Self.continuation(netZero: false)
+        for i in pdf.pages[2].indices where pdf.pages[2][i].text == "- 0.01" {
+            pdf.pages[2][i].text = "0.01"
+        }
+        pdf.text("-", x: 379, y: 40)
+        let statement = try Self.parse(pdf)
+        #expect(statement.rows.map(\.amount.minorUnits) == [-1, 1_234])
+        #expect(statement.warnings.contains { $0.message.contains("странице 3") })
     }
 
     @Test("Отдалённая служебная сумма не влияет на первую операцию продолжения")

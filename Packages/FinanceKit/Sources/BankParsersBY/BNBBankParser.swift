@@ -80,8 +80,9 @@ public struct BNBBankParser: StatementParser {
                     cells[1].firstMatch(of: /^\d{2}\.\d{2}\.\d{4}/) != nil
                 }
             } else if let start {
+                let above = Self.linesAbove(start, in: lines, boundaries: lastBoundaries)
                 let continuation = Self.continuation(
-                    in: body, above: Self.linesAbove(start, in: lines), boundaries: lastBoundaries, currency: accountCurrency
+                    in: body, above: above, boundaries: lastBoundaries, currency: accountCurrency
                 )
                 table += continuation.rows
                 if continuation.incomplete {
@@ -176,16 +177,33 @@ public struct BNBBankParser: StatementParser {
 
     /// От первой даты идём вверх по соседним строкам. Большой просвет или номер
     /// страницы отделяет служебный текст от многострочной операции.
-    private static func linesAbove(_ start: Int, in lines: ArraySlice<TextLine>) -> ArraySlice<TextLine> {
+    private static func linesAbove(
+        _ start: Int, in lines: ArraySlice<TextLine>, boundaries: [CGFloat]?
+    ) -> ArraySlice<TextLine> {
         let height = lines[start].frame.height
         var top = start
         while top > lines.startIndex {
             let previous = lines[top - 1]
-            guard lines[top].frame.minY - previous.frame.maxY <= height,
-                  previous.text.wholeMatch(of: /\d+\/\d+/) == nil else { break }
+            guard previous.text.wholeMatch(of: /\d+\/\d+/) == nil else { break }
+            let gap = lines[top].frame.minY - previous.frame.maxY
+            // Знак может быть единственным словом через пустую строку.
+            // Отдалённую полную сумму из служебной шапки не присоединяем.
+            if gap > height {
+                guard let boundaries, gap <= 2 * height,
+                      containsSign(previous, boundaries: boundaries) else { break }
+            }
             top -= 1
         }
+        // Пропускать отдельный знак молча нельзя. При слишком большом
+        // расстоянии передаём его на проверку, не меняя знак самой покупки.
+        if let boundaries, let sign = lines[..<top].lastIndex(where: { containsSign($0, boundaries: boundaries) }) {
+            top = sign
+        }
         return lines[top..<start]
+    }
+
+    private static func containsSign(_ line: TextLine, boundaries: [CGFloat]) -> Bool {
+        TableExtractor.cells(of: line, boundaries: boundaries)[4...5].contains { ["-", "−", "+"].contains($0) }
     }
 
     /// На странице без шапки ищем признаки операции независимо от координат: при сдвиге
@@ -198,9 +216,16 @@ public struct BNBBankParser: StatementParser {
         // строки склеивать опасно: «1» и «0.01» дадут «10.01».
         let amounts = above.flatMap { TableExtractor.cells(of: $0, boundaries: boundaries)[4...5] }
         let hasAmount = amounts.contains { $0.contains(/[\d+−\p{Pd}]/) }
-        let skipFirst = hasAmount && !amounts.allSatisfy { ["", "-", "−", "+"].contains($0) }
+        let distantSign = zip(above, above.dropFirst() + lines.prefix(1)).contains { upper, lower in
+            lower.frame.minY - upper.frame.maxY > 2 * lower.frame.height
+        }
+        let skipFirst = hasAmount && (distantSign || !amounts.allSatisfy { ["", "-", "−", "+"].contains($0) })
+        let onlyPlace = !above.isEmpty && above.allSatisfy { line in
+            let cells = TableExtractor.cells(of: line, boundaries: boundaries)
+            return !cells[3].isEmpty && cells.indices.allSatisfy { $0 == 3 || cells[$0].isEmpty }
+        }
         var body = Array(lines)
-        if hasAmount && !skipFirst { body.insert(contentsOf: above, at: 0) }
+        if (hasAmount || onlyPlace) && !skipFirst { body.insert(contentsOf: above, at: 0) }
         let candidates = TableExtractor.rows(body, boundaries: boundaries) { cells in
             looksLikeOperation(cells.filter { !$0.isEmpty }.joined(separator: " "))
         }
