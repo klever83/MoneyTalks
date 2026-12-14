@@ -241,6 +241,21 @@ struct StatementWrapTests {
         #expect(plan.duplicates == 2)
         #expect(plan.newTransactions.map(\.merchantRaw) == ["SOUTH PART-SOUTH"])
         #expect(plan.supersededHolds == [hold.id])
+
+        var mismatched = hold
+        mismatched.mcc = 5912
+        let unrelated = FinanceTransaction(
+            accountID: account.id, bookedAt: hold.bookedAt.addingTimeInterval(-3600), amount: hold.amount,
+            merchantRaw: hold.merchantRaw, mcc: 5411, source: .imported, fingerprint: "p-other", isPending: true
+        )
+        let guarded = ImportPlanner.plan(
+            statement: statement, bank: bank, account: account, isNewAccount: false,
+            existingFingerprints: Set(previous).union(["p-other"]), existingAccounts: [account],
+            earliestTransactionDate: old[0].bookedAt, recentTransactions: [],
+            accountTransactions: [mismatched, unrelated], walletName: "Наличные"
+        )
+        #expect(guarded.replacedHolds.isEmpty)
+        #expect(guarded.newTransactions.map(\.merchantRaw) == ["SOUTH PART-SOUTH"])
     }
 
     @Test("Белинвестбанк без кода авторизации сверяет прежнее описание на границе листов",

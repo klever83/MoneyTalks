@@ -47,7 +47,8 @@ public enum HoldMatcher {
         new: [FinanceTransaction],
         existing: [FinanceTransaction],
         statementFingerprints: Set<String>,
-        period: DateInterval?
+        period: DateInterval?,
+        exactOnly: Set<FinanceTransaction.ID> = []
     ) -> Resolution {
         var resolution = Resolution()
         // Одна выписка не показывает одну операцию дважды: холд, который она всё ещё показывает
@@ -57,7 +58,7 @@ public enum HoldMatcher {
         }
         let holds = existing.filter { $0.isPending && $0.deletedAt == nil && !inStatement($0) }
         let posted = new.filter { !$0.isPending }
-        for (hold, transaction) in pairs(holds, posted) {
+        for (hold, transaction) in pairs(holds, posted, exactOnly: exactOnly) {
             resolution.replaced[transaction.id] = hold
         }
 
@@ -76,13 +77,14 @@ public enum HoldMatcher {
             !$0.isPending && $0.deletedAt == nil && $0.source == .imported && !inStatement($0)
         }
         let newHolds = new.filter(\.isPending)
-        resolution.alreadyPosted = Set(pairs(newHolds, savedPosted).map(\.hold.id))
+        resolution.alreadyPosted = Set(pairs(newHolds, savedPosted, exactOnly: exactOnly).map(\.hold.id))
         return resolution
     }
 
     /// Пары «холд — проведённая операция» один к одному: сначала с тем же описанием, потом ближайшие по дате.
     static func pairs(
-        _ holds: [FinanceTransaction], _ posted: [FinanceTransaction]
+        _ holds: [FinanceTransaction], _ posted: [FinanceTransaction],
+        exactOnly: Set<FinanceTransaction.ID> = []
     ) -> [(hold: FinanceTransaction, posted: FinanceTransaction)] {
         struct Edge {
             var hold: Int
@@ -93,6 +95,12 @@ public enum HoldMatcher {
         var edges: [Edge] = []
         for (h, hold) in holds.enumerated() {
             for (p, transaction) in posted.enumerated() where matches(hold: hold, posted: transaction) {
+                // У строки с восстановленным описанием только один допустимый
+                // партнёр. На другую покупку с таким названием заметку не переносим.
+                if exactOnly.contains(hold.id) || exactOnly.contains(transaction.id) {
+                    guard let key = transaction.fingerprint, hold.fingerprint == "p" + key else { continue }
+                    if let a = hold.mcc, let b = transaction.mcc, a != b { continue }
+                }
                 edges.append(Edge(
                     hold: h,
                     posted: p,

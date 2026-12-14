@@ -169,11 +169,16 @@ public enum ImportPlanner {
 
         // Холды: проведённые строки заменяют сохранённые холды, а холды старой выписки,
         // уже сохранённые проведёнными, не импортируются.
+        let exactOnly: Set<FinanceTransaction.ID> = split.previousStatus.isEmpty ? [] : Set(imported.compactMap { item in
+            guard let key = item.fingerprint, split.previousStatus[key] != nil else { return nil }
+            return item.id
+        })
         let holds = HoldMatcher.resolve(
             new: split.previousStatus.isEmpty ? imported : imported.map(split.forHoldMatching),
             existing: accountTransactions.filter { $0.accountID == account.id },
             statementFingerprints: split.fingerprints,
-            period: statement.period
+            period: statement.period,
+            exactOnly: exactOnly
         )
         imported.removeAll { holds.alreadyPosted.contains($0.id) }
         for index in imported.indices {
