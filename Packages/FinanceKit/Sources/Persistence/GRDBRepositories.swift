@@ -129,8 +129,8 @@ public struct GRDBTransactionRepository: TransactionRepository {
         }
     }
 
-    public func fillCategories(_ categories: [FinanceTransaction.ID: FinanceCategory.ID]) async throws -> Int {
-        guard !categories.isEmpty else { return 0 }
+    public func fillCategories(_ transactions: [FinanceTransaction]) async throws -> Int {
+        guard !transactions.isEmpty else { return 0 }
         let now = Date.now
         let stillPending = Column("categoryID") == nil
             && Column("categoryLocked") == false
@@ -138,11 +138,21 @@ public struct GRDBTransactionRepository: TransactionRepository {
             && deletedAt == nil
         return try await database.writer.write { db in
             var count = 0
-            for (id, categoryID) in categories {
+            let encoder = TransactionRecord.databaseJSONEncoder(for: "categoryEvidence")
+            for transaction in transactions {
+                guard let categoryID = transaction.categoryID else { continue }
+                let evidence = try transaction.categoryEvidence.map {
+                    String(decoding: try encoder.encode($0), as: UTF8.self)
+                }
                 count += try TransactionRecord
-                    .filter(key: id.rawValue)
+                    .filter(key: transaction.id.rawValue)
                     .filter(stillPending)
-                    .updateAll(db, Column("categoryID").set(to: categoryID.rawValue), Column("updatedAt").set(to: now))
+                    .updateAll(
+                        db,
+                        Column("categoryID").set(to: categoryID.rawValue),
+                        Column("categoryEvidence").set(to: evidence),
+                        Column("updatedAt").set(to: now)
+                    )
             }
             return count
         }
