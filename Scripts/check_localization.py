@@ -180,7 +180,11 @@ def check_table(table, keys, catalog, resources):
                     yield f"{label} — изменились аргументы форматирования."
                 if lang == "en" and CYRILLIC.search(value):
                     yield f"{label} — кириллица в английском переводе."
-                if lang == "ru" and (symbolic or CYRILLIC.search(key)) and not CYRILLIC.search(value):
+                # У составного шаблона «%#@count@» слова находятся только
+                # в дочерних формах. Их проверяет следующий шаг обхода.
+                placeholder_only = entry.get("substitutions") and not FORMAT.sub("", value).strip()
+                if (lang == "ru" and (symbolic or CYRILLIC.search(key))
+                        and not placeholder_only and not CYRILLIC.search(value)):
                     yield f"{label} — нет русского текста."
 
 

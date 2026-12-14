@@ -102,6 +102,21 @@ class LocalizationTests(unittest.TestCase):
             self.assertEqual(len(errors()), 1)
             plural["one"] = unit("One account")
 
+    def test_russian_compound_template_checks_words_in_children(self):
+        key = "Счетов: %lld"
+        plural = {"one": unit("Один счёт"), "other": unit("%lld счетов")}
+        entry = {**unit("%#@count@"), "substitutions": {"count": {
+            "argNum": 1, "formatSpecifier": "lld", "variations": {"plural": plural},
+        }}}
+        catalog = {"sourceLanguage": "ru", "strings": {key: {"localizations": {"ru": entry}}}}
+
+        def errors():
+            return list(check_table("Localizable", {key}, catalog, {"ru": {key: {}}}))
+
+        self.assertFalse(errors())
+        plural["other"] = unit("%lld accounts")
+        self.assertEqual(len(errors()), 1)
+
     def test_every_plural_form_is_required(self):
         plural = {"one": unit("One account"), "other": unit("%lld accounts")}
         entry = {"variations": {"plural": plural}}
