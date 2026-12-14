@@ -178,7 +178,7 @@ public enum ImportPlanner {
         // Холды: проведённые строки заменяют сохранённые холды, а холды старой выписки,
         // уже сохранённые проведёнными, не импортируются.
         let exactOnly: Set<FinanceTransaction.ID> = split.previousStatus.isEmpty ? [] : Set(imported.compactMap { item in
-            guard let key = item.fingerprint, split.previousStatus[key] != nil else { return nil }
+            guard let key = item.fingerprint, split.previousStatus[key]?.exactOnly == true else { return nil }
             return item.id
         })
         // Если строка могла пропасть, соседняя покупка на ту же сумму не доказывает

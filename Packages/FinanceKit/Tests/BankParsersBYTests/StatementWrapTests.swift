@@ -484,6 +484,43 @@ struct StatementWrapTests {
         #expect(plan().transactionsToSave.isEmpty)
     }
 
+    @Test("Оба действующих холда заменяются даже при смене номера повтора",
+          arguments: [false, true], [false, true])
+    func repeatedDeferredPurchaseTwoHolds(offset: Bool, legacyName: Bool) throws {
+        var complete = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+        let (account, _, _) = try previousHold(in: complete)
+        let source = complete.rows[2]
+        let extra = ParsedRow(bookedAt: source.bookedAt, amount: source.amount,
+                              description: legacyName ? "PART-EAST SOUTH PART-SOUTH" : source.description)
+        complete.rows.append(extra)
+        var old = complete.rows
+        old[1].description = "EAST"
+        old[2].description = "PART-EAST SOUTH PART-SOUTH"
+        old[2].isPending = true
+        old[3].isPending = true
+        if offset { old[3].bookedAt.addTimeInterval(-3600) }
+        let history = ImportDeduplicator.fingerprints(for: old, accountID: account.id)
+        var previous = Set(history)
+        let holds = [2, 3].map { index in
+            FinanceTransaction(accountID: account.id, bookedAt: old[index].bookedAt, amount: old[index].amount,
+                               merchantRaw: old[index].description, source: .imported,
+                               fingerprint: history[index], isPending: true)
+        }
+        func plan(_ active: [FinanceTransaction]) -> ImportPlan {
+            ImportPlanner.plan(
+                statement: complete, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
+                existingFingerprints: previous, existingAccounts: [account],
+                earliestTransactionDate: old[0].bookedAt, recentTransactions: [],
+                accountTransactions: active, walletName: "Наличные"
+            )
+        }
+        let first = plan(holds)
+        #expect(first.replacedHolds.map(\.id) == holds.map(\.id))
+        #expect(first.newTransactions.map(\.merchantRaw) == [source.description, extra.description])
+        previous.formUnion(first.transactionsToSave.compactMap(\.fingerprint))
+        #expect(plan(first.transactionsToSave).transactionsToSave.isEmpty)
+    }
+
     @Test("Соседний холд с другим отпечатком не заменяет и не откладывает покупку на стыке страниц",
           arguments: [false, true])
     func previousVersionExactOnly(incomplete: Bool) throws {

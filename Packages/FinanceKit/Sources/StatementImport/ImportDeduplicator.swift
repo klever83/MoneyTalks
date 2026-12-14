@@ -58,7 +58,7 @@ public enum ImportDeduplicator {
         var fingerprints: Set<String> = []
         fileprivate var uncertain: Set<Int> = []
         var deferredCount = 0
-        var previousStatus: [String: (fingerprint: String, description: String)] = [:]
+        var previousStatus: [String: (fingerprint: String, description: String, exactOnly: Bool)] = [:]
 
         /// Для замены холда по прежнему описанию требуем обе строки на стыке.
         func forHoldMatching(_ item: FinanceTransaction) -> FinanceTransaction {
@@ -233,21 +233,26 @@ public enum ImportDeduplicator {
             let old = previous[index]
             let other = rows[index].isPending ? String(old.dropFirst()) : "p" + old
             guard active?.contains(other) != false else { continue }
-            if existing.contains(corrected[index]) {
+            let key = corrected[index]
+            let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
+            if existing.contains(key) || active?.contains(alternate) == true {
+                // Текущий номер мог занять и второй холд. Сопоставляем старый
+                // только при наличии отдельной строки для каждого из двух.
                 let base = fingerprint(for: selected[index], accountID: accountID, occurrence: 0)
                 guard let available = free[base]?.popLast() else { continue }
                 corrected.swapAt(index, available)
             }
-            let key = corrected[index]
-            let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
-            guard !existing.contains(alternate) else { continue }
             comparison[index] = previousRows[index]
         }
         // Перенумеровываем и соседние одинаковые покупки. Иначе при подмене
         // одного описания две строки могут получить один отпечаток холда.
         let comparisonKeys = fingerprints(for: comparison, accountID: accountID)
         for index in rows.indices where comparisonKeys[index] != corrected[index] {
-            result.previousStatus[corrected[index]] = (comparisonKeys[index], comparison[index].description)
+            // Повтор с тем же описанием мог только сменить номер. Для него
+            // сохраняем штатный поиск по времени, валюте, сумме и продавцу.
+            result.previousStatus[corrected[index]] = (
+                comparisonKeys[index], comparison[index].description, changedStatus.contains(index)
+            )
         }
         return corrected
     }
