@@ -2900,6 +2900,76 @@
           }
         }
       }
+    },
+    "Итоги за месяц неполные. Без курсов %@ часть операций не учтена.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Monthly totals are incomplete. Some transactions were excluded because rates for %@ are missing."
+          }
+        }
+      }
+    },
+    "Итоги за прошлые месяцы неполные. Не хватает курсов %@.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Totals for earlier months are incomplete. Rates for %@ are missing."
+          }
+        }
+      }
+    },
+    "≈ Для части операций использован ближайший известный курс НБ РБ.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "≈ Some transactions use the nearest available exchange rate from the National Bank of Belarus."
+          }
+        }
+      }
+    },
+    "Загрузка курсов…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading exchange rates…"
+          }
+        }
+      }
+    },
+    "Повторить загрузку курсов": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry loading exchange rates"
+          }
+        }
+      }
+    },
+    "Для диаграммы нужны курсы валют": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exchange rates are needed to show the chart"
+          }
+        }
+      }
+    },
+    "Учтено": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Included"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
