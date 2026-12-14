@@ -112,6 +112,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
     var merchantNormalized: String
     var mcc: Int?
     var categoryID: UUID?
+    var categoryEvidence: String?
     var categoryLocked: Bool
     var kind: String
     var transferPairID: UUID?
@@ -139,6 +140,10 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
         merchantNormalized = transaction.merchantNormalized
         mcc = transaction.mcc
         categoryID = transaction.categoryID?.rawValue
+        categoryEvidence = transaction.categoryEvidence.flatMap { evidence in
+            let encoder = Self.databaseJSONEncoder(for: "categoryEvidence")
+            return (try? encoder.encode(evidence)).map { String(decoding: $0, as: UTF8.self) }
+        }
         categoryLocked = transaction.categoryLocked
         kind = transaction.kind.rawValue
         transferPairID = transaction.transferPairID
@@ -162,7 +167,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
                 currency: Currency(code: originalCurrencyCode, minorUnitDigits: originalCurrencyDigits ?? 2)
             )
         }
-        return FinanceTransaction(
+        let transaction = FinanceTransaction(
             id: FinanceTransaction.ID(id),
             accountID: Account.ID(accountID),
             bookedAt: bookedAt,
@@ -185,6 +190,12 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
             updatedAt: updatedAt,
             deletedAt: deletedAt
         )
+        // Дополнительные сведения из повреждённой или незнакомой копии не должны
+        // мешать чтению самой операции и её категории.
+        guard let categoryEvidence,
+              let evidence = try? JSONDecoder().decode(CategoryEvidence.self, from: Data(categoryEvidence.utf8)),
+              evidence.categoryID.rawValue == categoryID else { return transaction }
+        return transaction.applying(evidence)
     }
 }
 

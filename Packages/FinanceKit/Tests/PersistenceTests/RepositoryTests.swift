@@ -1,3 +1,4 @@
+import Categorization
 import Domain
 import Foundation
 import Persistence
@@ -282,13 +283,18 @@ struct RepositoryTests {
         try await transactions.save([noted])
 
         let all = [pending, edited, chosen, locked, transfer]
-        let count = try await transactions.fillCategories(Dictionary(uniqueKeysWithValues: all.map { ($0.id, cafes) }))
+        // Во время чтения все операции ещё ждали категорию.
+        let drafts = all.map { item in transaction { $0.id = item.id } }
+        let rule = CategoryRule(conditions: [.merchantEquals("A")], categoryID: cafes, origin: .user)
+        let count = try await transactions.fillCategories(RuleCategorizer(rules: [rule]).apply(to: drafts))
 
         #expect(count == 2)
         let byID = Dictionary(uniqueKeysWithValues: try await transactions.transactions(TransactionQuery()).map { ($0.id, $0) })
         #expect(byID[pending.id]?.categoryID == cafes)
         #expect(byID[edited.id]?.categoryID == cafes)
         #expect(byID[edited.id]?.note == "после правки")
+        #expect(byID[edited.id]?.categoryEvidence?.ruleID == rule.id)
+        #expect([chosen, locked, transfer].allSatisfy { byID[$0.id]?.categoryEvidence == nil })
         #expect(byID[chosen.id]?.categoryID == groceries)
         #expect(byID[locked.id]?.categoryID == nil)
         #expect(byID[transfer.id]?.categoryID == nil)
