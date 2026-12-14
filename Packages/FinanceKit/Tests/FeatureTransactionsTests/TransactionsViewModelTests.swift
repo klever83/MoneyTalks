@@ -313,8 +313,54 @@ struct TransactionsViewModelTests {
         #expect(try await rules.rules().isEmpty)
     }
 
-    @Test("При ошибке записи операции правило мерчанта тоже откатывается")
-    func rollbackMerchantAnswer() async throws {
+    private func refundGroup() async throws -> (FinanceTransaction, UncategorizedReview.Group) {
+        let account = try await cardAccount()
+        var purchase = imported("LUNA", account: account, categoryID: groceries, locked: true)
+        purchase.importBatchID = UUID()
+        var refund = imported("LUNA", account: account, minor: 500)
+        refund.importBatchID = purchase.importBatchID
+        refund.bookedAt = purchase.bookedAt.addingTimeInterval(3600)
+        try await transactions.save([purchase, refund])
+        let snapshot = try await transactions.transactions(TransactionQuery())
+        let group = try #require(QuickReview.queue(UncategorizedReview.groups(snapshot)).first)
+        #expect(group.transactions.map(\.id) == [refund.id])
+        return (try #require(snapshot.first { $0.id == purchase.id }), group)
+    }
+
+    @Test("Удаление или правка покупки отменяет устаревший ответ по возврату", arguments: [false, true])
+    func staleRefundPurchase(delete: Bool) async throws {
+        let (purchase, group) = try await refundGroup()
+        if delete {
+            try await transactions.delete(purchase.id)
+        } else {
+            var purchase = purchase
+            purchase.amount = Money(minorUnits: -100, currency: .byn)
+            purchase.note = "Исправленная сумма"
+            try await transactions.save([purchase])
+        }
+        let before = try await transactions.transactions(TransactionQuery())
+        let saved = await model.review.assign(group, to: gifts, always: true)
+        #expect(!saved)
+        #expect(model.review.errorMessage != nil)
+        #expect(try await rules.rules().isEmpty)
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+    }
+
+    @Test("Ответ по возврату меняет только возврат, сохраняя закреплённую покупку")
+    func saveRefundOnly() async throws {
+        let (purchase, group) = try await refundGroup()
+        let saved = await model.review.assign(group, to: gifts, always: true)
+        #expect(saved)
+        let rows = try await transactions.transactions(TransactionQuery())
+        #expect(rows.first { $0.id == purchase.id } == purchase)
+        let refund = try #require(rows.first { $0.id == group.transactions.first?.id })
+        let rule = try #require(try await rules.rules().first)
+        #expect(refund.categoryID == gifts)
+        #expect(refund.categoryEvidence?.ruleID == rule.id)
+    }
+
+    @Test("Если операции нет в базе, ответ не создаёт правило и операцию")
+    func missingMerchantAnswer() async throws {
         let missingAccount = Account(name: "Карта", kind: .card, currency: .byn)
         let item = imported("KOFEMANIYA", account: missingAccount)
         let group = try #require(UncategorizedReview.groups([item]).first)

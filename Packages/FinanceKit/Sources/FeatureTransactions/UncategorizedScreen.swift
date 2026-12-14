@@ -76,10 +76,11 @@ final class UncategorizedViewModel {
     }
 
     private func save(
-        _ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction], rule: CategoryRule? = nil
+        _ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction],
+        rule: CategoryRule? = nil, checking dependencies: [FinanceTransaction] = []
     ) async -> Bool {
         do {
-            try await transactionRepository.saveReview(transactions, replacing: originals, rule: rule)
+            try await transactionRepository.saveReview(transactions, replacing: originals, rule: rule, checking: dependencies)
             return true
         } catch TransactionReviewError.changed {
             errorMessage = String(localized: "Операции изменились. Откройте список заново.")
@@ -116,7 +117,10 @@ final class UncategorizedViewModel {
                 group, to: categoryID, always: always,
                 rules: try await ruleRepository.rules()
             )
-            return await save(assignment.updated, replacing: group.transactions, rule: assignment.rule)
+            return await save(
+                assignment.updated, replacing: group.transactions,
+                rule: assignment.rule, checking: group.supportingPurchases
+            )
         } catch {
             errorMessage = error.localizedDescription
             return false

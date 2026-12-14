@@ -116,7 +116,10 @@ struct CategoryBackfillTests {
         func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws {
             Issue.record("Backfill не должен создавать правила")
         }
-        func saveReview(_ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction], rule: CategoryRule?) async throws {
+        func saveReview(
+            _ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction],
+            rule: CategoryRule?, checking dependencies: [FinanceTransaction]
+        ) async throws {
             Issue.record("Backfill не должен сохранять ответы анкеты")
         }
         func delete(_ id: FinanceTransaction.ID) async throws {}

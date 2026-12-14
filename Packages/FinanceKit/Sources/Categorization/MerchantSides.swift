@@ -26,21 +26,21 @@ package struct MerchantSides {
         }
     }
 
-    private var refunds: Set<FinanceTransaction.ID> = []
+    private var purchasesByRefund: [FinanceTransaction.ID: [FinanceTransaction]] = [:]
     private var uncertain: Set<FinanceTransaction.ID> = []
 
     package init(_ transactions: [FinanceTransaction]) {
-        var purchases: [Purchase: [(date: Date, amount: UInt64)]] = [:]
+        var purchases: [Purchase: [(index: Int, date: Date, amount: UInt64)]] = [:]
         var credits: [Purchase: [(id: FinanceTransaction.ID, date: Date, amount: UInt64)]] = [:]
         var lastRefund: [Purchase: Date] = [:]
-        for item in transactions {
+        for (index, item) in transactions.enumerated() {
             let explicit = !item.amount.isNegative && item.merchantSide == .expense
             guard let key = Purchase(item, explicitRefund: explicit) else { continue }
             let amount = item.amount.minorUnits.magnitude
             if explicit {
                 lastRefund[key] = max(lastRefund[key] ?? .distantPast, item.bookedAt)
             } else if item.amount.isNegative {
-                purchases[key, default: []].append((item.bookedAt, amount))
+                purchases[key, default: []].append((index, item.bookedAt, amount))
             } else if !key.raw.contains(/(?i)\b(?:зачисление|поступление|зарплата|salary|income)\b/) {
                 credits[key, default: []].append((item.id, item.bookedAt, amount))
             }
@@ -59,18 +59,26 @@ package struct MerchantSides {
                 let exact = eligible.filter { $0.amount == debit.amount }
                 let candidates = exact.isEmpty ? eligible : exact
                 if candidates.count == 1, let match = candidates.first {
-                    refunds.insert(match.id)
+                    purchasesByRefund[match.id, default: []].append(transactions[debit.index])
                 }
             }
         }
-        uncertain.subtract(refunds)
+        uncertain.subtract(purchasesByRefund.keys)
+    }
+
+    /// Покупки внутри группы уже проверяются при записи самих операций.
+    func supportingPurchases(for items: [FinanceTransaction]) -> [FinanceTransaction] {
+        let purchases = items.flatMap { purchasesByRefund[$0.id] ?? [] }
+        guard !purchases.isEmpty else { return [] }
+        let included = Set(items.map(\.id))
+        return purchases.filter { !included.contains($0.id) }
     }
 
     /// Спорное зачисление нельзя автоматически считать ни возвратом, ни доходом.
     package func side(of transaction: FinanceTransaction) -> FinanceCategory.Kind? {
         if transaction.amount.isNegative { return .expense }
         if uncertain.contains(transaction.id) { return nil }
-        return refunds.contains(transaction.id) ? .expense : transaction.merchantSide
+        return purchasesByRefund[transaction.id] != nil ? .expense : transaction.merchantSide
     }
 
     func groupID(for transaction: FinanceTransaction) -> UncategorizedReview.Group.ID? {

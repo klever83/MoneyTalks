@@ -18,6 +18,8 @@ public enum UncategorizedReview {
         public let title: String
         /// Операции группы, новые сверху.
         public let transactions: [FinanceTransaction]
+        /// Покупки вне группы, по которым распознаны возвраты. Нужны только для сверки.
+        package let supportingPurchases: [FinanceTransaction]
         /// Суммы по валютам, сначала самая большая по модулю.
         public let totals: [Money]
         public let isExpense: Bool
@@ -66,6 +68,7 @@ public enum UncategorizedReview {
                 id: id,
                 title: items.first?.merchantNormalized ?? "",
                 transactions: items,
+                supportingPurchases: sides.supportingPurchases(for: items),
                 totals: totals(of: items),
                 isExpense: isExpense
             )
