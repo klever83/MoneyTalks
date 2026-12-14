@@ -7,7 +7,12 @@ public final class AppDatabase: Sendable {
 
     public init(_ writer: any DatabaseWriter) throws {
         self.writer = writer
-        try Self.migrator.migrate(writer)
+        let migrator = Self.migrator
+        try migrator.migrate(writer)
+        try writer.write { db in
+            guard try !migrator.hasBeenSuperseded(db) else { return }
+            try repairBrokenTransferPairs(in: db)
+        }
     }
 
     /// База в Application Support. На iOS файл защищён до первой разблокировки устройства.
