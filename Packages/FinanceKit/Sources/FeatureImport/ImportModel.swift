@@ -25,7 +25,7 @@ final class ImportModel {
 
     struct BankOption: Identifiable {
         var id: String { parser.id.rawValue }
-        var name: String { parser.bank.name }
+        var name: String { parser.bank.displayName }
         let parser: any StatementParser
     }
 

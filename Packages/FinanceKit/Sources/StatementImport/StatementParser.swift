@@ -33,7 +33,14 @@ public struct ParserID: Hashable, Sendable, RawRepresentable, ExpressibleByStrin
 public struct BankInfo: Hashable, Sendable {
     /// Например `by.belarusbank`.
     public let id: String
+    /// Постоянное имя в истории импорта. Смена языка не должна разрывать
+    /// проверку пересечения периодов у уже сохранённых партий.
     public let name: String
+    /// Название для интерфейса и первоначального предложения имени счёта.
+    /// Пользовательские имена существующих счетов остаются без изменений.
+    public var displayName: String {
+        String(localized: String.LocalizationValue(stringLiteral: name))
+    }
     /// ISO 3166-1 alpha-2, например `BY`.
     public let country: String
 
