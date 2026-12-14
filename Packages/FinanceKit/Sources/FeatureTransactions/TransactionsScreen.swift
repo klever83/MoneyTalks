@@ -148,7 +148,7 @@ final class TransactionsViewModel {
             let category = categories.first { $0.id == categoryID }
             guard let side = MerchantSides(all).side(of: edited),
                   category == nil || category?.kind == side,
-                  let rule = AlwaysRule.make(key: key, side: side, categoryID: categoryID, existing: rules) else { return nil }
+                  let rule = AlwaysRule.make(for: [edited], side: side, categoryID: categoryID, existing: rules) else { return nil }
             let past = AlwaysRule.affected(by: rule, in: all, existing: rules)
             return AlwaysOffer(
                 rule: rule,
@@ -178,11 +178,7 @@ final class TransactionsViewModel {
                 existing: try await ruleRepository.rules()
             )
             let matching = past.filter { shown.contains($0.id) }
-            let updated = matching.map { transaction in
-                transaction.applying(CategoryEvidence(
-                    categoryID: offer.rule.categoryID, reason: .user, ruleID: offer.rule.id, rulesVersion: nil
-                ))
-            }
+            let updated = matching.map { $0.applying(offer.rule.evidence(userConfirmed: true)) }
             try await transactionRepository.saveReview(updated, replacing: matching, rule: offer.rule)
         } catch TransactionReviewError.changed {
             errorMessage = String(localized: "Операции изменились. Откройте список заново.")

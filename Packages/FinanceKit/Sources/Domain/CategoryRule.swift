@@ -9,7 +9,7 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
     }
 
     public enum Origin: String, Codable, Sendable {
-        /// Создано пользователем (в том числе из правки категории). Всегда важнее встроенных.
+        /// Создано пользователем. Перед переносом проверяются сторона и совместимость MCC.
         case user
         case builtIn
     }
@@ -20,7 +20,7 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
         /// Отдельное слово в названии: для коротких названий вроде `МТС` или `A1`,
         /// которые как подстрока совпали бы с чем угодно.
         case merchantWord(String)
-        /// Ключ мерчанта (`MerchantNormalizer.key`) совпадает: правило «всегда так» из правки категории.
+        /// Ключ мерчанта совпадает по версии правила «всегда так».
         /// `EVROOPT 123 MINSK BY` и `EVROOPT 45 GRODNO` дают один ключ.
         case merchantKey(String)
         /// Покупки вместе с возвратами либо прочие поступления.
@@ -36,20 +36,55 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
     public var priority: Int
     public var origin: Origin
 
+    /// Обстоятельства явного ответа. Счёт известен даже в превью нового банка.
+    /// MCC может отсутствовать, это не означает согласия с любым будущим кодом.
+    public struct Context: Hashable, Codable, Sendable {
+        public let accountID: Account.ID
+        public let mcc: Int?
+
+        package init(_ transaction: FinanceTransaction) {
+            accountID = transaction.accountID
+            mcc = transaction.mcc
+        }
+    }
+
+    /// Только ответ на «всегда так» создаёт подтверждение. Группа может включать
+    /// несколько счетов. Исходные описания и типы остаются в самих операциях.
+    public struct Confirmation: Hashable, Codable, Sendable {
+        public let keyVersion: Int
+        public let contexts: Set<Context>
+
+        package init(keyVersion: Int, contexts: Set<Context>) {
+            self.keyVersion = keyVersion
+            self.contexts = contexts
+        }
+    }
+
+    /// У старых правил известны точный ключ и автор, но нет снимка счетов и MCC.
+    public var confirmation: Confirmation?
+
+    /// Версия ключа после штатных миграций старых баз. Неизвестную версию
+    /// нельзя автоматически трактовать как текущую.
+    package var keyVersion: Int { confirmation?.keyVersion ?? RuleMerchantKey.legacyVersion }
+
     public init(
         id: ID = ID(),
         conditions: [Condition],
         categoryID: FinanceCategory.ID,
         priority: Int = 0,
-        origin: Origin
+        origin: Origin,
+        confirmation: Confirmation? = nil
     ) {
         self.id = id
         self.conditions = conditions
         self.categoryID = categoryID
         self.priority = priority
         self.origin = origin
+        self.confirmation = confirmation
     }
 
+    /// Проверяет условия, включая версию ключа. Решение о совместимости с другими
+    /// правилами и MCC принимает движок категоризации.
     public func matches(_ transaction: FinanceTransaction) -> Bool {
         matches(transaction) { MerchantNormalizer.key(transaction.merchantRaw) }
     }
@@ -68,6 +103,8 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
 
     /// У старых правил ключ содержит исходные слова «refund» или «покупки».
     /// Удалять их можно только для правил, созданных с условием стороны.
+    /// Для неизвестной версии ищем совпадающего кандидата по обеим формам имени,
+    /// чтобы движок запросил подтверждение до применения встроенного словаря.
     package func matches(
         _ transaction: FinanceTransaction, merchantKey: () -> String, scopedKey: () -> String, side: FinanceCategory.Kind
     ) -> Bool {
@@ -77,7 +114,11 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
             return false
         }
         return !conditions.isEmpty && conditions.allSatisfy { condition in
-            condition.matches(transaction, merchantKey: {
+            if case .merchantKey(let saved) = condition, confirmation != nil {
+                let key = usesMerchantSide ? scopedKey() : merchantKey()
+                return !saved.isEmpty && RuleMerchantKey.canonical(key) == RuleMerchantKey.canonical(saved.lowercased())
+            }
+            return condition.matches(transaction, merchantKey: {
                 usesMerchantSide ? scopedKey() : merchantKey()
             }, side: side)
         }

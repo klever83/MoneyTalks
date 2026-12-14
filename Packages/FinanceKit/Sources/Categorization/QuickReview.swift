@@ -20,7 +20,7 @@ public enum QuickReview {
         limit: Int = defaultLimit
     ) -> [UncategorizedReview.Group] {
         let candidates = groups.filter { group in
-            guard group.isExpense, case .merchant(let key) = group.id else { return false }
+            guard group.isExpense, let key = group.snoozeKey else { return false }
             return (snoozedUntil[key] ?? .distantPast) <= now
         }
         return Array(candidates.sorted { magnitude($0) > magnitude($1) }.prefix(limit))
@@ -109,6 +109,8 @@ public enum QuickReview {
     /// пересчитывать ключи мерчантов десятков тысяч операций слишком дорого.
     public struct SuggestionIndex: Sendable {
         package let sides: MerchantSides
+        let history: MerchantHistory
+        let conflicts: [UncategorizedReview.Group.ID: MerchantConflict]
         /// Операции по ключу и стороне мерчанта, без удалённых и переводов.
         let byMerchant: [UncategorizedReview.Group.ID: [FinanceTransaction]]
         /// Категории расходов по числу операций, самые частые первыми.
@@ -116,6 +118,8 @@ public enum QuickReview {
         /// Категории поступлений по числу операций, самые частые первыми.
         let frequentIncome: [FinanceCategory.ID]
 
+        /// Учитываем разные категории и MCC до разбиения вопросов по счетам.
+        /// Одна подсказка из другого банка не превращается в конфликт или правило.
         public init(_ transactions: [FinanceTransaction]) {
             let live = transactions.filter { $0.deletedAt == nil && $0.kind != .transfer }
             let sides = MerchantSides(live)
@@ -123,11 +127,23 @@ public enum QuickReview {
             var grouped: [UncategorizedReview.Group.ID: [FinanceTransaction]] = [:]
             var expenses: [FinanceCategory.ID] = []
             var income: [FinanceCategory.ID] = []
+            var history = MerchantHistory()
+            var signals: [UncategorizedReview.Group.ID: Set<FinanceCategory.ID>] = [:]
             for item in live {
-                guard let id = sides.groupID(for: item) else { continue }
+                guard let side = sides.side(of: item), let key = AlwaysRule.merchantKey(for: item) else { continue }
+                let id: UncategorizedReview.Group.ID = side == .expense ? .merchant(key) : .income(key)
                 grouped[id, default: []].append(item)
+                if let code = item.mcc, let byCode = BuiltInRules.category(forMCC: code) {
+                    signals[id, default: []].insert(byCode)
+                }
                 guard let category = item.categoryID else { continue }
-                if case .merchant = id { expenses.append(category) } else { income.append(category) }
+                history.record(item, key: key, side: side)
+                signals[id, default: []].insert(category)
+                if side == .expense { expenses.append(category) } else { income.append(category) }
+            }
+            self.history = history
+            conflicts = signals.compactMapValues { values in
+                values.count > 1 ? MerchantConflict(.categories, values.sorted { $0.rawValue < $1.rawValue }) : nil
             }
             byMerchant = grouped
             frequentExpense = Self.frequent(expenses)
@@ -166,14 +182,21 @@ public enum QuickReview {
             frequent.forEach(add)
             return result
         }
-        let sameMerchant = index.byMerchant[group.id] ?? []
+        guard let key = group.merchantKey else { return result }
+        let sameMerchant = index.byMerchant[group.isExpense ? .merchant(key) : .income(key)] ?? []
+        // При явном конфликте показываем обе стороны, даже если исходная выписка уже удалена.
+        if group.conflict?.reason == .mcc || group.conflict?.reason == .keyVersion {
+            group.conflict?.categories.forEach(add)
+        }
         // 1. Тот же мерчант уже разложен в другой операции.
         let known = Dictionary(grouping: sameMerchant.compactMap(\.categoryID)) { $0 }
-        known.sorted { $0.value.count > $1.value.count }.forEach { add($0.key) }
+        known.sorted {
+            $0.value.count == $1.value.count ? $0.key.rawValue < $1.key.rawValue : $0.value.count > $1.value.count
+        }.forEach { add($0.key) }
+        group.conflict?.categories.forEach(add)
         // 2. MCC из операции, где он есть.
-        let byMCC = RuleCategorizer(rules: BuiltInRules.mccRules)
-        for transaction in sameMerchant where transaction.mcc != nil {
-            add(byMCC.suggest(for: transaction)?.categoryID)
+        for transaction in sameMerchant {
+            add(transaction.mcc.flatMap(BuiltInRules.category(forMCC:)))
         }
         // 3. Частые категории пользователя. На первом импорте истории может ещё не быть.
         frequent.forEach(add)

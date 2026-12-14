@@ -1,10 +1,14 @@
 import Domain
 
+/// Готовое назначение со снимком основания. При конфликте движок не выдаёт
+/// такую подсказку, варианты для ручного выбора возвращает отдельно.
 public struct CategorySuggestion: Hashable, Sendable {
     public typealias Reason = CategoryEvidence.Reason
 
     public var reason: Reason
     public var rulesVersion: Int?
+    /// Версия использованного ключа, если правило относится к мерчанту.
+    public var merchantKeyVersion: Int?
     public var categoryID: FinanceCategory.ID
     public var ruleID: CategoryRule.ID?
     /// 1 — правило пользователя, меньше — встроенные правила и, позже, ML-модель.
@@ -12,10 +16,11 @@ public struct CategorySuggestion: Hashable, Sendable {
 
     public init(
         categoryID: FinanceCategory.ID, ruleID: CategoryRule.ID?, confidence: Double,
-        reason: Reason = .merchant, rulesVersion: Int? = nil
+        reason: Reason = .merchant, rulesVersion: Int? = nil, merchantKeyVersion: Int? = nil
     ) {
         self.reason = reason
         self.rulesVersion = rulesVersion
+        self.merchantKeyVersion = merchantKeyVersion
         self.categoryID = categoryID
         self.ruleID = ruleID
         self.confidence = confidence
@@ -35,7 +40,11 @@ public struct RuleCategorizer: Categorizer {
     public let rules: [CategoryRule]
     private let ranks: [RuleRank]
 
-    public init(rules: [CategoryRule]) {
+    var history: MerchantHistory
+
+    /// История используется исключительно для проверки уже существующего правила.
+    public init(rules: [CategoryRule], history: MerchantHistory = MerchantHistory()) {
+        self.history = history
         let sorted = rules.map { (rule: $0, rank: $0.rank) }.sorted { lhs, rhs in
             if lhs.rank != rhs.rank { return lhs.rank > rhs.rank }
             return lhs.rule.id.rawValue < rhs.rule.id.rawValue
@@ -44,12 +53,29 @@ public struct RuleCategorizer: Categorizer {
         ranks = sorted.map(\.rank)
     }
 
+    /// Возвращает назначение для одиночной операции. Для неявных возвратов
+    /// используйте применение к целой выписке с контекстом покупок.
     public func suggest(for transaction: FinanceTransaction) -> CategorySuggestion? {
         suggest(for: transaction, side: transaction.merchantSide)
     }
 
     func suggest(for transaction: FinanceTransaction, side: FinanceCategory.Kind?) -> CategorySuggestion? {
-        guard let side, transaction.kind != .transfer, !BankOperation.isCashOperation(transaction) else { return nil }
+        guard case .assign(let suggestion) = decision(for: transaction, side: side) else { return nil }
+        return suggestion
+    }
+
+    /// Автоназначение и разбор используют один и тот же результат проверки.
+    /// При конфликте даже подходящее встроенное правило не снимает вопрос.
+    enum Decision {
+        case none
+        case assign(CategorySuggestion)
+        case choose(MerchantConflict)
+    }
+
+    /// Сначала сохраняем приоритет узких уточнений по знаку, счёту и MCC.
+    /// Среди равнозначных ответов предпочтение имеет явный выбор для этой операции.
+    func decision(for transaction: FinanceTransaction, side: FinanceCategory.Kind?) -> Decision {
+        guard let side, transaction.kind != .transfer, !BankOperation.isCashOperation(transaction) else { return .none }
         let fee = BankOperation.isSeparateFee(transaction)
         var cachedKey: String?
         let merchantKey: () -> String = {
@@ -61,40 +87,78 @@ public struct RuleCategorizer: Categorizer {
         var cachedScopedKey: String?
         let scopedKey: () -> String = {
             if let cachedScopedKey { return cachedScopedKey }
-            let key = AlwaysRule.merchantKey(for: transaction) ?? ""
+            let key = transaction.ruleMerchantKey
             cachedScopedKey = key
             return key
         }
         // Даже правило «всегда так» для магазина не распространяется на отдельную
         // комиссию за покупку. Если категорию комиссий скрыли, оставляем выбор человеку.
-        var best: Int?
+        var matches: [Int] = []
         for (index, candidate) in rules.enumerated() {
-            if let best, ranks[index] != ranks[best] { break }
+            if let best = matches.first, ranks[index] != ranks[best] { break }
             if fee && (candidate.origin != .builtIn || candidate.categoryID != Self.fees) { continue }
             guard candidate.matches(transaction, merchantKey: merchantKey, scopedKey: scopedKey, side: side) else { continue }
-            if let best {
-                if candidate.categoryID != rules[best].categoryID { return nil }
-            } else {
-                best = index
-            }
+            matches.append(index)
         }
-        guard let best else { return nil }
-        let rule = rules[best]
+        guard let best = matches.first else { return .none }
+        let rule: CategoryRule
+        if rules[best].origin == .user {
+            let candidates = matches.map { rules[$0] }
+            let preferred = Self.preferred(candidates, for: transaction)
+            guard let first = preferred.first else { return .none }
+            rule = first
+            if RuleMerchantKey.isChannel(merchantKey()) { return .none }
+            if preferred.contains(where: { $0.categoryID != rule.categoryID }) {
+                return .choose(MerchantConflict(.categories, preferred.map(\.categoryID)))
+            }
+            for candidate in preferred where candidate.merchantKey != nil {
+                if let conflict = candidate.conflict(for: transaction, key: scopedKey()) {
+                    return .choose(conflict)
+                }
+            }
+            if !rule.confirmed(for: transaction), let key = rule.merchantKey {
+                let known = history.categories(for: RuleMerchantKey.canonical(key), side: side)
+                if known.contains(where: { $0 != rule.categoryID }) {
+                    return .choose(MerchantConflict(.categories, [rule.categoryID] + known.sorted { $0.rawValue < $1.rawValue }))
+                }
+            }
+        } else {
+            rule = rules[best]
+            if matches.contains(where: { rules[$0].categoryID != rule.categoryID }) { return .none }
+        }
         if rule.origin == .builtIn, rule.priority == BuiltInRules.ambiguousPriority {
             // GREEN CAFE без MCC даёт два несовместимых признака.
             let conflict = rules.contains {
                 $0.origin == .builtIn && $0.priority == BuiltInRules.keywordPriority
                     && $0.categoryID != rule.categoryID && $0.matches(transaction, merchantKey: merchantKey)
             }
-            if conflict { return nil }
+            if conflict { return .none }
         }
-        return CategorySuggestion(
+        return .assign(CategorySuggestion(
             categoryID: rule.categoryID,
             ruleID: rule.id,
             confidence: rule.origin == .user ? 1 : 0.8,
             reason: rule.reason,
-            rulesVersion: rule.origin == .builtIn ? BuiltInRules.version : nil
-        )
+            rulesVersion: rule.origin == .builtIn ? BuiltInRules.version : nil,
+            merchantKeyVersion: rule.merchantKey == nil ? nil : rule.keyVersion
+        ))
+    }
+
+    /// Уточнение одного счёта сильнее прежнего группового ответа только на этом
+    /// счёте. Приоритет разрешает спор внутри одного набора подтверждений,
+    /// иначе повторный выбор в A мог бы затереть независимый ответ в B.
+    private static func preferred(_ candidates: [CategoryRule], for item: FinanceTransaction) -> [CategoryRule] {
+        guard candidates.count > 1 else { return candidates }
+        let local = candidates.filter { $0.confirmed(for: item) }
+        let applicable = local.isEmpty ? candidates : local
+        return applicable.filter { candidate in
+            guard let scope = candidate.confirmation else { return true }
+            return !applicable.contains { other in
+                guard let narrower = other.confirmation else { return false }
+                if narrower == scope { return other.priority > candidate.priority }
+                return !local.isEmpty && narrower.contexts.isStrictSubset(of: scope.contexts)
+            }
+        }
     }
 }
 
@@ -141,7 +205,7 @@ private extension CategoryRule {
             }
         }
         // Разрешение конфликта увеличивает приоритет только внутри одинаково точных правил.
-        if origin == .user { return (1, unique.count, precision, priority, length, -width) }
+        if origin == .user { return (1, unique.count, precision, confirmation == nil ? priority : 0, length, -width) }
         return (0, 0, priority, length, precision, -width)
     }
 }

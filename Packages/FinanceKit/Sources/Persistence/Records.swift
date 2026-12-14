@@ -205,6 +205,13 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
 struct CategoryRuleRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
     static let databaseTableName = "categoryRules"
 
+    /// Расширяем JSON условий только при явном ответе, без перезаписи прежних
+    /// правил и операций. Старые версии приложения пропустят незнакомый формат.
+    private struct ConfirmedConditions: Codable {
+        let conditions: [CategoryRule.Condition]
+        let confirmation: CategoryRule.Confirmation
+    }
+
     var id: UUID
     var conditions: String
     var categoryID: UUID
@@ -216,7 +223,13 @@ struct CategoryRuleRecord: Codable, FetchableRecord, PersistableRecord, Sendable
 
     init(_ rule: CategoryRule, createdAt: Date, updatedAt: Date) throws {
         id = rule.id.rawValue
-        conditions = String(decoding: try JSONEncoder().encode(rule.conditions), as: UTF8.self)
+        let data: Data
+        if let confirmation = rule.confirmation {
+            data = try JSONEncoder().encode(ConfirmedConditions(conditions: rule.conditions, confirmation: confirmation))
+        } else {
+            data = try JSONEncoder().encode(rule.conditions)
+        }
+        conditions = String(decoding: data, as: UTF8.self)
         categoryID = rule.categoryID.rawValue
         priority = rule.priority
         origin = rule.origin.rawValue
@@ -228,15 +241,18 @@ struct CategoryRuleRecord: Codable, FetchableRecord, PersistableRecord, Sendable
     /// `nil`, если условия не читаются (например, записаны более новой версией приложения):
     /// такое правило пропускается, а не роняет категоризацию.
     var domain: CategoryRule? {
-        guard let decoded = try? JSONDecoder().decode([CategoryRule.Condition].self, from: Data(conditions.utf8)) else {
-            return nil
-        }
+        guard let origin = CategoryRule.Origin(rawValue: origin) else { return nil }
+        let data = Data(conditions.utf8)
+        let current = try? JSONDecoder().decode(ConfirmedConditions.self, from: data)
+        guard let decoded = current?.conditions ?? (try? JSONDecoder().decode([CategoryRule.Condition].self, from: data))
+        else { return nil }
         return CategoryRule(
             id: CategoryRule.ID(id),
             conditions: decoded,
             categoryID: FinanceCategory.ID(categoryID),
             priority: priority,
-            origin: CategoryRule.Origin(rawValue: origin) ?? .user
+            origin: origin,
+            confirmation: current?.confirmation
         )
     }
 }

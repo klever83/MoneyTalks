@@ -2,12 +2,17 @@ import Domain
 
 /// Разбор операций без категории: группы по мерчанту, чтобы раскладывать их по одной группе за касание.
 public enum UncategorizedReview {
+    /// Набор операций для одного ответа. Совпадения названия недостаточно:
+    /// учитываем сторону, надёжность ключа и спорные сочетания счёта с MCC.
     public struct Group: Identifiable, Sendable {
         public enum ID: Hashable, Sendable {
-            /// Операции одного мерчанта (ключ `MerchantNormalizer.key`), покупки вместе с возвратами.
+            /// Совместимые операции одного мерчанта, покупки вместе с возвратами.
             case merchant(String)
             /// Поступления от той же организации разбираются отдельно.
             case income(String)
+            /// Спорный ответ ограничен одним счётом и кодом. Другие группы
+            /// с таким названием могут требовать совершенно другой категории.
+            case choice(String, FinanceCategory.Kind, CategoryRule.Context)
             /// Операция без мерчанта в описании: переводы, ЕРИП, платежи из приложения банка.
             /// За что она, по выписке не видно, поэтому разбирается отдельно.
             case single(FinanceTransaction.ID)
@@ -23,15 +28,25 @@ public enum UncategorizedReview {
         /// Суммы по валютам, сначала самая большая по модулю.
         public let totals: [Money]
         public let isExpense: Bool
+        /// Основание для ручного выбора и варианты, включая категорию по MCC.
+        public let conflict: MerchantConflict?
 
         package var merchantKey: String? {
             switch id {
-            case .merchant(let key), .income(let key): key
+            case .merchant(let key), .income(let key), .choice(let key, _, _): key
             case .single: nil
             }
         }
 
         public var canCreateRule: Bool { merchantKey != nil }
+
+        /// «Не знаю» для одного спорного счёта не откладывает вопрос по другому.
+        package var snoozeKey: String? {
+            if case .choice(let key, _, let context) = id {
+                return "\(key)/\(context.accountID)/\(context.mcc.map(String.init) ?? "-")"
+            }
+            return merchantKey
+        }
     }
 
     /// Результат разбора группы: правило «всегда так», если его просили, и операции с новой категорией.
@@ -45,15 +60,38 @@ public enum UncategorizedReview {
         RuleBasedTransactionCategorizer.needsCategory(transaction)
     }
 
-    /// Группы операций без категории: сначала мерчанты с наибольшим числом операций,
-    /// потом операции без мерчанта, новые сверху.
-    public static func groups(_ transactions: [FinanceTransaction]) -> [Group] {
-        let sides = MerchantSides(transactions)
+    /// Совместимые операции разбираются вместе. При конфликте изолируем каждый
+    /// счёт и MCC. Ненадёжные названия остаются разовыми операциями без обучения.
+    public static func groups(
+        _ transactions: [FinanceTransaction], rules: [CategoryRule] = [],
+        index: QuickReview.SuggestionIndex? = nil
+    ) -> [Group] {
+        let index = index ?? QuickReview.SuggestionIndex(transactions)
+        let sides = index.sides
+        let engine = RuleCategorizer(rules: rules, history: index.history)
         let pending = transactions.filter(isPending).sorted { $0.bookedAt > $1.bookedAt }
         var order: [Group.ID] = []
         var buckets: [Group.ID: [FinanceTransaction]] = [:]
+        var conflicts: [Group.ID: MerchantConflict] = [:]
         for transaction in pending {
-            let id = sides.groupID(for: transaction) ?? .single(transaction.id)
+            var id = sides.groupID(for: transaction) ?? .single(transaction.id)
+            if let side = sides.side(of: transaction) {
+                let conflict: MerchantConflict?
+                if case .choose(let choice) = engine.decision(for: transaction, side: side) {
+                    conflict = choice
+                } else {
+                    conflict = index.conflicts[id]
+                }
+                if let conflict, let key = AlwaysRule.merchantKey(for: transaction) {
+                    id = .choice(key, side, CategoryRule.Context(transaction))
+                    conflicts[id] = conflict
+                } else if case .single = id {
+                    let key = transaction.ruleMerchantKey
+                    if !key.isEmpty && !RuleMerchantKey.isChannel(key) {
+                        conflicts[id] = MerchantConflict(.weakKey, [])
+                    }
+                }
+            }
             if buckets[id] == nil { order.append(id) }
             buckets[id, default: []].append(transaction)
         }
@@ -62,6 +100,7 @@ public enum UncategorizedReview {
             let isExpense: Bool = switch id {
             case .merchant: true
             case .income: false
+            case .choice(_, let side, _): side == .expense
             case .single: items.first?.amount.isNegative ?? true
             }
             return Group(
@@ -70,7 +109,8 @@ public enum UncategorizedReview {
                 transactions: items,
                 supportingPurchases: sides.supportingPurchases(for: items),
                 totals: totals(of: items),
-                isExpense: isExpense
+                isExpense: isExpense,
+                conflict: conflicts[id]
             )
         }
         let merchants = groups.filter(\.canCreateRule).sorted { lhs, rhs in
@@ -90,14 +130,13 @@ public enum UncategorizedReview {
         always: Bool,
         rules: [CategoryRule]
     ) -> Assignment {
-        let rule = always ? group.merchantKey.flatMap {
-            AlwaysRule.make(key: $0, side: group.isExpense ? .expense : .income, categoryID: categoryID, existing: rules)
-        } : nil
+        let rule = always && group.canCreateRule ? AlwaysRule.make(
+            for: group.transactions, side: group.isExpense ? .expense : .income,
+            categoryID: categoryID, existing: rules
+        ) : nil
         let updated = group.transactions.map { transaction in
             if let rule, !transaction.amount.isZero {
-                return transaction.applying(CategoryEvidence(
-                    categoryID: categoryID, reason: .user, ruleID: rule.id, rulesVersion: nil
-                ))
+                return transaction.applying(rule.evidence(userConfirmed: true))
             }
             var transaction = transaction
             transaction.categoryID = categoryID

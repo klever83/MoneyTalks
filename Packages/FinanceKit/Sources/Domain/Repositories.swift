@@ -87,8 +87,16 @@ public enum CategoryError: Error, Equatable, Sendable {
 /// Правила категоризации пользователя. Встроенные правила живут в коде (`BuiltInRules`) и сюда не пишутся.
 public protocol CategoryRuleRepository: Sendable {
     func rules() async throws -> [CategoryRule]
+    /// Категории из ранее сохранённых операций только для проверяемых ключей.
+    /// При импорте сами операции в аргументы категоризатора не входят.
+    func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory
     func save(_ rule: CategoryRule) async throws
     func delete(_ id: CategoryRule.ID) async throws
+}
+
+public extension CategoryRuleRepository {
+    /// Хранилище одних правил без истории операций, например в превью.
+    func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory { MerchantHistory() }
 }
 
 /// Проставляет категории операциям по правилам.
@@ -96,6 +104,16 @@ public protocol TransactionCategorizer: Sendable {
     /// Возвращает те же операции, у которых без категории появилась подсказанная.
     /// Переводы, операции с закреплённой или уже выбранной категорией не меняются.
     func categorize(_ transactions: [FinanceTransaction]) async throws -> [FinanceTransaction]
+    /// Раскладка полного снимка. Назначенные операции уже переданы как контекст,
+    /// поэтому повторно запрашивать их из хранилища не нужно.
+    func categorizeHistory(_ transactions: [FinanceTransaction]) async throws -> [FinanceTransaction]
+}
+
+public extension TransactionCategorizer {
+    /// Категоризаторам без собственного источника истории достаточно обычного вызова.
+    func categorizeHistory(_ transactions: [FinanceTransaction]) async throws -> [FinanceTransaction] {
+        try await categorize(transactions)
+    }
 }
 
 /// Уже сохранённая операция, которая при импорте стала стороной перевода.

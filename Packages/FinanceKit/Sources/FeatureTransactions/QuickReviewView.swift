@@ -35,8 +35,7 @@ struct QuickReviewView: View {
             case .channel(let channel):
                 return "channel-\(channel.id)"
             case .merchant(let group):
-                guard case .merchant(let key) = group.id else { return "merchant" }
-                return "merchant-\(key)"
+                return "merchant-\(group.snoozeKey ?? group.title)"
             }
         }
     }
@@ -105,7 +104,7 @@ struct QuickReviewView: View {
         ContentUnavailableView {
             Label("Разложим траты по категориям", systemImage: "square.grid.2x2")
         } description: {
-            Text("Банк не пишет, что это за места. Ответь один раз про каждое, дальше MoneyTalks будет раскладывать их сам. Всё остаётся на телефоне.")
+            Text("Выбери категории для покупок. MoneyTalks запомнит твои ответы и переспросит, если данные банков расходятся. Всё остаётся на телефоне.")
         } actions: {
             Button("Начать") { introSeen = true }
                 .buttonStyle(.borderedProminent)
@@ -141,6 +140,9 @@ struct QuickReviewView: View {
         case .merchant(let group):
             VStack(alignment: .leading, spacing: 16) {
                 header(title: group.merchantKey?.capitalized ?? group.title, count: group.transactions.count, totals: group.totals)
+                if let conflict = group.conflict {
+                    MerchantConflictNotice(group: group, model: model, conflict: conflict)
+                }
                 samples(group.transactions)
                 Text(FinanceCategory.Kind.expense.ruleScope(group.transactions.count))
                     .font(.footnote)

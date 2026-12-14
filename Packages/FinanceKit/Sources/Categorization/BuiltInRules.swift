@@ -22,7 +22,8 @@ public enum BuiltInRules {
     /// 7: комиссии Альфы и БСБ, связь через ЕРИП БНБ, отмена P2P БСБ.
     /// 8: «Плата за …» только отдельным словом.
     /// 9: комиссии отдельно от покупок, общие слова уступают MCC.
-    public static let version = 9
+    /// 10: перенос подтверждённых решений с проверкой MCC и версии ключа.
+    public static let version = 10
 
     public static let all: [CategoryRule] = merchantRules + mccRules + keywordRules
 
@@ -197,6 +198,12 @@ public enum BuiltInRules {
         entry.ranges.map { range in
             rule(entry.key, [.mccRange(range)], priority: mccPriority, name: "mcc:\(range.lowerBound)-\(range.upperBound)")
         }
+    }
+
+    /// Только справочник MCC. Совпадение по названию не должно маскировать
+    /// противоречие кода с правилом пользователя.
+    static func category(forMCC code: Int) -> FinanceCategory.ID? {
+        mcc.first { $0.ranges.contains { $0.contains(code) } }.map { FinanceCategory.systemID(for: $0.key) }
     }
 
     // MARK: - Общие слова

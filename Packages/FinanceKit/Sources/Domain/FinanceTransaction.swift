@@ -10,12 +10,22 @@ public struct CategoryEvidence: Hashable, Codable, Sendable {
     public let reason: Reason
     public let ruleID: CategoryRule.ID?
     public let rulesVersion: Int?
+    /// Версия ключа правила мерчанта, независимо от версии встроенного справочника.
+    public let merchantKeyVersion: Int?
+    /// true — пользователь ответил за показанные операции, false — сработало правило.
+    /// У старых снимков признак неизвестен. Разовый ручной выбор хранится в categoryLocked.
+    public let userConfirmed: Bool?
 
-    package init(categoryID: FinanceCategory.ID, reason: Reason, ruleID: CategoryRule.ID?, rulesVersion: Int?) {
+    package init(
+        categoryID: FinanceCategory.ID, reason: Reason, ruleID: CategoryRule.ID?, rulesVersion: Int?,
+        merchantKeyVersion: Int? = nil, userConfirmed: Bool? = nil
+    ) {
         self.categoryID = categoryID
         self.reason = reason
         self.ruleID = ruleID
         self.rulesVersion = rulesVersion
+        self.merchantKeyVersion = merchantKeyVersion
+        self.userConfirmed = userConfirmed
     }
 }
 

@@ -18,14 +18,15 @@ public enum CategoryBackfill {
         guard !pending.isEmpty else { return 0 }
         // Переводы на свой счёт без второй стороны: не расход, категория им не нужна.
         let own = pending.filter(OwnTransfers.shouldMark)
-        let marked = try await transactions.markTransfers(own.map(\.id))
+        let marked = own.isEmpty ? 0 : try await transactions.markTransfers(own.map(\.id))
         let ownIDs = Set(own.map(\.id))
         // Покупки с уже назначенной категорией нужны для распознавания возвратов.
         // В запись допускаем только строки, ожидавшие выбора в исходном снимке.
         let targets = Set(pending.map(\.id)).subtracting(ownIDs)
         guard !targets.isEmpty else { return marked }
-        let result = try await categorizer.categorize(all.filter { !ownIDs.contains($0.id) })
+        let result = try await categorizer.categorizeHistory(all.filter { !ownIDs.contains($0.id) })
         let updates = result.filter { targets.contains($0.id) && $0.categoryID != nil }
+        guard !updates.isEmpty else { return marked }
         return try await marked + transactions.fillCategories(updates)
     }
 }

@@ -1,0 +1,66 @@
+import Domain
+
+/// Причина, по которой вместо автоматического назначения нужен выбор.
+/// Варианты служат подсказкой и сами по себе не создают правила.
+public struct MerchantConflict: Sendable, Equatable {
+    public enum Reason: Sendable {
+        case mcc, categories, keyVersion, weakKey
+    }
+
+    public let reason: Reason
+    /// При конфликте с известным MCC первым идёт правило, второй — категория кода.
+    public let categories: [FinanceCategory.ID]
+    /// Код может быть у операции, на которой создавали правило, а не у текущей.
+    public let conflictingMCC: Int?
+
+    init(_ reason: Reason, _ candidates: [FinanceCategory.ID], conflictingMCC: Int? = nil) {
+        self.reason = reason
+        self.conflictingMCC = conflictingMCC
+        var seen = Set<FinanceCategory.ID>()
+        categories = candidates.filter { seen.insert($0).inserted }
+    }
+}
+
+extension CategoryRule {
+    /// Ключ из условий, без повторного разбора старой строки нормализатором.
+    var merchantKey: String? {
+        for case .merchantKey(let value) in conditions { return value.lowercased() }
+        return nil
+    }
+
+    /// Сравниваем именно со счетами и MCC ответа. Автоматически обработанные
+    /// операции в других банках никогда не пополняют этот набор.
+    func confirmed(for transaction: FinanceTransaction) -> Bool {
+        keyVersion == RuleMerchantKey.version && confirmation?.contexts.contains(.init(transaction)) == true
+    }
+
+    /// Проверяет уже совпавшее правило. Точное старое пользовательское правило
+    /// не расширяется на новые варианты написания. Неизвестная версия требует
+    /// подтверждения. Исключение из классификации MCC действует только там,
+    /// где его выбрали, либо при явном ограничении правила по коду.
+    func conflict(for transaction: FinanceTransaction, key: String) -> MerchantConflict? {
+        guard RuleMerchantKey.canLearn(key, raw: transaction.merchantRaw) else {
+            return MerchantConflict(.weakKey, [])
+        }
+        if let confirmation, confirmation.keyVersion != RuleMerchantKey.version || confirmation.contexts.isEmpty {
+            return MerchantConflict(.keyVersion, [categoryID])
+        }
+        guard !confirmed(for: transaction) else { return nil }
+        for case .mccRange in conditions { return nil }
+        // Проверяем обе стороны переноса. Если в исходном банке «Подарки» выбраны
+        // вопреки MCC кафе, банк без кода не должен перенимать это исключение.
+        let sourceCodes = Set(confirmation?.contexts.compactMap(\.mcc) ?? [])
+        let codes = sourceCodes.union([transaction.mcc].compactMap { $0 })
+        for code in codes.sorted() {
+            if let byCode = BuiltInRules.category(forMCC: code) {
+                if byCode != categoryID {
+                    return MerchantConflict(.mcc, [categoryID, byCode], conflictingMCC: code)
+                }
+            } else if codes.count > 1 || transaction.mcc != code || !sourceCodes.contains(code) {
+                // Неизвестный справочнику MCC совместим только с тем же подтверждённым кодом.
+                return MerchantConflict(.mcc, [categoryID], conflictingMCC: code)
+            }
+        }
+        return nil
+    }
+}

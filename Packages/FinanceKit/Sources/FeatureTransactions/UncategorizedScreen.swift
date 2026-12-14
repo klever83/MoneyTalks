@@ -46,13 +46,14 @@ final class UncategorizedViewModel {
         suggestionIndex.sides.side(of: transaction)
     }
 
+    /// Возвращает варианты из текущего снимка с учётом видимости категорий.
     func suggestions(for group: UncategorizedReview.Group, categories: [FinanceCategory]) -> [FinanceCategory.ID] {
         QuickReview.suggestions(for: group, index: suggestionIndex, categories: categories)
     }
 
     /// «Не знаю»: мерчант не попадёт в анкету 30 дней. Просроченные отметки заодно чистятся.
     func snooze(_ group: UncategorizedReview.Group, now: Date = .now) {
-        guard case .merchant(let key) = group.id else { return }
+        guard let key = group.snoozeKey else { return }
         var stored = (defaults.dictionary(forKey: Self.snoozeKey) as? [String: Double] ?? [:])
             .filter { $0.value > now.timeIntervalSince1970 }
         stored[key] = now.addingTimeInterval(QuickReview.snoozeInterval).timeIntervalSince1970
@@ -95,12 +96,15 @@ final class UncategorizedViewModel {
     var merchants: [UncategorizedReview.Group] { groups.filter(\.canCreateRule) }
     var singles: [UncategorizedReview.Group] { groups.filter { !$0.canCreateRule } }
 
+    /// Проверяем конфликты по сохранённым правилам, даже если исходную
+    /// выписку откатили. Индекс истории один на весь снимок операций.
     func observe() async {
         do {
             // Для подсказок и возвратов нужны и уже разобранные покупки.
             for try await items in transactionRepository.observeTransactions(TransactionQuery()) {
+                let rules = try await ruleRepository.rules()
                 suggestionIndex = QuickReview.SuggestionIndex(items)
-                groups = UncategorizedReview.groups(items)
+                groups = UncategorizedReview.groups(items, rules: rules, index: suggestionIndex)
                 channels = QuickReview.channelGroups(items)
                 progress = QuickReview.progress(items)
                 isLoaded = true
@@ -110,6 +114,8 @@ final class UncategorizedViewModel {
         }
     }
 
+    /// Сохраняет только показанную группу. При конфликте другие счета и MCC
+    /// останутся отдельными вопросами, даже если название совпало.
     @discardableResult
     func assign(_ group: UncategorizedReview.Group, to categoryID: FinanceCategory.ID, always: Bool) async -> Bool {
         do {
@@ -181,7 +187,7 @@ struct UncategorizedScreen: View {
         }
         .sheet(item: $selected) { group in
             let side = group.transactions.first.flatMap { review.side(of: $0) }
-            AssignCategorySheet(group: group, categories: model.pickerCategories(kind: side)) { categoryID, always in
+            AssignCategorySheet(group: group, model: model, categories: model.pickerCategories(kind: side)) { categoryID, always in
                 Task { await review.assign(group, to: categoryID, always: always) }
             }
         }
@@ -197,6 +203,11 @@ private struct UncategorizedGroupRow: View {
             VStack(alignment: .leading) {
                 Text(group.title)
                     .lineLimit(2)
+                if group.conflict != nil {
+                    Label("Нужен выбор категории", systemImage: "questionmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Group {
                     if group.transactions.count == 1, let transaction = group.transactions.first {
                         Text(transaction.bookedAt, format: .dateTime.day().month().year())
@@ -218,19 +229,74 @@ private struct UncategorizedGroupRow: View {
     }
 }
 
+/// Одинаковое объяснение в анкете и полном разборе. Показываем счёт и MCC
+/// текущих операций, чтобы человек мог отличить их от прежнего решения.
+struct MerchantConflictNotice: View {
+    let group: UncategorizedReview.Group
+    let model: TransactionsViewModel
+    let conflict: MerchantConflict
+
+    /// Скрытые категории не предлагаем даже в пояснении к прежнему правилу.
+    private var alternatives: [String] {
+        let visible = FinanceCategory.visible(model.categories)
+        return conflict.categories.compactMap { id in visible.first { $0.id == id }?.displayName }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            switch conflict.reason {
+            case .mcc:
+                let names = alternatives
+                if let code = conflict.conflictingMCC, names.count == 2 {
+                    Text("В правиле — «\(names[0])». MCC \(String(code)) указывает на «\(names[1])». Выбери категорию для этого счёта.")
+                } else {
+                    Text("Не удалось подтвердить категорию по коду продавца (MCC). Выбери категорию для этого счёта.")
+                }
+            case .categories:
+                Text("У этого продавца встречаются разные категории. Выбери подходящую для этого счёта.")
+            case .keyVersion:
+                Text("Изменился способ распознавания названия. Подтверди категорию для этого счёта.")
+            case .weakKey:
+                Text("По названию нельзя точно определить продавца. Выбор касается только этой операции.")
+            }
+            if let item = group.transactions.first {
+                if let account = model.account(for: item) { Text(account.name) }
+                if let code = item.mcc, code != conflict.conflictingMCC {
+                    LabeledContent("MCC", value: String(code))
+                }
+            }
+        }
+        .font(.subheadline)
+    }
+}
+
 /// Выбор категории для группы. Касание категории сразу применяет её и закрывает лист.
 private struct AssignCategorySheet: View {
     @Environment(\.dismiss) private var dismiss
     let group: UncategorizedReview.Group
+    let model: TransactionsViewModel
     let categories: [(category: FinanceCategory, depth: Int)]
     let onAssign: (FinanceCategory.ID, Bool) -> Void
     @State private var always = true
 
     private let preview = 3
 
+    /// Варианты конфликта видны первыми, но сам выбор идёт после переключателя
+    /// «Всегда так». Остальные категории остаются в порядке дерева.
+    private var choices: [(category: FinanceCategory, depth: Int)] {
+        guard let ids = group.conflict?.categories, !ids.isEmpty else { return categories }
+        let first = ids.compactMap { id in categories.first { $0.category.id == id } }
+        return first + categories.filter { !ids.contains($0.category.id) }
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                if let conflict = group.conflict {
+                    Section {
+                        MerchantConflictNotice(group: group, model: model, conflict: conflict)
+                    }
+                }
                 Section {
                     ForEach(group.transactions.prefix(preview)) { transaction in
                         HStack {
@@ -264,7 +330,7 @@ private struct AssignCategorySheet: View {
                     }
                 }
                 Section("Категория") {
-                    ForEach(categories, id: \.category.id) { item in
+                    ForEach(choices, id: \.category.id) { item in
                         Button {
                             onAssign(item.category.id, always && group.canCreateRule)
                             dismiss()

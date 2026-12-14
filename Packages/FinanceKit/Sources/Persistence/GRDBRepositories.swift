@@ -308,9 +308,11 @@ public struct GRDBCategoryRepository: CategoryRepository {
     }
 }
 
+/// Повтор того же ответа не меняет дату решения и не вызывает лишний UPDATE.
 private func saveCategoryRule(_ rule: CategoryRule, at now: Date, in db: Database) throws {
-    let createdAt = try CategoryRuleRecord.fetchOne(db, key: rule.id.rawValue)?.createdAt ?? now
-    try CategoryRuleRecord(rule, createdAt: createdAt, updatedAt: now).save(db)
+    let previous = try CategoryRuleRecord.fetchOne(db, key: rule.id.rawValue)
+    if let previous, previous.deletedAt == nil, previous.domain == rule { return }
+    try CategoryRuleRecord(rule, createdAt: previous?.createdAt ?? now, updatedAt: now).save(db)
 }
 
 public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
@@ -327,6 +329,34 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
                 .order(Column("createdAt"))
                 .fetchAll(db)
                 .compactMap(\.domain)
+        }
+    }
+
+    /// По одному образцу на описание, сторону, MCC и категорию. Для сопоставления
+    /// нужен исходный текст, не редактируемое название. Ничего не дописываем в историю.
+    public func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory {
+        guard !keys.isEmpty else { return MerchantHistory() }
+        return try await database.writer.read { db in
+            let rows = try Row.fetchCursor(db, sql: """
+                SELECT t.*, c.kind AS categoryKind FROM transactions t
+                JOIN categories c ON c.id = t.categoryID
+                WHERE t.deletedAt IS NULL AND t.isPending = 0
+                  AND t.kind != 'transfer' AND t.transferPairID IS NULL AND t.amountMinor != 0
+                GROUP BY t.merchantRaw, t.amountMinor < 0, t.mcc, t.categoryID
+                """)
+            var history = MerchantHistory()
+            while let row = try rows.next() {
+                let item = try TransactionRecord(row: row).domain
+                let rawKey = item.ruleMerchantKey
+                let key = RuleMerchantKey.canonical(rawKey)
+                guard keys.contains(key), RuleMerchantKey.canLearn(rawKey, raw: item.merchantRaw) else { continue }
+                // У неявного возврата в самом описании нет признака покупки.
+                // Назначенная расходная категория уже учитывает связь с покупкой.
+                let kind: String = row["categoryKind"]
+                let side = kind == FinanceCategory.Kind.expense.rawValue ? .expense : item.merchantSide
+                history.record(item, key: key, side: side)
+            }
+            return history
         }
     }
 

@@ -282,6 +282,34 @@ struct TransactionsViewModelTests {
         #expect(saved.first { $0.id == payment.id }?.kind == .transfer)
     }
 
+    @Test("Анкета показывает конфликт даже без исходной выписки и сохраняет ответ отдельно")
+    func merchantConflict() async throws {
+        let first = try await cardAccount()
+        let second = Account(name: "Другой банк", kind: .card, currency: .byn, bankID: "test.b")
+        try await accounts.save(second)
+        let source = imported("LUNA", account: first)
+        let original = try #require(AlwaysRule.make(for: source, categoryID: gifts, existing: []))
+        try await rules.save(original)
+        var target = imported("LUNA", account: second)
+        target.mcc = 5812
+        try await transactions.save([target])
+        let observing = Task { await model.observe() }
+        defer { observing.cancel() }
+        try await waitUntil { model.review.count == 1 && !model.categories.isEmpty }
+        let question = try #require(model.review.quickQueue().first)
+        #expect(question.conflict?.reason == .mcc)
+        #expect(question.transactions.map(\.accountID) == [second.id])
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        let available = model.pickerCategories(isExpense: true).map(\.category)
+        #expect(Array(model.review.suggestions(for: question, categories: available).prefix(2)) == [gifts, cafes])
+        #expect(await model.review.assign(question, to: cafes, always: true))
+        try await waitUntil { model.review.count == 0 }
+        let stored = try await rules.rules()
+        #expect(stored.count == 2 && stored.contains(original))
+        let next = RuleCategorizer(rules: stored + BuiltInRules.all).apply(to: [source, target])
+        #expect(next.map(\.categoryID) == [gifts, cafes])
+    }
+
     @Test("Устаревший ответ не меняет группу, не воскрешает операцию и не создаёт правило", arguments: [false, true])
     func staleAnswer(delete: Bool) async throws {
         let account = try await cardAccount()

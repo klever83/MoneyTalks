@@ -51,22 +51,82 @@
         }
       }
     },
-    "Расходы и возвраты на всех счетах. Подходящих операций в истории: %lld.": {
+    "Нужен выбор категории": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Expenses and refunds across all accounts. Matching past transactions: %lld."
+            "value": "Choose a category"
           }
         }
       }
     },
-    "Поступления без возвратов на всех счетах. Подходящих операций в истории: %lld.": {
+    "В правиле — «%@». MCC %@ указывает на «%@». Выбери категорию для этого счёта.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Incoming payments excluding refunds across all accounts. Matching past transactions: %lld."
+            "value": "Your rule says “%@”. MCC %@ suggests “%@”. Choose a category for this account."
+          }
+        }
+      }
+    },
+    "Не удалось подтвердить категорию по коду продавца (MCC). Выбери категорию для этого счёта.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The merchant code (MCC) could not confirm the category. Choose a category for this account."
+          }
+        }
+      }
+    },
+    "У этого продавца встречаются разные категории. Выбери подходящую для этого счёта.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This merchant has different categories. Choose one for this account."
+          }
+        }
+      }
+    },
+    "Изменился способ распознавания названия. Подтверди категорию для этого счёта.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Merchant name matching has changed. Confirm a category for this account."
+          }
+        }
+      }
+    },
+    "По названию нельзя точно определить продавца. Выбор касается только этой операции.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The name is too vague to identify the merchant. Your choice applies only to this transaction."
+          }
+        }
+      }
+    },
+    "Расходы и возвраты. На других счетах правило действует при совпадении продавца и отсутствии противоречий. Подходящих операций в истории — %lld.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expenses and refunds. On other accounts, the rule applies when the merchant matches and there are no conflicts. Matching past transactions: %lld."
+          }
+        }
+      }
+    },
+    "Поступления без возвратов. На других счетах правило действует при совпадении отправителя и отсутствии противоречий. Подходящих операций в истории — %lld.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Incoming payments excluding refunds. On other accounts, the rule applies when the sender matches and there are no conflicts. Matching past transactions: %lld."
           }
         }
       }
@@ -1615,12 +1675,12 @@
         }
       }
     },
-    "Банк не пишет, что это за места. Ответь один раз про каждое, дальше MoneyTalks будет раскладывать их сам. Всё остаётся на телефоне.": {
+    "Выбери категории для покупок. MoneyTalks запомнит твои ответы и переспросит, если данные банков расходятся. Всё остаётся на телефоне.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Your bank doesn't say what these places are. Answer once for each, and MoneyTalks will sort them from then on. Everything stays on your phone."
+            "value": "Choose categories for your purchases. MoneyTalks will remember your choices and ask again when bank details conflict. Everything stays on your phone."
           }
         }
       }

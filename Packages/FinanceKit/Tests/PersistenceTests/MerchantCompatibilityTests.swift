@@ -1,0 +1,178 @@
+import Categorization
+import Domain
+import Foundation
+import GRDB
+@testable import Persistence
+import Testing
+
+extension CategoryEvidenceTests {
+    @Test("Восстановление v17 сохраняет старое точное правило без расширения на новые написания")
+    func legacyMerchantBackup() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let source = try DatabaseQueue(path: file.path)
+        try AppDatabase.migrator.migrate(source, upTo: "v17-transaction-posted-at")
+        let old = CategoryRule(conditions: [.merchantKey("евроопт"), .merchantSide(.expense)],
+                               categoryID: gifts, origin: .user)
+        let saved = purchase("ЕВРООПТ 17", category: gifts)
+        let locked = purchase("ЕВРООПТ 18", locked: true)
+        let pending = purchase("ЕВРООПТ 19")
+        try await source.write { db in
+            try AccountRecord(card).insert(db)
+            for item in [saved, locked, pending] { try TransactionRecord(item).insert(db) }
+            // Формат старой базы задаём явно, независимо от актуального кодировщика.
+            let json = String(decoding: try JSONEncoder().encode(old.conditions), as: UTF8.self)
+            try db.execute(sql: """
+                INSERT INTO categoryRules (id, conditions, categoryID, priority, origin, createdAt, updatedAt)
+                VALUES (?, ?, ?, 0, 'user', ?, ?)
+                """, arguments: [old.id.rawValue, json, old.categoryID.rawValue, date, date])
+        }
+        try source.close()
+        let db = try AppDatabase.inMemory()
+        try db.restoreBackup(from: file)
+        let rules = GRDBCategoryRuleRepository(database: db)
+        let transactions = GRDBTransactionRepository(database: db)
+        let engine = RuleBasedTransactionCategorizer(repository: rules, builtIn: [])
+        #expect(try await rules.rules() == [old])
+        #expect(try await CategoryBackfill.run(transactions: transactions, categorizer: engine) == 1)
+        let rows = try await transactions.transactions(TransactionQuery())
+        #expect(rows.contains(saved) && rows.contains(locked))
+        let assigned = try #require(rows.first { $0.id == pending.id })
+        #expect(assigned.categoryID == gifts && assigned.categoryEvidence?.ruleID == old.id)
+        #expect(assigned.categoryEvidence?.merchantKeyVersion == RuleMerchantKey.legacyVersion)
+        #expect(assigned.categoryEvidence?.userConfirmed == false)
+        var cafe = purchase("ЕВРООПТ 20")
+        cafe.mcc = 5812
+        let variant = purchase("EVROOPT 21")
+        #expect(try await engine.categorize([cafe, variant]) == [cafe, variant])
+        #expect(try await CategoryBackfill.run(transactions: transactions, categorizer: engine) == 0)
+        #expect(Set(try await transactions.transactions(TransactionQuery())) == Set(rows))
+        #expect(try await rules.rules() == [old])
+    }
+
+    @Test("Подтверждение и источник переживают восстановление. Повторный ответ не обновляет правило")
+    func confirmedMerchantBackup() async throws {
+        let source = try AppDatabase.inMemory()
+        try await GRDBAccountRepository(database: source).save(card)
+        let transactions = GRDBTransactionRepository(database: source)
+        var payment = purchase("Retail BLR MINSK ЕВРООПТ 42")
+        payment.fingerprint = "original"
+        let group = try #require(UncategorizedReview.groups([payment]).first)
+        let answer = UncategorizedReview.assign(group, to: gifts, always: true, rules: [])
+        let rule = try #require(answer.rule)
+        try await transactions.save(answer.updated, with: rule)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try source.exportBackup(to: file)
+        let restored = try AppDatabase.inMemory()
+        try restored.restoreBackup(from: file)
+        let rules = GRDBCategoryRuleRepository(database: restored)
+        let stored = try await rules.rules()
+        #expect(stored == [rule] && stored.first?.confirmation?.contexts == [CategoryRule.Context(payment)])
+        let saved = try #require(try await GRDBTransactionRepository(database: restored).transactions(TransactionQuery()).first)
+        #expect(saved.fingerprint == payment.fingerprint && saved.merchantRaw == payment.merchantRaw)
+        #expect(saved.kind == payment.kind && saved.categoryEvidence?.reason == .user)
+        #expect(saved.categoryEvidence?.userConfirmed == true && saved.categoryEvidence?.merchantKeyVersion == RuleMerchantKey.version)
+
+        try await restored.writer.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER reject_rule_update BEFORE UPDATE ON categoryRules
+                BEGIN SELECT RAISE(ABORT, 'Повторная запись правила'); END
+                """)
+        }
+        try await rules.save(rule)
+        var target = purchase("EVROOPT 15")
+        target.accountID = Account.ID()
+        let categorizer = RuleBasedTransactionCategorizer(repository: rules)
+        let result = try #require(try await categorizer.categorize([target]).first)
+        #expect(result.categoryID == gifts && result.categoryEvidence?.userConfirmed == false)
+        #expect(result.categoryEvidence?.ruleID == rule.id && result.categoryEvidence?.merchantKeyVersion == RuleMerchantKey.version)
+        #expect(try await rules.rules() == stored)
+    }
+
+    @Test("Неизвестная версия не получает доверия, новое подтверждение не уничтожает старое",
+          arguments: ["LUNA", "ЕВРООПТ", "ДОДО ПИЦЦА"])
+    func unknownKeyVersion(raw: String) async throws {
+        let db = try AppDatabase.inMemory()
+        let rules = GRDBCategoryRuleRepository(database: db)
+        let row = purchase(raw)
+        var unknown = try #require(AlwaysRule.make(for: row, categoryID: gifts, existing: []))
+        unknown.confirmation = .init(keyVersion: 999, contexts: [.init(row)])
+        try await rules.save(unknown)
+        let catalog = try await rules.rules()
+        let engine = RuleBasedTransactionCategorizer(repository: rules)
+        #expect(try await engine.categorize([row]) == [row])
+        let group = try #require(UncategorizedReview.groups([row], rules: catalog).first)
+        #expect(group.conflict?.reason == .keyVersion)
+        let current = try #require(UncategorizedReview.assign(group, to: groceries, always: true, rules: catalog).rule)
+        #expect(current.id != unknown.id && current.confirmation?.keyVersion == RuleMerchantKey.version)
+        try await rules.save(current)
+        #expect(Set(try await rules.rules()) == [unknown, current])
+        #expect(try await engine.categorize([row]).first?.categoryEvidence?.ruleID == current.id)
+    }
+
+    @Test("Импорт учитывает противоречивую историю. Раскладка не меняет ни одну прежнюю строку")
+    func conflictingHistory() async throws {
+        let db = try AppDatabase.inMemory()
+        let rules = GRDBCategoryRuleRepository(database: db)
+        let transactions = GRDBTransactionRepository(database: db)
+        let other = Account(name: "Другой банк", kind: .card, currency: .byn, bankID: "test.b")
+        let targetAccount = Account(name: "Новый счёт", kind: .card, currency: .byn, bankID: "test.c")
+        let first = purchase("LUNA 11", category: gifts, locked: true)
+        let rule = try #require(AlwaysRule.make(for: first, categoryID: gifts, existing: []))
+        var conflicting = purchase("LUNA 12", category: groceries, locked: true)
+        conflicting.accountID = other.id
+        let pending = purchase("LUNA 15", locked: true)
+        try await GRDBImportRepository(database: db).commitImport(
+            accounts: [card, other, targetAccount], transactions: [first, conflicting, pending], links: []
+        )
+        try await rules.save(rule)
+        let engine = RuleBasedTransactionCategorizer(repository: rules)
+        var target = purchase("LUNA 13")
+        target.accountID = targetAccount.id
+        #expect(try await engine.categorize([target]) == [target])
+        try await transactions.save([target])
+        let before = try await transactions.transactions(TransactionQuery())
+        let group = try #require(UncategorizedReview.groups(before, rules: [rule]).first)
+        #expect(group.conflict?.reason == .categories)
+        #expect(Set(group.conflict?.categories ?? []) == [gifts, groceries])
+        #expect(try await CategoryBackfill.run(transactions: transactions, categorizer: engine) == 0)
+        #expect(Set(try await transactions.transactions(TransactionQuery())) == Set(before))
+        try await transactions.delete(conflicting.id)
+        #expect(try await CategoryBackfill.run(transactions: transactions, categorizer: engine) == 1)
+        let final = try await transactions.transactions(TransactionQuery())
+        #expect(final.first { $0.id == target.id }?.categoryID == gifts)
+        // Импорт проставляет updatedAt, поэтому сравниваем со снимком из базы.
+        let unchanged = before.filter { $0.id == first.id || $0.id == pending.id }
+        #expect(unchanged.count == 2 && unchanged.allSatisfy(\.categoryLocked))
+        #expect(Set(final.filter { $0.id != target.id }) == Set(unchanged))
+    }
+
+    @Test("Возврат без пометки в истории не спорит с доходом. Старое правило расхода не назначается доходу")
+    func historySides() async throws {
+        let db = try AppDatabase.inMemory()
+        let rules = GRDBCategoryRuleRepository(database: db)
+        let transactions = GRDBTransactionRepository(database: db)
+        let catalog = GRDBCategoryRepository(database: db)
+        let engine = RuleBasedTransactionCategorizer(repository: rules, categories: catalog)
+        try await GRDBAccountRepository(database: db).save(card)
+        var refund = purchase("LUNA", category: groceries, locked: true)
+        refund.amount = Money(minorUnits: 50, currency: .byn)
+        refund.kind = .income
+        try await transactions.save([refund])
+        let old = CategoryRule(conditions: [.merchantKey("luna")], categoryID: groceries, origin: .user)
+        try await rules.save(old)
+        var receipt = purchase("LUNA")
+        receipt.accountID = Account.ID()
+        receipt.amount = Money(minorUnits: 100, currency: .byn)
+        receipt.kind = .income
+        #expect(try await engine.categorize([receipt]) == [receipt])
+        var earlier = receipt
+        earlier.accountID = card.id
+        let salary = FinanceCategory.systemID(for: "salary")
+        let rule = try #require(AlwaysRule.make(for: earlier, categoryID: salary, existing: [old]))
+        try await rules.save(rule)
+        #expect(try await engine.categorize([receipt]).first?.categoryEvidence?.ruleID == rule.id)
+        #expect(try await engine.categorize([purchase("LUNA")]).first?.categoryEvidence?.ruleID == old.id)
+    }
+}
