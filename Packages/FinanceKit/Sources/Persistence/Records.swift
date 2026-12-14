@@ -112,6 +112,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
     var merchantNormalized: String
     var mcc: Int?
     var categoryID: UUID?
+    var categoryEvidence: CategoryEvidence?
     var categoryLocked: Bool
     var kind: String
     var transferPairID: UUID?
@@ -139,6 +140,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
         merchantNormalized = transaction.merchantNormalized
         mcc = transaction.mcc
         categoryID = transaction.categoryID?.rawValue
+        categoryEvidence = transaction.categoryEvidence
         categoryLocked = transaction.categoryLocked
         kind = transaction.kind.rawValue
         transferPairID = transaction.transferPairID
@@ -162,7 +164,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
                 currency: Currency(code: originalCurrencyCode, minorUnitDigits: originalCurrencyDigits ?? 2)
             )
         }
-        return FinanceTransaction(
+        let transaction = FinanceTransaction(
             id: FinanceTransaction.ID(id),
             accountID: Account.ID(accountID),
             bookedAt: bookedAt,
@@ -185,6 +187,8 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
             updatedAt: updatedAt,
             deletedAt: deletedAt
         )
+        guard let categoryEvidence, categoryEvidence.categoryID.rawValue == categoryID else { return transaction }
+        return transaction.applying(categoryEvidence)
     }
 }
 

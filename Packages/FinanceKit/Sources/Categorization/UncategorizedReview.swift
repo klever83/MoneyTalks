@@ -96,11 +96,7 @@ public enum UncategorizedReview {
         rules: [CategoryRule]
     ) -> Assignment {
         if always, group.canCreateRule, let rule = rule(for: group, categoryID: categoryID, existing: rules) {
-            return Assignment(rule: rule, updated: group.transactions.map { transaction in
-                var transaction = transaction
-                transaction.categoryID = categoryID
-                return transaction
-            })
+            return Assignment(rule: rule, updated: AlwaysRule.apply(rule, to: group.transactions))
         }
         return Assignment(rule: nil, updated: group.transactions.map { transaction in
             var transaction = transaction

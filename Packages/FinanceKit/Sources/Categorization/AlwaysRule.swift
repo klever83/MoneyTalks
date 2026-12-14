@@ -23,6 +23,12 @@ public enum AlwaysRule {
         )
     }
 
+    /// Применение «всегда так» к группе или прошлым операциям не закрепляет категорию вручную.
+    package static func apply(_ rule: CategoryRule, to transactions: [FinanceTransaction]) -> [FinanceTransaction] {
+        let evidence = CategoryEvidence(categoryID: rule.categoryID, reason: .user, ruleID: rule.id, rulesVersion: nil)
+        return transactions.map { $0.applying(evidence) }
+    }
+
     /// Ключ мерчанта операции для правила или `nil`, если мерчанта в описании нет.
     public static func merchantKey(for transaction: FinanceTransaction) -> String? {
         // Стоп-лист служебных слов не бывает полным («Перевод на карту другого банка» даёт ключ
