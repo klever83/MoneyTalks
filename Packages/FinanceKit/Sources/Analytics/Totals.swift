@@ -56,7 +56,9 @@ public struct PeriodSummary: Hashable, Sendable {
     public var totals: [CategoryTotal]
     /// Пересчёт шёл не везде по курсу на день операции: курса на день ещё нет, взят ближайший известный.
     public var isApproximate: Bool
-    /// Валюты, для которых нет ни одного курса: их операции в итог не попали, он неполный.
+    /// Валюты, для которых отсутствует необходимый курс. Итог неполный.
+    /// При пересчёте из BYN в USD без курса доллара здесь будет USD,
+    /// хотя пропущенная операция выражена в BYN.
     public var unconvertedCurrencies: Set<Currency>
     /// Курсы, которых не хватило для точного пересчёта: их стоит загрузить.
     public var missingRates: Set<ExchangeRateKey>
@@ -80,8 +82,8 @@ public struct PeriodSummary: Hashable, Sendable {
     }
 
     /// Складывает только готовые итоги в указанной валюте. Если таких строк
-    /// нет, возвращает нули. О пропущенных при пересчёте валютах сообщает
-    /// ``unconvertedCurrencies``, поэтому ноль сам по себе не доказывает полноту.
+    /// нет, возвращает нули. Перед показом нулевого итога проверьте
+    /// ``unconvertedCurrencies``, чтобы заметить недостающие курсы.
     public func incomeExpense(in currency: Currency) -> IncomeExpense {
         var result = IncomeExpense(currency: currency)
         for total in totals where total.amount.currency == currency {
@@ -177,8 +179,9 @@ public struct ExpenseSlice: Hashable, Sendable, Identifiable {
 /// уменьшает общие расходы периода, но не входит в знаменатель долей диаграммы.
 public enum ExpenseBreakdown {
     /// Показывает первые `limit` категорий отдельно, остальные объединяет в «Остальное».
+    /// Категории, в которых возвраты не меньше покупок, в диаграмму не попадают.
+    ///
     /// - Precondition: Все суммы в одной валюте, значение `limit` неотрицательно.
-    /// Категории, где возвраты перекрыли покупки (сумма ≤ 0), в диаграмму не попадают.
     public static func slices(_ totals: [CategoryTotal], limit: Int = 6) -> [ExpenseSlice] {
         let positive = totals
             .filter { $0.side == .expense && $0.amount.minorUnits > 0 }
