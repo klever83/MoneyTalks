@@ -33,6 +33,39 @@ struct OpeningBalanceHistoryTests {
         return accounts?.first { $0.id == account.id }?.openingBalance
     }
 
+    @Test("Снимок предшествует записи нового остатка и его истории", arguments: [false, true])
+    func checkBalanceSnapshot(stale: Bool) async throws {
+        let db = try AppDatabase.inMemory()
+        let accounts = GRDBAccountRepository(database: db)
+        let imports = GRDBImportRepository(database: db)
+        try await accounts.save(card())
+        let loaded = try await accounts.observeAccounts().first { _ in true }
+        let original = try #require(loaded?.first)
+        let snapshot = ImportSnapshot(account: original, fingerprints: [], earliest: nil,
+                                      relatedAccounts: [], supersededHolds: [])
+        let item = batch(original, from: 10_000, to: 20_000)
+        var changed = original
+        if stale {
+            changed.openingBalance = Money(minorUnits: 15_000, currency: .byn)
+            try await accounts.save(changed)
+        }
+        changed.openingBalance = Money(minorUnits: 20_000, currency: .byn)
+        do {
+            try await imports.commitImport(batch: item, accounts: [changed], transactions: [],
+                                           links: [], supersededHolds: [], snapshot: snapshot)
+            #expect(!stale)
+        } catch ImportCommitError.stalePreview {
+            #expect(stale)
+        }
+        let history = try await imports.observeBatches().first { _ in true }
+        #expect(history?.count == (stale ? 0 : 1))
+        #expect(try await opening(original, in: db)?.minorUnits == (stale ? 15_000 : 20_000))
+        if !stale {
+            try await imports.rollback(item.id)
+            #expect(try await opening(original, in: db) == original.openingBalance)
+        }
+    }
+
     @Test("Повтор суммы и одинаковое время импорта: любой порядок отката на двух счетах",
           arguments: [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]])
     func permutations(order: [Int]) async throws {
