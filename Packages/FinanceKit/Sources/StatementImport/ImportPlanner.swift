@@ -170,7 +170,7 @@ public enum ImportPlanner {
         // Если строка могла пропасть, соседняя покупка на ту же сумму не доказывает
         // проведение холда. Не снимаем его ни по совпадению, ни по давности.
         let complete = statement.warnings.allSatisfy(\.isInformational)
-        let holds = HoldMatcher.resolve(
+        var holds = HoldMatcher.resolve(
             new: imported,
             existing: accountTransactions.filter { $0.accountID == account.id },
             statementFingerprints: Set(ImportDeduplicator.fingerprints(for: statement.rows, accountID: account.id)),
@@ -186,6 +186,7 @@ public enum ImportPlanner {
                 line: nil,
                 message: "Отложены операции, похожие на сохранённые холды (\(holds.replaced.count)). Импортируйте полную выписку без ошибок."
             ))
+            holds.replaced.removeAll()
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false
         }
