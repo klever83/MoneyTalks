@@ -131,18 +131,14 @@ private struct ImportRun {
             }
             if !after {
                 decisions = try await answer(set, all: all, catalog: catalog, includeMCC: includeMCC)
+                try await checkSaved(decisions)
             }
         }
 
         try await CategoryBackfill.run(transactions: transactions, categorizer: categorizer)
         let final = try await transactions.transactions(TransactionQuery())
         #expect(final.count == samples.count)
-        for choice in decisions {
-            let item = try #require(final.first { $0.id == choice.id })
-            #expect(item.kind == choice.kind)
-            #expect(item.categoryID == choice.categoryID)
-            #expect(item.categoryLocked == choice.categoryLocked)
-        }
+        try await checkSaved(decisions)
         #expect(try await rules.rules().count == 1)
         return samples.sorted { $0.key < $1.key }
     }
@@ -216,6 +212,17 @@ private struct ImportRun {
         }
         #expect(remaining.isEmpty, "\(file)")
         return samples
+    }
+
+    /// До обратной раскладки видно, какие решения действительно записала анкета.
+    private func checkSaved(_ decisions: [FinanceTransaction]) async throws {
+        let final = try await transactions.transactions(TransactionQuery())
+        for choice in decisions {
+            let item = try #require(final.first { $0.id == choice.id })
+            #expect(item.kind == choice.kind)
+            #expect(item.categoryID == choice.categoryID)
+            #expect(item.categoryLocked == choice.categoryLocked)
+        }
     }
 
     private func answer(_ set: MerchantSet, all: [FinanceTransaction], catalog: [FinanceCategory],

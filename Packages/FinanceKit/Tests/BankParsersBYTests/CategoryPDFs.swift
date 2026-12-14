@@ -165,7 +165,8 @@ extension CategoryStatement {
         for (i, row) in rows.enumerated() {
             let y = CGFloat(500 + i * 24)
             let original = original(row) ?? Money(minorUnits: row.minor, currency: currency)
-            pdf.line(y, [(45, "10.\(month).2026"), (90, "2026\(month)\(row.day) \(row.name)")])
+            // Без явного признака карточной операции используем дату из колонки банка.
+            pdf.line(y, [(45, date(row)), (90, row.name)])
             pdf.text("\(amount(row.minor)) \(code)", x: 461, y: y, .right)
             pdf.text("\(amount(original.minorUnits)) \(original.currency.code)", x: 542, y: y, .right)
         }
