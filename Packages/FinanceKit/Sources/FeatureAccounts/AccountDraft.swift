@@ -1,0 +1,52 @@
+import DesignSystem
+import Domain
+import Foundation
+
+/// Черновик живёт в форме независимо от повторных подписок и обновлений списка.
+struct AccountDraft {
+    private(set) var original: Account
+    var name: String
+    var kind: Account.Kind
+    private(set) var enteredBalance: String?
+    private var balanceAtInput: Money?
+
+    /// Запоминает счёт из строки списка. Остаток может прийти отдельным потоком позже.
+    init(_ account: Account) {
+        original = account
+        name = account.name
+        kind = account.kind
+    }
+
+    /// Началом правки считаем первый ввод. Последующие события потока не меняют базу сравнения.
+    mutating func setBalanceText(_ text: String, current: Money?) {
+        guard let current else { return }
+        if balanceAtInput == nil { balanceAtInput = current }
+        enteredBalance = text
+    }
+
+    /// Если имя не правили, сохраняем его исходное написание, включая возможные пробелы.
+    private var editedName: String {
+        name == original.name ? name : name.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// Некорректный ввод блокирует всю правку. Пустое поле оставляет остаток без изменений.
+    var edit: AccountEdit? {
+        guard !editedName.isEmpty else { return nil }
+        var balance: (from: Money, to: Money)?
+        if let text = enteredBalance, !text.isEmpty {
+            guard let from = balanceAtInput, let value = AmountInput.parse(text, allowsNegative: true) else { return nil }
+            balance = (from, Money(value, currency: original.currency))
+        }
+        return AccountEdit(original: original, name: editedName, kind: kind, balance: balance)
+    }
+
+    /// Только после сверки пользователем обновляем основу правки. Нетронутые поля берём из базы.
+    mutating func keepChanges(over current: Account, balance: Money) {
+        guard current.id == original.id, current.deletedAt == nil, current.currency == original.currency,
+              balance.currency == original.currency else { return }
+        if edit?.balance != nil { balanceAtInput = balance }
+        if editedName == original.name { name = current.name }
+        if kind == original.kind { kind = current.kind }
+        original = current
+    }
+}

@@ -5,7 +5,14 @@ import SwiftUI
 @MainActor
 @Observable
 final class AccountsViewModel {
+    /// До первого ответа пустой список не означает, что счёт удалён.
+    enum AccountState { case loading, ready, failed }
+
     private(set) var accounts: [Account] = []
+    /// При ошибке и до первого ответа повторной подписки редактор не может сохранить счёт.
+    private(set) var accountState = AccountState.loading
+    /// Изменение номера перезапускает только подписку на счета.
+    private(set) var accountRetry = 0
     /// Текущие остатки: начальный остаток плюс операции. Обновляются после каждого импорта и правки.
     private(set) var balances: [Account.ID: Money] = [:]
     /// Закончившийся с ошибкой поток можно открыть заново из списка или из формы.
@@ -28,23 +35,42 @@ final class AccountsViewModel {
         return Self.totals(known)
     }
 
+    /// Старая форма не может менять удалённый счёт или интерпретировать ввод в новой валюте.
+    func currentAccount(for original: Account) -> Account? {
+        guard accountState == .ready, original.deletedAt == nil else { return nil }
+        return accounts.first { $0.id == original.id && $0.currency == original.currency && $0.deletedAt == nil }
+    }
+
     /// Остаток в валюте счёта, если он уже получен.
     func balance(of account: Account) -> Money? {
         guard let balance = balances[account.id], balance.currency == account.currency else { return nil }
         return balance
     }
 
-    /// Наблюдает за списком действующих счетов.
+    /// После обрыва не оставляем в списке доступные для правки старые строки.
+    /// Уже открытый редактор хранит свой черновик отдельно.
     func observe() async {
+        guard !Task.isCancelled else { return }
+        accountState = .loading
+        accounts = []
         do {
             for try await accounts in repository.observeAccounts() {
                 guard !Task.isCancelled else { return }
                 self.accounts = accounts
+                accountState = .ready
             }
         } catch {
             guard !Task.isCancelled else { return }
-            errorMessage = error.localizedDescription
+            accounts = []
+            accountState = .failed
         }
+    }
+
+    /// Повторное нажатие до первого ответа не открывает ещё одну подписку.
+    func retryAccounts() {
+        guard accountState == .failed else { return }
+        accountState = .loading
+        accountRetry += 1
     }
 
     /// Запрашивает повтор только после сбоя. До первого ответа правка остатка недоступна.
@@ -73,46 +99,46 @@ final class AccountsViewModel {
     /// Новый счёт: введённый остаток становится начальным, операций у счёта ещё нет.
     func add(name: String, kind: Account.Kind, currency: Currency, balance: Decimal?) async {
         let opening = balance.map { Money($0, currency: currency) }
-        await save(Account(name: name, kind: kind, currency: currency, openingBalance: opening))
+        do {
+            try await repository.save(Account(name: name, kind: kind, currency: currency, openingBalance: opening))
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
-    /// Возвращает true только после записи всей правки. Если остаток пропал между нажатием
-    /// кнопки и сохранением, оставляем форму открытой и не записываем даже название и тип.
-    @discardableResult
-    func update(_ account: Account, name: String, kind: Account.Kind, currentBalance: Decimal?) async -> Bool {
-        guard let knownBalance = balance(of: account) else {
-            errorMessage = String(localized: "Остатки по счетам недоступны. Повторите загрузку.")
+    /// Повторяем проверку после нажатия кнопки. До успешной записи форма остаётся открытой.
+    func update(_ edit: AccountEdit) async -> Bool {
+        guard accountState == .ready else {
+            errorMessage = String(localized: "Список счетов недоступен. Повторите загрузку.")
             return false
         }
         do {
-            let updated = try Self.edited(
-                account, name: name, kind: kind,
-                currentBalance: currentBalance, knownBalance: knownBalance
-            )
-            return await save(updated)
+            guard let current = currentAccount(for: edit.original) else { throw AccountEditError.changed }
+            guard let balance = balance(of: current) else {
+                errorMessage = String(localized: "Остатки по счетам недоступны. Повторите загрузку.")
+                return false
+            }
+            guard !edit.conflicts(with: current, balance: balance) else { throw AccountEditError.changed }
+            try await repository.update(edit)
+            return true
+        } catch AccountEditError.changed {
+            errorMessage = String(localized: "Данные счёта изменились. Проверьте их перед сохранением.")
+            return false
         } catch {
             errorMessage = error.localizedDescription
             return false
         }
     }
 
+    /// Не удаляем счёт по подтверждению, открытому для другой версии строки.
     func delete(_ account: Account) async {
         do {
-            try await repository.delete(account.id)
+            guard currentAccount(for: account) == account else { throw AccountEditError.changed }
+            try await repository.delete(account.id, matching: account)
+        } catch AccountEditError.changed {
+            errorMessage = String(localized: "Не удалось удалить счёт. Проверьте актуальные данные и повторите попытку.")
         } catch {
             errorMessage = error.localizedDescription
-        }
-    }
-
-    /// При отказе репозитория сообщаем об ошибке и не подтверждаем сохранение.
-    @discardableResult
-    private func save(_ account: Account) async -> Bool {
-        do {
-            try await repository.save(account)
-            return true
-        } catch {
-            errorMessage = error.localizedDescription
-            return false
         }
     }
 
@@ -132,24 +158,6 @@ final class AccountsViewModel {
             totals.append(Money(minorUnits: units, currency: currency))
         }
         return totals
-    }
-
-    /// Новый текущий остаток корректирует начальный относительно известного остатка.
-    /// Пустое или нетронутое поле сохраняет прежний начальный остаток.
-    static func edited(
-        _ account: Account, name: String, kind: Account.Kind,
-        currentBalance: Decimal?, knownBalance: Money
-    ) throws(MoneyError) -> Account {
-        var updated = account
-        updated.name = name
-        updated.kind = kind
-        if let currentBalance {
-            let target = Money(currentBalance, currency: account.currency)
-            if target != knownBalance {
-                updated = try updated.withCurrentBalance(target, current: knownBalance)
-            }
-        }
-        return updated
     }
 }
 
@@ -187,8 +195,8 @@ public struct AccountsScreen: View {
         let summary = BalanceSummary(totals: model.totals, mode: mode, day: rateDay, rates: rates.values)
         NavigationStack {
             List {
-                if model.balanceReadFailed {
-                    BalanceRetry(model: model)
+                if model.accountState == .failed || model.balanceReadFailed {
+                    AccountReadRetry(model: model)
                 } else if !summary.totals.isEmpty {
                     totalsSection(summary)
                 }
@@ -209,7 +217,9 @@ public struct AccountsScreen: View {
                 }
             }
             .overlay {
-                if model.accounts.isEmpty && !model.balanceReadFailed {
+                if model.accountState == .loading && !model.balanceReadFailed {
+                    ProgressView()
+                } else if model.accountState == .ready && model.accounts.isEmpty && !model.balanceReadFailed {
                     ContentUnavailableView(
                         "Нет счетов",
                         systemImage: "creditcard",
@@ -247,7 +257,7 @@ public struct AccountsScreen: View {
                 Text("Счёт «\(account.name)» и все его операции будут удалены.")
             }
             .errorAlert(editing == nil ? $model.errorMessage : .constant(nil))
-            .task { await model.observe() }
+            .task(id: model.accountRetry) { await model.observe() }
             .task(id: model.balanceRetry) { await model.observeBalances() }
             .task(id: scenePhase) { await updateRateDay() }
             .task(id: RateObservation(keys: summary.requiredRates, retry: rateRetry)) {
@@ -301,14 +311,22 @@ public struct AccountsScreen: View {
 }
 
 /// Повтор доступен и в уже открытой форме, чтобы не пришлось закрывать её и терять ввод.
-private struct BalanceRetry: View {
+private struct AccountReadRetry: View {
     let model: AccountsViewModel
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Остатки по счетам недоступны. Повторите загрузку.")
-            Button("Повторить попытку") { model.retryBalances() }
-                .buttonStyle(.borderless)
+            if model.accountState == .failed {
+                Text("Список счетов недоступен. Повторите загрузку.")
+            }
+            if model.balanceReadFailed {
+                Text("Остатки по счетам недоступны. Повторите загрузку.")
+            }
+            Button("Повторить попытку") {
+                model.retryAccounts()
+                model.retryBalances()
+            }
+            .buttonStyle(.borderless)
         }
         .font(.subheadline)
     }
@@ -425,58 +443,64 @@ private struct AddAccountForm: View {
 private struct EditAccountForm: View {
     @Environment(\.dismiss) private var dismiss
     @Bindable private var model: AccountsViewModel
-    private let account: Account
-    @State private var name: String
-    @State private var kind: Account.Kind
-    @State private var enteredBalance: String?
+    @State private var draft: AccountDraft
     @State private var isSaving = false
 
     init(account: Account, model: AccountsViewModel) {
-        self.account = account
         self.model = model
-        _name = State(initialValue: account.name)
-        _kind = State(initialValue: account.kind)
+        _draft = State(initialValue: AccountDraft(account))
     }
 
-    private var knownBalance: Money? { model.balance(of: account) }
+    private var current: Account? { model.currentAccount(for: draft.original) }
+    private var knownBalance: Money? { current.flatMap { model.balance(of: $0) } }
 
-    /// До первого ввода показываем последнее значение из потока, после — только ввод пользователя.
+    /// Первый ввод относится к показанной сумме, даже если подписка уже доставила другую.
     private var balanceText: Binding<String> {
-        Binding(
-            get: { enteredBalance ?? knownBalance.map { AmountInput.signedText(for: $0.decimalValue) } ?? "" },
-            set: { enteredBalance = $0 }
+        let displayed = knownBalance
+        return Binding(
+            get: { draft.enteredBalance ?? displayed.map { AmountInput.signedText(for: $0.decimalValue) } ?? "" },
+            set: { draft.setBalanceText($0, current: displayed) }
         )
     }
 
-    private var balance: Decimal? {
-        enteredBalance.flatMap { AmountInput.parse($0, allowsNegative: true) }
-    }
-
     private var canSave: Bool {
-        !isSaving && knownBalance != nil && !name.trimmingCharacters(in: .whitespaces).isEmpty
-            && ((enteredBalance ?? "").isEmpty || balance != nil)
+        guard !isSaving, let current, let knownBalance, let edit = draft.edit else { return false }
+        return !edit.conflicts(with: current, balance: knownBalance)
     }
 
     var body: some View {
         NavigationStack {
             Form {
-                TextField("Название", text: $name)
-                Picker("Тип", selection: $kind) {
+                TextField("Название", text: $draft.name)
+                Picker("Тип", selection: $draft.kind) {
                     ForEach(Account.Kind.allCases, id: \.self) { kind in
                         Text(kind.title).tag(kind)
                     }
                 }
-                LabeledContent("Валюта", value: account.currency.code)
+                LabeledContent("Валюта", value: draft.original.currency.code)
                 Section {
                     BalanceField(title: "Текущий остаток", text: balanceText)
                         .disabled(knownBalance == nil)
-                    if model.balanceReadFailed {
-                        BalanceRetry(model: model)
+                    if model.accountState == .failed || model.balanceReadFailed {
+                        AccountReadRetry(model: model)
+                    } else if model.accountState == .ready && current == nil {
+                        Text("Счёт удалён или его валюта изменилась. Закройте форму и проверьте список счетов.")
                     } else if knownBalance == nil {
                         ProgressView()
                     }
                 } footer: {
                     Text("Остаток считается по операциям. Если он разошёлся с банком, введите остаток из приложения банка: операции не изменятся.")
+                }
+                if let current, let knownBalance, let edit = draft.edit,
+                   edit.conflicts(with: current, balance: knownBalance) {
+                    Section("Данные счёта изменились. Проверьте их перед сохранением.") {
+                        LabeledContent("Название", value: current.name)
+                        LabeledContent("Тип") { Text(current.kind.title) }
+                        LabeledContent("Текущий остаток") { BalanceText(balance: knownBalance) }
+                        Button("Оставить мои правки") {
+                            draft.keepChanges(over: current, balance: knownBalance)
+                        }
+                    }
                 }
             }
             .disabled(isSaving)
@@ -488,11 +512,10 @@ private struct EditAccountForm: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Сохранить") {
+                        guard let edit = draft.edit else { return }
                         isSaving = true
                         Task {
-                            let saved = await model.update(
-                                account, name: name.trimmingCharacters(in: .whitespaces), kind: kind, currentBalance: balance
-                            )
+                            let saved = await model.update(edit)
                             isSaving = false
                             if saved { dismiss() }
                         }

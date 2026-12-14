@@ -18,9 +18,14 @@ public struct TransactionQuery: Hashable, Sendable {
 public protocol AccountRepository: Sendable {
     /// Поток актуального списка счетов: новое значение после каждого изменения в базе.
     func observeAccounts() -> AsyncThrowingStream<[Account], any Error>
+    /// Запись полного счёта. Для правок из открытой формы используйте `update(_:)`.
     func save(_ account: Account) async throws
-    /// Мягкое удаление: запись помечается `deletedAt` (нужно для будущей синхронизации).
-    func delete(_ id: Account.ID) async throws
+    /// Сверяет правку с текущими данными и записывает её одной транзакцией.
+    /// При конфликте бросает `AccountEditError.changed` без частичного сохранения.
+    func update(_ edit: AccountEdit) async throws
+    /// Мягкое удаление. Если передан снимок из подтверждения, сверяет его до удаления
+    /// счёта и операций в той же транзакции. При расхождении бросает `AccountEditError.changed`.
+    func delete(_ id: Account.ID, matching original: Account?) async throws
     /// Идентификаторы удалённых счетов: новый счёт не должен получить такой же и «воскресить» удалённый.
     func deletedAccountIDs() async throws -> Set<Account.ID>
     /// Поток текущих остатков неудалённых счетов: начальный остаток плюс сумма неудалённых операций
@@ -194,6 +199,9 @@ public extension ImportRepository {
 }
 
 public extension AccountRepository {
+    /// Удаление по идентификатору без снимка, например при откате импорта.
+    func delete(_ id: Account.ID) async throws { try await delete(id, matching: nil) }
+
     /// Реализация по умолчанию для хранилищ без мягкого удаления (превью, тестовые заглушки).
     func deletedAccountIDs() async throws -> Set<Account.ID> { [] }
 }
