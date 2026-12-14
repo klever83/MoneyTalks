@@ -2411,6 +2411,16 @@
         }
       }
     },
+    "Остатки по счетам недоступны. Повторите загрузку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Account balances are unavailable. Try loading them again."
+          }
+        }
+      }
+    },
     "Общий баланс": {
       "localizations": {
         "en": {

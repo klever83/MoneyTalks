@@ -128,6 +128,22 @@ struct BalanceSummaryTests {
         #expect(exact.overall == Money(minorUnits: .max, currency: .byn))
     }
 
+    @Test("Диапазон Money проверяется с учётом округления на обеих границах", arguments: [Int64.max, Int64.min])
+    func roundedRange(limit: Int64) {
+        let edge = Money(minorUnits: limit, currency: .byn)
+        let foreign = Money(minorUnits: limit.signum(), currency: .rub)
+        func total(rate: Decimal) -> Money? {
+            BalanceSummary(
+                totals: [edge, foreign], mode: .converted(to: .byn), day: day, rates: [rub: rate]
+            ).overall
+        }
+
+        #expect(total(rate: 0.03) == edge)
+        #expect(total(rate: 0.4999) == edge)
+        #expect(total(rate: 0.5) == nil)
+        #expect(total(rate: 0.5001) == nil)
+    }
+
     @Test("Половина копейки округляется от нуля даже при периодической десятичной дроби кросс-курса")
     func halfMinorUnit() {
         let totals = [Money(minorUnits: -3, currency: .byn)]

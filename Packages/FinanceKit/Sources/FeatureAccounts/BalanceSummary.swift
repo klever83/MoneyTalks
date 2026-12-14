@@ -5,7 +5,8 @@ import Observation
 /// Текущие остатки по валютам и их стоимость в основной валюте на один день по Минску.
 struct BalanceSummary {
     let totals: [Money]
-    /// Отсутствует без счетов, в режиме отдельных валют и при неполном наборе курсов.
+    /// Отсутствует без счетов, в режиме отдельных валют, при неполном наборе курсов
+    /// или если округлённая сумма выходит за диапазон Money.
     private(set) var overall: Money?
     /// Ключи для наблюдения за кэшем, включая уже известные курсы.
     private(set) var requiredRates: Set<ExchangeRateKey> = []
@@ -13,6 +14,7 @@ struct BalanceSummary {
     private(set) var missingRates: Set<ExchangeRateKey> = []
 
     /// Принимает один итог на валюту. Нулевой остаток не требует курса.
+    /// Округление до минимальной единицы основной валюты выполняет Money один раз.
     init(totals: [Money], mode: AmountDisplayMode, day: String, rates: [ExchangeRateKey: Decimal]) {
         self.totals = totals
         guard case let .converted(base) = mode, !totals.isEmpty else { return }
@@ -44,9 +46,11 @@ struct BalanceSummary {
         }
         guard let target = rate(for: base), missingRates.isEmpty else { return }
         let value = native.decimalValue + byn / target
-        // Money хранит целое число минимальных единиц. Не допускаем переполнения при пересчёте.
-        guard value >= Money(minorUnits: .min, currency: base).decimalValue,
-              value <= Money(minorUnits: .max, currency: base).decimalValue else { return }
+        // Доля меньше половины минимальной единицы округлится к границе Int64.
+        // Ровно половину Money округлит от нуля, поэтому обе границы открыты.
+        let halfUnit = Money(minorUnits: 1, currency: base).decimalValue / 2
+        guard value > Money(minorUnits: .min, currency: base).decimalValue - halfUnit,
+              value < Money(minorUnits: .max, currency: base).decimalValue + halfUnit else { return }
         overall = Money(value, currency: base)
     }
 }

@@ -88,6 +88,36 @@ final class BackupTests: Sendable {
         #expect(try await transactions.transactions(TransactionQuery()).count == 2)
     }
 
+    @Test("Восстановленный кэш не выдаёт числовой префикс испорченной строки за курс")
+    func malformedCachedRates() async throws {
+        let source = try AppDatabase.inMemory()
+        let rows = ["3,14", "3.14 BYN", "3.14.5", "3e", "0", "-1", "3.1400"]
+        let keys = rows.indices.map { ExchangeRateKey(currency: .usd, day: "2026-12-0\($0 + 1)") }
+        try await source.writer.write { db in
+            for (key, text) in zip(keys, rows) {
+                try db.execute(
+                    sql: "INSERT INTO exchangeRates (currencyCode, day, bynRate) VALUES (?, ?, ?)",
+                    arguments: [key.currency.code, key.day, text]
+                )
+            }
+        }
+        let file = folder.appendingPathComponent("rates.sqlite")
+        try await GRDBBackupService(database: source).exportBackup(to: file)
+        let target = try AppDatabase.inMemory()
+        try await GRDBBackupService(database: target).restoreBackup(from: file)
+
+        let cache = GRDBExchangeRateRepository(database: target)
+        var current = cache.observeRates(Set(keys)).makeAsyncIterator()
+        let valid = try #require(keys.last)
+        #expect(try await current.next() == [valid: 3.14])
+        let history = try await target.writer.read { db in
+            try GRDBExchangeRateRepository.rates(db, currencies: ["USD"])
+        }
+        #expect(history == [valid: 3.14])
+        try await cache.save([keys[0]: 3.14])
+        #expect(try await current.next() == [valid: 3.14, keys[0]: 3.14])
+    }
+
     @Test("Не база MoneyTalks: ошибка, текущие данные на месте")
     func notBackup() async throws {
         let (target, _) = try await seeded()
