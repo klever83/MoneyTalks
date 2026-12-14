@@ -2488,6 +2488,36 @@
         }
       }
     },
+    "Остатки по счетам недоступны. Повторите загрузку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Account balances are unavailable. Try loading them again."
+          }
+        }
+      }
+    },
+    "Общий баланс": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Total balance"
+          }
+        }
+      }
+    },
+    "Для общего баланса не хватает курсов НБ РБ на сегодня (%@).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Today’s exchange rates from the National Bank of Belarus (%@) are needed to calculate the total balance."
+          }
+        }
+      }
+    },
     "Итого": {
       "localizations": {
         "en": {
