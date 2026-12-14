@@ -64,6 +64,37 @@ struct CategoryEvidenceTests {
         #expect(restored.first?.note == "Покупка")
     }
 
+    @Test("Неизвестное или повреждённое основание не мешает чтению истории", arguments: ["{}", "{", "null"])
+    func unreadableEvidence(raw: String) async throws {
+        let database = try AppDatabase.inMemory()
+        let rules = RuleCategorizer(rules: BuiltInRules.all)
+        let payments = rules.apply(to: [purchase("EVROOPT"), purchase("EVROOPT")])
+        try await GRDBImportRepository(database: database).commitImport(accounts: [card], transactions: payments, links: [])
+        try await database.writer.write { db in
+            try db.execute(sql: "UPDATE transactions SET categoryEvidence = ? WHERE id = ?",
+                           arguments: [raw, payments[0].id.rawValue])
+        }
+        let rows = try await GRDBTransactionRepository(database: database).transactions(TransactionQuery())
+        try #require(rows.count == 2)
+        #expect(rows.allSatisfy { $0.categoryID == groceries })
+        #expect(rows.contains { $0.id == payments[0].id && $0.categoryEvidence == nil })
+        #expect(rows.contains { $0.id == payments[1].id && $0.categoryEvidence != nil })
+    }
+
+    @Test("Правило поступлений не записывает основание нулевой операции")
+    func positiveEvidence() throws {
+        var zero = purchase("LUNA")
+        zero.amount = Money(minorUnits: 0, currency: .byn)
+        var income = purchase("LUNA")
+        income.amount = Money(minorUnits: 100, currency: .byn)
+        let rule = CategoryRule(conditions: [.merchantKey("luna"), .amountSign(.positive)],
+                                categoryID: gifts, origin: .user)
+        let rows = AlwaysRule.apply(rule, to: [zero, income])
+        try #require(rows.count == 2)
+        #expect(rows[0] == zero && rows[0].categoryEvidence == nil)
+        #expect(rows[1].categoryEvidence?.ruleID == rule.id)
+    }
+
     @Test("Копия v15 не получает выдуманных оснований, раскладка заполняет только пустые категории")
     func legacyBackupAndBackfill() async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")

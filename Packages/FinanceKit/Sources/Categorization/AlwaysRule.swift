@@ -26,7 +26,7 @@ public enum AlwaysRule {
     /// Применение «всегда так» к группе или прошлым операциям не закрепляет категорию вручную.
     package static func apply(_ rule: CategoryRule, to transactions: [FinanceTransaction]) -> [FinanceTransaction] {
         let evidence = CategoryEvidence(categoryID: rule.categoryID, reason: .user, ruleID: rule.id, rulesVersion: nil)
-        return transactions.map { $0.applying(evidence) }
+        return transactions.map { rule.matches($0) ? $0.applying(evidence) : $0 }
     }
 
     /// Ключ мерчанта операции для правила или `nil`, если мерчанта в описании нет.
