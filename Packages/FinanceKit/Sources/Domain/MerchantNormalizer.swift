@@ -3,6 +3,16 @@ import Foundation
 /// Приводит название мерчанта из выписки к человеческому виду:
 /// `EVROOPT 123 MINSK BY` → `Evroopt`.
 public enum MerchantNormalizer {
+    public static let bsbDescription = "Оплата товаров и услуг в устройствах Банка INTERNET-BANKING BSB"
+
+    /// Ключи каналов, а не мерчантов: платежи из приложения или интернет-банка (у Приорбанка
+    /// «MOBILE BANK») бывают за что угодно, и одно правило на них разложило бы все такие платежи в одну категорию.
+    public static let channelKeys: Set<String> = [
+        key(bsbDescription),
+        "mobile", "mobile banking", "internet", "internet banking", "sms",
+        "мобильный", "мобильный банк", "интернет", "интернет банк", "интернет банкинг",
+    ]
+
     private static let trailingNoise: Set<String> = [
         "BY", "BLR", "BELARUS", "MINSK", "МИНСК", "BREST", "GRODNO", "GOMEL", "VITEBSK", "MOGILEV",
     ]

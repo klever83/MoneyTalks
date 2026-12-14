@@ -15,7 +15,16 @@ public enum TableExtractor {
         isHeader: (TextLine) -> Bool,
         isFooter: (TextLine) -> Bool
     ) -> [TextLine] {
-        layout.pages.flatMap { page -> [TextLine] in
+        tablePages(in: layout, isHeader: isHeader, isFooter: isFooter).flatMap { $0 }
+    }
+
+    /// Индекс страницы сохраняется даже для пустых листов. Координаты разных листов несопоставимы.
+    package static func tablePages(
+        in layout: TextLayout,
+        isHeader: (TextLine) -> Bool,
+        isFooter: (TextLine) -> Bool
+    ) -> [[TextLine]] {
+        layout.pages.map { page in
             let lines = page.lines
             let start = (lines.lastIndex(where: isHeader) ?? -1) + 1
             let rest = lines[start...]
@@ -65,7 +74,7 @@ public enum TableExtractor {
     /// операции, что ниже, к нижней. При почти равных просветах берётся нижний.
     ///
     /// Строки передаются в порядке чтения, как их отдаёт `tableLines(in:isHeader:isFooter:)`:
-    /// сверху вниз, страница за страницей. Переход на новую страницу (координата `y` уменьшилась)
+    /// сверху вниз, страница за страницей. В плоском списке уменьшение координаты y
     /// считается самым широким просветом. Строки до первого якоря относятся к первому, после
     /// последнего к последнему, поэтому шапку, колонтитулы и итоги нужно отсеять заранее.
     ///
@@ -76,14 +85,78 @@ public enum TableExtractor {
         boundaries: [CGFloat],
         isAnchor: ([String]) -> Bool
     ) -> [[String]] {
-        let ordered = lines
-        let cells = ordered.map { self.cells(of: $0, boundaries: boundaries) }
-        let anchors = cells.indices.filter { isAnchor(cells[$0]) }
+        rows(in: [lines], boundaries: boundaries, isAnchor: isAnchor).map(\.cells)
+    }
+
+    /// В числовых колонках перенос строки и пробел между разрядами имеют разный смысл.
+    package struct Row {
+        package fileprivate(set) var columns: [[String]]
+        package var cells: [String] { columns.map { $0.joined(separator: " ") } }
+    }
+
+    /// Каждая страница разбирается отдельно. До первой операции следующего листа
+    /// можно продолжить одну текстовую колонку, если остальные ячейки строки пусты.
+    package static func rows(
+        in pages: [[TextLine]],
+        boundaries: [CGFloat],
+        continuingColumn: Int? = nil,
+        pageHeights: [CGFloat] = [],
+        isAnchor: ([String]) -> Bool
+    ) -> [Row] {
+        var table: [Row] = []
+        for pageIndex in pages.indices {
+            let page = pages[pageIndex]
+            let cells = page.map { self.cells(of: $0, boundaries: boundaries) }
+            let anchors = cells.indices.filter { isAnchor(cells[$0]) }
+            let first = anchors.first ?? page.endIndex
+
+            var start = page.startIndex
+            // Если у нового якоря нет своего текста в этой колонке, верхняя строка
+            // может быть частью его ячейки, выровненной по центру.
+            if let column = continuingColumn, let last = table.indices.last,
+               table[last].columns.indices.contains(column), !table[last].columns[column].isEmpty,
+               first == page.endIndex || !cells[first][column].isEmpty {
+                while start < first {
+                    // Если вокруг даты в этой колонке есть симметричные строки,
+                    // это единая центрированная ячейка первой операции нового листа.
+                    // При симметрии считаем верхнюю строку переносом, только если
+                    // на предыдущем листе у самого края начата однострочная ячейка.
+                    // Уже перенесённое описание не удлиняем по одному положению на листе.
+                    let previous = pageIndex - 1
+                    // Нижнее поле обосновывает перенос первой строки. После неё
+                    // снова проверяем выравнивание относительно нового платежа.
+                    let atBottom = start == page.startIndex && table[last].columns[column].count == 1
+                        && pageHeights.indices.contains(previous)
+                        && (pages[previous].last?.frame.maxY ?? 0) >= pageHeights[previous] * 0.85
+                    // Между строками места банк может разместить текст соседней колонки.
+                    // Ищем продолжение только в той же колонке и до следующей операции.
+                    if !atBottom, first < page.endIndex,
+                       let next = ((first + 1)..<(anchors.dropFirst().first ?? page.endIndex))
+                        .first(where: { !cells[$0][column].isEmpty }) {
+                        let top = page[first].frame.midY - page[start].frame.midY
+                        let bottom = page[next].frame.midY - page[first].frame.midY
+                        if abs(top - bottom) <= 1 { break }
+                    }
+                    let line = cells[start]
+                    guard !line[column].isEmpty,
+                          line.indices.allSatisfy({ $0 == column || line[$0].isEmpty }) else { break }
+                    table[last].columns[column].append(line[column])
+                    start += 1
+                }
+            }
+            table += rowFragments(page, cells: cells, anchors: anchors, start: start)
+        }
+        return table
+    }
+
+    private static func rowFragments(
+        _ ordered: [TextLine], cells: [[String]], anchors: [Int], start: Int
+    ) -> [Row] {
         guard let first = anchors.first, let last = anchors.last else { return [] }
 
         // Для каждой строки текста — индекс якоря, к которому она относится.
-        var owner = Array(repeating: 0, count: ordered.count)
-        for index in 0...first { owner[index] = first }
+        var owner = Array(repeating: -1, count: ordered.count)
+        for index in start...first { owner[index] = first }
         for index in last..<ordered.count { owner[index] = last }
         for (upper, lower) in zip(anchors, anchors.dropFirst()) {
             var split = upper + 1
@@ -105,13 +178,13 @@ public enum TableExtractor {
         }
 
         return anchors.map { anchor in
-            var row = Array(repeating: [String](), count: boundaries.count + 1)
+            var row = Array(repeating: [String](), count: cells[anchor].count)
             for index in ordered.indices where owner[index] == anchor {
                 for (column, text) in cells[index].enumerated() where !text.isEmpty {
                     row[column].append(text)
                 }
             }
-            return row.map { $0.joined(separator: " ") }
+            return Row(columns: row)
         }
     }
 }

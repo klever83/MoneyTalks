@@ -68,11 +68,11 @@ public struct GRDBAccountRepository: AccountRepository {
         try await database.writer.write { db in
             _ = try AccountRecord
                 .filter(key: id.rawValue)
+                .filter(deletedAt == nil)
                 .updateAll(db, deletedAt.set(to: now), Column("updatedAt").set(to: now))
             // Операции удалённого счёта не должны оставаться в ленте и в итогах.
-            _ = try TransactionRecord
-                .filter(Column("accountID") == id.rawValue && deletedAt == nil)
-                .updateAll(db, deletedAt.set(to: now), Column("updatedAt").set(to: now))
+            let transactions = TransactionRecord.filter(Column("accountID") == id.rawValue)
+            _ = try deleteTransactions(transactions, at: now, in: db)
         }
     }
 }
@@ -183,9 +183,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
     public func delete(_ id: FinanceTransaction.ID) async throws {
         let now = Date.now
         try await database.writer.write { db in
-            _ = try TransactionRecord
-                .filter(key: id.rawValue)
-                .updateAll(db, deletedAt.set(to: now), Column("updatedAt").set(to: now))
+            _ = try deleteTransactions(TransactionRecord.filter(key: id.rawValue), at: now, in: db)
         }
     }
 
@@ -490,52 +488,23 @@ public struct GRDBImportRepository: ImportRepository {
         let now = Date.now
         return try await database.writer.write { db -> [FinanceTransaction] in
             guard let batch = try ImportBatchRecord.fetchOne(db, key: batchID), batch.rolledBackAt == nil else { return [] }
-            var released: [FinanceTransaction] = []
             let batchTransactions = TransactionRecord.filter(Column("importBatchID") == batchID)
-            // Пары переводов, в которых участвуют операции партии.
-            let pairIDs = try batchTransactions
-                .filter(Column("transferPairID") != nil)
-                .select(Column("transferPairID"), as: UUID.self)
-                .fetchSet(db)
-            _ = try batchTransactions
-                .filter(deletedAt == nil)
-                .updateAll(db, deletedAt.set(to: now), Column("updatedAt").set(to: now))
+            let released = try deleteTransactions(batchTransactions, at: now, in: db)
             // Без отпечатка удалённая операция не считается дублем: выписку можно загрузить заново.
             // Холды партии, которые заменил более поздний импорт, к нему больше не привязаны:
             // его откат не должен вернуть холд откаченной выписки.
             _ = try batchTransactions
                 .updateAll(db, Column("fingerprint").set(to: nil), Column("supersededByBatchID").set(to: nil))
-            // Холды, которые заменила или сняла эта партия, возвращаются.
+            // Возвращаем заменённые или снятые холды только на действующие счета.
             _ = try TransactionRecord
                 .filter(Column("supersededByBatchID") == batchID)
+                .filter(sql: Self.liveAccountsFilter)
                 .updateAll(
                     db,
                     deletedAt.set(to: nil),
                     Column("supersededByBatchID").set(to: nil),
                     Column("updatedAt").set(to: now)
                 )
-            // Вторые стороны переводов из других выписок снова становятся расходом или доходом.
-            if !pairIDs.isEmpty {
-                let partners = try TransactionRecord
-                    .filter(pairIDs.contains(Column("transferPairID")))
-                    // Операции партии уже помечены удалёнными, остаются только чужие стороны.
-                    .filter(deletedAt == nil)
-                    .fetchAll(db)
-                for var partner in partners {
-                    partner.kind = (partner.amountMinor < 0
-                        ? FinanceTransaction.Kind.expense : FinanceTransaction.Kind.income).rawValue
-                    if try Bool.fetchOne(db, sql: """
-                        SELECT EXISTS(SELECT 1 FROM importPriorTransfers
-                          WHERE batchID = ? AND transactionID = ? AND pairID = ?)
-                        """, arguments: [batchID, partner.id, partner.transferPairID]) == true {
-                        partner.kind = FinanceTransaction.Kind.transfer.rawValue
-                    }
-                    partner.transferPairID = nil
-                    partner.updatedAt = now
-                    try partner.update(db)
-                    released.append(partner.domain)
-                }
-            }
             try db.execute(sql: "DELETE FROM importPriorTransfers WHERE batchID = ?", arguments: [batchID])
             // Сначала освобождаем место в уникальном индексе активных преемников.
             var rolledBack = batch

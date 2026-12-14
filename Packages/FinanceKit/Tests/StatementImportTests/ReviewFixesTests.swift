@@ -44,6 +44,56 @@ struct MultiPageTableTests {
         ])
     }
 
+    @Test("Граница листов сохраняется при растущем y, пустой странице и отсутствии повторной шапки")
+    func explicitPageBoundary() {
+        let size = CGSize(width: 300, height: 600)
+        let layout = TextLayout(pages: [
+            TextPage(size: size, lines: [
+                line(40, ("Дата", 0)),
+                line(422, ("29.02.2024", 0), ("Возврат", 80), ("12.", 200)),
+                line(437, ("билета", 80), ("34", 200)),
+                line(580, ("Страница", 0)),
+            ]),
+            TextPage(size: size, lines: []),
+            TextPage(size: size, lines: [
+                line(440, ("01.03.2024", 0), ("Такси", 80), ("0.01", 200)),
+            ]),
+        ])
+        let pages = TableExtractor.tablePages(
+            in: layout,
+            isHeader: { $0.text == "Дата" },
+            isFooter: { $0.text == "Страница" }
+        )
+        #expect(pages.map(\.count) == [2, 0, 1])
+        let rows = TableExtractor.rows(in: pages, boundaries: [60, 180]) { !$0[0].isEmpty }
+        #expect(rows.map { $0.columns[2] } == [["12.", "34"], ["0.01"]])
+        #expect(rows.map { $0.cells[1] } == ["Возврат билета", "Такси"])
+    }
+
+    @Test("Верхняя часть центрированной ячейки остаётся у первой операции нового листа")
+    func centeredPageStart() {
+        let pages = [
+            [line(540, ("29.02.2024", 0), ("Кофе", 80), ("5.00", 200))],
+            [
+                line(60, ("Оплата", 80)),
+                line(65, ("01.03.2024", 0), ("7.00", 200)),
+                line(70, ("услуг", 80)),
+            ],
+        ]
+        let rows = TableExtractor.rows(in: pages, boundaries: [60, 180], continuingColumn: 1) { !$0[0].isEmpty }
+        #expect(rows.map { $0.cells[1] } == ["Кофе", "Оплата услуг"])
+    }
+
+    @Test("На последнем листе может остаться только продолжение текстовой ячейки")
+    func continuationWithoutAnchor() {
+        let pages = [
+            [line(540, ("29.02.2024", 0), ("Оплата", 80), ("5.00", 200))],
+            [line(60, ("услуг", 80))],
+        ]
+        let rows = TableExtractor.rows(in: pages, boundaries: [60, 180], continuingColumn: 1) { !$0[0].isEmpty }
+        #expect(rows.map(\.cells) == [["29.02.2024", "Оплата услуг", "5.00"]])
+    }
+
     @Test("Допуск «почти равных» считается от самого широкого просвета и не сползает вниз")
     func widestGapWins() {
         // Просветы между строками: 10, 9.6, 9.2, 8.8 (высота строки 8).
