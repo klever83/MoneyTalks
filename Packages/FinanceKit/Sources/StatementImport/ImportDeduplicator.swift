@@ -327,6 +327,7 @@ public enum ImportDeduplicator {
             rows[$0].previousPageDescription != nil && rows[$0].originalAmount != nil
         }
         guard !indices.isEmpty else { return [:] }
+        let active = Set(history.compactMap { $0.deletedAt == nil ? $0.fingerprint : nil })
         let possible = history.filter { item in
             item.originalAmount != nil && item.deletedAt == nil && item.source == .imported
                 && item.fingerprint.map(existing.contains) == true
@@ -339,6 +340,16 @@ public enum ImportDeduplicator {
             let row = rows[index]
             let key = previous[index]
             let opposite = row.isPending ? String(key.dropFirst()) : "p" + key
+            // Номер прежней операции надёжнее совпадения валютной суммы.
+            // Отдельный точный холд с актуальным названием оставляем повтору.
+            if existing.contains(opposite) { continue }
+            if existing.contains(key), !currentKeys.contains(key) { continue }
+            if existing.contains(current[index]), !active.contains(current[index]) {
+                // Удалённое проведение оставляет только отпечаток. Не возвращаем
+                // соседнее зачисление при повторном импорте той же выписки.
+                direct.insert(index)
+                continue
+            }
             guard let candidates = byAmount[row.originalAmount] else { continue }
             let transaction = FinanceTransaction(
                 accountID: accountID, bookedAt: row.bookedAt, amount: row.amount,
@@ -357,7 +368,13 @@ public enum ImportDeduplicator {
                 if currentKeys.contains(candidate), candidate != current[index] { return nil }
                 return candidate
             }
-            if candidates.contains(where: { item in
+            let keys = candidates.compactMap { item -> String? in
+                guard let candidate = available(item),
+                      HoldMatcher.matches(hold: row.isPending ? transaction : item,
+                                          posted: row.isPending ? item : transaction) else { return nil }
+                return candidate
+            }
+            if keys.isEmpty && candidates.contains(where: { item in
                 if item.isPending == row.isPending {
                     return item.fingerprint.map(currentKeys.contains) == true
                         && item.amount == fresh.amount && item.bookedAt == fresh.bookedAt
@@ -369,14 +386,6 @@ public enum ImportDeduplicator {
             }) {
                 direct.insert(index)
                 continue
-            }
-            guard !existing.contains(opposite),
-                  !existing.contains(key) || currentKeys.contains(key) else { continue }
-            let keys = candidates.compactMap { item -> String? in
-                guard let candidate = available(item),
-                      HoldMatcher.matches(hold: row.isPending ? transaction : item,
-                                          posted: row.isPending ? item : transaction) else { return nil }
-                return candidate
             }
             if keys.count == 1 { matches[index] = keys[0] }
             if keys.count > 1 { result.uncertain.insert(index) }

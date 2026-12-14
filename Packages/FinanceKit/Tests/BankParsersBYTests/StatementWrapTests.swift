@@ -359,6 +359,10 @@ struct StatementWrapTests {
             existing.formUnion(active.compactMap(\.fingerprint))
         }
         #expect(plan(incoming).transactionsToSave.isEmpty)
+        if !reverse {
+            active.removeAll()
+            #expect(plan(incoming).transactionsToSave.isEmpty)
+        }
     }
 
     @Test("БНБ откладывает проведение старого холда до повторного импорта с исправленной соседней строкой")
@@ -548,17 +552,18 @@ struct StatementWrapTests {
     func repeatedDeferredPurchaseTwoHolds(offset: Bool, legacyName: Bool) throws {
         try checkTwoHolds(offset: offset, legacyName: legacyName, distinctMCC: false)
         try checkTwoHolds(offset: offset, legacyName: legacyName, distinctMCC: true)
+        try checkTwoHolds(offset: offset, legacyName: legacyName, distinctMCC: false, foreign: true, equal: true)
         try checkTwoHolds(offset: offset, legacyName: legacyName, distinctMCC: false, foreign: true)
     }
 
-    private func checkTwoHolds(offset: Bool, legacyName: Bool, distinctMCC: Bool, foreign: Bool = false) throws {
+    private func checkTwoHolds(offset: Bool, legacyName: Bool, distinctMCC: Bool, foreign: Bool = false, equal: Bool = false) throws {
         var complete = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
         let (account, _, _) = try previousHold(in: complete)
         if distinctMCC { complete.rows[2].mcc = 5411 }
         if foreign { complete.rows[2].originalAmount = Money(minorUnits: -401, currency: .usd) }
         let source = complete.rows[2]
         let extra = ParsedRow(bookedAt: source.bookedAt, amount: source.amount,
-                              originalAmount: foreign ? Money(minorUnits: -402, currency: .usd) : nil,
+                              originalAmount: foreign ? Money(minorUnits: equal ? -401 : -402, currency: .usd) : nil,
                               description: legacyName ? "PART-EAST SOUTH PART-SOUTH" : source.description,
                               mcc: distinctMCC ? 5912 : nil)
         complete.rows.append(extra)
@@ -626,7 +631,7 @@ struct StatementWrapTests {
             let posting = plan(active)
             #expect(posting.replacedHolds.map(\.id) == [active[waiting - 2].id])
             #expect(posting.newTransactions.count == 1)
-            if distinctMCC || foreign {
+            if distinctMCC || (foreign && !equal) {
                 #expect(posting.newTransactions.map(\.merchantRaw) == [complete.rows[waiting].description])
                 #expect(posting.newTransactions.map(\.mcc) == [complete.rows[waiting].mcc])
                 #expect(posting.newTransactions.map(\.originalAmount) == [complete.rows[waiting].originalAmount])
@@ -726,8 +731,8 @@ struct StatementWrapTests {
         #expect(plan().transactionsToSave.isEmpty)
     }
 
-    @Test("Переоценка первой покупки не перехватывает точное проведение второго холда")
-    func exactBeforeExchange() throws {
+    @Test("Переоценка первой покупки не перехватывает точное проведение второго холда", arguments: [false, true], [0, 60])
+    func exactBeforeExchange(both: Bool, offset: Int) throws {
         var complete = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
         let (account, _, hold) = try previousHold(in: complete)
         let euro = Money(minorUnits: -1000, currency: Currency(code: "EUR"))
@@ -736,10 +741,19 @@ struct StatementWrapTests {
         complete.rows.append(ParsedRow(bookedAt: complete.rows[2].bookedAt,
                                         amount: Money(minorUnits: -3510, currency: .byn), originalAmount: euro,
                                         description: hold.merchantRaw))
+        complete.rows[3].bookedAt.addTimeInterval(Double(offset))
+        if both {
+            complete.rows[3].amount = complete.rows[2].amount
+            complete.rows[3].description = complete.rows[2].description
+        }
         var old = complete.rows
         old[1].description = "EAST"
         old[2].isPending = true
-        old[2].amount = old[3].amount
+        old[2].amount = Money(minorUnits: -3510, currency: .byn)
+        if both {
+            old[2].description = hold.merchantRaw
+            old[3].amount = old[2].amount
+        }
         old[3].isPending = true
         let history = ImportDeduplicator.fingerprints(for: old, accountID: account.id)
         var existing = Set(history)
