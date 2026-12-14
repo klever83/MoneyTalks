@@ -83,6 +83,7 @@ public struct BelinvestbankParser: StatementParser {
         var rows: [ParsedRow] = []
         var warnings: [ParseWarning] = []
         var blocked = 0
+        var skippedOperation = false
         /// Остаток после операции и её полная сумма (с комиссией), по порядку выписки.
         var chain: [(balance: Decimal, total: Decimal)] = []
         for (index, cells) in table.enumerated() {
@@ -94,6 +95,7 @@ public struct BelinvestbankParser: StatementParser {
                   let (amount, fee) = Self.amountAndFee(cells[8], currency: accountCurrency),
                   let balance = Self.decimal(cells[9])
             else {
+                skippedOperation = true
                 warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
                 continue
             }
@@ -151,8 +153,10 @@ public struct BelinvestbankParser: StatementParser {
             warnings.append(BankParsersBY.noCheckWarning)
         }
 
-        let closing = chain.first?.balance
-        let opening = chain.last.map { $0.balance - $0.total }
+        // Если пропустили проведённую операцию, из остатков соседних строк
+        // нельзя восстановить начальный или конечный баланс счёта.
+        let closing = skippedOperation ? nil : chain.first?.balance
+        let opening = skippedOperation ? nil : chain.last.map { $0.balance - $0.total }
         return ParsedStatement(
             accountHint: AccountHint(maskedNumber: card, currency: accountCurrency),
             period: period,
@@ -170,10 +174,8 @@ public struct BelinvestbankParser: StatementParser {
     /// `2026-11-04 11:56:29`
     private static func dateTime(_ text: String) -> Date? {
         guard let match = text.wholeMatch(of: /(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})/) else { return nil }
-        return BYDate.calendar.date(from: DateComponents(
-            year: Int(match.1), month: Int(match.2), day: Int(match.3),
-            hour: Int(match.4), minute: Int(match.5), second: Int(match.6)
-        ))
+        return BYDate.date(year: match.1, month: match.2, day: match.3,
+                           hour: match.4, minute: match.5, second: match.6)
     }
 
     /// `-1.15/0.00 BYN`: сумма и комиссия в валюте счёта.
