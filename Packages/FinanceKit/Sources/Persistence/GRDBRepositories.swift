@@ -328,7 +328,8 @@ public struct GRDBImportRepository: ImportRepository {
         accounts: [Account],
         transactions: [FinanceTransaction],
         links: [TransferLink],
-        supersededHolds: [FinanceTransaction.ID]
+        supersededHolds: [FinanceTransaction.ID],
+        snapshot: ImportSnapshot?
     ) async throws {
         let now = Date.now
         let batchRecord = batch.map(ImportBatchRecord.init)
@@ -343,6 +344,10 @@ public struct GRDBImportRepository: ImportRepository {
             return TransactionRecord(transaction)
         }
         try await database.writer.write { db in
+            if let snapshot {
+                guard let batch else { throw ImportCommitError.stalePreview }
+                try Self.validate(snapshot, batch: batch, accounts: accounts, transactions: transactions, in: db)
+            }
             for record in accountRecords {
                 try record.save(db)
             }
@@ -383,6 +388,44 @@ public struct GRDBImportRepository: ImportRepository {
                     )
                 guard changed == 1 else { throw ImportCommitError.transactionChanged }
             }
+        }
+    }
+
+    /// Повторяем проверки в той же транзакции, что и запись, до возможного upsert счёта.
+    private static func validate(
+        _ snapshot: ImportSnapshot, batch: ImportBatch, accounts: [Account],
+        transactions: [FinanceTransaction], in db: Database
+    ) throws {
+        let id = batch.accountID.rawValue
+        let live = try AccountRecord.filter(deletedAt == nil).fetchAll(db).map(\.domain)
+        let walletIDs = Set(transactions.map(\.accountID)).subtracting([batch.accountID])
+        let target = accounts.first { $0.id == batch.accountID }
+        let related = live.filter {
+            walletIDs.contains($0.id) || (batch.createdAccount && $0.bankID == target?.bankID && $0.currency == target?.currency)
+        }
+        guard Set(related) == snapshot.relatedAccounts else { throw ImportCommitError.stalePreview }
+        for account in accounts where account.id != snapshot.account?.id {
+            guard try !AccountRecord.exists(db, key: account.id.rawValue) else { throw ImportCommitError.stalePreview }
+        }
+        if batch.createdAccount {
+            guard snapshot.account == nil, target != nil else { throw ImportCommitError.stalePreview }
+            return
+        }
+        guard let original = snapshot.account,
+              live.first(where: { $0.id == batch.accountID }) == original else { throw ImportCommitError.stalePreview }
+        for hold in snapshot.supersededHolds {
+            guard try TransactionRecord.fetchOne(db, key: hold.id.rawValue)?.domain == hold else {
+                throw ImportCommitError.stalePreview
+            }
+        }
+        let rows = TransactionRecord.filter(Column("accountID") == id)
+        let fingerprints = try rows.filter(Column("fingerprint") != nil)
+            .select(Column("fingerprint"), as: String.self).fetchSet(db)
+        let earliest = try Date.fetchOne(
+            db, sql: "SELECT MIN(bookedAt) FROM transactions WHERE accountID = ? AND deletedAt IS NULL", arguments: [id]
+        )
+        guard fingerprints == snapshot.fingerprints, earliest == snapshot.earliest else {
+            throw ImportCommitError.stalePreview
         }
     }
 
