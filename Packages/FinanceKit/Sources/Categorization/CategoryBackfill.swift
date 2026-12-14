@@ -25,12 +25,7 @@ public enum CategoryBackfill {
         let targets = Set(pending.map(\.id)).subtracting(ownIDs)
         guard !targets.isEmpty else { return marked }
         let result = try await categorizer.categorize(all.filter { !ownIDs.contains($0.id) })
-        var categories: [FinanceTransaction.ID: FinanceCategory.ID] = [:]
-        for transaction in result where targets.contains(transaction.id) {
-            categories[transaction.id] = transaction.categoryID
-        }
-        // Только категория и только у тех, кто её всё ещё ждёт: раскладка идёт при запуске,
-        // и пользователь может в это время править операции.
-        return try await marked + transactions.fillCategories(categories)
+        let updates = result.filter { targets.contains($0.id) && $0.categoryID != nil }
+        return try await marked + transactions.fillCategories(updates)
     }
 }

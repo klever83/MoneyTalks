@@ -90,12 +90,18 @@ public enum UncategorizedReview {
         let rule = always ? group.merchantKey.flatMap {
             AlwaysRule.make(key: $0, side: group.isExpense ? .expense : .income, categoryID: categoryID, existing: rules)
         } : nil
-        return Assignment(rule: rule, updated: group.transactions.map { transaction in
+        let updated = group.transactions.map { transaction in
+            if let rule, !transaction.amount.isZero {
+                return transaction.applying(CategoryEvidence(
+                    categoryID: categoryID, reason: .user, ruleID: rule.id, rulesVersion: nil
+                ))
+            }
             var transaction = transaction
             transaction.categoryID = categoryID
-            transaction.categoryLocked = rule == nil
+            transaction.categoryLocked = true
             return transaction
-        })
+        }
+        return Assignment(rule: rule, updated: updated)
     }
 
     private static func totals(of transactions: [FinanceTransaction]) -> [Money] {

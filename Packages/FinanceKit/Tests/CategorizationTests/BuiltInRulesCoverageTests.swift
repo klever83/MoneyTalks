@@ -120,12 +120,16 @@ struct CategoryBackfillTests {
             Issue.record("Backfill не должен сохранять ответы анкеты")
         }
         func delete(_ id: FinanceTransaction.ID) async throws {}
-        func fillCategories(_ categories: [FinanceTransaction.ID: FinanceCategory.ID]) async throws -> Int {
+        func fillCategories(_ transactions: [FinanceTransaction]) async throws -> Int {
             var count = 0
-            for (id, categoryID) in categories {
-                guard let index = stored.firstIndex(where: { $0.id == id }),
-                      UncategorizedReview.isPending(stored[index]) else { continue }
-                stored[index].categoryID = categoryID
+            for transaction in transactions {
+                guard let index = stored.firstIndex(where: { $0.id == transaction.id }),
+                      UncategorizedReview.isPending(stored[index]), let categoryID = transaction.categoryID else { continue }
+                if let evidence = transaction.categoryEvidence {
+                    stored[index] = stored[index].applying(evidence)
+                } else {
+                    stored[index].categoryID = categoryID
+                }
                 count += 1
             }
             return count

@@ -1,56 +1,6 @@
 {
   "sourceLanguage": "ru",
   "strings": {
-    "Расходы и возвраты на всех счетах. Подходящих операций в истории: %lld.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Expenses and refunds across all accounts. Matching past transactions: %lld."
-          }
-        }
-      }
-    },
-    "Поступления без возвратов на всех счетах. Подходящих операций в истории: %lld.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Incoming payments excluding refunds across all accounts. Matching past transactions: %lld."
-          }
-        }
-      }
-    },
-    "Возврат": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Refund"
-          }
-        }
-      }
-    },
-    "расходы и возвраты": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "expenses and refunds"
-          }
-        }
-      }
-    },
-    "поступления без возвратов": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "incoming payments excluding refunds"
-          }
-        }
-      }
-    },
     "Выбрано": {
       "localizations": {
         "en": {
@@ -2917,6 +2867,156 @@
           "stringUnit": {
             "state": "translated",
             "value": "≈ The National Bank of Belarus hasn’t published exchange rates for some dates yet. MoneyTalks uses the rate for the closest available date."
+          }
+        }
+      }
+    },
+    "Возможны дубли": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Possible duplicates"
+          }
+        }
+      }
+    },
+    "За этот период уже есть импорт. Выписки по счёту и по контракту могут содержать одни и те же платежи с разными датами и описаниями.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This period overlaps a previous import. Account and contract statements may list the same payments with different dates and descriptions."
+          }
+        }
+      }
+    },
+    "Я проверил счета и хочу продолжить импорт": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I checked the accounts and want to continue importing"
+          }
+        }
+      }
+    },
+    "Итоги за месяц неполные. Без курсов %@ часть операций не учтена.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Monthly totals are incomplete. Some transactions were excluded because rates for %@ are missing."
+          }
+        }
+      }
+    },
+    "Итоги за прошлые месяцы неполные. Не хватает курсов %@.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Totals for earlier months are incomplete. Rates for %@ are missing."
+          }
+        }
+      }
+    },
+    "≈ Для части операций использован ближайший известный курс НБ РБ.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "≈ Some transactions use the nearest available exchange rate from the National Bank of Belarus."
+          }
+        }
+      }
+    },
+    "Загрузка курсов…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading exchange rates…"
+          }
+        }
+      }
+    },
+    "Повторить загрузку курсов": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry loading exchange rates"
+          }
+        }
+      }
+    },
+    "Для диаграммы нужны курсы валют": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exchange rates are needed to show the chart"
+          }
+        }
+      }
+    },
+    "Учтено": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Included"
+          }
+        }
+      }
+    },
+    "Расходы и возвраты на всех счетах. Подходящих операций в истории: %lld.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expenses and refunds across all accounts. Matching past transactions: %lld."
+          }
+        }
+      }
+    },
+    "Поступления без возвратов на всех счетах. Подходящих операций в истории: %lld.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Incoming payments excluding refunds across all accounts. Matching past transactions: %lld."
+          }
+        }
+      }
+    },
+    "Возврат": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refund"
+          }
+        }
+      }
+    },
+    "расходы и возвраты": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "expenses and refunds"
+          }
+        }
+      }
+    },
+    "поступления без возвратов": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "incoming payments excluding refunds"
           }
         }
       }

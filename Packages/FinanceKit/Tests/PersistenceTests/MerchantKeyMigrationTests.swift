@@ -34,7 +34,7 @@ struct MerchantKeyMigrationTests {
                     accountID: account.id, bookedAt: .now,
                     amount: Money(minorUnits: -100, currency: .byn), merchantRaw: raw, source: .imported
                 )
-                try TransactionRecord(transaction).insert(db)
+                try insertLegacyTransaction(transaction, in: db)
             }
             for rule in rules {
                 try CategoryRuleRecord(rule, createdAt: .now, updatedAt: .now).insert(db)
@@ -70,7 +70,7 @@ struct MerchantKeyMigrationTests {
                 accountID: account.id, bookedAt: .now,
                 amount: Money(minorUnits: -100, currency: .byn), merchantRaw: "Retail GEO TBILISI SPAR", source: .imported
             )
-            try TransactionRecord(transaction).insert(db)
+            try insertLegacyTransaction(transaction, in: db)
             try CategoryRuleRecord(minsk, createdAt: .now, updatedAt: Date(timeIntervalSince1970: 1_000)).insert(db)
             try CategoryRuleRecord(tbilisi, createdAt: .now, updatedAt: Date(timeIntervalSince1970: 2_000)).insert(db)
         }
@@ -102,7 +102,7 @@ struct MerchantKeyMigrationTests {
                 accountID: account.id, bookedAt: .now,
                 amount: Money(minorUnits: -100, currency: .byn), merchantRaw: raw, source: .imported
             )
-            try TransactionRecord(transaction).insert(db)
+            try insertLegacyTransaction(transaction, in: db)
             try CategoryRuleRecord(rule, createdAt: .now, updatedAt: .now).insert(db)
         }
 
@@ -138,7 +138,7 @@ struct MerchantKeyMigrationTests {
                     accountID: account.id, bookedAt: .now,
                     amount: Money(minorUnits: -100, currency: .byn), merchantRaw: raw, source: .imported
                 )
-                try TransactionRecord(transaction).insert(db)
+                try insertLegacyTransaction(transaction, in: db)
             }
             for (index, rule) in rules.enumerated() {
                 var rule = rule

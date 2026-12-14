@@ -1,9 +1,7 @@
 import Domain
 
 public struct CategorySuggestion: Hashable, Sendable {
-    public enum Reason: Hashable, Sendable {
-        case user, bankFee, merchant, mcc, keyword
-    }
+    public typealias Reason = CategoryEvidence.Reason
 
     public var reason: Reason
     public var rulesVersion: Int?

@@ -46,10 +46,10 @@ public protocol TransactionRepository: Sendable {
     /// Дата самой ранней неудалённой операции счёта, `nil`, если операций нет.
     func earliestBookedAt(accountID: Account.ID) async throws -> Date?
     /// Ставит категории только тем операциям, которые всё ещё её ждут: без категории, не закреплённым,
-    /// не переводам и не удалённым. Меняется одна категория, а не вся запись, поэтому правка
-    /// пользователя, сделанная после чтения операций, не перезаписывается.
+    /// не переводам и не удалённым. Из операций берём только категорию и её основание,
+    /// чтобы не перезаписать правки пользователя после чтения.
     /// - Returns: сколько операций получили категорию.
-    func fillCategories(_ categories: [FinanceTransaction.ID: FinanceCategory.ID]) async throws -> Int
+    func fillCategories(_ transactions: [FinanceTransaction]) async throws -> Int
     /// Отмечает операции переводом без пары (`OwnTransfers`) с теми же условиями, что `fillCategories`:
     /// только тех, кто всё ещё ждёт категорию и не связан переводом.
     /// - Returns: сколько операций стали переводом.
@@ -105,6 +105,8 @@ public struct ImportSnapshot: Sendable {
     public let earliest: Date?
     public let relatedAccounts: Set<Account>
     public let supersededHolds: [FinanceTransaction]
+    /// nil — форматы банка не пересекаются. Пустое множество — пересечений в превью не было.
+    package var acceptedOverlap: Set<UUID>?
 
     public init(
         account: Account?, fingerprints: Set<String>, earliest: Date?,

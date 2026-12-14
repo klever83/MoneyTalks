@@ -26,6 +26,8 @@ struct CategoryImportTests {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Choice-\(UUID())")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         let observing = Task { await run.model.observeAccounts() }
+        let histories = Task { await run.model.observeBatches() }
+        defer { histories.cancel() }
         defer {
             observing.cancel()
             try? FileManager.default.removeItem(at: folder)
@@ -94,6 +96,8 @@ private struct ImportRun {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("CategoryPDF-\(UUID())")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         let observing = Task { await model.observeAccounts() }
+        let histories = Task { await model.observeBatches() }
+        defer { histories.cancel() }
         defer {
             observing.cancel()
             try? FileManager.default.removeItem(at: folder)
@@ -159,6 +163,20 @@ private struct ImportRun {
         #expect(plan.duplicates == 0, "\(file)")
         #expect(model.alreadyImported == nil, "\(file)")
         try #require(plan.newTransactions.count == count, "\(file)")
+        // Обе выписки Приора в BYN охватывают один месяц. Контракт идёт первым
+        // в обоих порядках. У остальных банков предупреждения быть не должно.
+        let requiresConfirmation = statement.format == .priorAccount
+        let waitUntil = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < waitUntil {
+            if requiresConfirmation ? !model.overlaps.isEmpty : !model.overlapBlocksImport { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(model.overlaps.count == (requiresConfirmation ? 1 : 0), "\(file)")
+        if requiresConfirmation {
+            try #require(model.overlapBlocksImport, "\(file)")
+            model.overlapAccepted = true
+        }
+        try #require(!model.overlapBlocksImport, "\(file)")
         await model.confirm()
         try #require(model.phase == .done(imported: count), "\(file)")
 

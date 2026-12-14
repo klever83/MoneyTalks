@@ -179,9 +179,9 @@ final class TransactionsViewModel {
             )
             let matching = past.filter { shown.contains($0.id) }
             let updated = matching.map { transaction in
-                var transaction = transaction
-                transaction.categoryID = offer.rule.categoryID
-                return transaction
+                transaction.applying(CategoryEvidence(
+                    categoryID: offer.rule.categoryID, reason: .user, ruleID: offer.rule.id, rulesVersion: nil
+                ))
             }
             try await transactionRepository.saveReview(updated, replacing: matching, rule: offer.rule)
         } catch TransactionReviewError.changed {

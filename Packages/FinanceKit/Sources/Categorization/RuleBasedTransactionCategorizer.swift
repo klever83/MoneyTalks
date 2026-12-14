@@ -49,9 +49,10 @@ public extension RuleCategorizer {
             guard RuleBasedTransactionCategorizer.needsCategory(transaction),
                   let suggestion = suggest(for: transaction, side: sides.side(of: transaction)),
                   visible?.contains(suggestion.categoryID) != false else { return transaction }
-            var categorized = transaction
-            categorized.categoryID = suggestion.categoryID
-            return categorized
+            return transaction.applying(CategoryEvidence(
+                categoryID: suggestion.categoryID, reason: suggestion.reason,
+                ruleID: suggestion.ruleID, rulesVersion: suggestion.rulesVersion
+            ))
         }
     }
 }
