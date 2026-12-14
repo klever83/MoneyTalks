@@ -175,23 +175,23 @@ public enum ImportPlanner {
         // Если строка могла пропасть, соседняя покупка на ту же сумму не доказывает
         // проведение холда. Не снимаем его ни по совпадению, ни по давности.
         let complete = statement.warnings.allSatisfy(\.isInformational)
-        var holds = HoldMatcher.resolve(
+        let holds = HoldMatcher.resolve(
             new: imported,
             existing: accountTransactions.filter { $0.accountID == account.id },
             statementFingerprints: Set(ImportDeduplicator.fingerprints(for: statement.rows, accountID: account.id)),
-            period: complete ? statement.period : nil
+            period: statement.period,
+            incomplete: !complete
         )
         imported.removeAll { holds.alreadyPosted.contains($0.id) }
         var statement = statement
-        if !complete && !holds.replaced.isEmpty {
+        if !holds.deferred.isEmpty {
             // До полной выписки не списываем сумму второй раз и не удаляем старый холд.
             // Отложенные строки не получают отпечатка и доступны при повторном импорте.
-            imported.removeAll { holds.replaced[$0.id] != nil }
+            imported.removeAll { holds.deferred.contains($0.id) }
             statement.warnings.append(ParseWarning(
                 line: nil,
-                message: "Отложены операции, похожие на сохранённые холды (\(holds.replaced.count)). Импортируйте полную выписку без ошибок."
+                message: "Отложены операции, похожие на сохранённые холды (\(holds.deferred.count)). Импортируйте полную выписку без ошибок."
             ))
-            holds.replaced.removeAll()
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false
         }

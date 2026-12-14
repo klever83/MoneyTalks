@@ -29,6 +29,28 @@ struct ImportPlannerTests {
         )
     }
 
+    @Test("Неполная выписка не добавляет третье списание между двумя одинаковыми холдами")
+    func ambiguousIncomplete() throws {
+        let account = Account(name: "Карта", kind: .card, currency: .byn)
+        let payment = row(-500, "SHOP", hours: 11)
+        let holds = [10.0, 12.0].map { hour in
+            FinanceTransaction(accountID: account.id, bookedAt: start.addingTimeInterval(hour * 3_600),
+                               amount: payment.amount, merchantRaw: "SHOP", source: .imported, isPending: true)
+        }
+        let input = ParsedStatement(accountHint: AccountHint(currency: .byn),
+                                    rows: [payment, row(-700, "CAFE", hours: 13)],
+                                    warnings: [.init(line: 3, message: "Неверная дата")])
+        let plan = ImportPlanner.plan(
+            statement: input, bank: bank, account: account, isNewAccount: false,
+            existingFingerprints: [], existingAccounts: [account], earliestTransactionDate: start,
+            recentTransactions: [], accountTransactions: holds, walletName: "Наличные"
+        )
+        #expect(plan.newTransactions.map(\.merchantRaw) == ["CAFE"])
+        #expect(plan.duplicates == 0 && plan.supersededHolds.isEmpty)
+        #expect(plan.snapshot.supersededHolds.isEmpty)
+        #expect(plan.statement.warnings.last?.message.contains("Отложены") == true)
+    }
+
     @Test("При одних дублях можно подтвердить отмену старого холда, пустой повтор не сохраняется")
     func onlyCancelledHold() {
         let account = Account(name: "Карта", kind: .card, currency: .byn)

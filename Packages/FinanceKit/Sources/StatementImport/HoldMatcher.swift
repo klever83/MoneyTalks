@@ -22,6 +22,8 @@ public enum HoldMatcher {
         public var cancelled: [FinanceTransaction] = []
         /// Новые холды, которые уже сохранены проведёнными (выписка старше уже загруженной).
         public var alreadyPosted: Set<FinanceTransaction.ID> = []
+        /// Возможные проведения в неполном документе, включая неоднозначные пары.
+        package var deferred: Set<FinanceTransaction.ID> = []
     }
 
     /// Проведённая операция подходит холду: тот же знак, та же сумма в валюте счёта или в валюте
@@ -61,7 +63,8 @@ public enum HoldMatcher {
         new: [FinanceTransaction],
         existing: [FinanceTransaction],
         statementFingerprints: Set<String>,
-        period: DateInterval?
+        period: DateInterval?,
+        incomplete: Bool = false
     ) -> Resolution {
         var resolution = Resolution()
         // Одна выписка не показывает одну операцию дважды: холд, который она всё ещё показывает
@@ -71,12 +74,20 @@ public enum HoldMatcher {
         }
         let holds = existing.filter { $0.isPending && $0.deletedAt == nil && !inStatement($0) }
         let posted = new.filter { !$0.isPending }
-        for (hold, transaction) in pairs(holds, posted) {
-            resolution.replaced[transaction.id] = hold
+        if incomplete {
+            // Отсутствующая строка может изменить выбор ближайшей пары.
+            // Отложим все возможные проведения, не выбирая победителя.
+            for item in posted where holds.contains(where: { matches(hold: $0, posted: item) }) {
+                resolution.deferred.insert(item.id)
+            }
+        } else {
+            for (hold, transaction) in pairs(holds, posted) {
+                resolution.replaced[transaction.id] = hold
+            }
         }
 
         let replacedIDs = Set(resolution.replaced.values.map(\.id))
-        if let period {
+        if !incomplete, let period {
             resolution.cancelled = holds.filter { hold in
                 !replacedIDs.contains(hold.id)
                     && period.contains(hold.bookedAt)
