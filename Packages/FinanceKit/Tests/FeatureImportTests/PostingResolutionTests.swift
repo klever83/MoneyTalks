@@ -124,15 +124,20 @@ extension ImportModelTests {
         #expect(try await transactions.transactions(TransactionQuery()).count == 2)
     }
 
-    @Test("Более ранняя ручная операция при пересчёте отменяет подтверждение остатка")
-    func postingEarlierManualTransaction() async throws {
+    @Test("Более ранняя ручная операция при пересчёте отменяет согласие на пересечение и замену остатка",
+          arguments: [false, true])
+    func postingEarlierManualTransaction(overlapOnly: Bool) async throws {
         let batch = try await history([payment("Магазин")])
-        let model = try await comparison([payment("Покупка"), payment("Аптека", -150)], opening: 20_000)
-        let matches = try #require(model.postingMatches)
-        await model.setAllSinglePostings(true, reviewID: matches.id)
-        model.setOpeningBalanceFromStatement(true)
+        let model = try await comparison([payment("Покупка"), payment("Аптека", -150)],
+                                         opening: overlapOnly ? 10_000 : 20_000)
+        if !overlapOnly {
+            let matches = try #require(model.postingMatches)
+            await model.setAllSinglePostings(true, reviewID: matches.id)
+            model.setOpeningBalanceFromStatement(true)
+        }
         model.overlapAccepted = true
-        try #require(model.plan?.updatesOpeningBalance == true && !model.overlapBlocksImport)
+        try #require(model.postingSelection.isEmpty == overlapOnly && model.plan?.updatesOpeningBalance == !overlapOnly)
+        try #require(model.overlapAccepted && !model.overlapBlocksImport)
 
         // У ручной операции нет отпечатка, но меняется граница допустимой
         // замены остатка. Обновление категорий не должно скрыть это изменение.
@@ -378,6 +383,47 @@ extension ImportModelTests {
         try #require(full.phase == .done(imported: 1))
         var balances = accounts.observeBalances().makeAsyncIterator()
         #expect(try await balances.next()?[batch.accountID]?.minorUnits == 9_500)
+    }
+
+    @Test("Быстрый возврат на исходный счёт не восстанавливает согласие на замену остатка")
+    func returnToAccountDuringPlanning() async throws {
+        let batch = try await history([payment("Карта")])
+        let row = payment("Счёт")
+        let priorReview = try await comparison([row])
+        let matches = try #require(priorReview.postingMatches)
+        await priorReview.setAllSinglePostings(true, reviewID: matches.id)
+        priorReview.overlapAccepted = true
+        await priorReview.confirm()
+        try #require(priorReview.phase == .done(imported: 0))
+
+        // Уже сохранённый повтор снова даёт выбор остатка без ручного выбора пар.
+        let parser = FakeParser(bank: prior, openingBalance: Money(minorUnits: 20_000, currency: .byn),
+                                rows: [row, payment("Аптека", -150)])
+        let gate = PausedCategorizer()
+        let model = ImportModel(
+            registry: ParserRegistry(parsers: [parser]), accounts: accounts, transactions: transactions,
+            imports: GRDBImportRepository(database: database), categories: GRDBCategoryRepository(database: database),
+            categorizer: gate
+        )
+        let observing = Task { await model.observeAccounts() }
+        defer { observing.cancel() }
+        try await waitUntil { model.accounts.count == 1 }
+        await model.open(try file())
+        model.setOpeningBalanceFromStatement(true)
+        try #require(model.plan?.proposedOpeningBalance != nil && model.plan?.updatesOpeningBalance == true)
+
+        gate.pause = true
+        let pending = Task { await model.setTarget(.new) }
+        try await waitUntil { gate.waiting.count == 1 }
+        gate.pause = false
+        await model.setTarget(.existing(batch.accountID))
+        gate.resume()
+        await pending.value
+        let plan = try #require(model.plan)
+        #expect(gate.cancellations == [true] && model.phase == .preview && !model.isPlanning)
+        #expect(plan.account.id == batch.accountID && plan.duplicates == 1)
+        #expect(plan.proposedOpeningBalance?.minorUnits == 20_000)
+        #expect(!plan.updatesOpeningBalance && plan.account.openingBalance.minorUnits == 10_000)
     }
 
     @Test("Смена счёта или периода во время пересчёта не переносит подтверждения разных партий",

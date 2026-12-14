@@ -39,6 +39,23 @@ struct HoldMatcherTests {
         #expect(resolution.cancelled.isEmpty && resolution.alreadyPosted.isEmpty)
     }
 
+    @Test("Отмена прерывает сравнение холдов и проведений в обоих направлениях даже без совпадений",
+          arguments: [false, true], [false, true])
+    func interruptMatching(older: Bool, incomplete: Bool) {
+        let holds = (0..<128).map { _ in transaction(-500, "Магазин", pending: true) }
+        let posted = (0..<128).map { _ in transaction(-500, "Кафе") }
+        var checks = 0
+        #expect(throws: CancellationError.self) {
+            _ = try HoldMatcher.resolve(
+                new: older ? holds : posted, existing: older ? posted : holds,
+                statementFingerprints: [], period: nil, incomplete: incomplete
+            ) {
+                checks += 1
+                if checks == 10 { throw CancellationError() }
+            }
+        }
+    }
+
     @Test("Сумма в валюте счёта при проведении изменилась: холд узнаётся по сумме покупки")
     func originalAmount() {
         let euro = Money(minorUnits: -1_000, currency: Currency(code: "EUR"))

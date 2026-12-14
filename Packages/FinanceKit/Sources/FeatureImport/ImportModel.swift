@@ -155,19 +155,19 @@ final class ImportModel {
 
     /// Отображаем все подходящие платежи, которые не зачтены в текущем файле.
     /// Изменение истории после выбора не должно перенести решение на другую покупку.
+    /// При остановке наблюдения отменяется и дочерняя задача сверки.
     func observePostingMatches() async {
         guard let key = postingQuery, let plan else { return }
         let query = TransactionQuery.postings(in: Set(key.accounts.keys))
         do {
             for try await saved in transactionRepository.observeTransactions(query) {
                 guard !Task.isCancelled, key == postingQuery else { return }
-                let matches = await Task.detached(priority: .userInitiated) {
-                    PostingMatches(
-                        incoming: plan.postingCandidates, saved: saved, accounts: key.accounts,
-                        target: plan.isNewAccount ? nil : plan.account.id, statementFingerprints: plan.statementFingerprints,
-                        usedPostingIDs: key.usedPostingIDs
-                    )
-                }.value
+                async let comparison = PostingMatches(
+                    incoming: plan.postingCandidates, saved: saved, accounts: key.accounts,
+                    target: plan.isNewAccount ? nil : plan.account.id, statementFingerprints: plan.statementFingerprints,
+                    usedPostingIDs: key.usedPostingIDs, checkCancellation: Task.checkCancellation
+                )
+                let matches = try await comparison
                 guard !Task.isCancelled, key == postingQuery else { return }
                 if postingMatches?.reviewed == matches.reviewed { continue }
                 if !postingSelection.isEmpty || overlapAccepted {
@@ -401,9 +401,11 @@ final class ImportModel {
         await parse(with: option.parser)
     }
 
-    /// Смена получателя отменяет сверку: отпечатки и пары привязаны к одному счёту.
+    /// Смена получателя отменяет сверку и согласие на замену остатка, даже если
+    /// пользователь вернётся к прежнему счёту до завершения пересчёта.
     func setTarget(_ target: Target) async {
         guard phase == .preview, !Task.isCancelled, target != self.target else { return }
+        plan?.useProposedOpeningBalance(false)
         postingResult = nil
         postingSelection = [:]
         acceptedOverlap = []

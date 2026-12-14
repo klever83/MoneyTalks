@@ -240,12 +240,13 @@ public enum ImportPlanner {
         // Если строка могла пропасть, соседняя покупка на ту же сумму не доказывает
         // проведение холда. Не снимаем его ни по совпадению, ни по давности.
         let complete = statement.warnings.allSatisfy(\.isInformational)
-        let holds = HoldMatcher.resolve(
+        let holds = try HoldMatcher.resolve(
             new: imported,
             existing: accountTransactions.filter { $0.accountID == account.id },
             statementFingerprints: statementFingerprints,
             period: statement.period,
-            incomplete: !complete
+            incomplete: !complete,
+            checkCancellation: checkCancellation
         )
         try checkCancellation?()
         imported.removeAll { holds.alreadyPosted.contains($0.id) }
