@@ -140,23 +140,33 @@ final class ImportModel {
 
     // MARK: - Шаги
 
-    /// Файл, который система передала через «Открыть в MoneyTalks»: это копия, после чтения она
-    /// больше не нужна. Приложения со сценами получают её в `tmp/<bundle id>-Inbox/`, старые —
-    /// в `Documents/Inbox/`; принимаются оба места.
-    nonisolated static func isInboxCopy(
-        _ url: URL, temporaryDirectory: URL = FileManager.default.temporaryDirectory
-    ) -> Bool {
-        let folder = url.standardizedFileURL.resolvingSymlinksInPath().deletingLastPathComponent()
-        let parent = folder.deletingLastPathComponent()
-        if folder.lastPathComponent == "Inbox", parent.lastPathComponent == "Documents" {
-            return true
-        }
-        let tmp = temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath()
-        return folder.lastPathComponent.hasSuffix("-Inbox") && parent.path == tmp.path
+    enum FileSource: Sendable {
+        case picker
+        case openIn
     }
 
-    /// - Parameter url: файл из «Выбрать файл» или копия из «Открыть в MoneyTalks»; копия удаляется после чтения.
-    func open(_ url: URL) async {
+    /// Разрешаем удаление только в двух системных каталогах внутри контейнера приложения.
+    /// Путь к самому Inbox не разрешаем через симлинк — он может указывать наружу.
+    struct Inbox: Sendable {
+        var documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        var temporary = FileManager.default.temporaryDirectory
+        var bundleID = Bundle.main.bundleIdentifier
+
+        func containsCopy(_ url: URL) -> Bool {
+            guard url.isFileURL,
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true, values.isSymbolicLink == false else { return false }
+            let folder = url.deletingLastPathComponent().resolvingSymlinksInPath().path
+            if let documents,
+               folder == documents.resolvingSymlinksInPath().appendingPathComponent("Inbox").path {
+                return true
+            }
+            guard let bundleID, !bundleID.isEmpty else { return false }
+            return folder == temporary.resolvingSymlinksInPath().appendingPathComponent(bundleID + "-Inbox").path
+        }
+    }
+
+    func open(_ url: URL, source: FileSource = .picker, inbox: Inbox = Inbox()) async {
         reset()
         phase = .working
         fileName = url.lastPathComponent
@@ -165,8 +175,10 @@ final class ImportModel {
             let (document, hash) = try await Task.detached(priority: .userInitiated) {
                 let access = url.startAccessingSecurityScopedResource()
                 defer { if access { url.stopAccessingSecurityScopedResource() } }
-                defer { if Self.isInboxCopy(url) { try? FileManager.default.removeItem(at: url) } }
                 let data = try Data(contentsOf: url)
+                if source == .openIn, inbox.containsCopy(url) {
+                    try? FileManager.default.removeItem(at: url)
+                }
                 return (try Self.readDocument(data, fileName: name), Self.fileHash(data))
             }.value
             self.document = document
