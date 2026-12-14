@@ -90,6 +90,22 @@ struct OverviewViewModelTests {
         #expect(await requests.calls.isEmpty)
     }
 
+    @Test("Курсы для выбранного месяца и остальных месяцев графика указываются отдельно")
+    func separateMissingCurrencies() async throws {
+        try await GRDBAccountRepository(database: database).save(account)
+        let day = Date.now
+        let last = try #require(Calendar.current.date(byAdding: .month, value: -1, to: day))
+        try await spend(500, .usd, at: day)
+        try await spend(600, .eur, at: last)
+        model.mode = .converted(to: .byn)
+        let observing = Task { await model.observeSummaries() }
+        defer { observing.cancel() }
+        try await waitUntil { model.missingRates.count == 2 }
+        #expect(model.unconvertedCurrencies == [.usd])
+        #expect(model.unconvertedHistory == [.eur])
+        #expect(model.expenseChange == nil)
+    }
+
     @Test("Без сети месяц не пустой, повтор после сбоя пересчитывает итоги и диаграмму без перезапуска")
     func missingRates() async throws {
         try await GRDBAccountRepository(database: database).save(account)

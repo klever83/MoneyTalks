@@ -55,9 +55,13 @@ final class OverviewViewModel {
     /// Пересчёт за показанные месяцы (и выбранный, и на графике) шёл не по точным курсам на день.
     var isApproximate: Bool { summaries.contains(where: \.isApproximate) }
 
-    /// Валюты без единого курса, включая основную, если её курс нужен для пересчёта.
+    /// Не относим пропуски на графике к итогу выбранного месяца.
     var unconvertedCurrencies: [Currency] {
-        Set(summaries.flatMap(\.unconvertedCurrencies)).sorted { $0.code < $1.code }
+        (current?.unconvertedCurrencies ?? []).sorted { $0.code < $1.code }
+    }
+
+    var unconvertedHistory: [Currency] {
+        Set(summaries.dropLast().flatMap(\.unconvertedCurrencies)).sorted { $0.code < $1.code }
     }
 
     var isMonthIncomplete: Bool { current?.unconvertedCurrencies.isEmpty == false }
@@ -267,8 +271,10 @@ public struct AnalyticsScreen: View {
             let codes = model.unconvertedCurrencies.map(\.code).joined(separator: ", ")
             if model.isMonthIncomplete {
                 Text("Итоги за месяц неполные. Без курсов \(codes) часть операций не учтена.")
-            } else if !codes.isEmpty {
-                Text("Итоги за прошлые месяцы неполные. Не хватает курсов \(codes).")
+            }
+            if !model.unconvertedHistory.isEmpty {
+                let history = model.unconvertedHistory.map(\.code).joined(separator: ", ")
+                Text("Итоги за прошлые месяцы неполные. Не хватает курсов \(history).")
             }
             if model.isApproximate {
                 Text("≈ Для части операций использован ближайший известный курс НБ РБ.")
