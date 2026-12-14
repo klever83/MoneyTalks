@@ -57,7 +57,7 @@ public enum UncategorizedReview {
         })
         let keysWithPurchases = Set(transactions.compactMap { transaction -> String? in
             guard transaction.amount.isNegative, transaction.kind != .transfer, transaction.deletedAt == nil else { return nil }
-            let key = MerchantNormalizer.key(transaction.merchantRaw)
+            guard let key = AlwaysRule.merchantKey(for: transaction) else { return nil }
             return pendingKeys.contains(key) ? key : nil
         })
         let groups = order.map { id in

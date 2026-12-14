@@ -348,11 +348,17 @@ public struct GRDBImportRepository: ImportRepository {
                 guard let batch else { throw ImportCommitError.stalePreview }
                 try Self.validate(snapshot, batch: batch, accounts: accounts, transactions: transactions, in: db)
             }
-            for record in accountRecords {
+            // Существующий счёт, которому выписка меняет остаток, обновляем точечно
+            // после вставки партии: владелец остатка ссылается на неё внешним ключом.
+            let balanceBatch = batchRecord?.previousOpeningBalanceMinor == nil ? nil : batchRecord
+            for record in accountRecords where record.id != balanceBatch?.accountID {
                 try record.save(db)
             }
             // После счетов: у партии внешний ключ на счёт, а счёт может быть новым.
             try batchRecord?.insert(db)
+            if let balanceBatch {
+                try balanceBatch.applyOpeningBalance(from: accountRecords, in: db)
+            }
             for record in transactionRecords {
                 try record.save(db)
             }
@@ -515,28 +521,56 @@ public struct GRDBImportRepository: ImportRepository {
                 }
             }
             try db.execute(sql: "DELETE FROM importPriorTransfers WHERE batchID = ?", arguments: [batchID])
-            // Прежний остаток возвращается, только если с импорта он не менялся. Если его поменял более
-            // поздний импорт или пользователь, это значение новее, и возврат его бы испортил.
-            // Партии до миграции v5 поставленный остаток не хранят: для них возврат как раньше.
-            if let previous = batch.previousOpeningBalanceMinor,
-               let account = try AccountRecord.fetchOne(db, key: batch.accountID) {
-                if batch.appliedOpeningBalanceMinor.map({ $0 == account.openingBalanceMinor }) ?? true {
-                    _ = try AccountRecord
-                        .filter(key: batch.accountID)
-                        .updateAll(db, Column("openingBalanceMinor").set(to: previous), Column("updatedAt").set(to: now))
-                } else if let applied = batch.appliedOpeningBalanceMinor {
-                    // Более поздний импорт запомнил как прежний остаток тот, что поставила эта партия.
-                    // Теперь его прежний — прежний этой партии, чтобы его откат вернул верное значение.
-                    _ = try ImportBatchRecord
-                        .filter(Column("accountID") == batch.accountID && Column("rolledBackAt") == nil)
-                        .filter(Column("previousOpeningBalanceMinor") == applied && Column("id") != batch.id)
-                        .updateAll(db, Column("previousOpeningBalanceMinor").set(to: previous))
-                }
-            }
+            // Сначала освобождаем место в уникальном индексе активных преемников.
             var rolledBack = batch
             rolledBack.rolledBackAt = now
             try rolledBack.update(db)
+            try batch.rollbackOpeningBalance(at: now, in: db)
             return released
         }
+    }
+}
+
+private extension ImportBatchRecord {
+    func applyOpeningBalance(from accounts: [AccountRecord], in db: Database) throws {
+        guard let account = accounts.first(where: { $0.id == accountID }),
+              appliedOpeningBalanceMinor == nil || appliedOpeningBalanceMinor == account.openingBalanceMinor
+        else { throw ImportCommitError.transactionChanged }
+
+        try db.execute(sql: """
+            UPDATE importBatches
+            SET previousOpeningBalanceBatchID = (SELECT openingBalanceBatchID FROM accounts WHERE id = ?),
+                appliedOpeningBalanceMinor = ?
+            WHERE id = ?
+            """, arguments: [accountID, account.openingBalanceMinor, id])
+
+        // Если после превью остаток изменился, отменяем весь импорт, включая запись истории.
+        try db.execute(sql: """
+            UPDATE accounts SET openingBalanceMinor = ?, openingBalanceBatchID = ?, updatedAt = ?
+            WHERE id = ? AND openingBalanceMinor = ? AND currencyCode = ? AND currencyDigits = ? AND deletedAt IS NULL
+            """, arguments: [
+                account.openingBalanceMinor, id, account.updatedAt, accountID,
+                previousOpeningBalanceMinor, account.currencyCode, account.currencyDigits,
+            ])
+        guard db.changesCount == 1 else { throw ImportCommitError.transactionChanged }
+    }
+
+    func rollbackOpeningBalance(at now: Date, in db: Database) throws {
+        guard let previous = previousOpeningBalanceMinor else { return }
+        let previousID = try UUID.fetchOne(db, sql: """
+            SELECT previousOpeningBalanceBatchID FROM importBatches WHERE id = ?
+            """, arguments: [id])
+
+        // Только владелец текущей версии может вернуть прежний остаток на счёт.
+        try db.execute(sql: """
+            UPDATE accounts SET openingBalanceMinor = ?, openingBalanceBatchID = ?, updatedAt = ?
+            WHERE id = ? AND openingBalanceBatchID = ?
+            """, arguments: [previous, previousID, now, accountID, id])
+
+        // При откате из середины цепочки пропускаем эту партию у её прямого преемника.
+        try db.execute(sql: """
+            UPDATE importBatches SET previousOpeningBalanceMinor = ?, previousOpeningBalanceBatchID = ?
+            WHERE accountID = ? AND previousOpeningBalanceBatchID = ? AND rolledBackAt IS NULL
+            """, arguments: [previous, previousID, accountID, id])
     }
 }
