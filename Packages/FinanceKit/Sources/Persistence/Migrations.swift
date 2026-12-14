@@ -253,6 +253,13 @@ extension AppDatabase {
                 """)
         }
 
+        migrator.registerMigration("v17-transaction-posted-at") { db in
+            // У старых операций дата проведения неизвестна и может отличаться от bookedAt.
+            try db.alter(table: "transactions") { t in
+                t.add(column: "postedAt", .datetime)
+            }
+        }
+
         return migrator
     }
 
