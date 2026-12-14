@@ -348,6 +348,24 @@ struct StatementWrapTests {
         #expect(ambiguous.statement.warnings.contains { $0.message.contains("Отложены") })
         active.removeLast()
         existing.remove(try #require(another.fingerprint))
+        if !delayed {
+            var nearby = incoming
+            let row = incoming.rows[2]
+            nearby.rows.append(ParsedRow(
+                bookedAt: row.bookedAt.addingTimeInterval(60), amount: row.amount,
+                originalAmount: euro, description: hold.merchantRaw, isPending: row.isPending
+            ))
+            active[0].note = "Заметка к холду"
+            let next = plan(nearby)
+            // Уже проведённый холд старой выписки тоже учитывается как дубль.
+            #expect(next.duplicates == (reverse ? 3 : 2))
+            #expect(next.newTransactions.map(\.merchantRaw) == (reverse ? [hold.merchantRaw] : [row.description, hold.merchantRaw]))
+            if !reverse {
+                #expect(next.replacedHolds.map(\.id) == [active[0].id])
+                let posted = try #require(next.newTransactions.first)
+                #expect(posted.note == active[0].note)
+            }
+        }
         let result = plan(incoming)
         if reverse {
             #expect(result.transactionsToSave.isEmpty)
@@ -363,6 +381,9 @@ struct StatementWrapTests {
             var changedCase = incoming
             changedCase.rows[2].description = "south part-south"
             #expect(plan(changedCase).transactionsToSave.isEmpty)
+            var withoutCode = incoming
+            withoutCode.rows[2].mcc = nil
+            #expect(plan(withoutCode).transactionsToSave.isEmpty)
             active.removeAll()
             #expect(plan(incoming).transactionsToSave.isEmpty)
         }

@@ -379,26 +379,30 @@ public enum ImportDeduplicator {
                 if currentKeys.contains(candidate), candidate != current[index] { return nil }
                 return candidate
             }
+            // Ближайшая строка с прежним названием может оказаться другой
+            // покупкой. Сохраняем за ней пару лишь при наличии альтернативы.
+            let hasDirect = candidates.contains { item in
+                if item.isPending == row.isPending {
+                    return item.fingerprint.map(currentKeys.contains) == true
+                        && item.amount == fresh.amount && item.bookedAt == fresh.bookedAt
+                        && item.merchantRaw.lowercased().filter { !$0.isWhitespace }
+                            == fresh.merchantRaw.lowercased().filter { !$0.isWhitespace }
+                        && (item.mcc == nil || fresh.mcc == nil || item.mcc == fresh.mcc)
+                }
+                return available(item) != nil && HoldMatcher.matches(
+                    hold: row.isPending ? fresh : item, posted: row.isPending ? item : fresh
+                )
+            }
             let keys = candidates.compactMap { item -> String? in
-                guard !reservedIDs.contains(item.id), let candidate = available(item),
+                guard !hasDirect || !reservedIDs.contains(item.id),
+                      let candidate = available(item),
                       HoldMatcher.matches(hold: row.isPending ? transaction : item,
                                           posted: row.isPending ? item : transaction) else { return nil }
                 return candidate
             }
             // Удалённое проведение оставляет только отпечаток. Не принимаем
             // его за новую покупку, когда ей подходит отдельный старый холд.
-            if keys.isEmpty && (deleted || candidates.contains(where: { item in
-                if item.isPending == row.isPending {
-                    return item.fingerprint.map(currentKeys.contains) == true
-                        && item.amount == fresh.amount && item.bookedAt == fresh.bookedAt
-                        && item.merchantRaw.lowercased().filter { !$0.isWhitespace }
-                            == fresh.merchantRaw.lowercased().filter { !$0.isWhitespace }
-                        && item.mcc == fresh.mcc
-                }
-                return available(item) != nil && HoldMatcher.matches(
-                    hold: row.isPending ? fresh : item, posted: row.isPending ? item : fresh
-                )
-            })) {
+            if keys.isEmpty && (deleted || hasDirect) {
                 direct.insert(index)
                 continue
             }
