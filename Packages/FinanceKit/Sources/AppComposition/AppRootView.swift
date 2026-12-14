@@ -22,7 +22,8 @@ public struct AppRootView: View {
     @AppStorage(SettingsKey.categorizedWithRulesVersion) private var categorizedWithRulesVersion = 0
     @State private var selectedTab = RootTab.overview
     /// Выписка, открытая в MoneyTalks через «Поделиться» или «Открыть в»: её подхватывает вкладка импорта.
-    @State private var incomingFile: URL?
+    @State private var incomingFiles: [URL] = []
+    @State private var shouldSelectImport = false
     /// Анкета разбора трат, открытая с экрана импорта.
     @State private var isQuickReviewPresented = false
 
@@ -71,7 +72,14 @@ public struct AppRootView: View {
         }
         .onOpenURL { url in
             guard url.isFileURL else { return }
-            incomingFile = url
+            guard !incomingFiles.contains(url) else { return }
+            incomingFiles.append(url)
+            shouldSelectImport = true
+        }
+        .onChange(of: shouldSelectImport && lock.nextFile(in: $incomingFiles).wrappedValue != nil) { _, ready in
+            guard ready else { return }
+            // Ожидающий файл не возвращает пользователя на вкладку после каждой разблокировки.
+            shouldSelectImport = false
             selectedTab = .import
         }
         // Одна блокировка на весь запуск, включая сбой, повтор и восстановление.
@@ -106,7 +114,7 @@ public struct AppRootView: View {
                     transactions: dependencies.transactions,
                     imports: dependencies.imports,
                     categorizer: dependencies.categorizer,
-                    incomingFile: $incomingFile,
+                    incomingFile: lock.nextFile(in: $incomingFiles),
                     onReviewCategories: {
                         selectedTab = .transactions
                         isQuickReviewPresented = true

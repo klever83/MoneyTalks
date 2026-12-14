@@ -123,6 +123,7 @@ struct BackupModelTests {
             mode: .recovery(retry: { retries += 1 }, restore: { restored.append($0) }),
             lock: lock, defaults: defaults
         )
+        #expect(lock.sceneDidChange(to: .active))
         await lock.unlock()
         model.retry()
         model.finishImport(.success([url]))
