@@ -18,16 +18,21 @@ struct PageExchangePersistenceTests {
         ]
         for missing in [0, 1, 2] {
             for (currency, first, second) in cases {
-                try await checkHolds(offset: offset, reverse: reverse, currency: currency,
-                                     changedFirst: first, changedSecond: second, missing: missing)
+                // Порядок в промежуточной выписке может отличаться от итоговой.
+                for (waiting, reorder) in [(0, false), (1, false), (2, false), (1, true), (2, true)] {
+                    try await checkHolds(offset: offset, reverse: reverse, currency: currency,
+                                         changedFirst: first, changedSecond: second, missing: missing,
+                                         waiting: waiting, reorder: reorder)
+                }
             }
         }
     }
 
     private func checkHolds(
-        offset: Int, reverse: Bool, currency: Currency?, changedFirst: Bool, changedSecond: Bool, missing: Int
+        offset: Int, reverse: Bool, currency: Currency?, changedFirst: Bool, changedSecond: Bool,
+        missing: Int, waiting: Int, reorder: Bool
     ) async throws {
-        let scenario = "Валюта \(currency?.code ?? "BYN"), курс 1 \(changedFirst), курс 2 \(changedSecond), без MCC \(missing)"
+        let scenario = "\(offset) \(reverse) \(currency?.code ?? "BYN") \(changedFirst) \(changedSecond) MCC \(missing) ожидание \(waiting) перестановка \(reorder)"
         let database = try AppDatabase.inMemory()
         let transactions = GRDBTransactionRepository(database: database)
         let imports = GRDBImportRepository(database: database)
@@ -88,18 +93,39 @@ struct PageExchangePersistenceTests {
                 recentTransactions: [], accountTransactions: history, walletName: "Наличные"
             )
         }
+        if waiting != 0 {
+            var partial = current
+            let position = reverse ? 2 - waiting : waiting
+            partial.rows[position].amount = oldAmount
+            partial.rows[position].isPending = true
+            if reorder { partial.rows.reverse() }
+            let half = try await replan(partial)
+            let note = waiting == 1 ? "Два" : "Один"
+            guard half.duplicates == 2, half.replacedHolds.count == 1,
+                  half.newTransactions.map(\.note) == [note] else {
+                Issue.record("Частично \(scenario) дубли \(half.duplicates), замены \(half.replacedHolds.count), заметки \(half.newTransactions.map(\.note))")
+                return
+            }
+            try await commit(half)
+            let again = try await replan(partial)
+            #expect(again.duplicates == 3 && !again.hasChanges, "Повтор \(scenario)")
+        }
         let posted = try await replan(current)
-        #expect(posted.duplicates == 1)
-        #expect(posted.replacedHolds.count == 2, "\(scenario)")
-        #expect(posted.newTransactions.first { $0.merchantRaw == "SOUTH" }?.note == "Один")
-        #expect(posted.newTransactions.first { $0.merchantRaw == "SHOP SOUTH" }?.note == "Два")
+        let count = waiting == 0 ? 2 : 1
+        guard posted.duplicates == 3 - count, posted.replacedHolds.count == count else {
+            Issue.record("Финал \(scenario) дубли \(posted.duplicates), замены \(posted.replacedHolds.count)")
+            return
+        }
         try await commit(posted)
         for index in current.rows.indices { current.rows[index].originalAmount = nil }
+        if reorder { current.rows.reverse() }
         let repeated = try await replan(current)
         #expect(repeated.duplicates == 3)
         #expect(!repeated.hasChanges && repeated.statement.warnings.isEmpty)
         let history = try await transactions.transactions(TransactionQuery())
         #expect(history.count == 3 && history.allSatisfy { !$0.isPending })
+        #expect(history.first { $0.merchantRaw == "SOUTH" }?.note == "Один", "\(scenario)")
+        #expect(history.first { $0.merchantRaw == "SHOP SOUTH" }?.note == "Два", "\(scenario)")
         let expected = credit.amount.minorUnits + (changedFirst ? newAmount : oldAmount).minorUnits
             + (changedSecond ? newAmount : oldAmount).minorUnits
         let actual = history.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
@@ -112,7 +138,7 @@ struct PageExchangePersistenceTests {
             current.rows[index].originalAmount = original
         }
         let retry = try await replan(current)
-        #expect(retry.replacedHolds.count == 2)
+        #expect(retry.replacedHolds.count == count)
         try await commit(retry)
         #expect(try await replan(current).duplicates == 3)
     }

@@ -154,6 +154,7 @@ public enum ImportDeduplicator {
         var selected = rows
         var paired: Set<Int> = []
         var changedStatus: Set<Int> = []
+        var repeatKeys: [Int: String] = [:]
         var boundaries: [Int: [Int]] = [:]
         for index in rows.indices where rows[index].previousPageDescription != nil {
             for page in rows[index].previousPageBreaks {
@@ -229,6 +230,9 @@ public enum ImportDeduplicator {
                 // Если сначала провели соседнюю покупку, она могла занять
                 // прежний ключ этой строки. Не забираем у неё точный дубль,
                 // пока по старому ключу ещё есть отдельный действующий холд.
+                if let group = exchange.repeatKeys[index] {
+                    repeatKeys.merge(group) { first, _ in first }
+                }
                 if currentExchange.contains(index) { continue }
                 if exchanged[index] == nil && existing.contains(key) && !hasSeparateHold(at: index, key: key) {
                     selected[index] = previousRows[index]
@@ -267,7 +271,7 @@ public enum ImportDeduplicator {
               existing.intersection(corrected).count >= existing.intersection(current).count else { return current }
         result.uncertain.subtract(paired)
         result.uncertain.subtract(changedStatus)
-        guard !changedStatus.isEmpty else { return corrected }
+        guard !changedStatus.isEmpty || !repeatKeys.isEmpty else { return corrected }
         let active = saved.map { Set($0.keys) }
         var comparison = selected
         if let active {
@@ -275,6 +279,11 @@ public enum ImportDeduplicator {
                 rows: selected, previous: previousRows, changed: changedStatus, accountID: accountID,
                 existing: existing, active: active, corrected: &corrected
             )
+        }
+        // При смене порядка и курса положение в строке больше не определяет
+        // номер холда. Занимаем только подтверждённые в истории номера.
+        for (index, key) in repeatKeys where rows[index].isPending {
+            corrected[index] = "p" + key
         }
         // Повтор мог быть записан раньше проведения холда и уже занять
         // номер 0. Для проведения используем незанятый номер того же ключа.
@@ -307,7 +316,10 @@ public enum ImportDeduplicator {
         // Перенумеровываем и соседние одинаковые покупки. Иначе при подмене
         // одного описания две строки могут получить один отпечаток холда.
         var comparisonKeys = fingerprints(for: comparison, accountID: accountID)
-        let reserved = exchange.comparisonKeys(for: confirmed)
+        var reserved = exchange.comparisonKeys(for: confirmed)
+        for (index, key) in repeatKeys where !rows[index].isPending {
+            reserved[index] = key
+        }
         for (index, key) in reserved { comparisonKeys[index] = key }
         for index in rows.indices where comparisonKeys[index] != corrected[index] {
             // Повтор с тем же описанием мог только сменить номер. Для него
