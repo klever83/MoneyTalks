@@ -25,16 +25,27 @@ public enum HoldMatcher {
     }
 
     /// Проведённая операция подходит холду: тот же знак, та же сумма в валюте счёта или в валюте
-    /// покупки, дата в окне.
+    /// покупки, дата в окне и то же описание. Суммы и даты без продавца недостаточно.
     static func matches(hold: FinanceTransaction, posted: FinanceTransaction) -> Bool {
         guard hold.accountID == posted.accountID,
               hold.amount.isNegative == posted.amount.isNegative
         else { return false }
         let offset = posted.bookedAt.timeIntervalSince(hold.bookedAt)
         guard offset >= -86_400, offset <= window else { return false }
-        if hold.amount == posted.amount { return true }
-        if let original = hold.originalAmount, original == posted.originalAmount { return true }
-        return false
+        guard hold.amount.currency == posted.amount.currency else { return false }
+        if let a = hold.originalAmount, let b = posted.originalAmount {
+            guard a == b else { return false }
+        } else if hold.amount != posted.amount { return false }
+        if let a = hold.mcc, let b = posted.mcc, a != b { return false }
+        // Ключ для правил удаляет номера магазинов. Для переноса личной заметки
+        // оставляем их и игнорируем только регистр и пробелы между словами.
+        func description(_ row: FinanceTransaction) -> String {
+            row.merchantRaw.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        }
+        let merchant = description(hold)
+        guard !merchant.isEmpty, merchant == description(posted) else { return false }
+        let key = MerchantNormalizer.key(merchant)
+        return (!key.isEmpty && !MerchantNormalizer.channelKeys.contains(key)) || CashWithdrawals.isCashOperation(hold)
     }
 
     /// - Parameters:
@@ -80,40 +91,42 @@ public enum HoldMatcher {
         return resolution
     }
 
-    /// Пары «холд — проведённая операция» один к одному: сначала с тем же описанием, потом ближайшие по дате.
+    /// Точное совпадение отпечатков (без признака холда) учитывает кратность
+    /// одинаковых покупок. Затем берём ближайшие по времени пары. При равном
+    /// расстоянии не переносим данные на произвольно выбранную строку.
     static func pairs(
         _ holds: [FinanceTransaction], _ posted: [FinanceTransaction]
     ) -> [(hold: FinanceTransaction, posted: FinanceTransaction)] {
         struct Edge {
             var hold: Int
             var posted: Int
-            var sameMerchant: Bool
             var distance: TimeInterval
         }
         var edges: [Edge] = []
         for (h, hold) in holds.enumerated() {
             for (p, transaction) in posted.enumerated() where matches(hold: hold, posted: transaction) {
-                edges.append(Edge(
-                    hold: h,
-                    posted: p,
-                    sameMerchant: hold.merchantNormalized.lowercased() == transaction.merchantNormalized.lowercased(),
-                    distance: abs(transaction.bookedAt.timeIntervalSince(hold.bookedAt))
-                ))
+                let exact = transaction.fingerprint.map { hold.fingerprint == "p" + $0 } ?? false
+                let distance = exact ? -1 : abs(transaction.bookedAt.timeIntervalSince(hold.bookedAt))
+                edges.append(Edge(hold: h, posted: p, distance: distance))
             }
-        }
-        // Порядок при равенстве фиксирован: пересчёт превью даёт те же пары.
-        edges.sort { lhs, rhs in
-            if lhs.sameMerchant != rhs.sameMerchant { return lhs.sameMerchant }
-            if lhs.distance != rhs.distance { return lhs.distance < rhs.distance }
-            return (lhs.hold, lhs.posted) < (rhs.hold, rhs.posted)
         }
         var usedHolds = Set<Int>()
         var usedPosted = Set<Int>()
-        var result: [(hold: FinanceTransaction, posted: FinanceTransaction)] = []
-        for edge in edges where !usedHolds.contains(edge.hold) && !usedPosted.contains(edge.posted) {
-            usedHolds.insert(edge.hold)
-            usedPosted.insert(edge.posted)
-            result.append((holds[edge.hold], posted[edge.posted]))
+        var result: [(FinanceTransaction, FinanceTransaction)] = []
+        let groups = Dictionary(grouping: edges, by: \.distance)
+        for distance in groups.keys.sorted() {
+            let available = (groups[distance] ?? []).filter {
+                !usedHolds.contains($0.hold) && !usedPosted.contains($0.posted)
+            }
+            let left = Dictionary(grouping: available, by: \.hold)
+            let right = Dictionary(grouping: available, by: \.posted)
+            for edge in available {
+                usedHolds.insert(edge.hold)
+                usedPosted.insert(edge.posted)
+                if left[edge.hold]?.count == 1, right[edge.posted]?.count == 1 {
+                    result.append((holds[edge.hold], posted[edge.posted]))
+                }
+            }
         }
         return result
     }

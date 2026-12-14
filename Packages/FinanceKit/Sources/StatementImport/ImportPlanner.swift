@@ -55,6 +55,9 @@ public struct ImportPlan: Sendable {
     /// Холды, которые удаляет импорт: откат партии их вернёт.
     public var supersededHolds: [FinanceTransaction.ID] { (replacedHolds + cancelledHolds).map(\.id) }
 
+    /// Выписка из одних дублей может снять старый холд.
+    public var hasChanges: Bool { !newTransactions.isEmpty || !cancelledHolds.isEmpty }
+
     public var accountsToSave: [Account] { (isNewAccount || updatesOpeningBalance ? [account] : []) + newWallets }
     /// Новые операции; уже сохранённые обновляются точечно через `transferLinks`.
     public var transactionsToSave: [FinanceTransaction] { newTransactions + walletTransactions }

@@ -29,6 +29,28 @@ struct ImportPlannerTests {
         )
     }
 
+    @Test("При одних дублях можно подтвердить отмену старого холда, пустой повтор не сохраняется")
+    func onlyCancelledHold() {
+        let account = Account(name: "Карта", kind: .card, currency: .byn)
+        let payment = row(-250, "SHOP", hours: 24)
+        let statement = ParsedStatement(accountHint: AccountHint(currency: .byn),
+            period: DateInterval(start: start, duration: 40 * 86_400), rows: [payment])
+        let old = FinanceTransaction(accountID: account.id, bookedAt: start, amount: payment.amount,
+                                     merchantRaw: "CAFE", source: .imported, isPending: true)
+        func plan(_ holds: [FinanceTransaction]) -> ImportPlan {
+            ImportPlanner.plan(
+                statement: statement, bank: bank, account: account, isNewAccount: false,
+                existingFingerprints: [ImportDeduplicator.fingerprint(for: payment, accountID: account.id, occurrence: 0)],
+                existingAccounts: [account], earliestTransactionDate: start,
+                recentTransactions: [], accountTransactions: holds, walletName: "Наличные"
+            )
+        }
+        let result = plan([old])
+        #expect(result.newTransactions.isEmpty && result.hasChanges)
+        #expect(result.supersededHolds == [old.id])
+        #expect(!plan([]).hasChanges)
+    }
+
     @Test("Счёт находится по банку, валюте и последним цифрам")
     func matchesAccount() {
         let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "by.test", maskedNumber: "•• 4321")

@@ -60,6 +60,46 @@ struct HoldMatcherTests {
         #expect(resolution.replaced.isEmpty)
     }
 
+    @Test("Покупка в другом месте не заменяет холд и не скрывает его при обратном импорте")
+    func differentMerchants() {
+        var hold = transaction(-500, "CAFE", pending: true)
+        hold.note = "личная заметка"
+        let pharmacy = transaction(-500, "PHARMACY", days: 1)
+        #expect(HoldMatcher.resolve(new: [pharmacy], existing: [hold], statementFingerprints: [], period: nil).replaced.isEmpty)
+        #expect(HoldMatcher.resolve(new: [hold], existing: [pharmacy], statementFingerprints: [], period: nil).alreadyPosted.isEmpty)
+        let shop = transaction(-500, "SHOP 24", pending: true)
+        #expect(!HoldMatcher.matches(hold: shop, posted: transaction(-500, "SHOP 99")))
+        #expect(HoldMatcher.matches(hold: shop, posted: transaction(-500, " shop  24 ")))
+        var other = transaction(-500, "CAFE")
+        hold.mcc = 5812
+        other.mcc = 5912
+        #expect(!HoldMatcher.matches(hold: hold, posted: other))
+        #expect(!HoldMatcher.matches(hold: transaction(-500, "", pending: true), posted: transaction(-500, "")))
+    }
+
+    @Test("Равнозначные кандидаты не зависят от порядка строк")
+    func ambiguous() {
+        let a = transaction(-500, "SHOP", pending: true)
+        let b = transaction(-500, "SHOP", pending: true)
+        let first = transaction(-500, "SHOP", days: 1)
+        let second = transaction(-500, "SHOP", days: 1)
+        #expect(HoldMatcher.pairs([a, b], [first]).isEmpty)
+        #expect(HoldMatcher.pairs([b, a], [first]).isEmpty)
+        #expect(HoldMatcher.pairs([a], [first, second]).isEmpty)
+    }
+
+    @Test("Канал без получателя не устанавливает связь. Два одинаковых платежа различаются отпечатками")
+    func channelAndDuplicates() {
+        let channel = transaction(-500, "MOBILE BANK", pending: true)
+        #expect(!HoldMatcher.matches(hold: channel, posted: transaction(-500, "MOBILE BANK")))
+        let a = transaction(-500, "SHOP", pending: true, fingerprint: "ph:1")
+        let b = transaction(-500, "SHOP", pending: true, fingerprint: "ph:2")
+        let first = transaction(-500, "SHOP", fingerprint: "h:1")
+        let second = transaction(-500, "SHOP", fingerprint: "h:2")
+        let result = HoldMatcher.resolve(new: [second, first], existing: [a, b], statementFingerprints: [], period: nil)
+        #expect(result.replaced == [first.id: a, second.id: b])
+    }
+
     @Test("Холд, которого нет в выписке спустя месяц, отменён; свежий и всё ещё в обработке остаются")
     func cancels() {
         let old = transaction(-500, "OLD", pending: true, fingerprint: "ph:old")
