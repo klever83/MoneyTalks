@@ -5,7 +5,7 @@ import StatementImport
 /// БНБ-Банк: «Выписка по счёту» из интернет-банка, PDF.
 ///
 /// Первая страница — сводка (период, валюта, карта, остатки и обороты), со второй идёт таблица
-/// из девяти колонок, шапка повторяется на каждой странице: дата отображения по счёту, дата и время
+/// из девяти колонок с необязательным повтором шапки: дата отображения по счёту, дата и время
 /// совершения, тип операции, описание, сумма в валюте операции, сумма в валюте счёта, остаток,
 /// город, MCC. Ячейки многострочные и выровнены по верху, суммы со знаком через пробел: `- 11.45 BYN`.
 ///
@@ -62,21 +62,32 @@ public struct BNBBankParser: StatementParser {
         }
         guard let accountCurrency else { throw .missingColumn("Валюта счёта") }
 
-        // Каждая страница таблицы со своей шапкой: колонки берутся по ней, а данные идут до номера страницы.
         var table: [[String]] = []
-        for page in layout.pages {
-            guard let header = Self.header(in: page.lines) else { continue }
-            let boundaries = TableExtractor.columnBoundaries(for: Array(page.lines[header]), minGap: 4)
-            guard boundaries.count == Self.columnCount - 1 else { throw .missingColumn("Шапка таблицы") }
-            let body = page.lines[(header.upperBound)...]
-            let end = body.firstIndex { $0.text.wholeMatch(of: /\d+\/\d+/) != nil } ?? page.lines.endIndex
-            table += TableExtractor.rows(Array(page.lines[header.upperBound..<end]), boundaries: boundaries) { cells in
-                cells[1].firstMatch(of: /^\d{2}\.\d{2}\.\d{4}/) != nil
+        var warnings: [ParseWarning] = []
+        var lastBoundaries: [CGFloat]?
+        for (index, page) in layout.pages.enumerated() {
+            let header = Self.header(in: page.lines)
+            let body = page.lines[(header?.upperBound ?? 0)...].prefix { $0.text.wholeMatch(of: /\d+\/\d+/) == nil }
+            if let header {
+                let boundaries = TableExtractor.columnBoundaries(for: Array(page.lines[header]), minGap: 4)
+                guard boundaries.count == Self.columnCount - 1 else { throw .missingColumn("Шапка таблицы") }
+                lastBoundaries = boundaries
+                table += TableExtractor.rows(Array(body), boundaries: boundaries) { cells in
+                    cells[1].firstMatch(of: /^\d{2}\.\d{2}\.\d{4}/) != nil
+                }
+            } else {
+                let continuation = Self.continuation(in: body, boundaries: lastBoundaries, currency: accountCurrency)
+                table += continuation.rows
+                if continuation.incomplete {
+                    warnings.append(ParseWarning(
+                        line: nil,
+                        message: "Импорт неполный. Проверьте операции на странице \(index + 1) без шапки таблицы."
+                    ))
+                }
             }
         }
 
         var rows: [ParsedRow] = []
-        var warnings: [ParseWarning] = []
         var pendingDates: [Date] = []
         for (index, cells) in table.enumerated() {
             guard let bookedAt = BYDate.dateTime(cells[1]),
@@ -147,6 +158,33 @@ public struct BNBBankParser: StatementParser {
             rows: rows,
             warnings: warnings
         )
+    }
+
+    /// На странице без шапки ищем признаки операции независимо от координат: при сдвиге
+    /// колонок нужно предупредить о пропуске, даже если итоговый остаток сошёлся.
+    private static func continuation(
+        in lines: ArraySlice<TextLine>, boundaries: [CGFloat]?, currency: Currency
+    ) -> (rows: [[String]], incomplete: Bool) {
+        func looksLikeOperation(_ text: String) -> Bool {
+            // Две даты либо статус и дата. Если одна дата потеряна, ищем как минимум
+            // две суммы, чтобы не принять дату справки и одиночную сумму за операцию.
+            if text.contains(/^(?:В обработке|\d{2}\.\d{2}\.\d{4}(?: [\d:]+)?) \d{2}\.\d{2}\.\d{4}/) { return true }
+            return text.contains(/\d{2}\.\d{2}\.\d{4}/)
+                && text.matches(of: /(?:^| )[+-]?\d+[.,]\d{2}(?= |$)/).count >= 2
+        }
+
+        guard let start = lines.firstIndex(where: { looksLikeOperation($0.text) }) else { return ([], false) }
+        guard let boundaries else { return ([], true) }
+        let candidates = TableExtractor.rows(Array(lines[start...]), boundaries: boundaries) { cells in
+            looksLikeOperation(cells.filter { !$0.isEmpty }.joined(separator: " "))
+        }
+        // Импортируем только строки, совпадающие с разметкой последней шапки.
+        let rows = candidates.filter { cells in
+            (cells[0].hasPrefix("В обработке") || cells[0].contains(/^\d{2}\.\d{2}\.\d{4}/))
+                && BYDate.dateTime(cells[1]) != nil && !cells[2].isEmpty
+                && money(cells[4]) != nil && money(cells[5])?.currency == currency
+        }
+        return (rows, rows.isEmpty || rows.count != candidates.count)
     }
 
     /// Строки шапки таблицы на странице: от строки с «Остаток» до строки, которая начинается со «счёту».

@@ -116,6 +116,100 @@ struct BNBBankParserTests {
         return calendar
     }
 
+    /// Варианты netZero и alternateHeader из синтетической проверки PDF.
+    private static func continuation(netZero: Bool) -> PDFFixture {
+        var pdf = statement(opening: "100.00", closing: netZero ? "99.99" : "112.32")
+        pdf.pages.removeLast()
+        pdf.pages[1].removeAll { $0.y >= 169 }
+        func row(_ y: CGFloat, _ date: String, _ time: String, _ name: String, _ amount: String, _ balance: String) {
+            pdf.text(date + " 12:00:", x: 55, y: y)
+            pdf.text("00", x: 82, y: y + 10)
+            pdf.text(date, x: 124, y: y)
+            pdf.text(time, x: 129, y: y + 10)
+            pdf.text("Безналичная оплата", x: 173, y: y)
+            pdf.text(name, x: 263, y: y)
+            pdf.text("PART-" + name, x: 263, y: y + 10)
+            pdf.text(amount, x: 325, y: y)
+            pdf.text("BYN", x: 339, y: y + 10)
+            pdf.text(amount, x: 379, y: y)
+            pdf.text("BYN", x: 384, y: y + 10)
+            pdf.text(balance, x: 416, y: y)
+            pdf.text("BLR", x: 467, y: y)
+            pdf.text("5411", x: 513, y: y)
+        }
+        row(169, "28.10.2026", "23:59:59", "NORTH", "- 0.01", "99.99")
+        if !netZero { row(205, "29.10.2026", "00:00:00", "EAST", "12.34", "112.33") }
+        pdf.text("2/3", x: 538, y: 826)
+        pdf.newPage()
+        if netZero { row(120, "29.10.2026", "00:00:00", "EAST", "0.01", "100.00") }
+        row(netZero ? 156 : 120, "30.10.2026", "00:00:01", "SOUTH", "- 0.01", netZero ? "99.99" : "112.32")
+        pdf.text("3/3", x: 538, y: 826)
+        return pdf
+    }
+
+    @Test("Без повторной шапки читаются и одна операция, и пара с нулевой суммой", arguments: [true, false])
+    func missingHeader(netZero: Bool) throws {
+        let statement = try Self.parse(Self.continuation(netZero: netZero))
+        #expect(statement.rows.map(\.amount.minorUnits) == [-1, netZero ? 1 : 1_234, -1])
+        #expect(statement.rows.map(\.description) == ["NORTH PART-NORTH", "EAST PART-EAST", "SOUTH PART-SOUTH"])
+        #expect(statement.rows.allSatisfy { $0.amount.currency == .byn && $0.mcc == 5411 && !$0.isPending })
+        #expect(statement.warnings.isEmpty)
+    }
+
+    @Test("Продолжения сохраняют одинаковые операции, пустая и служебная страницы не дают строк и предупреждений")
+    func repeatedContinuation() throws {
+        var pdf = Self.continuation(netZero: true)
+        pdf.newPage()
+        pdf.newPage()
+        pdf.text("Справка", x: 55, y: 120)
+        pdf.text("31.10.2026 10:00:00", x: 124, y: 120)
+        pdf.text("100.00 BYN", x: 379, y: 120)
+        pdf.text("5/6", x: 538, y: 826)
+        pdf.pages.append(pdf.pages[2])
+        let statement = try Self.parse(pdf)
+        #expect(statement.rows.map(\.amount.minorUnits) == [-1, 1, -1, 1, -1])
+        #expect(statement.rows.suffix(2).elementsEqual(statement.rows.dropFirst().prefix(2)))
+        #expect(statement.warnings.isEmpty)
+    }
+
+    @Test("При сдвиге колонок нулевой итог не скрывает пропуск страницы")
+    func uncertainContinuation() throws {
+        var pdf = Self.continuation(netZero: true)
+        for index in pdf.pages[2].indices { pdf.pages[2][index].x += 45 }
+        let statement = try Self.parse(pdf)
+        #expect(statement.rows.map(\.amount.minorUnits) == [-1])
+        #expect(statement.warnings.count == 1)
+        #expect(statement.warnings.first?.message.contains("странице 3") == true)
+    }
+
+    @Test("Повреждённая строка без даты совершения не мешает прочитать соседнюю")
+    func partialContinuation() throws {
+        var pdf = Self.continuation(netZero: true)
+        pdf.pages[2].removeAll { $0.x == 124 && $0.y == 120 }
+        let statement = try Self.parse(pdf)
+        #expect(statement.rows.map(\.description) == ["NORTH PART-NORTH", "SOUTH PART-SOUTH"])
+        #expect(statement.warnings.contains { $0.message.contains("странице 3") })
+    }
+
+    @Test("До первой шапки парсер предупреждает о пропуске и не угадывает границы колонок")
+    func missingFirstHeader() throws {
+        var pdf = Self.statement()
+        pdf.pages[1].removeAll { $0.y < 169 }
+        let statement = try Self.parse(pdf)
+        #expect(statement.rows.map(\.amount.minorUnits) == [1_047, -441])
+        #expect(statement.warnings.contains { $0.message.contains("странице 2") })
+    }
+
+    @Test("Проведённые операции и холды читаются так же, как при повторной шапке")
+    func pendingContinuation() throws {
+        var pdf = Self.statement()
+        let expected = try Self.parse(pdf)
+        pdf.pages[2].removeAll { $0.y < 90 }
+        let actual = try Self.parse(pdf)
+        #expect(actual.rows == expected.rows)
+        #expect(actual.warnings == expected.warnings)
+    }
+
     @Test("Операции со всех страниц таблицы: суммы, описания, MCC")
     func rows() throws {
         let rows = try Self.parse(Self.statement()).rows
