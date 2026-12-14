@@ -238,7 +238,156 @@ extension ImportModelTests {
         }
     }
 
-    @Test("Два превью не могут занять один платёж, даже если первая партия не добавила операций")
+    @Test("После изменения описания исходная операция снова доступна для сверки и независимого отката",
+          arguments: ["original", "first", "second"])
+    func revisedStatement(rollback: String) async throws {
+        let original = try await history([payment("Карта")])
+        let first = try await comparison([payment("Кофе")])
+        let initial = try #require(first.postingMatches)
+        let saved = try #require(initial.groups.first?.saved.first)
+        await first.setAllSinglePostings(true, reviewID: initial.id)
+        first.overlapAccepted = true
+        await first.confirm()
+        try #require(first.phase == .done(imported: 0))
+        let firstPlan = try #require(first.plan)
+        let second = try await comparison([payment("Кофе на вокзале")], batches: 2, fileName: "Обновление.csv")
+        let revised = try #require(second.postingMatches)
+        try #require(revised.groups.first?.saved.map(\.id) == [saved.id])
+        #expect(second.postingSelection.isEmpty && second.plan?.newTransactions.count == 1)
+        await second.setAllSinglePostings(true, reviewID: revised.id)
+        second.overlapAccepted = true
+        await second.confirm()
+        try #require(second.phase == .done(imported: 0))
+        let secondPlan = try #require(second.plan)
+        let firstFingerprint = try #require(firstPlan.excludedPostings.first?.fingerprint)
+        let secondFingerprint = try #require(secondPlan.excludedPostings.first?.fingerprint)
+        let originalFingerprint = try #require(saved.fingerprint)
+        let all: Set<String> = [originalFingerprint, firstFingerprint, secondFingerprint]
+        #expect(try await transactions.fingerprints(accountID: original.accountID) == all)
+        #expect(try await transactions.transactions(TransactionQuery()) == [saved])
+        for name in ["Кофе", "Кофе на вокзале"] {
+            let again = try await comparison([payment(name)], batches: 3, fileName: "Повтор.csv")
+            #expect(again.plan?.duplicates == 1 && again.plan?.hasChanges == false)
+        }
+        let repo = GRDBImportRepository(database: database)
+        let chosen = rollback == "first" ? firstPlan : secondPlan
+        try await repo.rollback(rollback == "original" ? original.id : chosen.batchID)
+        if rollback == "original" {
+            #expect(try await transactions.fingerprints(accountID: original.accountID).isEmpty)
+            #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+        } else {
+            let kept = rollback == "first" ? secondFingerprint : firstFingerprint
+            #expect(try await transactions.fingerprints(accountID: original.accountID) == [originalFingerprint, kept])
+            #expect(try await transactions.transactions(TransactionQuery()) == [saved])
+            let retry = try await comparison(chosen.statement.rows, batches: 2, fileName: "Повтор.csv")
+            #expect(retry.postingMatches?.possibleCount == 1)
+        }
+    }
+
+    @Test("Два подтверждённых описания одного платежа не поглощают вторую покупку в одном файле",
+          arguments: ["Карта", "Кофе", "Кафе"])
+    func confirmedMultiplicity(second: String) async throws {
+        let batch = try await history([payment("Карта")])
+        for (index, title) in ["Кофе", "Кафе"].enumerated() {
+            let model = try await comparison([payment(title)], batches: index + 1, fileName: "\(title).csv")
+            let review = try #require(model.postingMatches)
+            await model.setAllSinglePostings(true, reviewID: review.id)
+            model.overlapAccepted = true
+            await model.confirm()
+            try #require(model.phase == .done(imported: 0))
+        }
+        let rows = [payment("Кофе"), payment(second)]
+        let combined = try await comparison(rows, batches: 3, fileName: "Вместе.csv")
+        let plan = try #require(combined.plan)
+        #expect(plan.duplicates == 1 && plan.newTransactions.count == 1)
+        #expect(combined.postingMatches?.possibleCount ?? 0 == 0)
+        if second == "Карта" {
+            // Прямое совпадение имеет приоритет даже в конце документа.
+            #expect(plan.newTransactions.first?.merchantRaw == "Кофе")
+        }
+        combined.overlapAccepted = true
+        await combined.confirm()
+        try #require(combined.phase == .done(imported: 1))
+        var balances = accounts.observeBalances().makeAsyncIterator()
+        #expect(try await balances.next()?[batch.accountID]?.minorUnits == 9_000)
+        let retry = try await comparison(rows, batches: 4, fileName: "Вместе.csv")
+        #expect(retry.plan?.duplicates == 2 && retry.plan?.hasChanges == false)
+    }
+
+    @Test("Уже подтверждённое описание занимает платёж только в файле с этим описанием")
+    func confirmationScope() async throws {
+        let batch = try await history([payment("Карта")])
+        let first = try await comparison([payment("Кофе")])
+        let review = try #require(first.postingMatches)
+        await first.setAllSinglePostings(true, reviewID: review.id)
+        first.overlapAccepted = true
+        await first.confirm()
+        try #require(first.phase == .done(imported: 0))
+
+        let mixed = try await comparison([payment("Кофе"), payment("Кофе с собой")],
+                                         batches: 2, fileName: "Ещё.csv", opening: 20_000)
+        #expect(mixed.plan?.duplicates == 1 && mixed.plan?.newTransactions.count == 1)
+        #expect(mixed.postingMatches?.groups.isEmpty == true)
+        #expect(mixed.plan?.proposedOpeningBalance?.minorUnits == 20_000 && mixed.plan?.updatesOpeningBalance == false)
+
+        // У счёта есть решение для другого описания. В этом файле совпадает
+        // только исходная строка, поэтому применяется обычный начальный остаток.
+        var earlier = payment("Раньше", -2_000)
+        earlier.bookedAt = Self.day.addingTimeInterval(-86_400)
+        earlier.postedAt = earlier.bookedAt
+        let full = try await comparison([earlier, payment("Карта")], batches: 2,
+                                        fileName: "Расширенная.csv", opening: 12_000)
+        #expect(full.plan?.proposedOpeningBalance == nil && full.plan?.updatesOpeningBalance == true)
+        full.overlapAccepted = true
+        await full.confirm()
+        try #require(full.phase == .done(imported: 1))
+        var balances = accounts.observeBalances().makeAsyncIterator()
+        #expect(try await balances.next()?[batch.accountID]?.minorUnits == 9_500)
+    }
+
+    @Test("Обычная выписка с точным дублем расширяет историю и сохраняет итог 75 BYN в обоих порядках",
+          arguments: [false, true])
+    func ordinaryExtension(longFirst: Bool) async throws {
+        let recent = payment("Кофе")
+        var earlier = payment("Билеты", -2_000)
+        earlier.bookedAt = Self.day.addingTimeInterval(-86_400)
+        earlier.postedAt = earlier.bookedAt
+        let full = [earlier, recent]
+        let first = makeModel(FakeParser(bank: prior,
+                                         openingBalance: Money(minorUnits: longFirst ? 10_000 : 8_000, currency: .byn),
+                                         rows: longFirst ? full : [recent]))
+        let a = Task { await first.observeAccounts() }
+        let b = Task { await first.observeBatches() }
+        defer { a.cancel(); b.cancel() }
+        await first.open(try file("Первая.csv", "Первая"))
+        try await waitUntil { !first.overlapBlocksImport }
+        await first.confirm()
+        let id = try #require(first.plan?.account.id)
+        var before = accounts.observeBalances().makeAsyncIterator()
+        #expect(try await before.next()?[id]?.minorUnits == 7_500)
+        let second = try await comparison(longFirst ? [recent] : full, opening: longFirst ? 8_000 : 10_000)
+        let plan = try #require(second.plan)
+        #expect(plan.duplicates == 1 && plan.proposedOpeningBalance == nil)
+        #expect(plan.updatesOpeningBalance == !longFirst)
+        #expect(plan.account.openingBalance.minorUnits == 10_000)
+        if !longFirst {
+            second.overlapAccepted = true
+            await second.confirm()
+            try #require(second.phase == .done(imported: 1))
+        } else {
+            #expect(!plan.hasChanges)
+        }
+        var after = accounts.observeBalances().makeAsyncIterator()
+        #expect(try await after.next()?[id]?.minorUnits == 7_500)
+        #expect(try await transactions.transactions(TransactionQuery()).count == 2)
+        if !longFirst {
+            try await GRDBImportRepository(database: database).rollback(plan.batchID)
+            var restored = accounts.observeBalances().makeAsyncIterator()
+            #expect(try await restored.next()?[id]?.minorUnits == 7_500)
+        }
+    }
+
+    @Test("Конкурирующее подтверждение отменяет устаревшее превью, новая сверка снова предлагает платёж")
     func postingRace() async throws {
         let batch = try await history([payment("Карта")])
         let first = try await comparison([payment("Кофе")])
@@ -256,7 +405,61 @@ extension ImportModelTests {
         #expect(try await transactions.transactions(TransactionQuery()).count == 1)
         #expect(try await transactions.fingerprints(accountID: batch.accountID).count == 2)
         let retry = try await comparison([payment("Такси")], batches: 2, fileName: "Ещё.csv")
-        #expect(retry.postingMatches?.groups.isEmpty == true && retry.plan?.newTransactions.count == 1)
+        #expect(retry.postingMatches?.possibleCount == 1 && retry.plan?.newTransactions.count == 1)
+    }
+
+    @Test("Параллельное сохранение выбора для того же файла не позволяет создать второй счёт")
+    func postingDuplicateAccountRace() async throws {
+        _ = try await history([payment("Карта")])
+        let first = try await comparison([payment("Кофе")])
+        let second = try await comparison([payment("Кофе")])
+        await second.setTarget(.new)
+        let observation = Task { await second.observePostingMatches() }
+        try await waitUntil { second.postingMatches != nil }
+        observation.cancel()
+        await observation.value
+        second.overlapAccepted = true
+        try #require(!second.overlapBlocksImport)
+        let review = try #require(first.postingMatches)
+        await first.setAllSinglePostings(true, reviewID: review.id)
+        first.overlapAccepted = true
+        await first.confirm()
+        try #require(first.phase == .done(imported: 0))
+        // Состав операций не изменился. Второе превью ещё не видит новую партию.
+        await second.confirm()
+        #expect(second.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        var live = accounts.observeAccounts().makeAsyncIterator()
+        #expect(try await live.next()?.count == 1)
+        #expect(try await transactions.transactions(TransactionQuery()).count == 1)
+    }
+
+    @Test("Откат и повторное решение с тем же отпечатком не подменяют снимок открытого превью")
+    func postingReassigned() async throws {
+        let source = try await history([payment("Магазин А"), payment("Магазин Б")])
+        func choose(_ index: Int) async throws -> UUID {
+            let model = try await comparison([payment("Кофе")])
+            let review = try #require(model.postingMatches)
+            let group = try #require(review.groups.first)
+            try #require(group.saved.count == 2 && group.incoming.count == 1)
+            await model.setPosting(group.incoming[0].id, matching: group.saved[index].id, reviewID: review.id)
+            model.overlapAccepted = true
+            await model.confirm()
+            try #require(model.phase == .done(imported: 0))
+            return try #require(model.plan?.batchID)
+        }
+        let first = try await choose(0)
+        let pending = try await comparison([payment("Кофе"), payment("Чай")], batches: 2, fileName: "Сводная.csv")
+        let review = try #require(pending.postingMatches)
+        try #require(review.possibleCount == 1)
+        await pending.setAllSinglePostings(true, reviewID: review.id)
+        pending.overlapAccepted = true
+        let previous = try await transactions.fingerprints(accountID: source.accountID)
+        try await GRDBImportRepository(database: database).rollback(first)
+        _ = try await choose(1)
+        #expect(try await transactions.fingerprints(accountID: source.accountID) == previous)
+        await pending.confirm()
+        #expect(pending.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        #expect(try await transactions.fingerprints(accountID: source.accountID) == previous)
     }
 
     @Test("Ошибка перевода после вставки решения откатывает и отпечаток, и партию")

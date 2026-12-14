@@ -272,6 +272,26 @@ extension AppDatabase {
             }
         }
 
+        migrator.registerMigration("v19-posting-exclusions-per-batch") { db in
+            // В v18 UNIQUE(transactionID) встроен в таблицу SQLite. Заменяем
+            // таблицу целиком, сохраняя решения и совместимость с копиями v18.
+            try db.rename(table: "importPostingExclusions", to: "previousPostingExclusions")
+            try db.create(table: "importPostingExclusions") { t in
+                t.column("batchID", .blob).notNull().references("importBatches", onDelete: .cascade)
+                t.column("accountID", .blob).notNull().references("accounts", onDelete: .cascade)
+                t.column("fingerprint", .text).notNull()
+                t.column("transactionID", .blob).notNull().indexed().references("transactions", onDelete: .cascade)
+                t.primaryKey(["accountID", "fingerprint"])
+                // Индекс покрывает и поиск по batchID при откате второй выписки.
+                t.uniqueKey(["batchID", "transactionID"])
+            }
+            try db.execute(sql: """
+                INSERT INTO importPostingExclusions (batchID, accountID, fingerprint, transactionID)
+                SELECT batchID, accountID, fingerprint, transactionID FROM previousPostingExclusions
+                """)
+            try db.drop(table: "previousPostingExclusions")
+        }
+
         return migrator
     }
 

@@ -210,18 +210,36 @@ public struct GRDBTransactionRepository: TransactionRepository {
     /// Удалённые пользователем операции и подтверждённые повторы одинаково
     /// защищены от повторной загрузки, пока соответствующий импорт не отменён.
     public func fingerprints(accountID: Account.ID) async throws -> Set<String> {
+        try await importFingerprints(accountID: accountID).all
+    }
+
+    /// Отпечатки и их происхождение читаются в одной транзакции. Между
+    /// выборками нельзя потерять причину пропуска из-за параллельного отката.
+    public func importFingerprints(accountID: Account.ID) async throws -> ImportFingerprints {
         try await database.writer.read { db in
-            try Self.fingerprints(accountID: accountID, in: db)
+            try Self.importFingerprints(accountID: accountID, in: db)
         }
     }
 
-    /// Превью и атомарная проверка перед записью должны видеть одни и те же отпечатки.
-    fileprivate static func fingerprints(accountID: Account.ID, in db: Database) throws -> Set<String> {
-        try String.fetchSet(db, sql: """
+    /// История привязана к счёту. Дата покупки может лежать за пределами
+    /// окна поиска переводов, поэтому исходный отпечаток читаем здесь же.
+    fileprivate static func importFingerprints(accountID: Account.ID, in db: Database) throws -> ImportFingerprints {
+        let exact = try String.fetchSet(db, sql: """
             SELECT fingerprint FROM transactions WHERE accountID = ? AND fingerprint IS NOT NULL
-            UNION ALL
-            SELECT fingerprint FROM importPostingExclusions WHERE accountID = ?
-            """, arguments: [accountID.rawValue, accountID.rawValue])
+            """, arguments: [accountID.rawValue])
+        let rows = try Row.fetchCursor(db, sql: """
+            SELECT e.fingerprint, e.transactionID, e.batchID, t.fingerprint AS original
+            FROM importPostingExclusions e JOIN transactions t ON t.id = e.transactionID
+            WHERE e.accountID = ?
+            """, arguments: [accountID.rawValue])
+        var confirmed: [String: ImportFingerprints.Confirmation] = [:]
+        while let row = try rows.next() {
+            confirmed[row["fingerprint"]] = ImportFingerprints.Confirmation(
+                transactionID: FinanceTransaction.ID(row["transactionID"]),
+                originalFingerprint: row["original"], batchID: row["batchID"]
+            )
+        }
+        return ImportFingerprints(exact: exact, confirmed: confirmed)
     }
 
     fileprivate static func request(for query: TransactionQuery) -> QueryInterfaceRequest<TransactionRecord> {
@@ -231,9 +249,6 @@ public struct GRDBTransactionRepository: TransactionRepository {
         }
         if let ids = query.importBatchIDs {
             request = request.filter(ids.contains(Column("importBatchID")))
-        }
-        if query.onlyUnmatchedPostings {
-            request = request.filter(sql: "id NOT IN (SELECT transactionID FROM importPostingExclusions)")
         }
         if let interval = query.interval {
             request = request.filter(Column("bookedAt") >= interval.start && Column("bookedAt") < interval.end)
@@ -475,6 +490,14 @@ public struct GRDBImportRepository: ImportRepository {
             let batches = try ImportBatchRecord
                 .filter(Column("rolledBackAt") == nil && Column("bankName") == batch.bankName)
                 .fetchAll(db).map(\.domain)
+            // Партия из одних решений не входит в пересечения по периоду.
+            // Если другое превью успело сохранить тот же файл, проверяем и его счёт.
+            if let hash = batch.fileHash,
+               let previous = batches.filter({ $0.fileHash == hash }).max(by: { $0.importedAt < $1.importedAt }),
+               previous.accountID != batch.accountID,
+               live.contains(where: { $0.id == previous.accountID && $0.kind != .cash && $0.currency == currency }) {
+                throw ImportCommitError.stalePreview
+            }
             let current = ImportBatch.overlaps(in: batches, accounts: live, bankName: batch.bankName,
                                                currency: currency, period: period)
             guard Set(current.map(\.id)) == accepted else { throw ImportCommitError.stalePreview }
@@ -496,11 +519,12 @@ public struct GRDBImportRepository: ImportRepository {
                 throw ImportCommitError.stalePreview
             }
         }
-        let fingerprints = try GRDBTransactionRepository.fingerprints(accountID: batch.accountID, in: db)
+        let fingerprints = try GRDBTransactionRepository.importFingerprints(accountID: batch.accountID, in: db)
         let earliest = try Date.fetchOne(
             db, sql: "SELECT MIN(bookedAt) FROM transactions WHERE accountID = ? AND deletedAt IS NULL", arguments: [id]
         )
-        guard fingerprints == snapshot.fingerprints, earliest == snapshot.earliest else {
+        guard fingerprints.exact == snapshot.fingerprints, fingerprints.confirmed == snapshot.confirmedPostings,
+              earliest == snapshot.earliest else {
             throw ImportCommitError.stalePreview
         }
     }
@@ -515,7 +539,7 @@ public struct GRDBImportRepository: ImportRepository {
             guard snapshot.excludedPostings.isEmpty else { throw ImportCommitError.stalePreview }
             return
         }
-        let query = TransactionQuery.unmatchedPostings(in: Set(overlapping.map(\.id)))
+        let query = TransactionQuery.postings(in: Set(overlapping.map(\.id)))
         let current = try GRDBTransactionRepository.request(for: query).fetchAll(db).map(\.domain)
         guard Set(current) == reviewed else { throw ImportCommitError.stalePreview }
         guard !snapshot.excludedPostings.isEmpty else { return }
@@ -524,11 +548,13 @@ public struct GRDBImportRepository: ImportRepository {
         let byID = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
         var used = snapshot.fingerprints.union(transactions.compactMap(\.fingerprint))
         for (id, incoming) in snapshot.excludedPostings {
-            guard let saved = byID[id], let savedBatch = saved.importBatchID, targetBatches.contains(savedBatch),
+            guard !snapshot.usedPostingIDs.contains(id), let saved = byID[id],
+                  let savedBatch = saved.importBatchID, targetBatches.contains(savedBatch),
                   saved.accountID == account.id, incoming.accountID == account.id,
                   incoming.amount.currency == account.currency, incoming.importBatchID == batch.id,
                   let key = PostingKey(saved), PostingKey(incoming) == key,
-                  let fingerprint = incoming.fingerprint, used.insert(fingerprint).inserted
+                  let fingerprint = incoming.fingerprint, snapshot.confirmedPostings[fingerprint] == nil,
+                  used.insert(fingerprint).inserted
             else { throw ImportCommitError.stalePreview }
         }
     }

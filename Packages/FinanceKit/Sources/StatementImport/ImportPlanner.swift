@@ -142,7 +142,8 @@ public enum ImportPlanner {
 
     /// План импорта.
     /// - Parameters:
-    ///   - existingFingerprints: отпечатки уже сохранённых операций выбранного счёта.
+    ///   - existingFingerprints: только собственные отпечатки операций выбранного счёта.
+    ///   - confirmedPostings: ранее подтверждённые описания тех же платежей из других выписок.
     ///   - existingAccounts: все счета приложения (для кошельков наличных).
     ///   - earliestTransactionDate: дата самой ранней неудалённой операции выбранного счёта,
     ///     `nil`, если операций нет. Нужна, чтобы взять начальный остаток из более ранней выписки.
@@ -161,6 +162,7 @@ public enum ImportPlanner {
         account: Account,
         isNewAccount: Bool,
         existingFingerprints: Set<String>,
+        confirmedPostings: [String: ImportFingerprints.Confirmation] = [:],
         existingAccounts: [Account],
         earliestTransactionDate: Date?,
         deletedAccountIDs: Set<Account.ID> = [],
@@ -181,7 +183,23 @@ public enum ImportPlanner {
                 of: &account, from: statement, earliestTransactionDate: earliestTransactionDate
             )
         }
-        let split = ImportDeduplicator.split(statement.rows, accountID: account.id, existing: existingFingerprints)
+        let ordered = ImportDeduplicator.fingerprints(for: statement.rows, accountID: account.id)
+        let statementFingerprints = Set(ordered)
+        // Сначала учитываем прямое совпадение, даже если исходная строка в конце файла.
+        // Из разных подтверждённых описаний одного платежа зачесть можно только одно.
+        var existing = existingFingerprints
+        var usedPostingIDs = Set<FinanceTransaction.ID>()
+        if !bank.hasOverlappingFormats {
+            existing.formUnion(confirmedPostings.keys)
+        } else if !confirmedPostings.isEmpty {
+            for fingerprint in ordered {
+                guard let prior = confirmedPostings[fingerprint], !existing.contains(fingerprint),
+                      prior.originalFingerprint.map(statementFingerprints.contains) != true,
+                      usedPostingIDs.insert(prior.transactionID).inserted else { continue }
+                existing.insert(fingerprint)
+            }
+        }
+        let split = ImportDeduplicator.split(statement.rows, accountID: account.id, existing: existing)
         var imported = split.new.map { row, fingerprint in
             FinanceTransaction(
                 // Постоянный идентификатор: превью можно пересчитать, а снятые связи останутся теми же.
@@ -207,7 +225,6 @@ public enum ImportPlanner {
         // Если строка могла пропасть, соседняя покупка на ту же сумму не доказывает
         // проведение холда. Не снимаем его ни по совпадению, ни по давности.
         let complete = statement.warnings.allSatisfy(\.isInformational)
-        let statementFingerprints = Set(ImportDeduplicator.fingerprints(for: statement.rows, accountID: account.id))
         let holds = HoldMatcher.resolve(
             new: imported,
             existing: accountTransactions.filter { $0.accountID == account.id },
@@ -243,6 +260,9 @@ public enum ImportPlanner {
         let candidates = bank.hasOverlappingFormats ? imported.filter {
             $0.postedAt != nil && !$0.isPending && !$0.amount.isZero
                 && $0.amount.currency == account.currency && holds.replaced[$0.id] == nil
+                // Второе описание уже занятого платежа остаётся отдельной строкой.
+                // Его прежнюю связь нельзя переназначить другому платежу молча.
+                && $0.fingerprint.flatMap { confirmedPostings[$0] } == nil
         } : []
         let skipped = isNewAccount ? [] : candidates.filter { excludedPostingIDs.contains($0.id) }
         if !skipped.isEmpty {
@@ -250,12 +270,10 @@ public enum ImportPlanner {
             imported.removeAll { ids.contains($0.id) }
         }
 
-        // В расширенной выписке уже подтверждённые пары отсеялись по отпечаткам.
-        // День проведения может предшествовать первой покупке. Это не основание
-        // без согласия заменить остаток. При полном пересечении его не меняем.
+        // Только подтверждённая пара в этой выписке требует отдельного согласия.
+        // Обычная более ранняя выписка с точным дублем должна обновить остаток.
         var proposedOpeningBalance: Money?
-        if bank.hasOverlappingFormats, updatesOpeningBalance,
-           !skipped.isEmpty || (!split.duplicates.isEmpty && !imported.isEmpty) {
+        if bank.hasOverlappingFormats, updatesOpeningBalance, !skipped.isEmpty || !usedPostingIDs.isEmpty {
             if !imported.isEmpty { proposedOpeningBalance = account.openingBalance }
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false
@@ -334,7 +352,8 @@ public enum ImportPlanner {
                 relatedAccounts: Set(existingAccounts.filter {
                     usedWallets.contains($0.id) || (isNewAccount && $0.bankID == account.bankID && $0.currency == account.currency)
                 }),
-                supersededHolds: Array(holds.replaced.values) + holds.cancelled
+                supersededHolds: Array(holds.replaced.values) + holds.cancelled,
+                confirmedPostings: confirmedPostings, usedPostingIDs: usedPostingIDs
             ),
             isNewAccount: isNewAccount,
             batchID: batchID,

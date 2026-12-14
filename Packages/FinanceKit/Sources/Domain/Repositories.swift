@@ -7,15 +7,12 @@ public struct TransactionQuery: Hashable, Sendable {
     public var limit: Int?
     /// nil — без ограничения, пустое множество — ни одной партии.
     package var importBatchIDs: Set<UUID>?
-    /// При сверке выписок одну сохранённую операцию можно зачесть только один раз.
-    package private(set) var onlyUnmatchedPostings = false
 
-    /// Один и тот же запрос используется в наблюдении превью и при записи.
-    /// Повторно предлагать платежи из уже подтверждённых пар нельзя.
-    package static func unmatchedPostings(in batchIDs: Set<UUID>) -> Self {
+    /// Подтверждение в другом файле не исключает платёж из сверки.
+    /// Занятые в текущей выписке платежи определяет план по её отпечаткам.
+    package static func postings(in batchIDs: Set<UUID>) -> Self {
         var query = Self()
         query.importBatchIDs = batchIDs
-        query.onlyUnmatchedPostings = true
         return query
     }
 
@@ -43,6 +40,36 @@ public enum TransactionReviewError: Error {
     case changed
 }
 
+/// Отпечатки счёта в одном снимке базы. Только подтверждённая пользователем
+/// связь указывает на пересечение форматов. Обычный точный дубль этого не доказывает.
+public struct ImportFingerprints: Equatable, Sendable {
+    /// Несколько выписок могут по-разному описывать один исходный платёж.
+    /// Сохраняем ID партии для обнаружения отката и повторного подтверждения.
+    public struct Confirmation: Equatable, Sendable {
+        public let transactionID: FinanceTransaction.ID
+        public let originalFingerprint: String?
+        public let batchID: UUID
+
+        public init(transactionID: FinanceTransaction.ID, originalFingerprint: String?, batchID: UUID) {
+            self.transactionID = transactionID
+            self.originalFingerprint = originalFingerprint
+            self.batchID = batchID
+        }
+    }
+
+    /// Собственные отпечатки операций, в том числе удалённых пользователем.
+    public let exact: Set<String>
+    /// Дополнительный отпечаток → платёж, с которым пользователь сверил строку.
+    public let confirmed: [String: Confirmation]
+
+    public init(exact: Set<String> = [], confirmed: [String: Confirmation] = [:]) {
+        self.exact = exact
+        self.confirmed = confirmed
+    }
+
+    package var all: Set<String> { exact.union(confirmed.keys) }
+}
+
 public protocol TransactionRepository: Sendable {
     func observeTransactions(_ query: TransactionQuery) -> AsyncThrowingStream<[FinanceTransaction], any Error>
     func transactions(_ query: TransactionQuery) async throws -> [FinanceTransaction]
@@ -59,6 +86,8 @@ public protocol TransactionRepository: Sendable {
     /// Отпечатки операций счёта для дедупликации при импорте, включая удалённые:
     /// удалённая пользователем операция не возвращается при импорте пересекающейся выписки.
     func fingerprints(accountID: Account.ID) async throws -> Set<String>
+    /// Разделяет отпечатки операций и решения о повторах для планирования импорта.
+    func importFingerprints(accountID: Account.ID) async throws -> ImportFingerprints
     /// Дата самой ранней неудалённой операции счёта, `nil`, если операций нет.
     func earliestBookedAt(accountID: Account.ID) async throws -> Date?
     /// Ставит категории только тем операциям, которые всё ещё её ждут: без категории, не закреплённым,
@@ -73,6 +102,11 @@ public protocol TransactionRepository: Sendable {
 }
 
 public extension TransactionRepository {
+    /// У хранилищ без истории сверок все сохранённые отпечатки принадлежат операциям.
+    func importFingerprints(accountID: Account.ID) async throws -> ImportFingerprints {
+        ImportFingerprints(exact: try await fingerprints(accountID: accountID))
+    }
+
     func saveReview(_ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction], rule: CategoryRule?) async throws {
         try await saveReview(transactions, replacing: originals, rule: rule, checking: [])
     }
@@ -123,7 +157,12 @@ public struct TransferLink: Hashable, Sendable {
 /// Состояние, по которому построено превью. Проверяется в транзакции до первой записи.
 public struct ImportSnapshot: Sendable {
     public let account: Account?
+    /// Собственные отпечатки операций. Подтверждённые описания проверяются отдельно.
     public let fingerprints: Set<String>
+    /// При изменении связи состав отпечатков может остаться прежним.
+    package let confirmedPostings: [String: ImportFingerprints.Confirmation]
+    /// Исходные операции, уже зачтённые по подтверждённому отпечатку в этой загрузке.
+    package let usedPostingIDs: Set<FinanceTransaction.ID>
     public let earliest: Date?
     public let relatedAccounts: Set<Account>
     public let supersededHolds: [FinanceTransaction]
@@ -137,10 +176,14 @@ public struct ImportSnapshot: Sendable {
 
     public init(
         account: Account?, fingerprints: Set<String>, earliest: Date?,
-        relatedAccounts: Set<Account>, supersededHolds: [FinanceTransaction]
+        relatedAccounts: Set<Account>, supersededHolds: [FinanceTransaction],
+        confirmedPostings: [String: ImportFingerprints.Confirmation] = [:],
+        usedPostingIDs: Set<FinanceTransaction.ID> = []
     ) {
         self.account = account
         self.fingerprints = fingerprints
+        self.confirmedPostings = confirmedPostings
+        self.usedPostingIDs = usedPostingIDs
         self.earliest = earliest
         self.relatedAccounts = relatedAccounts
         self.supersededHolds = supersededHolds

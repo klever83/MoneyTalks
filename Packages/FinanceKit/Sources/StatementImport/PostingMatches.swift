@@ -25,11 +25,12 @@ package struct PostingMatches: Sendable, Identifiable {
         groups.reduce(0) { $0 + min($1.incoming.count, $1.saved.count) }
     }
 
-    /// Строка, уже зачтённая по точному отпечатку, не покрывает ещё одну покупку
-    /// той же суммы. Вторые стороны снятий в кошельках к выписке счёта не относятся.
+    /// Строка, уже зачтённая в текущем файле по точному или подтверждённому
+    /// отпечатку, не покрывает ещё одну покупку той же суммы. В следующем
+    /// файле платёж можно предложить заново, если его описание изменилось.
     package init(
         incoming: [FinanceTransaction], saved: [FinanceTransaction], accounts: [UUID: Account.ID],
-        target: Account.ID?, statementFingerprints: Set<String>
+        target: Account.ID?, statementFingerprints: Set<String>, usedPostingIDs: Set<FinanceTransaction.ID> = []
     ) {
         reviewed = Set(saved)
         var rows: [PostingKey: [FinanceTransaction]] = [:]
@@ -46,6 +47,7 @@ package struct PostingMatches: Sendable, Identifiable {
             guard let id = row.importBatchID, accounts[id] == row.accountID,
                   let key = PostingKey(row), let limit = rows[key]?.count else { continue }
             if row.accountID == target {
+                if usedPostingIDs.contains(row.id) { continue }
                 if let fingerprint = row.fingerprint, statementFingerprints.contains(fingerprint) { continue }
                 history[key, default: []].append(row)
             }

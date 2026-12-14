@@ -125,6 +125,7 @@ final class ImportModel {
         let batchID: UUID
         let accountID: Account.ID
         let incoming: [FinanceTransaction.ID]
+        let usedPostingIDs: Set<FinanceTransaction.ID>
         let accounts: [UUID: Account.ID]
     }
 
@@ -135,6 +136,7 @@ final class ImportModel {
         guard !matching.isEmpty else { return nil }
         return PostingQuery(
             batchID: plan.batchID, accountID: plan.account.id, incoming: plan.postingCandidates.map(\.id),
+            usedPostingIDs: plan.snapshot.usedPostingIDs,
             accounts: Dictionary(uniqueKeysWithValues: matching.map { ($0.id, $0.accountID) })
         )
     }
@@ -150,18 +152,19 @@ final class ImportModel {
 
     var postingCounts: [UUID: Int] { postingMatches?.counts ?? [:] }
 
-    /// Сравниваем только ещё не использованные строки показанных партий.
+    /// Отображаем все подходящие платежи, которые не зачтены в текущем файле.
     /// Изменение истории после выбора не должно перенести решение на другую покупку.
     func observePostingMatches() async {
         guard let key = postingQuery, let plan else { return }
-        let query = TransactionQuery.unmatchedPostings(in: Set(key.accounts.keys))
+        let query = TransactionQuery.postings(in: Set(key.accounts.keys))
         do {
             for try await saved in transactionRepository.observeTransactions(query) {
                 guard !Task.isCancelled, key == postingQuery else { return }
                 let matches = await Task.detached(priority: .userInitiated) {
                     PostingMatches(
                         incoming: plan.postingCandidates, saved: saved, accounts: key.accounts,
-                        target: plan.isNewAccount ? nil : plan.account.id, statementFingerprints: plan.statementFingerprints
+                        target: plan.isNewAccount ? nil : plan.account.id, statementFingerprints: plan.statementFingerprints,
+                        usedPostingIDs: key.usedPostingIDs
                     )
                 }.value
                 guard !Task.isCancelled, key == postingQuery else { return }
@@ -572,7 +575,7 @@ final class ImportModel {
             isNew = false
         }
         do {
-            let fingerprints = isNew ? [] : try await transactionRepository.fingerprints(accountID: account.id)
+            let fingerprints = isNew ? ImportFingerprints() : try await transactionRepository.importFingerprints(accountID: account.id)
             let earliest = isNew ? nil : try await transactionRepository.earliestBookedAt(accountID: account.id)
             let dates = statement.rows.map(\.bookedAt)
             let window = TransferMatcher.defaultWindow
@@ -596,7 +599,8 @@ final class ImportModel {
                 bank: bank,
                 account: account,
                 isNewAccount: isNew,
-                existingFingerprints: fingerprints,
+                existingFingerprints: fingerprints.exact,
+                confirmedPostings: fingerprints.confirmed,
                 existingAccounts: previewAccounts,
                 earliestTransactionDate: earliest,
                 deletedAccountIDs: deletedAccounts,
@@ -640,6 +644,7 @@ final class ImportModel {
             if !postingSelection.isEmpty {
                 guard let before = self.plan, postingMatches != nil,
                       before.snapshot.fingerprints == plan.snapshot.fingerprints,
+                      before.snapshot.confirmedPostings == plan.snapshot.confirmedPostings,
                       before.postingCandidates.map(\.id) == plan.postingCandidates.map(\.id),
                       Set(plan.excludedPostings.map(\.id)) == Set(postingSelection.keys)
                 else { invalidatePreview(); return }
