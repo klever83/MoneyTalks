@@ -76,10 +76,44 @@ final class ImportModel {
         return accounts.filter { $0.kind != .cash && $0.currency == currency }
     }
 
+    private var hasAccounts = false
+    private var hasBatches = false
+    private var acceptedOverlap: Set<UUID> = []
+
+    /// У прежних импортов формат неизвестен. Поэтому предупреждаем о возможном
+    /// пересечении и оставляем пользователю выбор, не объединяя разные счета.
+    var overlaps: [ImportBatch] {
+        guard let plan, plan.bank.hasOverlappingFormats, !plan.newTransactions.isEmpty else { return [] }
+        let dates = plan.statement.rows.map(\.bookedAt)
+        guard let period = plan.statement.period ?? dates.min().flatMap({ first in
+            dates.max().map { DateInterval(start: first, end: $0) }
+        }) else { return [] }
+        let candidates = Set(accounts.filter {
+            $0.currency == plan.account.currency && $0.deletedAt == nil && $0.kind != .cash
+        }.map(\.id))
+        return batches.filter { batch in
+            guard batch.bankName == plan.bank.name, batch.rolledBackAt == nil,
+                  batch.transactionCount > 0, candidates.contains(batch.accountID),
+                  let other = batch.period else { return false }
+            return period.start <= other.end && other.start <= period.end
+        }
+    }
+
+    var overlapAccepted: Bool {
+        get { !acceptedOverlap.isEmpty && acceptedOverlap == Set(overlaps.map(\.id)) }
+        set { acceptedOverlap = newValue ? Set(overlaps.map(\.id)) : [] }
+    }
+
+    var overlapBlocksImport: Bool {
+        guard plan?.bank.hasOverlappingFormats == true else { return false }
+        return !hasAccounts || !hasBatches || (!overlaps.isEmpty && !overlapAccepted)
+    }
+
     func observeBatches() async {
         do {
             for try await items in importRepository.observeBatches() {
                 batches = items
+                hasBatches = true
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -127,6 +161,7 @@ final class ImportModel {
         do {
             for try await items in accountRepository.observeAccounts() {
                 accounts = items
+                hasAccounts = true
             }
         } catch {
             phase = .failed(error.localizedDescription)
@@ -190,6 +225,7 @@ final class ImportModel {
 
     func setTarget(_ target: Target) async {
         guard target != self.target else { return }
+        acceptedOverlap = []
         self.target = target
         await replan()
     }
@@ -200,6 +236,7 @@ final class ImportModel {
     }
 
     func confirm() async {
+        guard !overlapBlocksImport else { return }
         guard let plan, !isPlanning else { return }
         phase = .working
         let rows = plan.statement.rows.map(\.bookedAt)
@@ -231,6 +268,7 @@ final class ImportModel {
     }
 
     func reset() {
+        acceptedOverlap = []
         phase = .idle
         document = nil
         statement = nil
