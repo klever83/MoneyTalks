@@ -172,6 +172,26 @@ struct PriorbankParserTests {
         #expect(statement.warnings.contains { $0.message.hasPrefix("Комиссия/Money-back -1.5") && $0.line != nil })
     }
 
+    @Test("При пустом блоке BYN предупреждение указывает один пропущенный платёж в USD")
+    func emptyFirstCurrency() throws {
+        var pdf = PDFFixture()
+        pdf.text("prior.by Выписка по контракту", x: 56, y: 40)
+        pdf.text("Валюта счета: BYN Начальный баланс: 0.00", x: 56, y: 60)
+        pdf.text("Всего в данной валюте Зачислено Списано Комиссия/Money-back Конечный баланс", x: 56, y: 80)
+        pdf.text("0.00 0.00 0.00 0.00", x: 56, y: 92)
+        pdf.text("Валюта счета: USD Начальный баланс: 10.00", x: 56, y: 112)
+        pdf.text("Операции по ........4321", x: 56, y: 132)
+        pdf.text("Обороты", x: 700, y: 132)
+        Self.extraRow(&pdf, y: 152, operation: "Retail TEST", amount: "-5.00", currency: "USD", turnover: "-5.00")
+
+        let statement = try parse(pdf)
+        #expect(statement.accountHint.currency == .byn)
+        #expect(statement.rows.isEmpty)
+        let warning = try #require(statement.warnings.first)
+        #expect(warning.reason == .otherCurrencies(selected: "BYN", skippedCount: 1, skipped: ["USD"]))
+        #expect(warning.localizedMessage().contains("для импорта выбран блок BYN, пропущено 1 в USD"))
+    }
+
     @Test("Вторая валюта счёта в контракте не смешивается с первой")
     func secondAccountCurrency() throws {
         var pdf = Self.statement()

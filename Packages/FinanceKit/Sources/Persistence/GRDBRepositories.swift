@@ -382,6 +382,7 @@ public struct GRDBImportRepository: ImportRepository {
 
     /// Сохраняет решения о повторах в той же транзакции, что и партию.
     /// Ошибка записи любого платежа или перевода отменяет и новые отпечатки.
+    /// При заполнении базы сообщает об этом через ImportCommitError.outOfSpace.
     public func commitImport(
         batch: ImportBatch?,
         accounts: [Account],
@@ -403,7 +404,7 @@ public struct GRDBImportRepository: ImportRepository {
             return TransactionRecord(transaction)
         }
         let categoryIDs = Set(transactionRecords.compactMap(\.categoryID))
-        try await database.writer.write { db in
+        try await writeImport { db in
             if let snapshot {
                 guard let batch else { throw ImportCommitError.stalePreview }
                 try Self.validate(snapshot, batch: batch, accounts: accounts, transactions: transactions, in: db)
@@ -467,6 +468,16 @@ public struct GRDBImportRepository: ImportRepository {
                     )
                 guard changed == 1 else { throw ImportCommitError.transactionChanged }
             }
+        }
+    }
+
+    /// Перехватываем SQLITE_FULL снаружи транзакции: место может закончиться
+    /// как при вставке строк, так и при фиксации. Остальные ошибки передаём без изменений.
+    private func writeImport(_ updates: @Sendable (Database) throws -> Void) async throws {
+        do {
+            try await database.writer.write(updates)
+        } catch DatabaseError.SQLITE_FULL {
+            throw ImportCommitError.outOfSpace
         }
     }
 

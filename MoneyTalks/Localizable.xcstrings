@@ -1622,12 +1622,12 @@
         }
       }
     },
-    "В контракте несколько валют счёта: импортированы операции в %@, пропущено %lld в %@. Импортируйте их отдельной выпиской": {
+    "В контракте несколько валют счёта: для импорта выбран блок %@, пропущено %lld в %@. Импортируйте их отдельной выпиской": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The contract covers several account currencies. Transactions in %@ were imported. Skipped: %lld in %@. Import them using a separate statement."
+            "value": "The contract covers several account currencies. The %@ section is selected for import. Skipped: %lld in %@. Import them using a separate statement."
           }
         }
       }

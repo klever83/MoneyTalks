@@ -197,7 +197,10 @@ public struct ImportSnapshot: Sendable {
     }
 }
 
+/// Причины отказа при атомарной записи импорта, не зависящие от движка хранилища.
 public enum ImportCommitError: Error, Equatable, Sendable {
+    /// Хранилище исчерпало доступное место. Партию можно повторить целиком после освобождения места.
+    case outOfSpace
     /// Изменился счёт, кошелёк или история, по которым готовилось превью.
     case stalePreview
     /// Операция для перевода изменилась или удалена, пока шло превью: импорт откатывается.
@@ -216,6 +219,7 @@ public protocol ImportRepository: Sendable {
     /// без второй операции. Откат любой из двух партий освобождает такую пару.
     /// Холды из `supersededHolds` (проведённые или отменённые банком) удаляются; если какой-то
     /// из них уже удалён или проведён, тоже `ImportCommitError.transactionChanged`.
+    /// Если в хранилище не хватает места, вся запись отменяется с `ImportCommitError.outOfSpace`.
     func commitImport(
         batch: ImportBatch?,
         accounts: [Account],

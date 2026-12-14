@@ -138,7 +138,7 @@ public struct PriorbankParser: StatementParser {
         guard let accountCurrency = accountCurrency ?? contractCurrency else { throw .missingColumn("Валюта счета") }
         if !otherCurrencies.isEmpty {
             warnings.append(ParseWarning(reason: .otherCurrencies(
-                imported: accountCurrency.code, skippedCount: otherCurrencyRows, skipped: otherCurrencies
+                selected: accountCurrency.code, skippedCount: otherCurrencyRows, skipped: otherCurrencies
             )))
         }
 

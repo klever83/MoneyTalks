@@ -63,8 +63,9 @@ public struct ParseWarning: Hashable, Sendable {
         case outstandingOverdraft(net: Decimal)
         /// Сумма со знаком и исходное описание операции с комиссией или возвратом.
         case commission(amount: Decimal, description: String)
-        /// Валюта импортированного счёта, число пропусков и коды остальных валют.
-        case otherCurrencies(imported: String, skippedCount: Int, skipped: [String])
+        /// Валюта выбранного блока, число пропущенных строк и коды остальных валют.
+        /// В выбранном блоке может не оказаться ни одной операции для импорта.
+        case otherCurrencies(selected: String, skippedCount: Int, skipped: [String])
         /// Неимпортированные блокировки. При известном периоде следующий импорт нужно начать с его последнего дня.
         case blockedAmounts(count: Int, periodEnd: Date?)
         /// Импортированные холды и дата самого раннего из них для следующей выписки.
@@ -146,8 +147,8 @@ public struct ParseWarning: Hashable, Sendable {
             "Технический овердрафт за период не закрыт (\(amount(net))): его проводки импортированы как операции"
         case let .commission(value, description):
             "Комиссия/Money-back \(amount(value)) не выделена в отдельную операцию: проверьте сумму «\(description)»"
-        case let .otherCurrencies(imported, count, skipped):
-            "В контракте несколько валют счёта: импортированы операции в \(imported), пропущено \(count) в \(skipped.joined(separator: ", ")). Импортируйте их отдельной выпиской"
+        case let .otherCurrencies(selected, count, skipped):
+            "В контракте несколько валют счёта: для импорта выбран блок \(selected), пропущено \(count) в \(skipped.joined(separator: ", ")). Импортируйте их отдельной выпиской"
         case let .blockedAmounts(count, end?):
             "Заблокированные суммы не импортированы (\(count)): они появятся после проведения. Следующую выписку выгрузите начиная с \(day(end))"
         case let .blockedAmounts(count, nil):

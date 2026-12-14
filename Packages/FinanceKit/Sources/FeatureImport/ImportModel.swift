@@ -720,6 +720,7 @@ final class ImportModel {
     }
 
     /// Отдельно переводим служебные причины и оставляем заголовки и значения банка дословными.
+    /// При сохранении одинаково сообщаем о нехватке места в хранилище и файловой системе.
     /// Для неизвестной ошибки выводим шаг, на котором она произошла.
     static func message(for error: any Error, during action: Action = .readFile, bundle: Bundle = .main) -> String {
         switch error {
@@ -776,7 +777,7 @@ final class ImportModel {
         case .preview:
             return String(localized: "Не удалось подготовить импорт. Выберите файл ещё раз.", bundle: bundle)
         case .commit:
-            if (error as? CocoaError)?.code == .fileWriteOutOfSpace {
+            if (error as? ImportCommitError) == .outOfSpace || (error as? CocoaError)?.code == .fileWriteOutOfSpace {
                 return String(localized: "Не хватает места для импорта. Освободите место и повторите попытку.", bundle: bundle)
             }
             return String(localized: "Не удалось сохранить операции из выписки. Повторите импорт.", bundle: bundle)

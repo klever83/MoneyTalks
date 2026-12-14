@@ -85,7 +85,8 @@ extension ImportModelTests {
             (.settledOverdraft(count: 6), "Skipped: 6"),
             (.outstandingOverdraft(net: -12), "(-12)"),
             (.commission(amount: -2, description: "SHOP"), "cashback of -2"),
-            (.otherCurrencies(imported: "BYN", skippedCount: 3, skipped: ["USD", "EUR"]), "Skipped: 3 in USD, EUR"),
+            (.otherCurrencies(selected: "BYN", skippedCount: 3, skipped: ["USD", "EUR"]),
+             "The BYN section is selected for import. Skipped: 3 in USD, EUR"),
             (.blockedAmounts(count: 2, periodEnd: nil), "not imported (2)"),
             (.blockedAmounts(count: 3, periodEnd: date), "starting on 10/31/2026"),
             (.pendingTransactions(count: 4, earliest: date), "pending: 4"),
@@ -186,9 +187,10 @@ extension ImportModelTests {
             == "Не удалось сверить платежи. Выберите файл ещё раз.")
         #expect(ImportModel.message(for: technical, during: .comparePostings, bundle: en)
             == "Could not compare payments. Select the file again.")
-        let full = CocoaError(.fileWriteOutOfSpace)
-        #expect(ImportModel.message(for: full, during: .commit, bundle: en).contains("enough space"))
-        #expect(ImportModel.message(for: full, during: .commit, bundle: ru).contains("Не хватает места"))
+        for error in [ImportCommitError.outOfSpace, CocoaError(.fileWriteOutOfSpace)] as [any Error] {
+            #expect(ImportModel.message(for: error, during: .commit, bundle: en).contains("enough space"))
+            #expect(ImportModel.message(for: error, during: .commit, bundle: ru).contains("Не хватает места"))
+        }
     }
     #endif
 }
