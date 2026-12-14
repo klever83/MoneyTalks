@@ -196,7 +196,7 @@ private struct SupportedBanksView: View {
             }
             Section("Поддерживаемые банки") {
                 ForEach(banks, id: \.id) { bank in
-                    Text(bank.name)
+                    Text(bank.displayName)
                 }
             }
         }
@@ -250,7 +250,7 @@ struct ImportPreviewView: View {
     var body: some View {
         List {
             Section {
-                LabeledContent("Банк", value: plan.bank.name)
+                LabeledContent("Банк", value: plan.bank.displayName)
                 LabeledContent("Файл", value: fileName)
                 if let period = plan.statement.period {
                     LabeledContent("Период") {

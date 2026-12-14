@@ -21,14 +21,16 @@ public enum AmountInput {
         return isNegative ? -value : value
     }
 
-    /// Модуль суммы для поля ввода: `-12.5` → `12.5`. Знак задаёт переключатель «Расход / Доход».
-    public static func text(for value: Decimal) -> String {
-        let magnitude = value < 0 ? -value : value
-        return "\(magnitude)"
+    /// Модуль суммы без разделителей разрядов. Знак в карточке операции задаёт переключатель.
+    public static func text(for value: Decimal, locale: Locale = .current) -> String {
+        signedText(for: value < 0 ? -value : value, locale: locale)
     }
 
-    /// Сумма со знаком для поля ввода: `-12.5` остаётся `-12.5`.
-    public static func signedText(for value: Decimal) -> String {
-        "\(value)"
+    /// Остаток со знаком для редактирования с десятичным разделителем выбранного региона.
+    /// Сохраняем точность Decimal и цифры без группировки, чтобы `parse` мог прочитать текст обратно.
+    /// Для регионов с разделителем, отличным от запятой и точки, оставляем допустимую точку.
+    public static func signedText(for value: Decimal, locale: Locale = .current) -> String {
+        let text = "\(value)"
+        return locale.decimalSeparator == "," ? text.replacingOccurrences(of: ".", with: ",") : text
     }
 }

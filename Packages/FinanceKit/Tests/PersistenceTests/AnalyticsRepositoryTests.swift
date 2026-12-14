@@ -86,6 +86,76 @@ struct AnalyticsRepositoryTests {
         #expect(summary.currencies == [.byn, .usd])
     }
 
+    @Test("Остатки с открытия включают обе стороны переводов и холд, месяц в Обзоре учитывает только оборот")
+    func currentBalancesAndMonthlyFlow() async throws {
+        let accounts = GRDBAccountRepository(database: database)
+        var card = account
+        card.openingBalance = Money(100, currency: .byn)
+        let cash = Account(name: "Наличные", kind: .cash, currency: .byn)
+        let usd = Account(name: "Вклад", kind: .savings, currency: .usd, openingBalance: Money(2, currency: .usd))
+        for item in [card, cash, usd] { try await accounts.save(item) }
+
+        var balances = accounts.observeBalances().makeAsyncIterator()
+        let opening = try #require(try await balances.next())
+        #expect(opening == [card.id: card.openingBalance, cash.id: .zero(.byn), usd.id: usd.openingBalance])
+        #expect(try await summary().totals.isEmpty)
+
+        let withdrawal = UUID()
+        let exchange = UUID()
+        let hold = try tx(-123).with { $0.isPending = true }
+        let removed = try tx(-999)
+        try await transactions.save([
+            try tx(-1_000).with { $0.bookedAt = month.start.addingTimeInterval(-1) },
+            try tx(-2_000, kind: .transfer).with { $0.transferPairID = withdrawal },
+            try tx(2_000, kind: .transfer).with { $0.accountID = cash.id; $0.transferPairID = withdrawal },
+            try tx(-301, kind: .transfer).with { $0.transferPairID = exchange },
+            try tx(100, currency: .usd, kind: .transfer).with { $0.accountID = usd.id; $0.transferPairID = exchange },
+            try tx(-100, currency: .usd).with { $0.accountID = usd.id },
+            hold, removed,
+        ])
+        _ = try await balances.next()
+        try await transactions.delete(removed.id)
+        let current = try #require(try await balances.next())
+        #expect(current == [
+            card.id: Money(minorUnits: 6_576, currency: .byn),
+            cash.id: Money(20, currency: .byn),
+            usd.id: Money(2, currency: .usd),
+        ])
+
+        let rates = GRDBExchangeRateRepository(database: database)
+        let purchase = ExchangeRateKey(currency: .usd, day: "2026-10-10")
+        let today = ExchangeRateKey(currency: .usd, day: "2026-10-15")
+        try await rates.save([purchase: 3, today: 3.5])
+        var months = analytics.observeSummaries([month], convertingTo: .byn).makeAsyncIterator()
+        let october = try #require(try await months.next()?.first)
+        // Холд 1,23 BYN и покупка 1 USD по курсу 3 на день покупки.
+        #expect(october.incomeExpense(in: .byn).balance == Money(minorUnits: -423, currency: .byn))
+        var daily = rates.observeRates([today]).makeAsyncIterator()
+        #expect(try await daily.next() == [today: 3.5])
+
+        try await transactions.delete(hold.id)
+        #expect(try await balances.next()?[card.id] == Money(minorUnits: 6_699, currency: .byn))
+        try await accounts.delete(cash.id)
+        let remaining = try #require(try await balances.next())
+        #expect(remaining[cash.id] == nil)
+        #expect(remaining[card.id] == Money(minorUnits: 8_699, currency: .byn))
+    }
+
+    @Test("Кэш остатка отдаёт только положительные курсы за запрошенный день и обновляется после загрузки")
+    func currentRateObservation() async throws {
+        let cache = GRDBExchangeRateRepository(database: database)
+        let yesterday = ExchangeRateKey(currency: .usd, day: "2026-10-14")
+        let usd = ExchangeRateKey(currency: .usd, day: "2026-10-15")
+        let eur = ExchangeRateKey(currency: .eur, day: usd.day)
+        try await cache.save([yesterday: 3, eur: 0])
+        var rates = cache.observeRates([usd, eur]).makeAsyncIterator()
+        #expect(try await rates.next() == [:])
+        try await cache.save([usd: 3.1234])
+        #expect(try await rates.next() == [usd: 3.1234])
+        try await cache.save([eur: 3.75])
+        #expect(try await rates.next() == [usd: 3.1234, eur: 3.75])
+    }
+
     @Test("Итоги обновляются после изменения операций")
     func updates() async throws {
         var iterator = analytics.observeSummaries([month]).makeAsyncIterator()

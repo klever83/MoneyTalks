@@ -1,0 +1,23 @@
+{
+  "sourceLanguage": "ru",
+  "strings": {
+    "NSFaceIDUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoneyTalks uses Face ID to protect access to your financial information."
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Face ID защищает доступ к вашим финансам в MoneyTalks."
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}
