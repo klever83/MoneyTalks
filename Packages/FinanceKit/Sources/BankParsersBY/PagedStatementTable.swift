@@ -121,14 +121,19 @@ struct PagedStatementTable {
                     fractionLine[amount] = i
                     continue
                 }
-                guard let upper, cells[amount].wholeMatch(of: /[0-9](?: [A-Z]{3})?/) != nil,
+                guard let upper, cells[amount].wholeMatch(of: /[0-9](?: ?[A-Z]{3})?/) != nil,
                       let end = result[upper].words.lastIndex(where: { column($0) == amount }),
                       let start = result[i].words.firstIndex(where: { column($0) == amount }) else { continue }
                 let above = result[upper].words[end].frame
                 let digit = result[i].words[start]
                 guard digit.frame.minY - above.maxY < above.height else { continue }
-                result[upper].words[end].text += digit.text
-                result[i].words.remove(at: start)
+                // При узком пробеле PDFKit иногда возвращает «4BYN» одним словом.
+                result[upper].words[end].text += String(digit.text.prefix(1))
+                if digit.text.count == 1 {
+                    result[i].words.remove(at: start)
+                } else {
+                    result[i].words[start].text = String(digit.text.dropFirst())
+                }
             }
         }
         return result.filter { !$0.words.isEmpty }

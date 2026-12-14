@@ -20,12 +20,17 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
 
     public func categorize(_ transactions: [FinanceTransaction]) async throws -> [FinanceTransaction] {
         guard transactions.contains(where: Self.needsCategory) else { return transactions }
-        var rules = try await repository.rules() + builtIn
+        var userRules = try await repository.rules()
+        let visible: Set<FinanceCategory.ID>?
         if let categories {
             let available = Set(FinanceCategory.visible(try await categories.categories()).map(\.id))
-            rules = rules.filter { available.contains($0.categoryID) }
+            userRules = userRules.filter { available.contains($0.categoryID) }
+            visible = available
+        } else {
+            visible = nil
         }
-        return RuleCategorizer(rules: rules).apply(to: transactions)
+        // Скрытая категория по MCC не должна уступать слабому совпадению в названии.
+        return RuleCategorizer(rules: userRules + builtIn).apply(to: transactions, visible: visible)
     }
 
     static func needsCategory(_ transaction: FinanceTransaction) -> Bool {
@@ -38,10 +43,11 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
 
 public extension RuleCategorizer {
     /// Проставляет подсказанные категории операциям без категории (см. `TransactionCategorizer`).
-    func apply(to transactions: [FinanceTransaction]) -> [FinanceTransaction] {
+    func apply(to transactions: [FinanceTransaction], visible: Set<FinanceCategory.ID>? = nil) -> [FinanceTransaction] {
         transactions.map { transaction in
             guard RuleBasedTransactionCategorizer.needsCategory(transaction),
-                  let suggestion = suggest(for: transaction) else { return transaction }
+                  let suggestion = suggest(for: transaction),
+                  visible?.contains(suggestion.categoryID) != false else { return transaction }
             var categorized = transaction
             categorized.categoryID = suggestion.categoryID
             return categorized

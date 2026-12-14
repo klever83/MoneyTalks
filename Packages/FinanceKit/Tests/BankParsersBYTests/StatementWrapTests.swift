@@ -357,6 +357,21 @@ struct StatementWrapTests {
         #expect(statement.warnings.contains { $0.message.contains("сверка не выполнена") })
     }
 
+    @Test("К последней цифре копеек на переносе может примыкать код валюты")
+    func fractionAndCurrency() throws {
+        var pdf = fixture(.bnb, .amountWrap)
+        let i = pdf.pages.count - 2
+        let first = try #require(pdf.pages[i].firstIndex { $0.text == "12." })
+        let second = try #require(pdf.pages[i].firstIndex { $0.text == "34" })
+        let y = pdf.pages[i][second].y
+        pdf.pages[i][first].text = "12.3"
+        pdf.pages[i][second].text = "4BYN"
+        pdf.pages[i].removeAll { $0.text == "BYN" && $0.x == 384 && $0.y > y }
+        let statement = try parse(pdf, bank: .bnb)
+        try checkRows(statement, bank: .bnb)
+        #expect(statement.warnings.isEmpty)
+    }
+
     @Test("Перенос между цифрами копеек", arguments: [Bank.bnb, .belarusbank], ["12.3", "12,3"])
     func splitFraction(_ bank: Bank, _ first: String) throws {
         var pdf = fixture(bank, .amountWrap)
