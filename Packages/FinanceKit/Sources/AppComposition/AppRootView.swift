@@ -17,6 +17,7 @@ public struct AppRootView: View {
     @State private var selectedTab = RootTab.overview
     /// Выписка, открытая в MoneyTalks через «Поделиться» или «Открыть в»: её подхватывает вкладка импорта.
     @State private var incomingFiles: [URL] = []
+    @State private var shouldSelectImport = false
     /// Анкета разбора трат, открытая с экрана импорта.
     @State private var isQuickReviewPresented = false
 
@@ -75,10 +76,15 @@ public struct AppRootView: View {
         }
         .onOpenURL { url in
             guard url.isFileURL else { return }
-            if !incomingFiles.contains(url) { incomingFiles.append(url) }
+            guard !incomingFiles.contains(url) else { return }
+            incomingFiles.append(url)
+            shouldSelectImport = true
         }
-        .onChange(of: fileToOpen.wrappedValue) { _, url in
-            if url != nil { selectedTab = .import }
+        .onChange(of: shouldSelectImport && fileToOpen.wrappedValue != nil) { _, ready in
+            guard ready else { return }
+            // Ожидающий файл не возвращает пользователя на вкладку после каждой разблокировки.
+            shouldSelectImport = false
+            selectedTab = .import
         }
         .appLock(lock)
         .preferredColorScheme(appearance.colorScheme)
