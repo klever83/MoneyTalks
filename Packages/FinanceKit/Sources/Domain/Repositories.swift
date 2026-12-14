@@ -91,7 +91,29 @@ public struct TransferLink: Hashable, Sendable {
     }
 }
 
+/// Состояние, по которому построено превью. Проверяется в транзакции до первой записи.
+public struct ImportSnapshot: Sendable {
+    public let account: Account?
+    public let fingerprints: Set<String>
+    public let earliest: Date?
+    public let relatedAccounts: Set<Account>
+    public let supersededHolds: [FinanceTransaction]
+
+    public init(
+        account: Account?, fingerprints: Set<String>, earliest: Date?,
+        relatedAccounts: Set<Account>, supersededHolds: [FinanceTransaction]
+    ) {
+        self.account = account
+        self.fingerprints = fingerprints
+        self.earliest = earliest
+        self.relatedAccounts = relatedAccounts
+        self.supersededHolds = supersededHolds
+    }
+}
+
 public enum ImportCommitError: Error, Equatable, Sendable {
+    /// Изменился счёт, кошелёк или история, по которым готовилось превью.
+    case stalePreview
     /// Операция для перевода изменилась или удалена, пока шло превью: импорт откатывается.
     case transactionChanged
 }
@@ -109,7 +131,8 @@ public protocol ImportRepository: Sendable {
         accounts: [Account],
         transactions: [FinanceTransaction],
         links: [TransferLink],
-        supersededHolds: [FinanceTransaction.ID]
+        supersededHolds: [FinanceTransaction.ID],
+        snapshot: ImportSnapshot?
     ) async throws
     /// Неоткаченные партии, новые сверху.
     func observeBatches() -> AsyncThrowingStream<[ImportBatch], any Error>
@@ -133,9 +156,11 @@ public extension ImportRepository {
     }
 
     func commitImport(
-        batch: ImportBatch?, accounts: [Account], transactions: [FinanceTransaction], links: [TransferLink]
+        batch: ImportBatch?, accounts: [Account], transactions: [FinanceTransaction], links: [TransferLink],
+        supersededHolds: [FinanceTransaction.ID] = []
     ) async throws {
-        try await commitImport(batch: batch, accounts: accounts, transactions: transactions, links: links, supersededHolds: [])
+        try await commitImport(batch: batch, accounts: accounts, transactions: transactions, links: links,
+                               supersededHolds: supersededHolds, snapshot: nil)
     }
 }
 

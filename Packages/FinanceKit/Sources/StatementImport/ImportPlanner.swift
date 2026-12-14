@@ -19,6 +19,7 @@ public struct ImportPlan: Sendable {
     public var statement: ParsedStatement
     public var bank: BankInfo
     public var account: Account
+    public let snapshot: ImportSnapshot
     public var isNewAccount: Bool
     public var batchID: UUID
     /// Новые операции выписки (уже с отметками переводов).
@@ -137,6 +138,7 @@ public enum ImportPlanner {
         batchID: UUID = UUID(),
         now: Date = .now
     ) -> ImportPlan {
+        let existingAccount = isNewAccount ? nil : account
         var account = account
         let originalOpeningBalance = account.openingBalance
         var updatesOpeningBalance = false
@@ -252,6 +254,13 @@ public enum ImportPlanner {
             statement: statement,
             bank: bank,
             account: account,
+            snapshot: ImportSnapshot(
+                account: existingAccount, fingerprints: existingFingerprints, earliest: earliestTransactionDate,
+                relatedAccounts: Set(existingAccounts.filter {
+                    usedWallets.contains($0.id) || (isNewAccount && $0.bankID == account.bankID && $0.currency == account.currency)
+                }),
+                supersededHolds: Array(holds.replaced.values) + holds.cancelled
+            ),
             isNewAccount: isNewAccount,
             batchID: batchID,
             newTransactions: newTransactions,
