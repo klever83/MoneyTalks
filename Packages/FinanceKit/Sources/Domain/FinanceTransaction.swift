@@ -36,6 +36,8 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
     public var id: ID
     public var accountID: Account.ID
     public var bookedAt: Date
+    /// Дата проведения по счёту, если она известна из выписки. Датой операции остаётся `bookedAt`.
+    public var postedAt: Date?
     /// Сумма в валюте счёта со знаком: расход отрицательный.
     public var amount: Money
     /// Сумма в валюте покупки, если она отличается от валюты счёта.
@@ -75,6 +77,7 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
         id: ID = ID(),
         accountID: Account.ID,
         bookedAt: Date,
+        postedAt: Date? = nil,
         amount: Money,
         originalAmount: Money? = nil,
         merchantRaw: String,
@@ -97,6 +100,7 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
         self.id = id
         self.accountID = accountID
         self.bookedAt = bookedAt
+        self.postedAt = postedAt
         self.amount = amount
         self.originalAmount = originalAmount
         self.merchantRaw = merchantRaw

@@ -13,14 +13,19 @@ public enum CategoryBackfill {
         transactions: any TransactionRepository,
         categorizer: any TransactionCategorizer
     ) async throws -> Int {
-        let pending = try await transactions.transactions(TransactionQuery())
-            .filter(RuleBasedTransactionCategorizer.needsCategory)
+        let all = try await transactions.transactions(TransactionQuery())
+        let pending = all.filter(RuleBasedTransactionCategorizer.needsCategory)
         guard !pending.isEmpty else { return 0 }
         // Переводы на свой счёт без второй стороны: не расход, категория им не нужна.
         let own = pending.filter(OwnTransfers.shouldMark)
         let marked = try await transactions.markTransfers(own.map(\.id))
         let ownIDs = Set(own.map(\.id))
-        let categorized = try await categorizer.categorize(pending.filter { !ownIDs.contains($0.id) })
-        return try await marked + transactions.fillCategories(categorized.filter { $0.categoryID != nil })
+        // Покупки с уже назначенной категорией нужны для распознавания возвратов.
+        // В запись допускаем только строки, ожидавшие выбора в исходном снимке.
+        let targets = Set(pending.map(\.id)).subtracting(ownIDs)
+        guard !targets.isEmpty else { return marked }
+        let result = try await categorizer.categorize(all.filter { !ownIDs.contains($0.id) })
+        let updates = result.filter { targets.contains($0.id) && $0.categoryID != nil }
+        return try await marked + transactions.fillCategories(updates)
     }
 }

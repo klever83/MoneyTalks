@@ -7,16 +7,23 @@ import FeatureCategories
 import FeatureImport
 import FeatureSettings
 import FeatureTransactions
+import Persistence
 import SwiftUI
 
 public struct AppRootView: View {
-    private let dependencies: Dependencies
+    private enum Launch {
+        case opening, failed
+        case ready(Dependencies)
+    }
+
+    @State private var launch: Launch
+    @State private var lock = AppLock()
     @AppStorage(SettingsKey.appearance) private var appearance: Appearance = .dark
     @AppStorage(SettingsKey.categorizedWithRulesVersion) private var categorizedWithRulesVersion = 0
-    @State private var lock = AppLock()
     @State private var selectedTab = RootTab.overview
     /// Выписка, открытая в MoneyTalks через «Поделиться» или «Открыть в»: её подхватывает вкладка импорта.
-    @State private var incomingFile: URL?
+    @State private var incomingFiles: [URL] = []
+    @State private var shouldSelectImport = false
     /// Анкета разбора трат, открытая с экрана импорта.
     @State private var isQuickReviewPresented = false
 
@@ -24,11 +31,63 @@ public struct AppRootView: View {
         case overview, transactions, `import`, accounts, settings
     }
 
-    public init(dependencies: Dependencies) {
-        self.dependencies = dependencies
+    public init(dependencies: Dependencies? = nil) {
+        _launch = State(initialValue: dependencies.map(Launch.ready) ?? .opening)
     }
 
     public var body: some View {
+        ZStack {
+            switch launch {
+            case .opening:
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .task {
+                        do {
+                            let dependencies = try await Task.detached(priority: .userInitiated) {
+                                try Dependencies.live()
+                            }.value
+                            launch = .ready(dependencies)
+                        } catch {
+                            launch = .failed
+                        }
+                    }
+            case .failed:
+                NavigationStack {
+                    Form {
+                        Text("Не удалось открыть базу данных. Повторите попытку или выберите резервную копию. Перед заменой приложение проверит файл.")
+                        BackupSection(lock: lock) {
+                            launch = .opening
+                        } restore: { url in
+                            let database = try await AppDatabase.recoverOnDisk(from: url)
+                            launch = .ready(Dependencies(database: database))
+                        }
+                    }
+                    .navigationTitle("Восстановление")
+                }
+                .disabled(lock.isLocked)
+                .accessibilityHidden(lock.isLocked)
+            case let .ready(dependencies):
+                tabs(dependencies)
+            }
+        }
+        .onOpenURL { url in
+            guard url.isFileURL else { return }
+            guard !incomingFiles.contains(url) else { return }
+            incomingFiles.append(url)
+            shouldSelectImport = true
+        }
+        .onChange(of: shouldSelectImport && lock.nextFile(in: $incomingFiles).wrappedValue != nil) { _, ready in
+            guard ready else { return }
+            // Ожидающий файл не возвращает пользователя на вкладку после каждой разблокировки.
+            shouldSelectImport = false
+            selectedTab = .import
+        }
+        // Одна блокировка на весь запуск, включая сбой, повтор и восстановление.
+        .appLock(lock)
+        .preferredColorScheme(appearance.colorScheme)
+    }
+
+    private func tabs(_ dependencies: Dependencies) -> some View {
         TabView(selection: $selectedTab) {
             Tab("Обзор", systemImage: "chart.pie", value: .overview) {
                 AnalyticsScreen(
@@ -54,8 +113,9 @@ public struct AppRootView: View {
                     accounts: dependencies.accounts,
                     transactions: dependencies.transactions,
                     imports: dependencies.imports,
+                    categories: dependencies.categories,
                     categorizer: dependencies.categorizer,
-                    incomingFile: $incomingFile,
+                    incomingFile: lock.nextFile(in: $incomingFiles),
                     onReviewCategories: {
                         selectedTab = .transactions
                         isQuickReviewPresented = true
@@ -71,20 +131,13 @@ public struct AppRootView: View {
                 }
             }
         }
-        .onOpenURL { url in
-            guard url.isFileURL else { return }
-            incomingFile = url
-            selectedTab = .import
-        }
-        .appLock(lock)
-        .preferredColorScheme(appearance.colorScheme)
         // Версию сбрасывает и восстановление из копии: тогда раскладка запускается сразу, без перезапуска.
-        .task(id: categorizedWithRulesVersion) { await categorizeWithNewRules() }
+        .task(id: categorizedWithRulesVersion) { await categorizeWithNewRules(dependencies) }
     }
 
     /// После обновления встроенных правил раскладывает уже загруженные операции без категории.
     /// Один раз на версию правил и после восстановления из копии; при ошибке повторит при следующем запуске.
-    private func categorizeWithNewRules() async {
+    private func categorizeWithNewRules(_ dependencies: Dependencies) async {
         guard categorizedWithRulesVersion < BuiltInRules.version else { return }
         do {
             try await CategoryBackfill.run(transactions: dependencies.transactions, categorizer: dependencies.categorizer)

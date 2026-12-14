@@ -2,25 +2,36 @@ import Domain
 
 /// Правило «всегда так»: после ручной смены категории операции её мерчант всегда получает эту категорию.
 public enum AlwaysRule {
-    /// Правило для мерчанта операции. Если у пользователя уже есть правило «всегда так» для этого мерчанта,
-    /// оно обновляется (тот же ID), а не дублируется. `nil`, если у операции нет мерчанта: у P2P, ЕРИП
-    /// и переводов ключ после удаления служебных слов пустой, и одно «всегда так» на переводе другу
-    /// отправило бы в эту категорию все такие операции.
+    /// Обновляем только правило той же стороны. Общее правило старой версии
+    /// и уточнения по счёту или MCC остаются самостоятельными.
     public static func make(
         for transaction: FinanceTransaction,
         categoryID: FinanceCategory.ID,
         existing: [CategoryRule]
     ) -> CategoryRule? {
         guard let key = merchantKey(for: transaction) else { return nil }
-        let condition = CategoryRule.Condition.merchantKey(key)
-        let previous = existing.first { $0.origin == .user && $0.conditions == [condition] }
-        return CategoryRule(
-            id: previous?.id ?? CategoryRule.ID(),
-            conditions: [condition],
-            categoryID: categoryID,
-            priority: previous?.priority ?? 0,
-            origin: .user
-        )
+        return make(key: key, side: transaction.merchantSide, categoryID: categoryID, existing: existing)
+    }
+
+    package static func make(
+        key: String, side: FinanceCategory.Kind, categoryID: FinanceCategory.ID, existing: [CategoryRule]
+    ) -> CategoryRule? {
+        let conditions: [CategoryRule.Condition] = [.merchantKey(key), .merchantSide(side)]
+        let scope = Set(conditions)
+        let matching = existing.filter { $0.origin == .user && Set($0.conditions) == scope }
+        var priority = matching.map(\.priority).max() ?? 0
+        let leaders = matching.filter { $0.priority == priority }
+        if leaders.count == 1, var previous = leaders.first {
+            previous.categoryID = categoryID
+            return previous
+        }
+        if !leaders.isEmpty {
+            // Выбор поверх конфликта сохраняем отдельно. Удаление такого правила
+            // вернёт исходные варианты, ни один из них не меняется по UUID.
+            guard priority < Int.max else { return nil }
+            priority += 1
+        }
+        return CategoryRule(conditions: conditions, categoryID: categoryID, priority: priority, origin: .user)
     }
 
     /// Применение «всегда так» к группе или прошлым операциям не закрепляет категорию вручную.
@@ -31,12 +42,7 @@ public enum AlwaysRule {
 
     /// Ключ мерчанта операции для правила или `nil`, если мерчанта в описании нет.
     public static func merchantKey(for transaction: FinanceTransaction) -> String? {
-        // Стоп-лист служебных слов не бывает полным («Перевод на карту другого банка» даёт ключ
-        // «другого банка»), поэтому на всём, что похоже на перевод, «всегда так» не предлагается.
-        guard transaction.kind != .transfer, !BankOperation.isSeparateFee(transaction),
-              !BankOperation.isCashOperation(transaction),
-              !TransferWords.appear(in: transaction.merchantRaw) else { return nil }
-        let key = MerchantNormalizer.key(transaction.merchantRaw)
+        let key = transaction.ruleMerchantKey
         guard !key.isEmpty, !MerchantNormalizer.channelKeys.contains(key) else { return nil }
         return key
     }
@@ -61,15 +67,14 @@ public enum AlwaysRule {
 
     /// Прошлые операции, которым правило поменяет категорию: подходят под правило, не переводы,
     /// категория не закреплена вручную и отличается от категории правила.
-    public static func affected(by rule: CategoryRule, in transactions: [FinanceTransaction]) -> [FinanceTransaction] {
-        transactions.filter { transaction in
-            transaction.deletedAt == nil
-                && transaction.kind != .transfer
-                && !transaction.categoryLocked
-                && transaction.categoryID != rule.categoryID
-                && !BankOperation.isSeparateFee(transaction)
-                && !BankOperation.isCashOperation(transaction)
-                && rule.matches(transaction)
+    public static func affected(
+        by rule: CategoryRule, in transactions: [FinanceTransaction], existing: [CategoryRule] = []
+    ) -> [FinanceTransaction] {
+        let engine = RuleCategorizer(rules: existing.filter { $0.id != rule.id } + [rule])
+        let sides = MerchantSides(transactions)
+        return transactions.filter { transaction in
+            transaction.deletedAt == nil && !transaction.categoryLocked && transaction.categoryID != rule.categoryID
+                && engine.suggest(for: transaction, side: sides.side(of: transaction))?.ruleID == rule.id
         }
     }
 }

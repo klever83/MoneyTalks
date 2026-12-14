@@ -88,6 +88,7 @@ private struct ImportRun {
             accounts: GRDBAccountRepository(database: db),
             transactions: transactions,
             imports: GRDBImportRepository(database: db),
+            categories: categories,
             categorizer: categorizer
         )
     }
@@ -256,7 +257,8 @@ private struct ImportRun {
         let assignment = UncategorizedReview.assign(group, to: category, always: true, rules: try await rules.rules())
         let rule = try #require(assignment.rule)
         #expect(Set(assignment.updated.map(\.id)) == Set(group.transactions.map(\.id)))
-        #expect(rule.conditions == [.merchantKey(key)])
+        // #108: новое правило явно ограничено покупками и возвратами, даже если у мерчанта ещё нет доходов.
+        #expect(rule.conditions == [.merchantKey(key), .merchantSide(.expense)])
         #expect(rule.categoryID == category)
         #expect(assignment.updated.allSatisfy { $0.categoryID == category && !$0.categoryLocked })
         try await transactions.save(assignment.updated, with: rule)

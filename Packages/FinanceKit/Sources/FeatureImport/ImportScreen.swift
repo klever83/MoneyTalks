@@ -20,6 +20,7 @@ public struct ImportScreen: View {
         accounts: any AccountRepository,
         transactions: any TransactionRepository,
         imports: any ImportRepository,
+        categories: any CategoryRepository,
         categorizer: any TransactionCategorizer,
         incomingFile: Binding<URL?> = .constant(nil),
         onReviewCategories: (() -> Void)? = nil
@@ -32,6 +33,7 @@ public struct ImportScreen: View {
             accounts: accounts,
             transactions: transactions,
             imports: imports,
+            categories: categories,
             categorizer: categorizer
         ))
     }
@@ -43,7 +45,7 @@ public struct ImportScreen: View {
                 .toolbar { toolbar }
                 .fileImporter(
                     isPresented: $isPickingFile,
-                    allowedContentTypes: [.pdf, .commaSeparatedText, .plainText]
+                    allowedContentTypes: model.allowedContentTypes
                 ) { result in
                     if case let .success(url) = result {
                         Task { await model.open(url, source: .picker) }
@@ -53,6 +55,7 @@ public struct ImportScreen: View {
         .errorAlert($model.errorMessage)
         .onChange(of: incomingFile, initial: true) { openIncomingFile() }
         .onChange(of: model.phase) { openIncomingFile() }
+        .onChange(of: isPickingFile) { openIncomingFile() }
         .task { await model.observeAccounts() }
         .task { await model.observeBatches() }
     }
@@ -60,9 +63,13 @@ public struct ImportScreen: View {
     /// Входящий файл открывается, когда экран свободен: во время чтения или сохранения он ждёт,
     /// иначе `open` сбросил бы экран посреди записи и результат прошлого импорта потерялся бы.
     private func openIncomingFile() {
-        guard let url = incomingFile, model.phase != .working else { return }
-        incomingFile = nil
-        Task { await model.open(url, source: .openIn) }
+        Task {
+            // До старта задачи сцена могла снова заблокироваться.
+            // Следующая выписка не должна подменять превью, выбор банка или результат предыдущей.
+            guard let url = incomingFile, !isPickingFile, model.phase == .idle else { return }
+            incomingFile = nil
+            await model.open(url, source: .openIn)
+        }
     }
 
     @ViewBuilder
@@ -89,6 +96,7 @@ public struct ImportScreen: View {
         case .preview:
             if let plan = model.plan {
                 ImportPreviewView(model: model, plan: plan, fileName: model.fileName)
+                    .task { await model.observePreviewCategories() }
             }
         case let .done(imported):
             ContentUnavailableView {
@@ -111,7 +119,11 @@ public struct ImportScreen: View {
             } description: {
                 Text(message)
             } actions: {
-                Button("Выбрать другой файл") { isPickingFile = true }
+                if incomingFile != nil {
+                    Button("Импортировать ещё") { model.reset() }
+                } else {
+                    Button("Выбрать другой файл") { isPickingFile = true }
+                }
             }
         }
     }
@@ -155,7 +167,11 @@ private struct SupportedBanksView: View {
             Section {
                 Button("Выбрать файл выписки", systemImage: "doc.badge.plus", action: pickFile)
             } footer: {
-                Text("Выгрузите выписку в приложении или интернет-банке в PDF и выберите файл. Или нажмите «Поделиться» в приложении банка и откройте файл в MoneyTalks.")
+                if model.allowedContentTypes == [.pdf] {
+                    Text("Выгрузите выписку в приложении или интернет-банке в PDF и выберите файл. Или нажмите «Поделиться» в приложении банка и откройте файл в MoneyTalks.")
+                } else {
+                    Text("Выгрузите выписку в приложении банка и поделитесь файлом с MoneyTalks.")
+                }
             }
             if !model.batches.isEmpty {
                 Section {
@@ -274,9 +290,14 @@ struct ImportPreviewView: View {
                     Label("За этот период уже есть импорт. Выписки по счёту и по контракту могут содержать одни и те же платежи с разными датами и описаниями.",
                           systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
+                    let counts = model.postingCounts
                     ForEach(model.overlaps) { batch in
                         VStack(alignment: .leading) {
                             Text(model.accountName(for: batch))
+                            if let count = counts[batch.id] {
+                                Text("Совпадений по сумме и дню проведения: \(count). Проверьте их перед импортом.")
+                                    .fontWeight(.medium)
+                            }
                             if let period = batch.period {
                                 Text(period.start, format: .dateTime.day().month().year())
                                     + Text(" – ")
@@ -360,10 +381,11 @@ struct ImportPreviewView: View {
 
             Section("Операции") {
                 ForEach(plan.newTransactions) { transaction in
-                    PreviewRow(transaction: transaction)
+                    PreviewRow(model: model, transaction: transaction)
                 }
             }
         }
+        .task(id: model.postingQuery) { await model.observePostingMatches() }
     }
 }
 
@@ -394,6 +416,7 @@ private struct LinkRow: View {
 }
 
 private struct PreviewRow: View {
+    let model: ImportModel
     let transaction: FinanceTransaction
 
     var body: some View {
@@ -409,9 +432,41 @@ private struct PreviewRow: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                if transaction.kind != .transfer {
+                    categoryMenu
+                        .disabled(model.isPlanning)
+                }
             }
             Spacer()
             MoneyText(transaction.amount)
         }
+    }
+
+    private var categoryMenu: some View {
+        let name = model.categories.category(for: transaction)?.displayName ?? String(localized: "Без категории")
+        return Menu {
+            Button("Без категории") { model.setCategory(nil, for: transaction.id) }
+            ForEach(model.categories.options(for: transaction.kind), id: \.category.id) { item in
+                Button {
+                    model.setCategory(item.category.id, for: transaction.id)
+                } label: {
+                    CategoryPickerLabel(category: item.category, depth: item.depth)
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if transaction.categoryLocked {
+                    Image(systemName: "lock.fill")
+                }
+                Text(name)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .font(.subheadline)
+        .accessibilityLabel(transaction.categoryLocked ? Text("Категория выбрана вручную") : Text("Категория"))
+        .accessibilityValue(Text(name))
     }
 }

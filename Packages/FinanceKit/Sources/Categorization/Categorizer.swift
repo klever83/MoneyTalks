@@ -28,20 +28,28 @@ public protocol Categorizer: Sendable {
     func suggest(for transaction: FinanceTransaction) -> CategorySuggestion?
 }
 
-/// Детерминированный движок правил: правила пользователя, затем встроенные; внутри — по приоритету,
-/// а среди равных по приоритету — более конкретное (длиннее текст мерчанта) раньше.
+/// Уточнения пользователя важнее общих правил. При равном весе несовместимых
+/// ответов оставляем выбор человеку, даже если ниже есть подходящее встроенное правило.
 public struct RuleCategorizer: Categorizer {
     fileprivate static let fees = FinanceCategory.systemID(for: "fees")
     public let rules: [CategoryRule]
+    private let ranks: [RuleRank]
 
     public init(rules: [CategoryRule]) {
-        self.rules = rules.sorted { lhs, rhs in
-            (lhs.origin.order, -lhs.priority, -lhs.specificity) < (rhs.origin.order, -rhs.priority, -rhs.specificity)
+        let sorted = rules.map { (rule: $0, rank: $0.rank) }.sorted { lhs, rhs in
+            if lhs.rank != rhs.rank { return lhs.rank > rhs.rank }
+            return lhs.rule.id.rawValue < rhs.rule.id.rawValue
         }
+        self.rules = sorted.map(\.rule)
+        ranks = sorted.map(\.rank)
     }
 
     public func suggest(for transaction: FinanceTransaction) -> CategorySuggestion? {
-        guard transaction.kind != .transfer, !BankOperation.isCashOperation(transaction) else { return nil }
+        suggest(for: transaction, side: transaction.merchantSide)
+    }
+
+    func suggest(for transaction: FinanceTransaction, side: FinanceCategory.Kind?) -> CategorySuggestion? {
+        guard let side, transaction.kind != .transfer, !BankOperation.isCashOperation(transaction) else { return nil }
         let fee = BankOperation.isSeparateFee(transaction)
         var cachedKey: String?
         let merchantKey: () -> String = {
@@ -50,12 +58,28 @@ public struct RuleCategorizer: Categorizer {
             cachedKey = key
             return key
         }
+        var cachedScopedKey: String?
+        let scopedKey: () -> String = {
+            if let cachedScopedKey { return cachedScopedKey }
+            let key = AlwaysRule.merchantKey(for: transaction) ?? ""
+            cachedScopedKey = key
+            return key
+        }
         // Даже правило «всегда так» для магазина не распространяется на отдельную
         // комиссию за покупку. Если категорию комиссий скрыли, оставляем выбор человеку.
-        guard let rule = rules.first(where: { rule in
-            if fee && (rule.origin != .builtIn || rule.categoryID != Self.fees) { return false }
-            return rule.matches(transaction, merchantKey: merchantKey)
-        }) else { return nil }
+        var best: Int?
+        for (index, candidate) in rules.enumerated() {
+            if let best, ranks[index] != ranks[best] { break }
+            if fee && (candidate.origin != .builtIn || candidate.categoryID != Self.fees) { continue }
+            guard candidate.matches(transaction, merchantKey: merchantKey, scopedKey: scopedKey, side: side) else { continue }
+            if let best {
+                if candidate.categoryID != rules[best].categoryID { return nil }
+            } else {
+                best = index
+            }
+        }
+        guard let best else { return nil }
+        let rule = rules[best]
         if rule.origin == .builtIn, rule.priority == BuiltInRules.ambiguousPriority {
             // GREEN CAFE без MCC даёт два несовместимых признака.
             let conflict = rules.contains {
@@ -74,6 +98,8 @@ public struct RuleCategorizer: Categorizer {
     }
 }
 
+private typealias RuleRank = (user: Int, constraints: Int, first: Int, second: Int, third: Int, mcc: Int)
+
 private extension CategoryRule {
     var reason: CategorySuggestion.Reason {
         if origin == .user { return .user }
@@ -85,24 +111,37 @@ private extension CategoryRule {
         return .merchant
     }
 
-    /// Длина текста условий по мерчанту: чем длиннее совпадение, тем точнее правило.
-    var specificity: Int {
-        conditions.reduce(0) { total, condition in
+    /// Повтор условия не сужает правило. Встроенный словарь сохраняет
+    /// свой порядок по приоритету и длине совпадения.
+    var rank: RuleRank {
+        let unique = Set(conditions)
+        var length = 0
+        var precision = 0
+        var width = Int.max
+        for condition in unique {
             switch condition {
-            case .merchantContains(let text), .merchantEquals(let text), .merchantWord(let text), .merchantKey(let text):
-                total + text.count
-            case .mccRange, .amountSign, .account:
-                total
+            case .merchantContains(let text):
+                length += text.count
+            case .merchantWord(let text):
+                length += text.count
+                precision += 1
+            case .merchantEquals(let text), .merchantKey(let text):
+                length += text.count
+                precision += 2
+            case .mccRange(let range):
+                if range.lowerBound >= 0 { width = min(width, range.upperBound - range.lowerBound) }
+            case .amountSign(.positive):
+                // Для поступления явный выбор стороны важнее старого условия по знаку.
+                precision -= 1
+            case .amountSign(.negative):
+                // Правило только на списания точнее правила на списания с возвратами.
+                if origin == .user { precision += 1 }
+            case .merchantSide, .account:
+                break
             }
         }
-    }
-}
-
-private extension CategoryRule.Origin {
-    var order: Int {
-        switch self {
-        case .user: 0
-        case .builtIn: 1
-        }
+        // Разрешение конфликта увеличивает приоритет только внутри одинаково точных правил.
+        if origin == .user { return (1, unique.count, precision, priority, length, -width) }
+        return (0, 0, priority, length, precision, -width)
     }
 }

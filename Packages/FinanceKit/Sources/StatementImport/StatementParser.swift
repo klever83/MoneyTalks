@@ -62,6 +62,8 @@ public struct AccountHint: Hashable, Sendable {
 /// Строка выписки: уже типизированная, но ещё не привязанная к счёту и категории.
 public struct ParsedRow: Hashable, Sendable {
     public var bookedAt: Date
+    /// Дата проведения по счёту, если она известна из выписки. В отпечаток не входит.
+    public var postedAt: Date?
     /// Сумма в валюте счёта со знаком: расход отрицательный.
     public var amount: Money
     public var originalAmount: Money?
@@ -80,6 +82,7 @@ public struct ParsedRow: Hashable, Sendable {
 
     public init(
         bookedAt: Date,
+        postedAt: Date? = nil,
         amount: Money,
         originalAmount: Money? = nil,
         description: String,
@@ -88,6 +91,7 @@ public struct ParsedRow: Hashable, Sendable {
         isPending: Bool = false
     ) {
         self.bookedAt = bookedAt
+        self.postedAt = postedAt
         self.amount = amount
         self.originalAmount = originalAmount
         self.description = description

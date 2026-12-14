@@ -114,7 +114,17 @@ public struct GRDBTransactionRepository: TransactionRepository {
         try await persist(transactions, rule: rule)
     }
 
-    private func persist(_ transactions: [FinanceTransaction], rule: CategoryRule?) async throws {
+    public func saveReview(
+        _ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction],
+        rule: CategoryRule?, checking dependencies: [FinanceTransaction]
+    ) async throws {
+        try await persist(transactions, rule: rule, replacing: originals, checking: dependencies)
+    }
+
+    private func persist(
+        _ transactions: [FinanceTransaction], rule: CategoryRule?,
+        replacing originals: [FinanceTransaction]? = nil, checking dependencies: [FinanceTransaction] = []
+    ) async throws {
         let now = Date.now
         let records = transactions.map { transaction in
             var transaction = transaction
@@ -122,6 +132,16 @@ public struct GRDBTransactionRepository: TransactionRepository {
             return TransactionRecord(transaction)
         }
         try await database.writer.write { db in
+            if let originals {
+                guard originals.elementsEqual(transactions, by: { $0.id == $1.id }) else {
+                    throw TransactionReviewError.changed
+                }
+                for before in originals + dependencies {
+                    guard before.deletedAt == nil,
+                          try TransactionRecord.fetchOne(db, key: before.id.rawValue)?.domain == before
+                    else { throw TransactionReviewError.changed }
+                }
+            }
             if let rule { try saveCategoryRule(rule, at: now, in: db) }
             for record in records {
                 try record.save(db)
@@ -200,6 +220,9 @@ public struct GRDBTransactionRepository: TransactionRepository {
         var request = TransactionRecord.filter(deletedAt == nil)
         if let accountID = query.accountID {
             request = request.filter(Column("accountID") == accountID.rawValue)
+        }
+        if let ids = query.importBatchIDs {
+            request = request.filter(ids.contains(Column("importBatchID")))
         }
         if let interval = query.interval {
             request = request.filter(Column("bookedAt") >= interval.start && Column("bookedAt") < interval.end)
@@ -351,10 +374,16 @@ public struct GRDBImportRepository: ImportRepository {
             transaction.updatedAt = now
             return TransactionRecord(transaction)
         }
+        let categoryIDs = Set(transactionRecords.compactMap(\.categoryID))
         try await database.writer.write { db in
             if let snapshot {
                 guard let batch else { throw ImportCommitError.stalePreview }
                 try Self.validate(snapshot, batch: batch, accounts: accounts, transactions: transactions, in: db)
+            }
+            // Внешний ключ не защищает от мягкого удаления после показа превью.
+            if !categoryIDs.isEmpty {
+                let activeCount = try CategoryRecord.filter(keys: categoryIDs).filter(deletedAt == nil).fetchCount(db)
+                guard activeCount == categoryIDs.count else { throw ImportCommitError.categoryDeleted }
             }
             // Существующий счёт, которому выписка меняет остаток, обновляем точечно
             // после вставки партии: владелец остатка ссылается на неё внешним ключом.
