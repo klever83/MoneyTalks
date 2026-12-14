@@ -330,6 +330,34 @@ struct StatementWrapTests {
         #expect(ImportDeduplicator.split(statement.rows, accountID: account, existing: previous).new.isEmpty)
     }
 
+    @Test("Белинвестбанк восстанавливает прежнее описание между двумя переносами")
+    func belinvestTwoPageBreaks() throws {
+        var pdf = fixture(.belinvestbank, .pageWrap)
+        var last = pdf.pages[1]
+        pdf.pages = [pdf.pages[0]]
+        for i in last.indices where last[i].text == "Стр. 2" { last[i].text = "Стр. 3" }
+        let middle = pdf.pages[0].filter { $0.y >= 750 && $0.y < 800 && $0.text != "111111" }
+        pdf.pages[0].removeAll { $0.y >= 750 || $0.text == "PART-SOUTH" }
+        for i in pdf.pages[0].indices where pdf.pages[0][i].y >= 236 {
+            pdf.pages[0][i].y += 514
+        }
+        pdf.text("Стр. 1", x: 545, y: 809)
+        pdf.pages.append(middle)
+        pdf.text("PART-SOUTH", x: 286, y: 31)
+        pdf.text("Стр. 2", x: 545, y: 809)
+        pdf.pages.append(last)
+        let rows = try parse(pdf, bank: .belinvestbank).rows
+        try #require(rows.count == 3)
+        #expect(rows.map(\.description) == ["SOUTH PART-SOUTH", "EAST PART-EAST", "NORTH PART-NORTH"])
+        #expect(rows[1].bankReference == nil && rows[1].previousPageDescription == "EAST")
+        var old = rows
+        old[0].description = "SOUTH"
+        old[1].description = "EAST"
+        let account = Account.ID()
+        let previous = Set(ImportDeduplicator.fingerprints(for: old, accountID: account))
+        #expect(ImportDeduplicator.split(rows, accountID: account, existing: previous).new.isEmpty)
+    }
+
     @Test("Суммы и принадлежность каждого фрагмента описания", arguments: Bank.allCases, Variant.allCases)
     func rows(_ bank: Bank, _ variant: Variant) throws {
         let statement = try parse(fixture(bank, variant), bank: bank)

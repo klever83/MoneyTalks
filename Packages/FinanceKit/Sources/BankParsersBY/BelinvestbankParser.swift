@@ -79,7 +79,9 @@ public struct BelinvestbankParser: StatementParser {
             let body = page.lines[start...].prefix { line in
                 !["Стр.", "Приход:", "Расход:"].contains(line.words.first?.text ?? "")
             }
-            table.append(Array(body), pageIndex: index, page: page, boundaries: boundaries) { cells in
+            // Старая версия начинала каждый лист с даты и отбрасывала весь текст над ней.
+            table.append(Array(body), pageIndex: index, page: page, boundaries: boundaries,
+                         previousIncludedPrefix: false) { cells in
                 cells[0].firstMatch(of: /^\d{4}-\d{2}-\d{2}/) != nil
             }
         }
@@ -134,9 +136,7 @@ public struct BelinvestbankParser: StatementParser {
             // При отсутствии кода авторизации отпечаток зависит от текста
             // места. Сопоставляем и отдельную комиссию той же операции.
             if let previous = table.previousCells[index] {
-                // Старая версия начинала каждый лист с даты и отбрасывала
-                // текст над ней. У новой операции описание оставалось прежним.
-                let oldPlace = previous.text.hasSuffix(" " + place) ? place : previous.text
+                let oldPlace = previous.text
                 let old = type == "Покупка" ? oldPlace
                     : [type, oldPlace].filter { !$0.isEmpty }.joined(separator: " ")
                 for offset in first..<rows.count {

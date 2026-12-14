@@ -27,7 +27,7 @@ struct PagedStatementTable {
 
     mutating func append(
         _ lines: [TextLine], pageIndex: Int, page: TextPage, boundaries: [CGFloat],
-        isAnchor: ([String]) -> Bool
+        previousIncludedPrefix: Bool = true, isAnchor: ([String]) -> Bool
     ) {
         func cells(_ index: Int) -> [String] {
             TableExtractor.cells(of: lines[index], boundaries: boundaries)
@@ -37,7 +37,7 @@ struct PagedStatementTable {
         let body = joiningCents(Array(lines[start...]), boundaries: boundaries, isAnchor: isAnchor)
         let local = TableExtractor.rows(body, boundaries: boundaries, isAnchor: isAnchor)
         appendPage(local, prefix: Array(lines[..<start]), body: lines[start...],
-                   pageIndex: pageIndex, page: page, boundaries: boundaries, previousIncludedPrefix: true)
+                   pageIndex: pageIndex, page: page, boundaries: boundaries, previousIncludedPrefix: previousIncludedPrefix)
     }
 
     mutating func appendPage(
@@ -50,7 +50,7 @@ struct PagedStatementTable {
             let frame = line.frame
             // Для повторного импорта важен и неоднозначный фрагмент. Раньше
             // TableExtractor относил все ячейки перед датой к первой операции.
-            // Когда нет шапки БНБ, удалённый фрагмент не учитывался.
+            // У Белинвестбанка и БНБ без шапки фрагмент не учитывался.
             // Эти значения нужны только для сверки пары, а не для новых операций.
             if let last = rows.indices.last, var oldNext = local.first {
                 if previousIncludedPrefix {
