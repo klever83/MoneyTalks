@@ -14,12 +14,14 @@ struct FakeParser: StatementParser {
     var score = 1.0
     var openingBalance: Money?
     var rows: [ParsedRow]
+    var period: DateInterval? = nil
 
     func confidence(for document: StatementDocument) -> Double { score }
 
     func parse(_ document: StatementDocument) throws(ParseError) -> ParsedStatement {
         ParsedStatement(
-            accountHint: AccountHint(maskedNumber: "1234", currency: .byn), openingBalance: openingBalance, rows: rows
+            accountHint: AccountHint(maskedNumber: "1234", currency: .byn), period: period,
+            openingBalance: openingBalance, rows: rows
         )
     }
 }

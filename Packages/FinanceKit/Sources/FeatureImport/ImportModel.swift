@@ -446,6 +446,14 @@ final class ImportModel {
             plan.walletTransactions = try await categorizer.categorize(plan.walletTransactions)
             let categories = PreviewCategories(try await categoryRepository.categories())
             guard current == generation else { return }
+            // Пересчёт из-за изменения справочника не должен незаметно
+            // заменить исходный снимок отменяемых или проводимых холдов.
+            if let previous = self.plan, previous.batchID == plan.batchID, previous.account.id == plan.account.id,
+               Set(previous.cancelledHolds) != Set(plan.cancelledHolds)
+                   || previous.replacedHoldByTransactionID != plan.replacedHoldByTransactionID {
+                invalidatePreview()
+                return
+            }
             // ID строки стабилен в пределах счёта. У перевода правка остаётся в памяти
             // на случай повторного снятия связи, но не попадает в план записи.
             let edits = categoryEdits

@@ -1,10 +1,45 @@
 import Domain
+import Foundation
 @testable import FeatureImport
 import Persistence
 import StatementImport
 import Testing
 
 extension ImportModelTests {
+    @Test("Скрытие посторонней категории не позволяет отменить изменённый холд")
+    func replanAfterCancelledHoldEdit() async throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "test.bank", maskedNumber: "1234")
+        try await accounts.save(card)
+        var hold = FinanceTransaction(
+            accountID: card.id, bookedAt: Self.day, amount: Money(minorUnits: -300, currency: .byn),
+            merchantRaw: "SHOP", source: .imported, isPending: true
+        )
+        try await transactions.save([hold])
+        let period = DateInterval(start: Self.day, duration: 40 * 86_400)
+        let model = makeModel(FakeParser(rows: [Self.rows[0]], period: period))
+        let observing = Task { await model.observeAccounts() }
+        defer { observing.cancel() }
+        try await waitUntil { model.accounts.count == 1 }
+        await model.open(try file())
+        try #require(model.plan?.cancelledHolds.map(\.id) == [hold.id])
+        hold.amount = Money(minorUnits: -3000, currency: .byn)
+        try await transactions.save([hold])
+        let observer = Task { await model.observePreviewCategories() }
+        defer { observer.cancel() }
+        var other = try #require(model.categories.all.first { $0.systemKey == "taxi" })
+        other.isHidden = true
+        try await GRDBCategoryRepository(database: database).save(other)
+        try await waitUntil {
+            model.phase != .preview || model.categories.all.contains { $0.id == other.id && $0.isHidden }
+        }
+        await model.confirm()
+        #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        #expect(model.plan == nil && !model.isPlanning)
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.map(\.id) == [hold.id])
+        #expect(saved.first?.amount.minorUnits == -3000 && saved.first?.isPending == true)
+    }
+
     @Test("Пересчёт категорий сохраняет ручную правку только для неизменённого холда", arguments: [true, false])
     func replanAfterHoldCategoryEdit(holdChanged: Bool) async throws {
         let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "test.bank", maskedNumber: "1234")
