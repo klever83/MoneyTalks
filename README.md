@@ -63,6 +63,17 @@ xcodebuild build -project MoneyTalks.xcodeproj -scheme MoneyTalks \
 
 ### Проверки CI
 
+[Обычная команда](#сборка-и-тесты) запускает все тесты пакета. В CI замеры аналитики идут
+после остальных тестов на той же сборке и не пересекаются с тестами импорта. Если набор
+замеров пуст, проверка списка завершает шаг с ошибкой. Оба шага можно повторить из корня проекта.
+
+```bash
+BENCHMARK_SUITE=AnalyticsBenchmarkTests
+swift test --package-path Packages/FinanceKit --force-resolved-versions --skip "$BENCHMARK_SUITE" &&
+swift test --package-path Packages/FinanceKit --force-resolved-versions list --skip-build | grep -F ".$BENCHMARK_SUITE/" &&
+swift test --package-path Packages/FinanceKit --force-resolved-versions --skip-build --filter "$BENCHMARK_SUITE"
+```
+
 Оба задания используют Xcode 26.3. При смене GRDB обновляйте обе копии `Package.resolved`
 в FinanceKit и в `MoneyTalks.xcodeproj/project.xcworkspace/xcshareddata/swiftpm`.
 Команда `python3 Scripts/check_repository.py` сравнивает версии и проверяет индекс Git

@@ -19,6 +19,8 @@ jobs:
   package-tests:
     name: FinanceKit tests
     runs-on: macos-15-intel
+    env:
+      BENCHMARK_SUITE: AnalyticsBenchmarkTests
     steps:
       - uses: actions/checkout@v4
       - name: Проверить Xcode
@@ -27,8 +29,14 @@ jobs:
         run: python3 Scripts/check_repository.py
       - name: Тесты скрипта локализации
         run: python3 -B -m unittest discover -s Scripts
-      - name: swift test
-        run: swift test --package-path Packages/FinanceKit --force-resolved-versions
+      - name: Тесты FinanceKit без замеров аналитики
+        run: swift test --package-path Packages/FinanceKit --force-resolved-versions --skip "$BENCHMARK_SUITE"
+      - name: Замеры скорости аналитики
+        shell: bash
+        run: |
+          # При пустом --filter SwiftPM может вернуть код 0.
+          swift test --package-path Packages/FinanceKit --force-resolved-versions list --skip-build | grep -F ".$BENCHMARK_SUITE/"
+          swift test --package-path Packages/FinanceKit --force-resolved-versions --skip-build --filter "$BENCHMARK_SUITE"
 
   app-build:
     name: iOS app build
