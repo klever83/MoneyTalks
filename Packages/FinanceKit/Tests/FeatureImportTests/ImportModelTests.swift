@@ -161,36 +161,70 @@ final class ImportModelTests {
         #expect(model.plan?.newTransactions.count == 2)
     }
 
-    @Test("Файл из «Открыть в MoneyTalks»: копия в Documents/Inbox удаляется после чтения, обычный файл остаётся")
+    @Test("Только «Открыть в MoneyTalks» удаляет прочитанные копии в собственных Inbox")
     func inboxCopy() async throws {
-        let inbox = folder.appendingPathComponent("Documents/Inbox", isDirectory: true)
-        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
-        let copy = inbox.appendingPathComponent("statement.csv")
-        try Data("Дата;Сумма\n".utf8).write(to: copy)
-        #expect(ImportModel.isInboxCopy(copy))
-        #expect(!ImportModel.isInboxCopy(folder.appendingPathComponent("Inbox/statement.csv")))
-        #expect(!ImportModel.isInboxCopy(inbox.appendingPathComponent("nested/statement.csv")))
-        // Приложения со сценами получают копию в tmp/<bundle id>-Inbox.
-        let tmp = folder.appendingPathComponent("tmp", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: tmp.appendingPathComponent("by.klever83.MoneyTalks-Inbox"), withIntermediateDirectories: true
-        )
-        #expect(ImportModel.isInboxCopy(
-            tmp.appendingPathComponent("by.klever83.MoneyTalks-Inbox/statement.pdf"), temporaryDirectory: tmp
-        ))
-        #expect(!ImportModel.isInboxCopy(
-            folder.appendingPathComponent("by.klever83.MoneyTalks-Inbox/statement.pdf"), temporaryDirectory: tmp
-        ))
-
         let model = makeModel()
-        await model.open(copy)
-        #expect(model.phase == .preview)
-        #expect(!FileManager.default.fileExists(atPath: copy.path))
+        let inbox = ImportModel.Inbox(documents: folder.appendingPathComponent("Documents"),
+                                     temporary: folder.appendingPathComponent("tmp"), bundleID: "test.app")
+        for path in ["Documents/Inbox", "tmp/test.app-Inbox"] {
+            try FileManager.default.createDirectory(at: folder.appendingPathComponent(path), withIntermediateDirectories: true)
+            let url = try file(path + "/statement.csv")
+            await model.open(url, source: .picker, inbox: inbox)
+            #expect(model.phase == .preview)
+            model.reset()
+            #expect(FileManager.default.fileExists(atPath: url.path))
+            await model.open(url, source: .openIn, inbox: inbox)
+            #expect(model.phase == .preview)
+            #expect(!FileManager.default.fileExists(atPath: url.path))
 
-        let picked = try file()
-        await model.open(picked)
-        #expect(model.phase == .preview)
-        #expect(FileManager.default.fileExists(atPath: picked.path))
+            let unsupported = try file(path + "/statement.xlsx")
+            await model.open(unsupported, source: .openIn, inbox: inbox)
+            #expect(!FileManager.default.fileExists(atPath: unsupported.path))
+        }
+    }
+
+    @Test("Внешние оригиналы сохраняются при выборе, отмене, Open In и ошибке")
+    func externalFiles() async throws {
+        let model = makeModel()
+        let inbox = ImportModel.Inbox(documents: folder.appendingPathComponent("Documents"),
+                                     temporary: folder.appendingPathComponent("tmp"), bundleID: "test.app")
+        for path in ["other/Documents/Inbox", "Documents/Inbox/nested", "tmp/other-Inbox", "other/test.app-Inbox"] {
+            try FileManager.default.createDirectory(at: folder.appendingPathComponent(path), withIntermediateDirectories: true)
+            let url = try file(path + "/statement.csv")
+            let original = try Data(contentsOf: url)
+            await model.open(url)
+            model.reset()
+            await model.open(url, source: .openIn, inbox: inbox)
+            #expect(model.phase == .preview)
+            model.reset()
+            #expect(try Data(contentsOf: url) == original)
+            let unsupported = try file(path + "/statement.xlsx")
+            await model.open(unsupported, source: .openIn, inbox: inbox)
+            #expect(FileManager.default.fileExists(atPath: unsupported.path))
+        }
+    }
+
+    @Test("Символические ссылки не позволяют удалить файл за пределами Inbox")
+    func inboxLinks() async throws {
+        let model = makeModel()
+        let docs = folder.appendingPathComponent("Documents")
+        let inbox = ImportModel.Inbox(documents: docs, temporary: folder, bundleID: "test.app")
+        let manager = FileManager.default
+        try manager.createDirectory(at: docs, withIntermediateDirectories: true)
+        let outside = folder.appendingPathComponent("outside")
+        try manager.createDirectory(at: outside, withIntermediateDirectories: true)
+        let original = try file("outside/statement.csv")
+        let linkedFolder = docs.appendingPathComponent("Inbox")
+        try manager.createSymbolicLink(at: linkedFolder, withDestinationURL: outside)
+        await model.open(linkedFolder.appendingPathComponent("statement.csv"), source: .openIn, inbox: inbox)
+        #expect(manager.fileExists(atPath: original.path))
+        let tmp = folder.appendingPathComponent("test.app-Inbox")
+        try manager.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let linkedFile = tmp.appendingPathComponent("linked.csv")
+        try manager.createSymbolicLink(at: linkedFile, withDestinationURL: original)
+        await model.open(linkedFile, source: .openIn, inbox: inbox)
+        #expect(manager.fileExists(atPath: linkedFile.path))
+        #expect(manager.fileExists(atPath: original.path))
     }
 
     @Test("Ошибки: неподдерживаемый файл и выписка без операций")
