@@ -2,7 +2,7 @@
 import unittest
 
 from check_localization import (
-    FACE_ID, SCENARIOS, arguments, bank_keys, category_keys, check_table, missing_scenarios, translated,
+    FACE_ID, SCENARIOS, arguments, bank_keys, category_keys, check_table, missing_scenarios, pdf_type_names, translated,
 )
 
 
@@ -37,6 +37,30 @@ class LocalizationTests(unittest.TestCase):
                 errors = list(missing_scenarios(sources))
                 self.assertEqual(len(errors), 1)
                 self.assertIn(source, errors[0])
+
+    def test_import_needs_extracted_error_and_warning(self):
+        for source, key in (
+            ("ImportModel.swift", "Не удалось разобрать выписку: строка %lld, %@ «%@»."),
+            ("ParseWarning.swift", "Не удалось разобрать операцию №%lld: %@"),
+        ):
+            with self.subTest(source=source):
+                sources = {**SCENARIOS, source: SCENARIOS[source] - {key}}
+                errors = list(missing_scenarios(sources))
+                self.assertEqual(len(errors), 1)
+                self.assertIn(source, errors[0])
+                self.assertIn(key, errors[0])
+
+    def test_pdf_type_uses_name_from_built_plist(self):
+        key = "Выписка PDF"
+        info = {"CFBundleDocumentTypes": [
+            {"CFBundleTypeName": "Другое", "LSItemContentTypes": ["public.text"]},
+            {"CFBundleTypeName": key, "LSItemContentTypes": ["com.adobe.pdf"]},
+        ]}
+        self.assertEqual(pdf_type_names(info), {key})
+        self.assertEqual(pdf_type_names({}), set())
+        self.assertTrue(issues(key, "PDF statement", table="InfoPlist"))
+        self.assertTrue(issues(key, key, key, "InfoPlist"))
+        self.assertFalse(issues(key, "PDF statement", key, "InfoPlist"))
 
     def test_bank_keys(self):
         source = 'BankInfo(id: "by.test", name: "Банк", country: "BY", hasOverlappingFormats: true)'

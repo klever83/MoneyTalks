@@ -31,7 +31,7 @@ final class AccountsViewModel {
                 self.accounts = accounts
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось загрузить счета.")
         }
     }
 
@@ -41,7 +41,7 @@ final class AccountsViewModel {
                 self.balances = balances
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось загрузить остатки по счетам.")
         }
     }
 
@@ -60,7 +60,10 @@ final class AccountsViewModel {
             )
             await save(updated)
         } catch {
-            errorMessage = error.localizedDescription
+            switch error {
+            case let .currencyMismatch(first, second):
+                errorMessage = String(localized: "Валюты не совпадают (\(first.code) и \(second.code)). Проверьте остаток по счёту.")
+            }
         }
     }
 
@@ -68,7 +71,7 @@ final class AccountsViewModel {
         do {
             try await repository.delete(account.id)
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось удалить счёт.")
         }
     }
 
@@ -76,7 +79,7 @@ final class AccountsViewModel {
         do {
             try await repository.save(account)
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось сохранить счёт.")
         }
     }
 

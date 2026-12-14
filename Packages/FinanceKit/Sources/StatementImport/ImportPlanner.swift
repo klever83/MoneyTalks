@@ -197,10 +197,7 @@ public enum ImportPlanner {
             // До полной выписки не списываем сумму второй раз и не удаляем старый холд.
             // Отложенные строки не получают отпечатка и доступны при повторном импорте.
             imported.removeAll { holds.deferred.contains($0.id) }
-            statement.warnings.append(ParseWarning(
-                line: nil,
-                message: "Отложены операции, похожие на сохранённые холды (\(holds.deferred.count)). Импортируйте полную выписку без ошибок."
-            ))
+            statement.warnings.append(ParseWarning(reason: .deferredHolds(count: holds.deferred.count)))
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false
         }

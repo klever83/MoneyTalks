@@ -1412,6 +1412,596 @@
         }
       }
     },
+    "Не удалось разобрать операцию №%lld: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not read transaction #%lld: %@"
+          }
+        }
+      }
+    },
+    "Не удалось разобрать операцию: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not read the transaction: %@"
+          }
+        }
+      }
+    },
+    "Неверная дата операции №%lld: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invalid date for transaction #%lld: %@"
+          }
+        }
+      }
+    },
+    "Не удалось разобрать операцию №%lld из-за неверной даты %@ | %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not read transaction #%lld because of an invalid date: %@ | %@"
+          }
+        }
+      }
+    },
+    "Не удалось разобрать сумму операции": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not read the transaction amount"
+          }
+        }
+      }
+    },
+    "Не удалось разобрать сумму в валюте операции №%lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not read the amount in the original currency for transaction #%lld"
+          }
+        }
+      }
+    },
+    "Операция №%lld: колонки «%@»/«%@» прочитаны неточно, проверьте сумму в валюте операции": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transaction #%lld: the “%@” and “%@” columns may have been misread. Check the amount in the original currency."
+          }
+        }
+      }
+    },
+    "Положение части текста в PDF определено неточно (%lld): проверьте описания операций": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some text in the PDF may be out of place (word count: %lld). Check the transaction descriptions."
+          }
+        }
+      }
+    },
+    "Импорт неполный. Проверьте операции на странице %lld без шапки таблицы.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import incomplete. Check the transactions on page %lld, which has no table header."
+          }
+        }
+      }
+    },
+    "Остатки или обороты в выписке не найдены, сверка не выполнена": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not verify the transactions because the statement has no balances or totals."
+          }
+        }
+      }
+    },
+    "Сумма операций не сходится с балансом выписки: ожидалось %@, получилось %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The transactions do not match the statement balance. Expected %@, calculated %@."
+          }
+        }
+      }
+    },
+    "Сумма операций не сходится с остатком выписки: ожидалось %@, получилось %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The transactions do not match the closing balance. Expected %@, calculated %@."
+          }
+        }
+      }
+    },
+    "Остаток после операции не сходится: %@ и %@ дают не %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The balance after the transaction does not match. Adding %2$@ to %1$@ does not give %3$@."
+          }
+        }
+      }
+    },
+    "Сумма операций не сходится с оборотами выписки: приход %@ и расход %@, получилось %@ и %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The totals do not match. The statement shows income of %@ and expenses of %@. The calculated amounts are %@ and %@ respectively."
+          }
+        }
+      }
+    },
+    "Сумма операций не сходится с оборотами выписки: поступило %@ и списано %@, получилось %@ и %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The totals do not match. The statement shows credits of %@ and debits of %@. The calculated amounts are %@ and %@ respectively."
+          }
+        }
+      }
+    },
+    "Сумма операций не сходится с оборотами выписки: списано %@ и поступило %@, получилось %@ и %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The totals do not match. The statement shows debits of %@ and credits of %@. The calculated amounts are %@ and %@ respectively."
+          }
+        }
+      }
+    },
+    "Гашение основного долга не влияет на баланс счёта, пропущено": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Principal repayment skipped because it does not affect the account balance."
+          }
+        }
+      }
+    },
+    "Погашение технического овердрафта — внутренняя проводка банка, пропущено (%lld)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Technical overdraft repayments are internal bank entries. Skipped: %lld."
+          }
+        }
+      }
+    },
+    "Учёт и погашение технического овердрафта — внутренние проводки банка, пропущено (%lld)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Technical overdraft charges and repayments are internal bank entries. Skipped: %lld."
+          }
+        }
+      }
+    },
+    "Технический овердрафт за период не закрыт (%@): его проводки импортированы как операции": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The technical overdraft was still outstanding at the end of the period (%@). Its entries were imported as transactions."
+          }
+        }
+      }
+    },
+    "Комиссия/Money-back %@ не выделена в отдельную операцию: проверьте сумму «%@»": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The fee or cashback of %@ was not recorded separately. Check the amount for “%@”."
+          }
+        }
+      }
+    },
+    "В контракте несколько валют счёта: импортированы операции в %@, пропущено %lld в %@. Импортируйте их отдельной выпиской": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The contract covers several account currencies. Transactions in %@ were imported. Skipped: %lld in %@. Import them using a separate statement."
+          }
+        }
+      }
+    },
+    "Заблокированные суммы не импортированы (%lld): они появятся после проведения. Следующую выписку выгрузите начиная с %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocked amounts were not imported (%lld). They will appear once posted. Export the next statement starting on %@."
+          }
+        }
+      }
+    },
+    "Заблокированные суммы не импортированы (%lld): они появятся после проведения": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blocked amounts were not imported (%lld). They will appear once posted."
+          }
+        }
+      }
+    },
+    "Операции в обработке (%lld) импортированы с отметкой. Следующую выписку выгрузите начиная с %@, тогда они заменятся проведёнными": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transactions imported as pending: %lld. Export the next statement starting on %@ so posted transactions can replace them."
+          }
+        }
+      }
+    },
+    "Отложены операции, похожие на сохранённые холды (%lld). Импортируйте полную выписку без ошибок.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transactions that may match existing holds were deferred (%lld). Import a complete statement without errors."
+          }
+        }
+      }
+    },
+    "Строка %lld: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Line %lld: %@"
+          }
+        }
+      }
+    },
+    "Не удалось разобрать выписку: не найдено «Шапка таблицы».": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not read the statement. The table header is missing."
+          }
+        }
+      }
+    },
+    "Не удалось разобрать выписку: не найдено «Колонки таблицы».": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not read the statement. The expected table columns are missing."
+          }
+        }
+      }
+    },
+    "Не удалось прочитать файл. Сохраните CSV в кодировке UTF-8 или Windows-1251.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not read the file. Save the CSV using UTF-8 or Windows-1251 encoding."
+          }
+        }
+      }
+    },
+    "Файл выписки не найден. Выберите его ещё раз.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The statement file could not be found. Select it again."
+          }
+        }
+      }
+    },
+    "Нет доступа к выписке. Проверьте разрешения и выберите файл ещё раз.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Access to the statement was denied. Check the permissions and select the file again."
+          }
+        }
+      }
+    },
+    "Файл повреждён. Выгрузите выписку заново.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The file is damaged. Export the statement again."
+          }
+        }
+      }
+    },
+    "Не удалось разобрать выписку. Проверьте банк и формат файла.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not read the statement. Check the bank and file format."
+          }
+        }
+      }
+    },
+    "Не удалось подготовить импорт. Выберите файл ещё раз.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not prepare the import. Select the file again."
+          }
+        }
+      }
+    },
+    "Не хватает места для импорта. Освободите место и повторите попытку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "There is not enough space for the import. Free up some space and try again."
+          }
+        }
+      }
+    },
+    "Не удалось сохранить операции из выписки. Повторите импорт.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save the transactions. Import the statement again."
+          }
+        }
+      }
+    },
+    "Не удалось загрузить историю импорта.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not load the import history."
+          }
+        }
+      }
+    },
+    "Не удалось загрузить счета.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not load the accounts."
+          }
+        }
+      }
+    },
+    "Не удалось загрузить категории.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not load the categories."
+          }
+        }
+      }
+    },
+    "Не удалось отменить импорт.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not undo the import."
+          }
+        }
+      }
+    },
+    "Импорт отменён, но не удалось восстановить категории связанных операций.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The import was undone, but the categories of linked transactions could not be restored."
+          }
+        }
+      }
+    },
+    "Импорт отменён, но не удалось удалить счёт.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The import was undone, but the account could not be deleted."
+          }
+        }
+      }
+    },
+    "Не удалось загрузить остатки по счетам.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not load the account balances."
+          }
+        }
+      }
+    },
+    "Валюты не совпадают (%@ и %@). Проверьте остаток по счёту.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The currencies do not match (%@ and %@). Check the account balance."
+          }
+        }
+      }
+    },
+    "Не удалось удалить счёт.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not delete the account."
+          }
+        }
+      }
+    },
+    "Не удалось сохранить счёт.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save the account."
+          }
+        }
+      }
+    },
+    "Не удалось загрузить данные для обзора.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not load the overview."
+          }
+        }
+      }
+    },
+    "Не удалось загрузить правила категорий.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not load the category rules."
+          }
+        }
+      }
+    },
+    "Не удалось удалить правило категории.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not delete the category rule."
+          }
+        }
+      }
+    },
+    "Не удалось сохранить изменения категории.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save the category changes."
+          }
+        }
+      }
+    },
+    "Не удалось загрузить операции.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not load the transactions."
+          }
+        }
+      }
+    },
+    "Не удалось сохранить операцию.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save the transaction."
+          }
+        }
+      }
+    },
+    "Операция сохранена, но не удалось подобрать правило категории.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The transaction was saved, but a category rule could not be suggested."
+          }
+        }
+      }
+    },
+    "Не удалось применить правило категории.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not apply the category rule."
+          }
+        }
+      }
+    },
+    "Не удалось снять отметку о переводе.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not remove the transfer label."
+          }
+        }
+      }
+    },
+    "Не удалось удалить операцию.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not delete the transaction."
+          }
+        }
+      }
+    },
+    "Не удалось сохранить результаты разбора операций.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save the transaction review."
+          }
+        }
+      }
+    },
+    "Нет операций для импорта.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No transactions to import."
+          }
+        }
+      }
+    },
     "В выписке нет операций.": {
       "localizations": {
         "en": {

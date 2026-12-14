@@ -32,18 +32,11 @@ public enum BankParsersBY {
         return all.map(\.bank).filter { seen.insert($0.id).inserted }
     }
 
-    /// Предупреждение об операциях, которые банк ещё не провёл и которые парсер не импортирует.
-    /// Подсказывает, с какой даты выгрузить следующую выписку: если она начнётся позже, чем эти
-    /// операции проведут, они не попадут ни в одну выписку. Пересечение периодов безопасно, дубли отсеются.
-    static func pendingWarning(_ title: String, count: Int, periodEnd: Date?) -> ParseWarning {
-        var message = "\(title) не импортированы (\(count)): они появятся после проведения"
-        if let periodEnd {
-            let day = BYDate.calendar.dateComponents([.year, .month, .day], from: periodEnd)
-            message += String(format: ". Следующую выписку выгрузите начиная с %02d.%02d.%04d", day.day ?? 0, day.month ?? 0, day.year ?? 0)
-        }
-        return ParseWarning(line: nil, message: message)
+    /// Если банк ещё не провёл операции, в следующую выписку нужно включить последний день этой.
+    static func pendingWarning(count: Int, periodEnd: Date?) -> ParseWarning {
+        ParseWarning(reason: .blockedAmounts(count: count, periodEnd: periodEnd))
     }
 
     /// Предупреждение, когда в выписке не нашлось остатков или оборотов для сверки.
-    static let noCheckWarning = ParseWarning(line: nil, message: "Остатки или обороты в выписке не найдены, сверка не выполнена")
+    static let noCheckWarning = ParseWarning(reason: .noReconciliation)
 }

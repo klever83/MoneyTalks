@@ -39,7 +39,7 @@ struct ImportPlannerTests {
         }
         let input = ParsedStatement(accountHint: AccountHint(currency: .byn),
                                     rows: [payment, row(-700, "CAFE", hours: 13)],
-                                    warnings: [.init(line: 3, message: "Неверная дата")])
+                                    warnings: [.init(line: 3, reason: .invalidDate(number: 1, value: "30.02.2026"))])
         let plan = ImportPlanner.plan(
             statement: input, bank: bank, account: account, isNewAccount: false,
             existingFingerprints: [], existingAccounts: [account], earliestTransactionDate: start,
@@ -48,7 +48,7 @@ struct ImportPlannerTests {
         #expect(plan.newTransactions.map(\.merchantRaw) == ["CAFE"])
         #expect(plan.duplicates == 0 && plan.supersededHolds.isEmpty)
         #expect(plan.snapshot.supersededHolds.isEmpty)
-        #expect(plan.statement.warnings.last?.message.contains("Отложены") == true)
+        #expect(plan.statement.warnings.last?.reason == .deferredHolds(count: 1))
     }
 
     @Test("При одних дублях можно подтвердить отмену старого холда, пустой повтор не сохраняется")
@@ -61,8 +61,8 @@ struct ImportPlannerTests {
                                      merchantRaw: "CAFE", source: .imported, isPending: true)
         func plan(_ holds: [FinanceTransaction], incomplete: Bool = false) -> ImportPlan {
             var input = statement
-            input.warnings = [ParseWarning(line: nil, message: "Холд загружен", isInformational: true)]
-            if incomplete { input.warnings.append(ParseWarning(line: 2, message: "Не удалось разобрать операцию")) }
+            input.warnings = [ParseWarning(reason: .pendingTransactions(count: 1, earliest: start), isInformational: true)]
+            if incomplete { input.warnings.append(ParseWarning(line: 2, reason: .unreadableAmount)) }
             return ImportPlanner.plan(
                 statement: input, bank: bank, account: account, isNewAccount: false,
                 existingFingerprints: [ImportDeduplicator.fingerprint(for: payment, accountID: account.id, occurrence: 0)],
@@ -361,11 +361,12 @@ struct ImportPlannerTests {
         hold.categoryLocked = true
         hold.note = "в долг"
         // При пропуске другой строки не подтверждаем замену и не списываем сумму дважды.
-        let partial = plan([posted], saved: [hold], warnings: [.init(line: 2, message: "Неверная дата")])
+        let warning = ParseWarning(line: 2, reason: .invalidDate(number: 1, value: "30.02.2026"))
+        let partial = plan([posted], saved: [hold], warnings: [warning])
         #expect(partial.supersededHolds.isEmpty && partial.newTransactions.isEmpty)
         #expect(partial.snapshot.supersededHolds.isEmpty)
         #expect(partial.walletTransactions.isEmpty && partial.duplicates == 0)
-        #expect(partial.statement.warnings.last?.message.contains("Отложены") == true)
+        #expect(partial.statement.warnings.last?.reason == .deferredHolds(count: 1))
         // В исправленной выписке операция доступна для обычного сопоставления.
         let second = plan([posted], saved: [hold])
         #expect(second.replacedHolds.map(\.id) == [hold.id])
@@ -382,7 +383,7 @@ struct ImportPlannerTests {
         savedPosted.fingerprint = ImportDeduplicator.fingerprint(for: posted, accountID: card.id, occurrence: 0)
         let repeated = plan([atm], saved: [savedPosted])
         #expect(repeated.newTransactions.isEmpty && repeated.duplicates == 1)
-        let incomplete = plan([atm], saved: [savedPosted], warnings: [.init(line: 2, message: "Неверная дата")])
+        let incomplete = plan([atm], saved: [savedPosted], warnings: [warning])
         #expect(incomplete.newTransactions.isEmpty && incomplete.duplicates == 1)
     }
 }
