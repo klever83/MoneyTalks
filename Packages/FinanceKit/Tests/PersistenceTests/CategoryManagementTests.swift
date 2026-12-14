@@ -121,4 +121,18 @@ struct CategoryManagementTests {
         try await categories.save(groceries)
         #expect(try await categorizer.categorize([evroopt]).first?.categoryID == nil)
     }
+
+    @Test("Скрытые кафе не превращают покупку с MCC 5812 в продукты")
+    func hiddenMCC() async throws {
+        let categorizer = RuleBasedTransactionCategorizer(repository: rules, categories: categories)
+        let payment = FinanceTransaction(
+            accountID: Account.ID(), bookedAt: .now, amount: Money(minorUnits: -500, currency: .byn),
+            merchantRaw: "GREEN CAFE", mcc: 5812, source: .imported
+        )
+        var cafe = try #require(try await categories.categories().first { $0.systemKey == "cafes" })
+        #expect(try await categorizer.categorize([payment]).first?.categoryID == cafe.id)
+        cafe.isHidden = true
+        try await categories.save(cafe)
+        #expect(try await categorizer.categorize([payment]).first?.categoryID == nil)
+    }
 }

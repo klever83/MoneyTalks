@@ -93,7 +93,7 @@ public struct PriorbankParser: StatementParser {
 
             let segments = line.segmentWords(minGap: cellGap)
             let texts = segments.map { $0.map(\.text).joined(separator: " ") }
-            guard let first = texts.first, let bookedAt = BYDate.dateTime(first) else {
+            guard let first = texts.first, first.firstMatch(of: /^\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}/) != nil else {
                 if let last = lastRow, drafts.last?.line == last.number,
                    Self.isContinuation(line.frame, below: last.frame, description: last.description) {
                     drafts[drafts.count - 1].row.description += " " + text
@@ -116,7 +116,8 @@ public struct PriorbankParser: StatementParser {
                 warnings.append(ParseWarning(line: index + 1, message: "Гашение основного долга не влияет на баланс счёта, пропущено"))
                 continue
             }
-            guard texts.count >= 6, let draft = Self.draft(from: texts, bookedAt: bookedAt) else {
+            guard let bookedAt = BYDate.dateTime(first), texts.count >= 6,
+                  let draft = Self.draft(from: texts, bookedAt: bookedAt) else {
                 warnings.append(ParseWarning(line: index + 1, message: "Не удалось разобрать операцию: \(text)"))
                 continue
             }

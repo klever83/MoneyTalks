@@ -27,7 +27,9 @@ public enum AlwaysRule {
     public static func merchantKey(for transaction: FinanceTransaction) -> String? {
         // Стоп-лист служебных слов не бывает полным («Перевод на карту другого банка» даёт ключ
         // «другого банка»), поэтому на всём, что похоже на перевод, «всегда так» не предлагается.
-        guard !TransferWords.appear(in: transaction.merchantRaw) else { return nil }
+        guard transaction.kind != .transfer, !BankOperation.isSeparateFee(transaction),
+              !BankOperation.isCashOperation(transaction),
+              !TransferWords.appear(in: transaction.merchantRaw) else { return nil }
         let key = MerchantNormalizer.key(transaction.merchantRaw)
         guard !key.isEmpty, !channelKeys.contains(key) else { return nil }
         return key
@@ -67,6 +69,8 @@ public enum AlwaysRule {
                 && transaction.kind != .transfer
                 && !transaction.categoryLocked
                 && transaction.categoryID != rule.categoryID
+                && !BankOperation.isSeparateFee(transaction)
+                && !BankOperation.isCashOperation(transaction)
                 && rule.matches(transaction)
         }
     }

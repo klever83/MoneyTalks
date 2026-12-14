@@ -203,6 +203,36 @@ extension AppDatabase {
             }
         }
 
+        migrator.registerMigration("v15-opening-balance-history") { db in
+            // У старых баз нет признака ручной правки. Даже совпадение суммы с последней
+            // выпиской не доказывает авторство: текущий остаток становится исходным.
+            try db.alter(table: "accounts") { t in
+                t.add(column: "openingBalanceBatchID", .blob).references("importBatches", onDelete: .setNull)
+            }
+            try db.alter(table: "importBatches") { t in
+                t.add(column: "previousOpeningBalanceBatchID", .blob).references("importBatches", onDelete: .setNull)
+            }
+            try db.execute(sql: """
+                CREATE UNIQUE INDEX importBatches_balance_successor
+                ON importBatches(previousOpeningBalanceBatchID)
+                WHERE rolledBackAt IS NULL AND previousOpeningBalanceBatchID IS NOT NULL
+                """)
+
+            // Обычное сохранение счёта не передаёт автора. Правка суммы или валюты
+            // разрывает цепочку, переименование счёта её сохраняет.
+            try db.execute(sql: """
+                CREATE TRIGGER accounts_manual_opening_balance
+                AFTER UPDATE OF openingBalanceMinor, currencyCode, currencyDigits ON accounts
+                WHEN OLD.openingBalanceBatchID IS NOT NULL
+                  AND NEW.openingBalanceBatchID IS OLD.openingBalanceBatchID
+                  AND (NEW.openingBalanceMinor != OLD.openingBalanceMinor
+                       OR NEW.currencyCode != OLD.currencyCode OR NEW.currencyDigits != OLD.currencyDigits)
+                BEGIN
+                    UPDATE accounts SET openingBalanceBatchID = NULL WHERE id = NEW.id;
+                END
+                """)
+        }
+
         return migrator
     }
 

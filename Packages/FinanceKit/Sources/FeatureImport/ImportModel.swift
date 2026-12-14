@@ -81,10 +81,37 @@ final class ImportModel {
         return accounts.filter { $0.kind != .cash && $0.currency == currency }
     }
 
+    private var hasAccounts = false
+    private var hasBatches = false
+    private var acceptedOverlap: Set<UUID> = []
+
+    /// У прежних импортов формат неизвестен. Поэтому предупреждаем о возможном
+    /// пересечении и оставляем пользователю выбор, не объединяя разные счета.
+    var overlaps: [ImportBatch] {
+        guard let plan, plan.bank.hasOverlappingFormats, !plan.newTransactions.isEmpty else { return [] }
+        let dates = plan.statement.rows.map(\.bookedAt)
+        guard let period = plan.statement.period ?? dates.min().flatMap({ first in
+            dates.max().map { DateInterval(start: first, end: $0) }
+        }) else { return [] }
+        return ImportBatch.overlaps(in: batches, accounts: accounts, bankName: plan.bank.name,
+                                    currency: plan.account.currency, period: period)
+    }
+
+    var overlapAccepted: Bool {
+        get { !acceptedOverlap.isEmpty && acceptedOverlap == Set(overlaps.map(\.id)) }
+        set { acceptedOverlap = newValue ? Set(overlaps.map(\.id)) : [] }
+    }
+
+    var overlapBlocksImport: Bool {
+        guard plan?.bank.hasOverlappingFormats == true else { return false }
+        return !hasAccounts || !hasBatches || (!overlaps.isEmpty && !overlapAccepted)
+    }
+
     func observeBatches() async {
         do {
             for try await items in importRepository.observeBatches() {
                 batches = items
+                hasBatches = true
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -132,6 +159,7 @@ final class ImportModel {
         do {
             for try await items in accountRepository.observeAccounts() {
                 accounts = items
+                hasAccounts = true
             }
         } catch {
             phase = .failed(error.localizedDescription)
@@ -140,23 +168,33 @@ final class ImportModel {
 
     // MARK: - Шаги
 
-    /// Файл, который система передала через «Открыть в MoneyTalks»: это копия, после чтения она
-    /// больше не нужна. Приложения со сценами получают её в `tmp/<bundle id>-Inbox/`, старые —
-    /// в `Documents/Inbox/`; принимаются оба места.
-    nonisolated static func isInboxCopy(
-        _ url: URL, temporaryDirectory: URL = FileManager.default.temporaryDirectory
-    ) -> Bool {
-        let folder = url.standardizedFileURL.resolvingSymlinksInPath().deletingLastPathComponent()
-        let parent = folder.deletingLastPathComponent()
-        if folder.lastPathComponent == "Inbox", parent.lastPathComponent == "Documents" {
-            return true
-        }
-        let tmp = temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath()
-        return folder.lastPathComponent.hasSuffix("-Inbox") && parent.path == tmp.path
+    enum FileSource: Sendable {
+        case picker
+        case openIn
     }
 
-    /// - Parameter url: файл из «Выбрать файл» или копия из «Открыть в MoneyTalks»; копия удаляется после чтения.
-    func open(_ url: URL) async {
+    /// Разрешаем удаление только в двух системных каталогах внутри контейнера приложения.
+    /// Путь к самому Inbox не разрешаем через симлинк — он может указывать наружу.
+    struct Inbox: Sendable {
+        var documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        var temporary = FileManager.default.temporaryDirectory
+        var bundleID = Bundle.main.bundleIdentifier
+
+        func containsCopy(_ url: URL) -> Bool {
+            guard url.isFileURL,
+                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  values.isRegularFile == true, values.isSymbolicLink == false else { return false }
+            let folder = url.deletingLastPathComponent().resolvingSymlinksInPath().path
+            if let documents,
+               folder == documents.resolvingSymlinksInPath().appendingPathComponent("Inbox").path {
+                return true
+            }
+            guard let bundleID, !bundleID.isEmpty else { return false }
+            return folder == temporary.resolvingSymlinksInPath().appendingPathComponent(bundleID + "-Inbox").path
+        }
+    }
+
+    func open(_ url: URL, source: FileSource = .picker, inbox: Inbox = Inbox()) async {
         reset()
         phase = .working
         fileName = url.lastPathComponent
@@ -165,8 +203,10 @@ final class ImportModel {
             let (document, hash) = try await Task.detached(priority: .userInitiated) {
                 let access = url.startAccessingSecurityScopedResource()
                 defer { if access { url.stopAccessingSecurityScopedResource() } }
-                defer { if Self.isInboxCopy(url) { try? FileManager.default.removeItem(at: url) } }
                 let data = try Data(contentsOf: url)
+                if source == .openIn, inbox.containsCopy(url) {
+                    try? FileManager.default.removeItem(at: url)
+                }
                 return (try Self.readDocument(data, fileName: name), Self.fileHash(data))
             }.value
             self.document = document
@@ -195,6 +235,7 @@ final class ImportModel {
 
     func setTarget(_ target: Target) async {
         guard target != self.target else { return }
+        acceptedOverlap = []
         self.target = target
         await replan()
     }
@@ -205,7 +246,7 @@ final class ImportModel {
     }
 
     func confirm() async {
-        guard phase == .preview, let plan, !isPlanning else { return }
+        guard phase == .preview, let plan, !isPlanning, !overlapBlocksImport else { return }
         phase = .working
         let rows = plan.statement.rows.map(\.bookedAt)
         let batch = ImportBatch(
@@ -221,6 +262,10 @@ final class ImportModel {
             appliedOpeningBalanceMinor: plan.updatesOpeningBalance ? plan.account.openingBalance.minorUnits : nil,
             createdAccount: plan.isNewAccount
         )
+        var snapshot = plan.snapshot
+        if plan.bank.hasOverlappingFormats {
+            snapshot.acceptedOverlap = Set(overlaps.map(\.id))
+        }
         do {
             try await importRepository.commitImport(
                 batch: batch,
@@ -228,7 +273,7 @@ final class ImportModel {
                 transactions: plan.transactionsToSave,
                 links: plan.transferLinks,
                 supersededHolds: plan.supersededHolds,
-                snapshot: plan.snapshot
+                snapshot: snapshot
             )
             phase = .done(imported: plan.newTransactions.count)
         } catch ImportCommitError.stalePreview {
@@ -240,6 +285,7 @@ final class ImportModel {
     }
 
     func reset() {
+        acceptedOverlap = []
         phase = .idle
         document = nil
         statement = nil
