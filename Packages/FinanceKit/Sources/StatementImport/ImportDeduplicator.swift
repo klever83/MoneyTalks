@@ -60,17 +60,6 @@ public enum ImportDeduplicator {
         var deferredCount = 0
         var previousStatus: [String: (fingerprint: String, description: String)] = [:]
 
-        /// Отпечатки удалённых строк нужны для дедупликации, но не должны
-        /// подменять описание при поиске действующего холда.
-        mutating func limitStatusChanges(to transactions: [FinanceTransaction]) {
-            guard !previousStatus.isEmpty else { return }
-            let active = Set(transactions.compactMap { $0.deletedAt == nil ? $0.fingerprint : nil })
-            previousStatus = previousStatus.filter { _, old in
-                let key = old.fingerprint
-                return active.contains(key.hasPrefix("p") ? String(key.dropFirst()) : "p" + key)
-            }
-        }
-
         /// Для замены холда по прежнему описанию требуем обе строки на стыке.
         func forHoldMatching(_ item: FinanceTransaction) -> FinanceTransaction {
             guard let key = item.fingerprint, let previous = previousStatus[key] else { return item }
@@ -83,11 +72,13 @@ public enum ImportDeduplicator {
 
     /// Отпечатки, по которым нашли дубли, нужны также для сверки сохранённых холдов.
     static func resolve(
-        _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, incomplete: Bool = false
+        _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, incomplete: Bool = false,
+        accountHistory: [FinanceTransaction]? = nil
     ) -> Match {
         var result = Match()
         let matched = matchingFingerprints(
-            rows, accountID: accountID, existing: existing, incomplete: incomplete, result: &result
+            rows, accountID: accountID, existing: existing, incomplete: incomplete,
+            accountHistory: accountHistory, result: &result
         )
         if !result.uncertain.isEmpty {
             includeRepeats(of: &result.uncertain, in: rows, accountID: accountID)
@@ -143,7 +134,8 @@ public enum ImportDeduplicator {
     /// старые строки на конкретной границе страниц. Считаем повторы после выбора
     /// описаний, иначе следующая идентичная покупка займёт чужой порядковый номер.
     private static func matchingFingerprints(
-        _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, incomplete: Bool, result: inout Match
+        _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, incomplete: Bool,
+        accountHistory: [FinanceTransaction]?, result: inout Match
     ) -> [String] {
         let current = fingerprints(for: rows, accountID: accountID)
         guard !existing.isEmpty, rows.contains(where: { $0.previousPageDescription != nil }),
@@ -188,18 +180,45 @@ public enum ImportDeduplicator {
             }
         }
         guard !paired.isEmpty || !changedStatus.isEmpty else { return current }
-        let corrected = fingerprints(for: selected, accountID: accountID)
+        var corrected = fingerprints(for: selected, accountID: accountID)
+        // После замены холда одна строка пары уже записана с новым описанием,
+        // соседняя — со старым. Проверяем всю серию повторов в обоих вариантах.
+        let mixed = paired.filter { existing.contains(current[$0]) && current[$0] != previous[$0] }
+        if !mixed.isEmpty {
+            var preferred = selected
+            for index in mixed { preferred[index] = rows[index] }
+            let candidate = fingerprints(for: preferred, accountID: accountID)
+            if paired.allSatisfy({ existing.contains(candidate[$0]) }),
+               existing.intersection(candidate).count > existing.intersection(corrected).count {
+                selected = preferred
+                corrected = candidate
+            }
+        }
         // Не теряем точные совпадения. Полностью актуальная история
         // проверена до сверки со старыми описаниями.
         guard paired.allSatisfy({ existing.contains(corrected[$0]) }),
               existing.intersection(corrected).count >= existing.intersection(current).count else { return current }
         result.uncertain.subtract(paired)
         result.uncertain.subtract(changedStatus)
+        guard !changedStatus.isEmpty else { return corrected }
+        // Удалённая строка защищает от дублей, но не должна подменять
+        // описание при поиске действующего холда.
+        let active = accountHistory.map { Set($0.compactMap { $0.deletedAt == nil ? $0.fingerprint : nil }) }
+        var comparison = selected
         for index in changedStatus {
             let key = corrected[index]
             let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
             guard !existing.contains(key), !existing.contains(alternate) else { continue }
-            result.previousStatus[key] = (previous[index], previousRows[index].description)
+            let old = previous[index]
+            let other = rows[index].isPending ? String(old.dropFirst()) : "p" + old
+            guard active?.contains(other) != false else { continue }
+            comparison[index] = previousRows[index]
+        }
+        // Перенумеровываем и соседние одинаковые покупки. Иначе при подмене
+        // одного описания две строки могут получить один отпечаток холда.
+        let comparisonKeys = fingerprints(for: comparison, accountID: accountID)
+        for index in rows.indices where comparisonKeys[index] != corrected[index] {
+            result.previousStatus[corrected[index]] = (comparisonKeys[index], comparison[index].description)
         }
         return corrected
     }

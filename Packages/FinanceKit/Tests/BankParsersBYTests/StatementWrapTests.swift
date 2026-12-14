@@ -386,13 +386,22 @@ struct StatementWrapTests {
     @Test("Неполный импорт откладывает повторы с меняющимся порядковым номером",
           arguments: [1, 2], [false, true])
     func repeatedDeferredPurchase(count: Int, legacyName: Bool) throws {
+        for pending in [false, true] {
+            try checkRepeatedPurchase(count: count, legacyName: legacyName, pending: pending)
+        }
+    }
+
+    private func checkRepeatedPurchase(count: Int, legacyName: Bool, pending: Bool) throws {
         var pdf = fixture(.bnb, .pageWrap)
         var complete = try parse(pdf, bank: .bnb)
         let (account, fingerprints, hold) = try previousHold(in: complete)
         var previous = fingerprints
         let hash = try #require(hold.fingerprint)
-        previous.remove(hash)
-        previous.insert(String(hash.dropFirst()))
+        if !pending {
+            previous.remove(hash)
+            previous.insert(String(hash.dropFirst()))
+        }
+        var active = pending ? [hold] : []
         let amount = try #require(pdf.pages[1].firstIndex { $0.x == 379 && $0.y == 769 })
         pdf.pages[1][amount].text = "12X34"
         var partial = try parse(pdf, bank: .bnb)
@@ -407,7 +416,7 @@ struct StatementWrapTests {
                 statement: statement, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
                 existingFingerprints: previous, existingAccounts: [account],
                 earliestTransactionDate: complete.rows.first?.bookedAt, recentTransactions: [],
-                accountTransactions: [], walletName: "Наличные"
+                accountTransactions: active, walletName: "Наличные"
             )
         }
         let first = plan(partial)
@@ -415,8 +424,11 @@ struct StatementWrapTests {
         #expect(first.statement.warnings.contains { $0.message.contains("Отложены") })
         previous.formUnion(first.transactionsToSave.compactMap(\.fingerprint))
         let retry = plan(complete)
-        #expect(retry.duplicates == 3)
-        #expect(retry.newTransactions.map(\.merchantRaw) == extra.map(\.description))
+        #expect(retry.duplicates == (pending ? 2 : 3))
+        #expect(retry.supersededHolds == (pending ? [hold.id] : []))
+        let purchases = pending ? [source] + extra : extra
+        #expect(retry.newTransactions.map(\.merchantRaw) == purchases.map(\.description))
+        active = retry.newTransactions
         previous.formUnion(retry.transactionsToSave.compactMap(\.fingerprint))
         #expect(plan(complete).transactionsToSave.isEmpty)
     }

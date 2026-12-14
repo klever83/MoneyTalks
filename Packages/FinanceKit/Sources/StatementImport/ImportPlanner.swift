@@ -151,8 +151,10 @@ public enum ImportPlanner {
             )
         }
         let incomplete = statement.warnings.contains { !$0.isInformational }
-        var split = ImportDeduplicator.resolve(
-            statement.rows, accountID: account.id, existing: existingFingerprints, incomplete: incomplete
+        let accountHistory = accountTransactions.filter { $0.accountID == account.id }
+        let split = ImportDeduplicator.resolve(
+            statement.rows, accountID: account.id, existing: existingFingerprints,
+            incomplete: incomplete, accountHistory: accountHistory
         )
         var imported = split.new.map { row, fingerprint in
             FinanceTransaction(
@@ -175,8 +177,6 @@ public enum ImportPlanner {
 
         // Холды: проведённые строки заменяют сохранённые холды, а холды старой выписки,
         // уже сохранённые проведёнными, не импортируются.
-        let accountHistory = accountTransactions.filter { $0.accountID == account.id }
-        split.limitStatusChanges(to: accountHistory)
         let exactOnly: Set<FinanceTransaction.ID> = split.previousStatus.isEmpty ? [] : Set(imported.compactMap { item in
             guard let key = item.fingerprint, split.previousStatus[key] != nil else { return nil }
             return item.id
