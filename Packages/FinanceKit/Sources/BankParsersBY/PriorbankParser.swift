@@ -188,6 +188,7 @@ public struct PriorbankParser: StatementParser {
 
     private struct Draft {
         var bookedAt: Date
+        var postedAt: Date
         var description: String
         var amount: Decimal
         var currency: Currency
@@ -202,7 +203,9 @@ public struct PriorbankParser: StatementParser {
                 let magnitude = abs(amount)
                 original = Money(signed.isNegative ? -magnitude : magnitude, currency: currency)
             }
-            return ParsedRow(bookedAt: bookedAt, amount: signed, originalAmount: original, description: description)
+            return ParsedRow(
+                bookedAt: bookedAt, postedAt: postedAt, amount: signed, originalAmount: original, description: description
+            )
         }
     }
 
@@ -211,13 +214,14 @@ public struct PriorbankParser: StatementParser {
         let tail = segments.suffix(5)
         let values = Array(tail)
         guard values[1].wholeMatch(of: /[A-Z]{3}/) != nil,
-              BYDate.date(values[2]) != nil,
+              let postedAt = BYDate.date(values[2]),
               let amount = AmountParser.decimal(from: values[0]),
               let accountAmount = AmountParser.decimal(from: values[4])
         else { return nil }
         let description = segments.dropFirst().dropLast(5).joined(separator: " ")
         return Draft(
             bookedAt: bookedAt,
+            postedAt: postedAt,
             description: description,
             amount: amount,
             currency: Currency(code: values[1]),

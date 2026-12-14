@@ -104,6 +104,7 @@ enum PriorbankAccountStatement {
             credited += credit
             let row = ParsedRow(
                 bookedAt: bookedAt,
+                postedAt: bookedAt,
                 amount: Money(credit - debit, currency: currency),
                 description: draft.description
             )
