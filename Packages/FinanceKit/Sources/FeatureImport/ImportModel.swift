@@ -119,63 +119,146 @@ final class ImportModel {
         return DateInterval(start: first, end: last)
     }
 
+    /// Наблюдение не перезапускается при выборе пары: обе стороны остаются
+    /// видимыми для отмены. Новый файл, счёт или состав строк требуют новой сверки.
     struct PostingQuery: Equatable {
-        let generation: Int
+        let batchID: UUID
+        let accountID: Account.ID
+        let incoming: [FinanceTransaction.ID]
         let accounts: [UUID: Account.ID]
     }
 
     var postingQuery: PostingQuery? {
-        guard phase == .preview, !isPlanning else { return nil }
+        guard phase == .preview, let plan, !plan.postingCandidates.isEmpty,
+              target == (plan.isNewAccount ? .new : .existing(plan.account.id)) else { return nil }
         let matching = overlaps
         guard !matching.isEmpty else { return nil }
-        return PostingQuery(generation: generation, accounts: Dictionary(uniqueKeysWithValues:
-            matching.map { ($0.id, $0.accountID) }
-        ))
+        return PostingQuery(
+            batchID: plan.batchID, accountID: plan.account.id, incoming: plan.postingCandidates.map(\.id),
+            accounts: Dictionary(uniqueKeysWithValues: matching.map { ($0.id, $0.accountID) })
+        )
     }
 
-    private var postingResult: (query: PostingQuery, counts: [UUID: Int])?
+    private var postingResult: (query: PostingQuery, matches: PostingMatches)?
+    /// Строка выписки → уже учтённый платёж. Контракт и счёт не связываются по маске.
+    private(set) var postingSelection: [FinanceTransaction.ID: FinanceTransaction.ID] = [:]
 
-    var postingCounts: [UUID: Int] {
-        guard let postingResult, postingResult.query == postingQuery else { return [:] }
-        return postingResult.counts
+    var postingMatches: PostingMatches? {
+        guard let postingResult, postingResult.query == postingQuery else { return nil }
+        return postingResult.matches
     }
 
-    /// Результат живёт только в текущем превью. При изменении счёта или
-    /// откате партии прежние совпадения не должны остаться на экране.
+    var postingCounts: [UUID: Int] { postingMatches?.counts ?? [:] }
+
+    /// Сравниваем только ещё не использованные строки показанных партий.
+    /// Изменение истории после выбора не должно перенести решение на другую покупку.
     func observePostingMatches() async {
-        guard let key = postingQuery, let incoming = plan?.newTransactions else { return }
-        var query = TransactionQuery()
-        query.importBatchIDs = Set(key.accounts.keys)
+        guard let key = postingQuery, let plan else { return }
+        let query = TransactionQuery.unmatchedPostings(in: Set(key.accounts.keys))
         do {
             for try await saved in transactionRepository.observeTransactions(query) {
                 guard !Task.isCancelled, key == postingQuery else { return }
-                let counts = await Task.detached(priority: .userInitiated) {
-                    PostingMatches.counts(incoming: incoming, saved: saved, accounts: key.accounts)
+                let matches = await Task.detached(priority: .userInitiated) {
+                    PostingMatches(
+                        incoming: plan.postingCandidates, saved: saved, accounts: key.accounts,
+                        target: plan.isNewAccount ? nil : plan.account.id, statementFingerprints: plan.statementFingerprints
+                    )
                 }.value
                 guard !Task.isCancelled, key == postingQuery else { return }
-                postingResult = (key, counts)
+                if postingMatches?.reviewed == matches.reviewed { continue }
+                if !postingSelection.isEmpty || overlapAccepted {
+                    invalidatePreview()
+                    return
+                }
+                postingResult = (key, matches)
             }
         } catch {
-            // Подсказка необязательна. Предупреждение и проверка при записи остаются.
-            if !Task.isCancelled, key == postingQuery { postingResult = nil }
+            guard !Task.isCancelled, key == postingQuery else { return }
+            invalidatePreview()
+            phase = .failed(error.localizedDescription)
         }
     }
 
+    /// Ручной выбор одной пары, включая неоднозначные группы. Повторно
+    /// использовать одну сохранённую операцию для двух новых строк нельзя.
+    func setPosting(_ incoming: FinanceTransaction.ID, matching saved: FinanceTransaction.ID?, reviewID: UUID) async {
+        guard !isPlanning, let review = postingMatches, review.id == reviewID,
+              let group = review.groups.first(where: { $0.incoming.contains { $0.id == incoming } }),
+              postingSelection[incoming] != saved else { return }
+        if let saved {
+            guard group.saved.contains(where: { $0.id == saved }), !postingSelection.values.contains(saved) else { return }
+        }
+        postingSelection[incoming] = saved
+        acceptedOverlap = []
+        await replan()
+    }
+
+    /// После подтверждения в диалоге отмечаем только группы «один к одному».
+    /// Уже разобранные вручную группы сохраняются. Сброс возвращает все строки.
+    func setAllSinglePostings(_ skip: Bool, reviewID: UUID) async {
+        guard !isPlanning, let review = postingMatches, review.id == reviewID else { return }
+        if skip {
+            for group in review.groups where group.isSinglePair {
+                postingSelection[group.incoming[0].id] = group.saved[0].id
+            }
+        } else {
+            postingSelection.removeAll()
+        }
+        acceptedOverlap = []
+        await replan()
+    }
+
+    /// При частичном пересечении начальный остаток может относиться к другому
+    /// периоду. По умолчанию сохраняем прежний, замену включают явно.
+    func setOpeningBalanceFromStatement(_ enabled: Bool) {
+        guard phase == .preview, !isPlanning, var plan, plan.proposedOpeningBalance != nil else { return }
+        plan.useProposedOpeningBalance(enabled)
+        acceptedOverlap = []
+        self.plan = plan
+    }
+
+    /// Тот же файл уже был явно направлен на этот счёт, даже если его маска отличалась.
+    /// Это решение относится к содержимому файла, а не ко всем выпискам с такой маской.
+    var previousFileAccount: Account? {
+        guard bank?.hasOverlappingFormats == true, let fileHash,
+              let previous = batches.first(where: { $0.fileHash == fileHash }) ?? alreadyImported,
+              previous.bankName == bank?.name else { return nil }
+        return targetAccounts.first { $0.id == previous.accountID }
+    }
+
+    /// Подтверждение относится к текущему набору партий и к текущему итогу.
+    /// Пока сверка не закончена, дать согласие заранее нельзя.
     var overlapAccepted: Bool {
         get { !acceptedOverlap.isEmpty && acceptedOverlap == Set(overlaps.map(\.id)) }
-        set { acceptedOverlap = newValue ? Set(overlaps.map(\.id)) : [] }
+        set {
+            guard !isPlanning, postingQuery == nil || postingMatches != nil else { return }
+            acceptedOverlap = newValue ? Set(overlaps.map(\.id)) : []
+        }
     }
 
+    /// Пустая выборка и ещё не загруженные совпадения — разные состояния.
+    /// Даже после явного выбора пар итог нужно подтвердить для текущего счёта.
     var overlapBlocksImport: Bool {
         guard plan?.bank.hasOverlappingFormats == true else { return false }
+        if let previousFileAccount, target != .existing(previousFileAccount.id) { return true }
         return !hasAccounts || !hasBatches || (!overlaps.isEmpty && !overlapAccepted)
+            || (postingQuery != nil && postingMatches == nil)
+            || (!postingSelection.isEmpty && postingMatches == nil)
     }
 
+    /// Откат партии или удаление счёта не должны превращать уже выбранные
+    /// пропуски в обычный импорт без предупреждения.
+    private func checkPostingSelection() {
+        if phase == .preview, !postingSelection.isEmpty, postingMatches == nil { invalidatePreview() }
+    }
+
+    /// Изменение состава пересекающихся партий требует новой сверки.
     func observeBatches() async {
         do {
             for try await items in importRepository.observeBatches() {
                 batches = items
                 hasBatches = true
+                checkPostingSelection()
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -219,11 +302,13 @@ final class ImportModel {
         accounts.first { $0.id == batch.accountID }?.name ?? batch.bankName
     }
 
+    /// После удаления счёта или смены его валюты прежние пары могут быть недоступны.
     func observeAccounts() async {
         do {
             for try await items in accountRepository.observeAccounts() {
                 accounts = items
                 hasAccounts = true
+                checkPostingSelection()
             }
         } catch {
             phase = .failed(error.localizedDescription)
@@ -297,8 +382,11 @@ final class ImportModel {
         await parse(with: option.parser)
     }
 
+    /// Смена получателя отменяет сверку: отпечатки и пары привязаны к одному счёту.
     func setTarget(_ target: Target) async {
-        guard target != self.target else { return }
+        guard phase == .preview, target != self.target else { return }
+        postingResult = nil
+        postingSelection = [:]
         acceptedOverlap = []
         self.target = target
         await replan()
@@ -332,8 +420,26 @@ final class ImportModel {
         await replan()
     }
 
+    /// Фиксируем именно показанные платежи до смены фазы и остановки наблюдения.
+    /// В том числе разрешена партия только с решениями, без движения денег.
     func confirm() async {
-        guard phase == .preview, let plan, !isPlanning, !overlapBlocksImport else { return }
+        guard phase == .preview, let plan, plan.hasChanges, !isPlanning, !overlapBlocksImport else { return }
+        var snapshot = plan.snapshot
+        if plan.bank.hasOverlappingFormats {
+            snapshot.acceptedOverlap = Set(overlaps.map(\.id))
+            snapshot.reviewedPostings = postingMatches?.reviewed
+            for row in plan.excludedPostings {
+                guard let id = postingSelection[row.id] else {
+                    invalidatePreview()
+                    return
+                }
+                snapshot.excludedPostings[id] = row
+            }
+            guard snapshot.excludedPostings.count == postingSelection.count else {
+                invalidatePreview()
+                return
+            }
+        }
         phase = .working
         let batch = ImportBatch(
             id: plan.batchID,
@@ -343,15 +449,11 @@ final class ImportModel {
             fileHash: fileHash,
             period: Self.period(for: plan.statement),
             transactionCount: plan.newTransactions.count,
-            duplicateCount: plan.duplicates,
+            duplicateCount: plan.duplicates + plan.excludedPostings.count,
             previousOpeningBalanceMinor: plan.previousOpeningBalance?.minorUnits,
             appliedOpeningBalanceMinor: plan.updatesOpeningBalance ? plan.account.openingBalance.minorUnits : nil,
             createdAccount: plan.isNewAccount
         )
-        var snapshot = plan.snapshot
-        if plan.bank.hasOverlappingFormats {
-            snapshot.acceptedOverlap = Set(overlaps.map(\.id))
-        }
         do {
             try await importRepository.commitImport(
                 batch: batch,
@@ -365,6 +467,9 @@ final class ImportModel {
         } catch ImportCommitError.stalePreview {
             invalidatePreview()
         } catch ImportCommitError.categoryDeleted {
+            // Для повторной сверки пар нужен тот же снимок, что и в исходном превью.
+            phase = .preview
+            acceptedOverlap = []
             await replan()
             if phase == .preview {
                 errorMessage = String(localized: "Одну из категорий удалили. Проверьте операции и повторите импорт.")
@@ -374,8 +479,10 @@ final class ImportModel {
         }
     }
 
+    /// Закрытие превью не оставляет ни решений в базе, ни выбора для следующего файла.
     func reset() {
         postingResult = nil
+        postingSelection = [:]
         acceptedOverlap = []
         phase = .idle
         document = nil
@@ -396,6 +503,8 @@ final class ImportModel {
 
     // MARK: - Внутреннее
 
+    /// При точном повторе файла приоритет у прошлого выбора пользователя.
+    /// Для остальных выписок сохраняется поиск по исходной маске банка.
     private func parse(with parser: any StatementParser) async {
         guard let document else { return }
         do {
@@ -411,15 +520,19 @@ final class ImportModel {
             let proposed = ImportPlanner.proposedAccount(for: statement, bank: parser.bank)
             proposedAccount = proposed
             initialAccountIDs = matchingAccountIDs
-            target = ImportPlanner.matchAccount(for: statement.accountHint, bank: parser.bank, among: targetAccounts)
-                .map { .existing($0.id) } ?? .new
+            let matched = previousFileAccount
+                ?? ImportPlanner.matchAccount(for: statement.accountHint, bank: parser.bank, among: targetAccounts)
+            target = matched.map { .existing($0.id) } ?? .new
             await replan()
         } catch {
             phase = .failed(Self.message(for: error))
         }
     }
 
+    /// Не даём уже запущенному пересчёту вернуть на экран устаревшие данные.
     private func invalidatePreview() {
+        generation += 1
+        isPlanning = false
         plan = nil
         phase = .failed(Self.message(for: ImportCommitError.stalePreview))
     }
@@ -491,6 +604,7 @@ final class ImportModel {
                 accountTransactions: accountTransactions,
                 walletName: String(localized: "Наличные"),
                 excludedLinks: excluded,
+                excludedPostingIDs: Set(postingSelection.keys),
                 batchID: batchID
             )
             // Категории по правилам. Переводы не категоризуются; снятая в превью связь
@@ -521,6 +635,20 @@ final class ImportModel {
                     }
                     edit.apply(to: &plan.newTransactions[index], categories: categories)
                 }
+            }
+            // Не подменяем снимок истории при смене связи или обновлении справочника.
+            if !postingSelection.isEmpty {
+                guard let before = self.plan, postingMatches != nil,
+                      before.snapshot.fingerprints == plan.snapshot.fingerprints,
+                      before.postingCandidates.map(\.id) == plan.postingCandidates.map(\.id),
+                      Set(plan.excludedPostings.map(\.id)) == Set(postingSelection.keys)
+                else { invalidatePreview(); return }
+            }
+            // Пересчёт категорий и переводов не отменяет отдельное согласие на остаток.
+            if let before = self.plan, before.account.id == plan.account.id, before.updatesOpeningBalance,
+               let proposed = before.proposedOpeningBalance, plan.proposedOpeningBalance == proposed,
+               before.excludedPostings.map(\.id) == plan.excludedPostings.map(\.id) {
+                plan.useProposedOpeningBalance(true)
             }
             self.categories = categories
             self.plan = plan

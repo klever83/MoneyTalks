@@ -3091,12 +3091,292 @@
         }
       }
     },
-    "Я проверил счета и хочу продолжить импорт": {
+    "Возможных повторов к добавлению": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "I checked the accounts and want to continue importing"
+            "value": "Possible duplicates to add"
+          }
+        }
+      }
+    },
+    "Сравниваем только платежи с датой проведения. У старых операций она может отсутствовать.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only payments with a posting date can be compared. Older transactions may lack this date."
+          }
+        }
+      }
+    },
+    "В этой выписке": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In this statement"
+          }
+        }
+      }
+    },
+    "Вы проверили эти пары?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Have you checked these pairs?"
+          }
+        }
+      }
+    },
+    "Выбрать счёт «%@»": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select account “%@”"
+          }
+        }
+      }
+    },
+    "Да, это те же платежи": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yes, these are the same payments"
+          }
+        }
+      }
+    },
+    "Если это тот же счёт, выберите его ниже, чтобы не учесть деньги дважды.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If this is the same account, select it below to avoid counting the money twice."
+          }
+        }
+      }
+    },
+    "Заменить начальный остаток": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Replace opening balance"
+          }
+        }
+      }
+    },
+    "Одинаковые суммы в один день бывают у разных покупок. Группы с несколькими вариантами останутся для ручного выбора.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Different purchases can have the same amount and posting date. You’ll still need to review groups with multiple possible matches individually."
+          }
+        }
+      }
+    },
+    "При повторной загрузке «%@» пропущенные платежи снова можно будет выбрать.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can review skipped payments again the next time you import “%@”."
+          }
+        }
+      }
+    },
+    "Проведено %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Posted %@"
+          }
+        }
+      }
+    },
+    "Пропустить все одиночные совпадения (%lld)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip all one-to-one matches (%lld)"
+          }
+        }
+      }
+    },
+    "Пропустить как повтор": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip as a duplicate"
+          }
+        }
+      }
+    },
+    "Пропустить как №%lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip as a duplicate of #%lld"
+          }
+        }
+      }
+    },
+    "Пропущено по вашему выбору": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skipped by you"
+          }
+        }
+      }
+    },
+    "Пропущено по вашему выбору: %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skipped by you: %lld"
+          }
+        }
+      }
+    },
+    "Пропущено повторов: %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Duplicates skipped: %lld"
+          }
+        }
+      }
+    },
+    "Решение": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Action"
+          }
+        }
+      }
+    },
+    "Сверяем платежи…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Comparing payments…"
+          }
+        }
+      }
+    },
+    "Снять все отметки": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear all selections"
+          }
+        }
+      }
+    },
+    "Сохраним только выбор. Операции и остаток на счёте не изменятся.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only your choices will be saved. Transactions and the account balance will stay the same."
+          }
+        }
+      }
+    },
+    "Сохранить выбор": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save choices"
+          }
+        }
+      }
+    },
+    "Сравните платежи. Пропущенные строки не изменят историю счёта и не добавятся при повторном импорте.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare the payments. Skipped entries won’t change the account history or be added when you import again."
+          }
+        }
+      }
+    },
+    "Сравнить платежи": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare payments"
+          }
+        }
+      }
+    },
+    "Уже на счёте": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Already in this account"
+          }
+        }
+      }
+    },
+    "Это другой счёт. Создать новый счёт «%@»": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This is a different account. Create a new account “%@”"
+          }
+        }
+      }
+    },
+    "Этот файл уже загружен на счёт «%@». Выберите его для повторного импорта.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This file was already imported into “%@”. Select that account to import it again."
+          }
+        }
+      }
+    },
+    "Я проверил платежи и подтверждаю итог для счёта «%@»": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I checked the payments and confirm the totals for “%@”"
+          }
+        }
+      }
+    },
+    "№%lld · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "#%lld · %@"
           }
         }
       }

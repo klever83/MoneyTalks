@@ -38,6 +38,25 @@ public struct ImportPlan: Sendable {
     }
     /// Строки, которые уже импортированы раньше (и холды, уже сохранённые проведёнными).
     public var duplicates: Int
+    /// Строки для сверки до применения решений и поиска переводов.
+    package let postingCandidates: [FinanceTransaction]
+    /// Все отпечатки документа с учётом номера повтора, включая точные дубли.
+    package let statementFingerprints: Set<String>
+    /// Явно исключённые строки. Их отпечатки сохраняются отдельно от платежей.
+    package let excludedPostings: [FinanceTransaction]
+    /// Альтернативный остаток для частичного пересечения. В запись он попадает
+    /// только вместе с явным согласием на замену текущего начального остатка.
+    package let proposedOpeningBalance: Money?
+
+    /// Начальный остаток и данные для отката меняются вместе, иначе отмена
+    /// партии могла бы вернуть сумму, которой на счёте до импорта не было.
+    package mutating func useProposedOpeningBalance(_ enabled: Bool) {
+        guard let original = snapshot.account, let proposedOpeningBalance else { return }
+        account.openingBalance = enabled ? proposedOpeningBalance : original.openingBalance
+        updatesOpeningBalance = enabled
+        previousOpeningBalance = enabled ? original.openingBalance : nil
+    }
+
     public var links: [ImportLink]
     /// Начальный остаток существующего счёта заменяется остатком из выписки
     /// (выписка начинается не позже первой операции счёта).
@@ -58,8 +77,15 @@ public struct ImportPlan: Sendable {
     /// Холды, которые удаляет импорт: откат партии их вернёт.
     public var supersededHolds: [FinanceTransaction.ID] { (replacedHolds + cancelledHolds).map(\.id) }
 
-    /// Выписка из одних дублей может снять старый холд.
-    public var hasChanges: Bool { !newTransactions.isEmpty || !cancelledHolds.isEmpty }
+    /// Даже без новых платежей партия может запомнить решение или снять старый холд.
+    public var hasChanges: Bool {
+        !newTransactions.isEmpty || !cancelledHolds.isEmpty || !excludedPostings.isEmpty
+    }
+
+    /// История запомнит пары даже при полном пересечении. Денежных изменений нет.
+    package var onlyPostingDecisions: Bool {
+        !excludedPostings.isEmpty && newTransactions.isEmpty && cancelledHolds.isEmpty
+    }
 
     public var accountsToSave: [Account] { (isNewAccount || updatesOpeningBalance ? [account] : []) + newWallets }
     /// Новые операции; уже сохранённые обновляются точечно через `transferLinks`.
@@ -127,6 +153,8 @@ public enum ImportPlanner {
     ///     `HoldMatcher.window`: среди них холды, которые выписка может провести или отменить.
     ///   - walletName: имя для нового кошелька наличных (локализованное).
     ///   - excludedLinks: связи, которые пользователь снял в превью.
+    ///   - excludedPostingIDs: только подтверждённые повторы на существующем счёте.
+    ///     Снимок пар проверяется отдельно при записи. Холды и их проведения недоступны для выбора.
     public static func plan(
         statement: ParsedStatement,
         bank: BankInfo,
@@ -140,6 +168,7 @@ public enum ImportPlanner {
         accountTransactions: [FinanceTransaction] = [],
         walletName: String,
         excludedLinks: Set<UUID> = [],
+        excludedPostingIDs: Set<FinanceTransaction.ID> = [],
         batchID: UUID = UUID(),
         now: Date = .now
     ) -> ImportPlan {
@@ -178,10 +207,11 @@ public enum ImportPlanner {
         // Если строка могла пропасть, соседняя покупка на ту же сумму не доказывает
         // проведение холда. Не снимаем его ни по совпадению, ни по давности.
         let complete = statement.warnings.allSatisfy(\.isInformational)
+        let statementFingerprints = Set(ImportDeduplicator.fingerprints(for: statement.rows, accountID: account.id))
         let holds = HoldMatcher.resolve(
             new: imported,
             existing: accountTransactions.filter { $0.accountID == account.id },
-            statementFingerprints: Set(ImportDeduplicator.fingerprints(for: statement.rows, accountID: account.id)),
+            statementFingerprints: statementFingerprints,
             period: statement.period,
             incomplete: !complete
         )
@@ -206,6 +236,29 @@ public enum ImportPlanner {
                 imported[index].categoryLocked = true
             }
             imported[index].note = hold.note
+        }
+
+        // Нумерацию одинаковых строк и решения по холдам уже получили по полной
+        // выписке. Снятия, переводы и категории строим только для оставшихся строк.
+        let candidates = bank.hasOverlappingFormats ? imported.filter {
+            $0.postedAt != nil && !$0.isPending && !$0.amount.isZero
+                && $0.amount.currency == account.currency && holds.replaced[$0.id] == nil
+        } : []
+        let skipped = isNewAccount ? [] : candidates.filter { excludedPostingIDs.contains($0.id) }
+        if !skipped.isEmpty {
+            let ids = Set(skipped.map(\.id))
+            imported.removeAll { ids.contains($0.id) }
+        }
+
+        // В расширенной выписке уже подтверждённые пары отсеялись по отпечаткам.
+        // День проведения может предшествовать первой покупке. Это не основание
+        // без согласия заменить остаток. При полном пересечении его не меняем.
+        var proposedOpeningBalance: Money?
+        if bank.hasOverlappingFormats, updatesOpeningBalance,
+           !skipped.isEmpty || (!split.duplicates.isEmpty && !imported.isEmpty) {
+            if !imported.isEmpty { proposedOpeningBalance = account.openingBalance }
+            account.openingBalance = originalOpeningBalance
+            updatesOpeningBalance = false
         }
 
         // Снятие наличных: один кошелёк на валюту на весь импорт.
@@ -290,6 +343,10 @@ public enum ImportPlanner {
             newWallets: newWallets,
             updatedTransactions: updatedTransactions,
             duplicates: split.duplicates.count + holds.alreadyPosted.count,
+            postingCandidates: candidates,
+            statementFingerprints: bank.hasOverlappingFormats ? statementFingerprints : [],
+            excludedPostings: skipped,
+            proposedOpeningBalance: proposedOpeningBalance,
             links: links.sorted { $0.outgoing.bookedAt > $1.outgoing.bookedAt },
             updatesOpeningBalance: updatesOpeningBalance,
             previousOpeningBalance: updatesOpeningBalance ? originalOpeningBalance : nil,

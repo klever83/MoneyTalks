@@ -260,6 +260,18 @@ extension AppDatabase {
             }
         }
 
+        migrator.registerMigration("v18-import-posting-exclusions") { db in
+            // Пара принадлежит двум импортам. Хранить её как удалённый платёж
+            // недостаточно: при откате любого из них нужен второй конец связи.
+            try db.create(table: "importPostingExclusions") { t in
+                t.column("batchID", .blob).notNull().indexed().references("importBatches", onDelete: .cascade)
+                t.column("accountID", .blob).notNull().references("accounts", onDelete: .cascade)
+                t.column("fingerprint", .text).notNull()
+                t.column("transactionID", .blob).notNull().unique().references("transactions", onDelete: .cascade)
+                t.primaryKey(["accountID", "fingerprint"])
+            }
+        }
+
         return migrator
     }
 

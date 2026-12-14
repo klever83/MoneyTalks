@@ -1,0 +1,118 @@
+import BankParsersBY
+import Categorization
+import Domain
+@testable import FeatureImport
+import Foundation
+import Persistence
+import StatementImport
+import Testing
+
+@MainActor
+@Suite("Приорбанк: две выписки об одних платежах")
+struct PriorbankOverlapTests {
+    /// Шесть вымышленных платежей на 418,34 BYN с учётом начального остатка.
+    /// В контракте они совершены 8–9 октября, в выписке по счёту проведены 10-го.
+    private func document(_ format: CategoryPDF, in folder: URL) throws -> URL {
+        let statement = CategoryStatement(format: format, currency: .byn, set: .holdout,
+                                          includeMCC: false, afterReview: false)
+        var pdf = statement.pdf()
+        if format == .priorAccount {
+            for index in pdf.pages[0].indices where ["08.10.2026", "09.10.2026"].contains(pdf.pages[0][index].text) {
+                pdf.pages[0][index].text = "10.10.2026"
+            }
+        }
+        let url = folder.appendingPathComponent(statement.fileName)
+        try pdf.data().write(to: url)
+        return url
+    }
+
+    private func wait(for condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(condition())
+    }
+
+    @Test("Оба порядка PDF: пропуск всех шести, один счёт и тот же остаток даже после повтора",
+          arguments: [false, true])
+    func fullOverlap(contractFirst: Bool) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Priorbank-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let card = try document(.priorCard, in: folder)
+        let account = try document(.priorAccount, in: folder)
+        let second = contractFirst ? account : card
+        let db = try AppDatabase.inMemory()
+        let accounts = GRDBAccountRepository(database: db)
+        let transactions = GRDBTransactionRepository(database: db)
+        let model = ImportModel(
+            registry: ParserRegistry(parsers: [PriorbankParser()]), accounts: accounts, transactions: transactions,
+            imports: GRDBImportRepository(database: db), categories: GRDBCategoryRepository(database: db),
+            categorizer: RuleBasedTransactionCategorizer(repository: GRDBCategoryRuleRepository(database: db))
+        )
+        let a = Task { await model.observeAccounts() }
+        let b = Task { await model.observeBatches() }
+        defer { a.cancel(); b.cancel() }
+        await model.open(contractFirst ? card : account)
+        try await wait { !model.overlapBlocksImport }
+        await model.confirm()
+        try #require(model.phase == .done(imported: 6))
+        try await wait { model.accounts.count == 1 && model.batches.count == 1 }
+        let original = try #require(model.accounts.first)
+        let before = try await transactions.transactions(TransactionQuery())
+        let balance = [original.id: Money(minorUnits: 41_834, currency: .byn)]
+        var initial = accounts.observeBalances().makeAsyncIterator()
+        #expect(try await initial.next() == balance)
+
+        await model.open(second)
+        try #require(model.target == .new)
+        #expect(original.maskedNumber != model.proposedAccount?.maskedNumber)
+        #expect(model.overlapBlocksImport)
+        let comparing = Task { await model.observePostingMatches() }
+        defer { comparing.cancel() }
+        try await wait { model.postingCounts.values.first == 6 }
+        let previous = try #require(model.postingMatches)
+        #expect(previous.groups.isEmpty)
+        await model.confirm()
+        #expect(model.phase == .preview)
+
+        await model.setTarget(.existing(original.id))
+        let watching = Task { await model.observePostingMatches() }
+        defer { watching.cancel() }
+        try await wait { model.postingMatches != nil }
+        let review = try #require(model.postingMatches)
+        try #require(review.groups.count == 6 && review.groups.allSatisfy(\.isSinglePair))
+        for group in review.groups {
+            let lhs = group.incoming[0], rhs = group.saved[0]
+            #expect(lhs.bookedAt != rhs.bookedAt && lhs.merchantRaw != rhs.merchantRaw)
+            #expect(lhs.amount == rhs.amount && lhs.postedAt == rhs.postedAt)
+        }
+        await model.setAllSinglePostings(true, reviewID: previous.id)
+        #expect(model.postingSelection.isEmpty)
+        await model.setAllSinglePostings(true, reviewID: review.id)
+        let plan = try #require(model.plan)
+        #expect(plan.onlyPostingDecisions && plan.excludedPostings.count == 6)
+        #expect(plan.accountsToSave.isEmpty && plan.transactionsToSave.isEmpty && plan.links.isEmpty)
+        #expect(model.overlapBlocksImport)
+        await model.confirm()
+        #expect(model.phase == .preview)
+        model.overlapAccepted = true
+        await model.confirm()
+        try #require(model.phase == .done(imported: 0))
+        try await wait { model.batches.count == 2 }
+        #expect(model.batches.first?.transactionCount == 0 && model.batches.first?.duplicateCount == 6)
+        #expect(model.accounts == [original])
+        #expect(Set(try await transactions.transactions(TransactionQuery())) == Set(before))
+        var final = accounts.observeBalances().makeAsyncIterator()
+        #expect(try await final.next() == balance)
+
+        await model.open(second)
+        #expect(model.target == .existing(original.id))
+        #expect(model.plan?.duplicates == 6 && model.plan?.hasChanges == false)
+        await model.confirm()
+        #expect(model.phase == .preview)
+        await model.setTarget(.new)
+        model.overlapAccepted = true
+        await model.confirm()
+        #expect(model.overlapBlocksImport && model.accounts.count == 1)
+    }
+}

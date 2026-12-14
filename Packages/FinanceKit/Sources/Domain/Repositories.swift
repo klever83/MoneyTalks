@@ -7,6 +7,17 @@ public struct TransactionQuery: Hashable, Sendable {
     public var limit: Int?
     /// nil — без ограничения, пустое множество — ни одной партии.
     package var importBatchIDs: Set<UUID>?
+    /// При сверке выписок одну сохранённую операцию можно зачесть только один раз.
+    package private(set) var onlyUnmatchedPostings = false
+
+    /// Один и тот же запрос используется в наблюдении превью и при записи.
+    /// Повторно предлагать платежи из уже подтверждённых пар нельзя.
+    package static func unmatchedPostings(in batchIDs: Set<UUID>) -> Self {
+        var query = Self()
+        query.importBatchIDs = batchIDs
+        query.onlyUnmatchedPostings = true
+        return query
+    }
 
     public init(interval: DateInterval? = nil, accountID: Account.ID? = nil, limit: Int? = nil) {
         self.interval = interval
@@ -118,6 +129,11 @@ public struct ImportSnapshot: Sendable {
     public let supersededHolds: [FinanceTransaction]
     /// nil — форматы банка не пересекаются. Пустое множество — пересечений в превью не было.
     package var acceptedOverlap: Set<UUID>?
+    /// Исходные операции всех показанных партий. Сверяем и невыбранные строки:
+    /// новая покупка той же суммы может превратить однозначную пару в спорную.
+    package var reviewedPostings: Set<FinanceTransaction>?
+    /// ID сохранённого платежа → пропущенная строка второй выписки, до построения связей.
+    package var excludedPostings: [FinanceTransaction.ID: FinanceTransaction] = [:]
 
     public init(
         account: Account?, fingerprints: Set<String>, earliest: Date?,
@@ -146,6 +162,8 @@ public protocol ImportRepository: Sendable {
     /// не трогается). Если такая операция за это время удалена, уже связана или пользователь
     /// закрепил её категорию, бросает
     /// `ImportCommitError.transactionChanged`, и не сохраняется ничего.
+    /// Подтверждённые в снимке повторы сохраняются как дополнительные отпечатки,
+    /// без второй операции. Откат любой из двух партий освобождает такую пару.
     /// Холды из `supersededHolds` (проведённые или отменённые банком) удаляются; если какой-то
     /// из них уже удалён или проведён, тоже `ImportCommitError.transactionChanged`.
     func commitImport(
@@ -165,7 +183,8 @@ public protocol ImportRepository: Sendable {
     /// удалённых пользователем вручную до отката: после повторной загрузки они вернутся.
     /// Операции других выписок, связанные с ней переводом, снова становятся расходом или доходом.
     /// Если импорт заменил начальный остаток счёта и остаток с тех пор не менялся, возвращается прежний.
-    /// Холды, которые удалил импорт, возвращаются.
+    /// Холды, которые удалил импорт, возвращаются. Решения о повторах,
+    /// связанные с платежами партии или принятые при её импорте, снимаются.
     /// - Returns: операции других выписок, с которых снят перевод. Категорию при связи они потеряли,
     ///   и её стоит проставить заново по правилам.
     @discardableResult

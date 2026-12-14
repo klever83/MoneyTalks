@@ -1,43 +1,74 @@
 import Domain
 import Foundation
 
-/// Подсказка для пересекающихся выписок. Совпадение суммы и дня проведения
-/// не доказывает тождество операций и не влияет на отбор строк для импорта.
-package enum PostingMatches {
-    private struct Key: Hashable {
-        let amount: Money
-        let day: Date
+/// Сверка пересекающихся выписок. Подсказки считаются по каждой партии,
+/// а пары для решения пользователя — по всем партиям выбранного счёта вместе.
+package struct PostingMatches: Sendable, Identifiable {
+    /// Одна сумма со знаком в один день проведения. Порядок строк выписки
+    /// сохраняется, в том числе у двух внешне одинаковых покупок.
+    package struct Group: Sendable, Identifiable {
+        package let id: PostingKey
+        package let incoming: [FinanceTransaction]
+        package let saved: [FinanceTransaction]
+        package var isSinglePair: Bool { incoming.count == 1 && saved.count == 1 }
+    }
 
-        init?(_ row: FinanceTransaction, calendar: Calendar) {
-            guard let date = row.postedAt, row.deletedAt == nil, !row.isPending,
-                  row.source == .imported, !row.amount.isZero else { return nil }
-            amount = row.amount
-            day = calendar.startOfDay(for: date)
+    /// Отложенная команда из диалога относится только к видимой версии сравнения.
+    package let id = UUID()
+    package let reviewed: Set<FinanceTransaction>
+    package let counts: [UUID: Int]
+    package let groups: [Group]
+
+    /// Верхняя граница числа повторов для выбранного счёта. В отличие от суммы
+    /// подсказок по партиям, каждая сторона пары учитывается не более одного раза.
+    package var possibleCount: Int {
+        groups.reduce(0) { $0 + min($1.incoming.count, $1.saved.count) }
+    }
+
+    /// Строка, уже зачтённая по точному отпечатку, не покрывает ещё одну покупку
+    /// той же суммы. Вторые стороны снятий в кошельках к выписке счёта не относятся.
+    package init(
+        incoming: [FinanceTransaction], saved: [FinanceTransaction], accounts: [UUID: Account.ID],
+        target: Account.ID?, statementFingerprints: Set<String>
+    ) {
+        reviewed = Set(saved)
+        var rows: [PostingKey: [FinanceTransaction]] = [:]
+        var order: [PostingKey] = []
+        for row in incoming {
+            guard let key = PostingKey(row) else { continue }
+            if rows[key] == nil { order.append(key) }
+            rows[key, default: []].append(row)
+        }
+        var used: [UUID: [PostingKey: Int]] = [:]
+        var counts: [UUID: Int] = [:]
+        var history: [PostingKey: [FinanceTransaction]] = [:]
+        for row in saved {
+            guard let id = row.importBatchID, accounts[id] == row.accountID,
+                  let key = PostingKey(row), let limit = rows[key]?.count else { continue }
+            if row.accountID == target {
+                if let fingerprint = row.fingerprint, statementFingerprints.contains(fingerprint) { continue }
+                history[key, default: []].append(row)
+            }
+            if (used[id]?[key] ?? 0) < limit {
+                used[id, default: [:]][key, default: 0] += 1
+                counts[id, default: 0] += 1
+            }
+        }
+        self.counts = counts
+        groups = order.compactMap { key in
+            guard let incoming = rows[key], let saved = history[key] else { return nil }
+            return Group(id: key, incoming: incoming, saved: saved.sorted {
+                if $0.bookedAt != $1.bookedAt { return $0.bookedAt > $1.bookedAt }
+                return $0.id.description < $1.id.description
+            })
         }
     }
 
-    /// Повторяющиеся суммы расходуем по одной. Каждую старую выписку
-    /// сравниваем отдельно, потому что она может относиться к другому счёту.
+    /// Оценка до выбора счёта. Нельзя складывать результаты по партиям:
+    /// один новый платёж может совпадать сразу с несколькими выписками.
     package static func counts(
         incoming: [FinanceTransaction], saved: [FinanceTransaction], accounts: [UUID: Account.ID]
     ) -> [UUID: Int] {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = ExchangeRateKey.minsk
-        var available: [Key: Int] = [:]
-        for row in incoming {
-            guard let key = Key(row, calendar: calendar) else { continue }
-            available[key, default: 0] += 1
-        }
-        var used: [UUID: [Key: Int]] = [:]
-        var counts: [UUID: Int] = [:]
-        for row in saved {
-            // В партию входят и вторые стороны снятий в кошельке.
-            guard let id = row.importBatchID, accounts[id] == row.accountID,
-                  let key = Key(row, calendar: calendar), let limit = available[key],
-                  (used[id]?[key] ?? 0) < limit else { continue }
-            used[id, default: [:]][key, default: 0] += 1
-            counts[id, default: 0] += 1
-        }
-        return counts
+        PostingMatches(incoming: incoming, saved: saved, accounts: accounts, target: nil, statementFingerprints: []).counts
     }
 }
