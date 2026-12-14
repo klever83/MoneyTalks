@@ -272,9 +272,7 @@ struct StatementWrapTests {
         #expect(plan.supersededHolds.isEmpty)
     }
 
-    @Test("Смена статуса холда не дублирует соседнее зачисление со старым описанием")
-    func previousVersionPosted() throws {
-        let statement = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+    private func previousHold(in statement: ParsedStatement) throws -> (Account, Set<String>, FinanceTransaction) {
         var old = statement.rows
         try #require(old.count == 3)
         old[1].description = "EAST"
@@ -285,17 +283,65 @@ struct StatementWrapTests {
         let previous = ImportDeduplicator.fingerprints(for: old, accountID: account.id)
         let hold = FinanceTransaction(accountID: account.id, bookedAt: old[2].bookedAt, amount: old[2].amount,
                                       merchantRaw: old[2].description, source: .imported, fingerprint: previous[2], isPending: true)
-        let comparison = ImportDeduplicator.resolve(statement.rows, accountID: account.id, existing: Set(previous))
+        return (account, Set(previous), hold)
+    }
+
+    @Test("Смена статуса холда не дублирует соседнее зачисление со старым описанием")
+    func previousVersionPosted() throws {
+        let statement = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+        let (account, previous, hold) = try previousHold(in: statement)
+        let comparison = ImportDeduplicator.resolve(statement.rows, accountID: account.id, existing: previous)
         #expect(comparison.previousStatus.values.first?.description == hold.merchantRaw)
         let plan = ImportPlanner.plan(
-            statement: statement, bank: bank, account: account, isNewAccount: false,
-            existingFingerprints: Set(previous), existingAccounts: [account], earliestTransactionDate: old[0].bookedAt,
+            statement: statement, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
+            existingFingerprints: previous, existingAccounts: [account], earliestTransactionDate: statement.rows.first?.bookedAt,
             recentTransactions: [], accountTransactions: [hold], walletName: "Наличные"
         )
         #expect(plan.duplicates == 2)
         #expect(plan.newTransactions.map(\.merchantRaw) == ["SOUTH PART-SOUTH"])
         #expect(plan.supersededHolds == [hold.id])
+    }
 
+    @Test("БНБ откладывает проведение старого холда до повторного импорта с исправленной соседней строкой")
+    func incompletePreviousVersionPosted() throws {
+        var pdf = fixture(.bnb, .pageWrap)
+        let complete = try parse(pdf, bank: .bnb)
+        let (account, previous, hold) = try previousHold(in: complete)
+        let amount = try #require(pdf.pages[1].firstIndex { $0.x == 379 && $0.y == 769 })
+        pdf.pages[1][amount].text = "12X34"
+        let incomplete = try parse(pdf, bank: .bnb)
+        #expect(incomplete.rows.map(\.description) == ["NORTH PART-NORTH", "SOUTH PART-SOUTH"])
+        #expect(incomplete.warnings.contains { !$0.isInformational })
+        // Без подтверждения второй строки обычная сверка не разрешает замену холда.
+        let unpaired = ImportDeduplicator.resolve(incomplete.rows, accountID: account.id, existing: previous)
+        #expect(unpaired.previousStatus.isEmpty)
+
+        func plan(_ statement: ParsedStatement, added: [FinanceTransaction] = []) -> ImportPlan {
+            ImportPlanner.plan(
+                statement: statement, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
+                existingFingerprints: previous.union(added.compactMap(\.fingerprint)), existingAccounts: [account],
+                earliestTransactionDate: complete.rows.first?.bookedAt, recentTransactions: [],
+                accountTransactions: [hold] + added, walletName: "Наличные"
+            )
+        }
+
+        let partial = plan(incomplete)
+        #expect(partial.duplicates == 1)
+        #expect(partial.newTransactions.isEmpty && partial.supersededHolds.isEmpty)
+        #expect(partial.statement.warnings.contains { $0.message.contains("Отложены") })
+
+        let retry = plan(complete, added: partial.transactionsToSave)
+        #expect(retry.duplicates == 2)
+        #expect(retry.newTransactions.map(\.merchantRaw) == ["SOUTH PART-SOUTH"])
+        #expect(retry.replacedHolds.map(\.id) == [hold.id])
+    }
+
+    @Test("Соседний холд с другим отпечатком не заменяет и не откладывает покупку на стыке страниц",
+          arguments: [false, true])
+    func previousVersionExactOnly(incomplete: Bool) throws {
+        var statement = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+        let (account, previous, hold) = try previousHold(in: statement)
+        if incomplete { statement.warnings.append(ParseWarning(line: 2, message: "Не удалось разобрать операцию")) }
         var mismatched = hold
         mismatched.mcc = 5912
         let unrelated = FinanceTransaction(
@@ -303,12 +349,13 @@ struct StatementWrapTests {
             merchantRaw: hold.merchantRaw, mcc: 5411, source: .imported, fingerprint: "p-other", isPending: true
         )
         let guarded = ImportPlanner.plan(
-            statement: statement, bank: bank, account: account, isNewAccount: false,
-            existingFingerprints: Set(previous).union(["p-other"]), existingAccounts: [account],
-            earliestTransactionDate: old[0].bookedAt, recentTransactions: [],
+            statement: statement, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
+            existingFingerprints: previous.union(["p-other"]), existingAccounts: [account],
+            earliestTransactionDate: statement.rows.first?.bookedAt, recentTransactions: [],
             accountTransactions: [mismatched, unrelated], walletName: "Наличные"
         )
         #expect(guarded.replacedHolds.isEmpty)
+        #expect(guarded.statement.warnings == statement.warnings)
         #expect(guarded.newTransactions.map(\.merchantRaw) == ["SOUTH PART-SOUTH"])
     }
 

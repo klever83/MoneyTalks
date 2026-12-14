@@ -28,7 +28,9 @@ public enum HoldMatcher {
 
     /// Проведённая операция подходит холду: тот же знак, та же сумма в валюте счёта или в валюте
     /// покупки, дата в окне и то же описание. Суммы и даты без продавца недостаточно.
-    static func matches(hold: FinanceTransaction, posted: FinanceTransaction) -> Bool {
+    static func matches(
+        hold: FinanceTransaction, posted: FinanceTransaction, exactOnly: Set<FinanceTransaction.ID> = []
+    ) -> Bool {
         guard hold.accountID == posted.accountID,
               hold.amount.isNegative == posted.amount.isNegative
         else { return false }
@@ -49,6 +51,9 @@ public enum HoldMatcher {
         // Числовой идентификатор торговой точки может терять все слова в ключе.
         // Одинаковый отпечаток строки уже учитывает дату, сумму и повтор покупки.
         if let fingerprint = posted.fingerprint, hold.fingerprint == "p" + fingerprint { return true }
+        // Для прежнего описания на стыке листов соседний холд не подходит
+        // ни для замены, ни для отсрочки проведения в неполной выписке.
+        guard !exactOnly.contains(hold.id), !exactOnly.contains(posted.id) else { return false }
         let key = MerchantNormalizer.key(hold.merchantRaw)
         return (!key.isEmpty && !MerchantNormalizer.channelKeys.contains(key)) || CashWithdrawals.isCashOperation(hold)
     }
@@ -78,7 +83,7 @@ public enum HoldMatcher {
         if incomplete {
             // Отсутствующая строка может изменить выбор ближайшей пары.
             // Отложим все возможные проведения, не выбирая победителя.
-            for item in posted where holds.contains(where: { matches(hold: $0, posted: item) }) {
+            for item in posted where holds.contains(where: { matches(hold: $0, posted: item, exactOnly: exactOnly) }) {
                 resolution.deferred.insert(item.id)
             }
         } else {
@@ -120,9 +125,9 @@ public enum HoldMatcher {
         }
         var edges: [Edge] = []
         for (h, hold) in holds.enumerated() {
-            for (p, transaction) in posted.enumerated() where matches(hold: hold, posted: transaction) {
+            for (p, transaction) in posted.enumerated() {
+                guard matches(hold: hold, posted: transaction, exactOnly: exactOnly) else { continue }
                 let exact = transaction.fingerprint.map { hold.fingerprint == "p" + $0 } ?? false
-                if (exactOnly.contains(hold.id) || exactOnly.contains(transaction.id)) && !exact { continue }
                 let distance = exact ? -1 : abs(transaction.bookedAt.timeIntervalSince(hold.bookedAt))
                 edges.append(Edge(hold: h, posted: p, distance: distance))
             }

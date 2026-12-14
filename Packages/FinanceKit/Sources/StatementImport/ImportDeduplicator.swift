@@ -58,8 +58,8 @@ public enum ImportDeduplicator {
         var fingerprints: Set<String> = []
         var previousStatus: [String: (fingerprint: String, description: String)] = [:]
 
-        /// Сверяем статус по прежнему описанию и отпечатку только при наличии
-        /// второй стороны в истории. В базу пойдёт исходная, уже исправленная строка.
+        /// Для замены холда требуем обе строки на стыке. В неполной выписке
+        /// одиночный старый отпечаток может только отложить проведение.
         func forHoldMatching(_ item: FinanceTransaction) -> FinanceTransaction {
             guard let key = item.fingerprint, let previous = previousStatus[key] else { return item }
             var copy = item
@@ -71,10 +71,12 @@ public enum ImportDeduplicator {
 
     /// Отпечатки, по которым нашли дубли, нужны также для сверки сохранённых холдов.
     static func resolve(
-        _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>
+        _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, incomplete: Bool = false
     ) -> Match {
         var result = Match()
-        let matched = matchingFingerprints(rows, accountID: accountID, existing: existing, result: &result)
+        let matched = matchingFingerprints(
+            rows, accountID: accountID, existing: existing, incomplete: incomplete, result: &result
+        )
         for (row, fingerprint) in zip(rows, matched) {
             if existing.contains(fingerprint) {
                 result.duplicates.append(row)
@@ -90,7 +92,7 @@ public enum ImportDeduplicator {
     /// старые строки на конкретной границе страниц. Считаем повторы после выбора
     /// описаний, иначе следующая идентичная покупка займёт чужой порядковый номер.
     private static func matchingFingerprints(
-        _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, result: inout Match
+        _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, incomplete: Bool, result: inout Match
     ) -> [String] {
         let current = fingerprints(for: rows, accountID: accountID)
         guard !existing.isEmpty, rows.contains(where: { $0.previousPageDescription != nil }),
@@ -109,6 +111,16 @@ public enum ImportDeduplicator {
         for index in rows.indices where rows[index].previousPageDescription != nil {
             for page in rows[index].previousPageBreaks {
                 boundaries[page, default: []].append(index)
+            }
+        }
+        if incomplete {
+            // Соседняя строка могла не пройти разбор. Для отсрочки проверим
+            // точный отпечаток старого холда, не меняя отпечаток самой покупки.
+            for indices in boundaries.values where indices.count == 1 {
+                let index = indices[0]
+                if !rows[index].isPending, existing.contains("p" + previous[index]) {
+                    changedStatus.insert(index)
+                }
             }
         }
         for indices in boundaries.values where indices.count >= 2 {

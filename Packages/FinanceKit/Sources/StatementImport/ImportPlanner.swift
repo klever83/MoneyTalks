@@ -150,7 +150,10 @@ public enum ImportPlanner {
                 of: &account, from: statement, earliestTransactionDate: earliestTransactionDate
             )
         }
-        let split = ImportDeduplicator.resolve(statement.rows, accountID: account.id, existing: existingFingerprints)
+        let incomplete = statement.warnings.contains { !$0.isInformational }
+        let split = ImportDeduplicator.resolve(
+            statement.rows, accountID: account.id, existing: existingFingerprints, incomplete: incomplete
+        )
         var imported = split.new.map { row, fingerprint in
             FinanceTransaction(
                 // Постоянный идентификатор: превью можно пересчитать, а снятые связи останутся теми же.
@@ -178,13 +181,12 @@ public enum ImportPlanner {
         })
         // Если строка могла пропасть, соседняя покупка на ту же сумму не доказывает
         // проведение холда. Не снимаем его ни по совпадению, ни по давности.
-        let complete = statement.warnings.allSatisfy(\.isInformational)
         let holds = HoldMatcher.resolve(
             new: split.previousStatus.isEmpty ? imported : imported.map(split.forHoldMatching),
             existing: accountTransactions.filter { $0.accountID == account.id },
             statementFingerprints: split.fingerprints,
             period: statement.period,
-            incomplete: !complete,
+            incomplete: incomplete,
             exactOnly: exactOnly
         )
         imported.removeAll { holds.alreadyPosted.contains($0.id) }
