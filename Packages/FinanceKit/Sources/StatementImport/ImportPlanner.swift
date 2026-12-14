@@ -90,7 +90,7 @@ public enum ImportPlanner {
         let digits = statement.accountHint.maskedNumber.map(lastDigits).flatMap { $0.isEmpty ? nil : $0 }
         let currency = statement.accountHint.currency ?? statement.rows.first?.amount.currency ?? .byn
         return Account(
-            name: digits.map { "\(bank.name) •• \($0)" } ?? "\(bank.name) \(currency.code)",
+            name: digits.map { "\(bank.displayName) •• \($0)" } ?? "\(bank.displayName) \(currency.code)",
             kind: digits == nil ? .current : .card,
             currency: currency,
             bankID: bank.id,
