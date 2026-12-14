@@ -43,13 +43,16 @@ struct BYDateTests {
         check(result, original, omitting: 3, invalid: "20240230")
     }
 
-    @Test("Альфа сохраняет восьмизначный номер в начале примечания", arguments: ["12345678", "20261234", "20261005"])
+    @Test("Альфа сохраняет восьмизначный номер в начале примечания", arguments: [
+        "12345678 Перевод", "20261234 Перевод", "20261005 Перевод",
+        "20261234 Зачисление перевода TEST PAYOUT", "20261234 Прочее поступление",
+    ])
     func alfaReference(_ reference: String) throws {
         var pdf = AlfabankParserTests.statement()
-        try pdf.replace("Зачисление перевода TEST PAYOUT от 05.10.2026", with: "\(reference) Перевод")
+        try pdf.replace("Зачисление перевода TEST PAYOUT от 05.10.2026", with: reference)
         let result = try AlfabankParserTests.parse(pdf)
         let row = try #require(result.rows.dropFirst().first)
-        #expect(row.description == "\(reference) Перевод")
+        #expect(row.description == reference)
         #expect(row.bookedAt == BYDate.date("06.10.2026"))
         #expect(result.warnings.isEmpty)
     }
@@ -65,10 +68,11 @@ struct BYDateTests {
         check(result, original, omitting: 1, invalid: invalid)
     }
 
-    @Test("Пропуск строки с неверной датой не подтверждает отмену сохранённого холда")
-    func incompleteStatement() throws {
+    @Test("Ошибка даты не позволяет ни заменить, ни отменить холд, информационная подсказка не мешает отмене",
+          arguments: [true, false])
+    func incompleteStatement(invalid: Bool) throws {
         var pdf = BNBBankParserTests.statement()
-        try pdf.replace("31.10.2026", with: "31.09.2026", page: 2)
+        if invalid { try pdf.replace("31.10.2026", with: "31.09.2026", page: 2) }
         let result = try BNBBankParserTests.parse(pdf)
         let account = Account(name: "Карта", kind: .card, currency: .byn)
         let hold = FinanceTransaction(
@@ -76,13 +80,18 @@ struct BYDateTests {
             amount: Money(minorUnits: -441, currency: .byn), merchantRaw: "SHOP TEST",
             source: .imported, isPending: true
         )
+        var sameAmount = hold
+        sameAmount.id = FinanceTransaction.ID()
+        sameAmount.amount = try #require(result.rows.first?.amount)
+        sameAmount.bookedAt = try #require(result.rows.first?.bookedAt)
+        sameAmount.merchantRaw = try #require(result.rows.first?.description)
         let plan = ImportPlanner.plan(
             statement: result, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
             existingFingerprints: [], existingAccounts: [account], earliestTransactionDate: hold.bookedAt,
-            recentTransactions: [], accountTransactions: [hold], walletName: "Наличные"
+            recentTransactions: [], accountTransactions: invalid ? [hold, sameAmount] : [hold], walletName: "Наличные"
         )
         #expect(!result.warnings.isEmpty)
-        #expect(plan.cancelledHolds.isEmpty)
+        #expect(plan.supersededHolds == (invalid ? [] : [hold.id]))
     }
 
     @Test("БСБ не подменяет ошибочную дату транзакции датой операции", arguments: ["30-02-2024", "2024-02-30"])

@@ -167,11 +167,14 @@ public enum ImportPlanner {
 
         // Холды: проведённые строки заменяют сохранённые холды, а холды старой выписки,
         // уже сохранённые проведёнными, не импортируются.
+        // Если строка могла пропасть, соседняя покупка на ту же сумму не доказывает
+        // проведение холда. Не снимаем его ни по совпадению, ни по давности.
+        let complete = statement.warnings.allSatisfy(\.isInformational)
         let holds = HoldMatcher.resolve(
             new: imported,
-            existing: accountTransactions.filter { $0.accountID == account.id },
+            existing: complete ? accountTransactions.filter { $0.accountID == account.id } : [],
             statementFingerprints: Set(ImportDeduplicator.fingerprints(for: statement.rows, accountID: account.id)),
-            period: statement.warnings.allSatisfy(\.isInformational) ? statement.period : nil
+            period: statement.period
         )
         imported.removeAll { holds.alreadyPosted.contains($0.id) }
         for index in imported.indices {
