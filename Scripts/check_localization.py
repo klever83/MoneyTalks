@@ -124,7 +124,7 @@ def translated_forms(entry, expected, form=None):
         # В «One account» числовой аргумент может быть выражен словом.
         implicit = (form in ("zero", "one", "two") and not actual and len(expected) == 1
                     and expected[0][1].endswith(("d", "i", "u")))
-        yield value, actual == expected or implicit
+        yield value, actual == expected or implicit, bool(substitutions)
     for axis, options in entry.get("variations", {}).items():
         for name, child in options.items():
             yield from translated_forms(child, expected, name if axis == "plural" else form)
@@ -175,14 +175,14 @@ def check_table(table, keys, catalog, resources):
             # устроены иначе, поэтому их аргументы и язык проверяем в самом каталоге.
             if not ("variations" in entry or "substitutions" in entry) and values[key] != entry["stringUnit"]["value"]:
                 yield f"{label} — перевод в MoneyTalks.app отличается от каталога."
-            for value, compatible in translated_forms(entry, arguments(key)):
+            for value, compatible, is_template in translated_forms(entry, arguments(key)):
                 if not compatible:
                     yield f"{label} — изменились аргументы форматирования."
                 if lang == "en" and CYRILLIC.search(value):
                     yield f"{label} — кириллица в английском переводе."
                 # У составного шаблона «%#@count@» слова находятся только
                 # в дочерних формах. Их проверяет следующий шаг обхода.
-                placeholder_only = entry.get("substitutions") and not FORMAT.sub("", value).strip()
+                placeholder_only = is_template and not FORMAT.sub("", value).strip()
                 if (lang == "ru" and (symbolic or CYRILLIC.search(key))
                         and not placeholder_only and not CYRILLIC.search(value)):
                     yield f"{label} — нет русского текста."

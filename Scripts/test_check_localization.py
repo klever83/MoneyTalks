@@ -114,8 +114,10 @@ class LocalizationTests(unittest.TestCase):
             return list(check_table("Localizable", {key}, catalog, {"ru": {key: {}}}))
 
         self.assertFalse(errors())
-        plural["other"] = unit("%lld accounts")
-        self.assertEqual(len(errors()), 1)
+        for broken in ("%lld accounts", "%lld"):
+            with self.subTest(broken=broken):
+                plural["other"] = unit(broken)
+                self.assertEqual(len(errors()), 1)
 
     def test_every_plural_form_is_required(self):
         plural = {"one": unit("One account"), "other": unit("%lld accounts")}
