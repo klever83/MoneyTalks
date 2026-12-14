@@ -188,7 +188,7 @@ public enum ImportPlanner {
             existing: accountHistory,
             statementFingerprints: split.fingerprints,
             period: statement.period,
-            incomplete: incomplete,
+            incomplete: incomplete || split.deferredCount > 0,
             exactOnly: exactOnly
         )
         imported.removeAll { holds.alreadyPosted.contains($0.id) }

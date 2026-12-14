@@ -302,6 +302,63 @@ struct StatementWrapTests {
         #expect(plan.supersededHolds == [hold.id])
     }
 
+    @Test("Переоценка валютного холда сохраняет вторую строку стыка при повторной загрузке",
+          arguments: [false, true], [false, true])
+    func previousVersionExchange(delayed: Bool, reverse: Bool) throws {
+        var complete = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+        let euro = Money(minorUnits: -1000, currency: Currency(code: "EUR"))
+        complete.rows[2].originalAmount = euro
+        complete.rows[2].amount = Money(minorUnits: -3498, currency: .byn)
+        var pending = complete
+        pending.rows[2].isPending = true
+        pending.rows[2].amount = Money(minorUnits: -3510, currency: .byn)
+        if delayed { pending.rows[2].bookedAt.addTimeInterval(-86_400) }
+        let (account, _, hold) = try previousHold(in: pending)
+        var old = reverse ? complete.rows : pending.rows
+        old[1].description = "EAST"
+        old[2].description = hold.merchantRaw
+        let history = ImportDeduplicator.fingerprints(for: old, accountID: account.id)
+        var existing = Set(history)
+        var active = [FinanceTransaction(
+            accountID: account.id, bookedAt: old[2].bookedAt, amount: old[2].amount,
+            originalAmount: euro, merchantRaw: hold.merchantRaw, source: .imported,
+            fingerprint: history[2], isPending: old[2].isPending
+        )]
+        func plan(_ statement: ParsedStatement) -> ImportPlan {
+            ImportPlanner.plan(
+                statement: statement, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
+                existingFingerprints: existing, existingAccounts: [account],
+                earliestTransactionDate: old[0].bookedAt, recentTransactions: [],
+                accountTransactions: active, walletName: "Наличные"
+            )
+        }
+        let incoming = reverse ? pending : complete
+        let another = FinanceTransaction(
+            accountID: account.id, bookedAt: old[2].bookedAt.addingTimeInterval(-60), amount: old[2].amount,
+            originalAmount: euro, merchantRaw: hold.merchantRaw, source: .imported,
+            fingerprint: reverse ? "h:extra" : "ph:extra", isPending: old[2].isPending
+        )
+        active.append(another)
+        existing.insert(try #require(another.fingerprint))
+        let ambiguous = plan(incoming)
+        #expect(ambiguous.transactionsToSave.isEmpty)
+        #expect(ambiguous.replacedHolds.isEmpty && ambiguous.cancelledHolds.isEmpty)
+        #expect(ambiguous.statement.warnings.contains { $0.message.contains("Отложены") })
+        active.removeLast()
+        existing.remove(try #require(another.fingerprint))
+        let result = plan(incoming)
+        if reverse {
+            #expect(result.transactionsToSave.isEmpty)
+        } else {
+            #expect(result.replacedHolds.map(\.id) == [active[0].id])
+            #expect(result.newTransactions.map(\.merchantRaw) == [complete.rows[2].description])
+            #expect(result.newTransactions.map(\.amount) == [complete.rows[2].amount])
+            active = result.newTransactions
+            existing.formUnion(active.compactMap(\.fingerprint))
+        }
+        #expect(plan(incoming).transactionsToSave.isEmpty)
+    }
+
     @Test("БНБ откладывает проведение старого холда до повторного импорта с исправленной соседней строкой")
     func incompletePreviousVersionPosted() throws {
         var pdf = fixture(.bnb, .pageWrap)
@@ -582,6 +639,45 @@ struct StatementWrapTests {
         #expect(first.newTransactions.map(\.merchantRaw) == [source.description, extra.description])
         previous.formUnion(first.transactionsToSave.compactMap(\.fingerprint))
         #expect(plan(first.transactionsToSave).transactionsToSave.isEmpty)
+    }
+
+    @Test("Перестановка проведённых соседей с разными MCC не отменяет замену холда")
+    func reorderedPostedNeighbors() throws {
+        var complete = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+        let (account, _, hold) = try previousHold(in: complete)
+        complete.rows[2].mcc = 5411
+        let purchase = complete.rows[2]
+        for mcc in [5912, 5812] {
+            complete.rows.append(ParsedRow(bookedAt: purchase.bookedAt, amount: purchase.amount,
+                                            description: hold.merchantRaw, mcc: mcc))
+        }
+        var old = complete.rows
+        old[1].description = "EAST"
+        old[2].description = hold.merchantRaw
+        old[2].isPending = true
+        let history = ImportDeduplicator.fingerprints(for: old, accountID: account.id)
+        var existing = Set(history)
+        var active = [2, 3, 4].map { index in
+            FinanceTransaction(accountID: account.id, bookedAt: old[index].bookedAt, amount: old[index].amount,
+                               merchantRaw: old[index].description, mcc: old[index].mcc,
+                               source: .imported, fingerprint: history[index], isPending: old[index].isPending)
+        }
+        complete.rows.swapAt(3, 4)
+        func plan() -> ImportPlan {
+            ImportPlanner.plan(
+                statement: complete, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
+                existingFingerprints: existing, existingAccounts: [account],
+                earliestTransactionDate: old[0].bookedAt, recentTransactions: [],
+                accountTransactions: active, walletName: "Наличные"
+            )
+        }
+        let posting = plan()
+        #expect(posting.replacedHolds.map(\.id) == [active[0].id])
+        #expect(posting.newTransactions.map(\.mcc) == [5411])
+        existing.formUnion(posting.transactionsToSave.compactMap(\.fingerprint))
+        active.removeFirst()
+        active += posting.newTransactions
+        #expect(plan().transactionsToSave.isEmpty)
     }
 
     @Test("Соседний холд с другим отпечатком не заменяет и не откладывает покупку на стыке страниц",

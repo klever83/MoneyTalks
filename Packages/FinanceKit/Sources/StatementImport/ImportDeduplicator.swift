@@ -160,13 +160,18 @@ public enum ImportDeduplicator {
                 boundaries[page, default: []].append(index)
             }
         }
+        let exchanged = exchangeMatches(
+            for: previousRows, accountID: accountID, history: accountHistory ?? [],
+            previous: previous, current: current, existing: existing, result: &result
+        )
+        let ambiguousExchange = result.uncertain
         if incomplete {
             // Без соседней строки прежний отпечаток может относиться и к списанию,
             // и к холду. Не записываем спорную строку до проверки полной выписки.
             for index in rows.indices where previous[index] != current[index] {
                 let key = previous[index]
                 let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
-                if existing.contains(key) || existing.contains(alternate) {
+                if existing.contains(key) || existing.contains(alternate) || exchanged[index] != nil {
                     result.uncertain.insert(index)
                 }
             }
@@ -189,16 +194,26 @@ public enum ImportDeduplicator {
         func hasSeparateHold(at index: Int, key: String) -> Bool {
             guard !rows[index].isPending, let other = currentIndex[key], other != index,
                   let hold = saved?["p" + key], hold.isPending, compatible(rows[index], hold) else { return false }
-            if let posted = saved?[key], !compatible(rows[other], posted) { return false }
+            // Банк мог поменять порядок повторов. Первый номер в группе
+            // тогда занят другой покупкой и не доказывает совпадение с этой.
+            if let posted = saved?[key], compatible(rows[index], posted),
+               !compatible(rows[other], posted) { return false }
             return true
         }
         for indices in boundaries.values where indices.count >= 2 {
+            if !ambiguousExchange.isDisjoint(with: indices) {
+                result.uncertain.formUnion(indices)
+                continue
+            }
             // В соседней строке мог поменяться статус. Старый холд подтверждает
             // перенос, но проведённая покупка должна пройти обычную замену холда.
             guard indices.allSatisfy({ index in
                 let key = previous[index]
                 let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
+                // После замены валютного холда сохраняется новая сумма.
+                // При повторной загрузке её подтверждает текущий отпечаток.
                 return existing.contains(key) || existing.contains(alternate)
+                    || exchanged[index] != nil || existing.contains(current[index])
             }) else { continue }
             for index in indices {
                 let key = previous[index]
@@ -208,7 +223,8 @@ public enum ImportDeduplicator {
                 if existing.contains(key) && !hasSeparateHold(at: index, key: key) {
                     selected[index] = previousRows[index]
                     paired.insert(index)
-                } else {
+                } else if exchanged[index] != nil
+                    || existing.contains(rows[index].isPending ? String(key.dropFirst()) : "p" + key) {
                     changedStatus.insert(index)
                 }
             }
@@ -260,7 +276,7 @@ public enum ImportDeduplicator {
         }
         let shown = Set(corrected)
         for index in changedStatus.sorted() {
-            let old = previous[index]
+            let old = exchanged[index] ?? previous[index]
             let other = rows[index].isPending ? String(old.dropFirst()) : "p" + old
             guard active?.contains(other) != false else { continue }
             let key = corrected[index]
@@ -278,7 +294,10 @@ public enum ImportDeduplicator {
         }
         // Перенумеровываем и соседние одинаковые покупки. Иначе при подмене
         // одного описания две строки могут получить один отпечаток холда.
-        let comparisonKeys = fingerprints(for: comparison, accountID: accountID)
+        var comparisonKeys = fingerprints(for: comparison, accountID: accountID)
+        for (index, key) in exchanged where comparison[index].description == previousRows[index].description {
+            comparisonKeys[index] = key
+        }
         for index in rows.indices where comparisonKeys[index] != corrected[index] {
             // Повтор с тем же описанием мог только сменить номер. Для него
             // сохраняем штатный поиск по времени, валюте, сумме и продавцу.
@@ -287,6 +306,52 @@ public enum ImportDeduplicator {
             )
         }
         return corrected
+    }
+
+    /// При проведении в другой валюте банк может уточнить курс. Сравниваем
+    /// обе версии по обычным правилам холдов. Подменяем только ключ для поиска,
+    /// в базу пойдёт окончательная сумма. Спорные совпадения откладываем.
+    private static func exchangeMatches(
+        for rows: [ParsedRow], accountID: Account.ID, history: [FinanceTransaction],
+        previous: [String], current: [String], existing: Set<String>, result: inout Match
+    ) -> [Int: String] {
+        let indices = rows.indices.filter {
+            rows[$0].previousPageDescription != nil && rows[$0].originalAmount != nil
+                && !existing.contains(previous[$0]) && !existing.contains(current[$0])
+        }
+        guard !indices.isEmpty else { return [:] }
+        let possible = history.filter { item in
+            item.originalAmount != nil && item.deletedAt == nil && item.source == .imported
+                && item.fingerprint.map(existing.contains) == true
+        }
+        let byAmount = Dictionary(grouping: possible, by: \.originalAmount)
+        let shown = Set(previous).union(current)
+        var matches: [Int: String] = [:]
+        for index in indices {
+            let row = rows[index]
+            let key = previous[index]
+            let opposite = row.isPending ? String(key.dropFirst()) : "p" + key
+            guard !existing.contains(opposite), let candidates = byAmount[row.originalAmount] else { continue }
+            let transaction = FinanceTransaction(
+                accountID: accountID, bookedAt: row.bookedAt, amount: row.amount,
+                originalAmount: row.originalAmount, merchantRaw: row.description, mcc: row.mcc,
+                source: .imported, fingerprint: key, isPending: row.isPending
+            )
+            let keys = candidates.compactMap { item -> String? in
+                guard item.isPending != row.isPending, let fingerprint = item.fingerprint,
+                      !shown.contains(fingerprint),
+                      HoldMatcher.matches(hold: row.isPending ? transaction : item,
+                                          posted: row.isPending ? item : transaction) else { return nil }
+                return row.isPending ? "p" + fingerprint : String(fingerprint.dropFirst())
+            }
+            if keys.count == 1 { matches[index] = keys[0] }
+            if keys.count > 1 { result.uncertain.insert(index) }
+        }
+        for group in Dictionary(grouping: matches.keys, by: { matches[$0] }).values where group.count > 1 {
+            result.uncertain.formUnion(group)
+            for index in group { matches[index] = nil }
+        }
+        return matches
     }
 
     /// Два одинаковых холда могли иметь номера 0 и 1. После проведения первого
