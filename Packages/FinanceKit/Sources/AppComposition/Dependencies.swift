@@ -3,6 +3,7 @@ import BankParsersBY
 import Categorization
 import Domain
 import ExchangeRates
+import FeatureSettings
 import Persistence
 import StatementImport
 
@@ -37,7 +38,8 @@ public struct Dependencies: Sendable {
 
     /// Рабочая база на диске.
     public static func live() throws -> Dependencies {
-        Dependencies(database: try AppDatabase.onDisk())
+        prepareBackupExports()
+        return Dependencies(database: try AppDatabase.onDisk())
     }
 
     /// База в памяти: для превью и UI-тестов.
