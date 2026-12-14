@@ -84,14 +84,33 @@ public struct GRDBAccountRepository: AccountRepository {
         return balances
     }
 
-    /// Проверяет именно тот счёт, для которого пользователь подтвердил удаление.
-    public func delete(_ id: Account.ID, matching original: Account?) async throws {
+    /// Читает затрагиваемые операции только при запросе удаления конкретного счёта.
+    public func deletionSnapshot(for account: Account) async throws -> AccountDeletionSnapshot {
+        try await database.writer.read { db in
+            let records = try transactionsForAccountDeletion(account, in: db)
+            return AccountDeletionSnapshot(account: account, transactions: try Set(records.map(\.domain)))
+        }
+    }
+
+    /// Первичный ключ гарантирует уникальность строк. Проверяем каждую по исходному снимку,
+    /// а по числу строк замечаем исчезнувшие операции без второй копии истории в памяти.
+    private static func validateDeletion(_ snapshot: AccountDeletionSnapshot, in db: Database) throws {
+        let records = try transactionsForAccountDeletion(snapshot.account, in: db)
+        var count = 0
+        try records.forEach { record in
+            guard snapshot.transactions.contains(record.domain) else { throw AccountEditError.changed }
+            count += 1
+        }
+        guard count == snapshot.transactions.count else { throw AccountEditError.changed }
+    }
+
+    /// До первой записи сверяет исходное подтверждение, включая новые и изменённые операции.
+    public func delete(_ id: Account.ID, matching snapshot: AccountDeletionSnapshot?) async throws {
         let now = Date.now
         try await database.writer.write { db in
-            if let original {
-                guard original.id == id, original.deletedAt == nil,
-                      try AccountRecord.fetchOne(db, key: id.rawValue)?.domain == original
-                else { throw AccountEditError.changed }
+            if let snapshot {
+                guard snapshot.account.id == id else { throw AccountEditError.changed }
+                try Self.validateDeletion(snapshot, in: db)
             }
             _ = try AccountRecord
                 .filter(key: id.rawValue)

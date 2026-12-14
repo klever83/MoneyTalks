@@ -130,14 +130,36 @@ final class AccountsViewModel {
         }
     }
 
-    /// Не удаляем счёт по подтверждению, открытому для другой версии строки.
-    func delete(_ account: Account) async {
+    /// Запрашивает снимок до показа диалога. Если счёт изменился за время чтения,
+    /// подписка оборвалась или запрос отменён, не предлагаем подтвердить удаление.
+    func prepareDeletion(_ account: Account) async -> AccountDeletionSnapshot? {
         do {
             guard currentAccount(for: account) == account else { throw AccountEditError.changed }
-            try await repository.delete(account.id, matching: account)
-        } catch AccountEditError.changed {
-            errorMessage = String(localized: "Не удалось удалить счёт. Проверьте актуальные данные и повторите попытку.")
+            let snapshot = try await repository.deletionSnapshot(for: account)
+            guard !Task.isCancelled else { return nil }
+            guard currentAccount(for: account) == account else { throw AccountEditError.changed }
+            return snapshot
         } catch {
+            if !Task.isCancelled { reportDeletionError(error) }
+            return nil
+        }
+    }
+
+    /// Передаёт в транзакцию именно тот снимок, для которого был показан диалог.
+    func delete(_ snapshot: AccountDeletionSnapshot) async {
+        do {
+            let account = snapshot.account
+            guard currentAccount(for: account) == account else { throw AccountEditError.changed }
+            try await repository.delete(account.id, matching: snapshot)
+        } catch {
+            reportDeletionError(error)
+        }
+    }
+
+    private func reportDeletionError(_ error: any Error) {
+        if error is AccountEditError {
+            errorMessage = String(localized: "Не удалось удалить счёт. Проверьте актуальные данные и повторите попытку.")
+        } else {
             errorMessage = error.localizedDescription
         }
     }
@@ -171,7 +193,8 @@ public struct AccountsScreen: View {
     @State private var model: AccountsViewModel
     @State private var isAdding = false
     @State private var editing: Account?
-    @State private var accountToDelete: Account?
+    @State private var deletionRequest: Account?
+    @State private var accountToDelete: AccountDeletionSnapshot?
 
     /// Повтор заново открывает поток, в том числе после ошибки чтения кэша.
     private struct RateObservation: Equatable {
@@ -210,14 +233,15 @@ public struct AccountsScreen: View {
                         .foregroundStyle(.primary)
                         .swipeActions {
                             Button("Удалить", systemImage: "trash", role: .destructive) {
-                                accountToDelete = account
+                                deletionRequest = account
                             }
                         }
                     }
                 }
             }
+            .disabled(deletionRequest != nil)
             .overlay {
-                if model.accountState == .loading && !model.balanceReadFailed {
+                if deletionRequest != nil || (model.accountState == .loading && !model.balanceReadFailed) {
                     ProgressView()
                 } else if model.accountState == .ready && model.accounts.isEmpty && !model.balanceReadFailed {
                     ContentUnavailableView(
@@ -241,6 +265,13 @@ public struct AccountsScreen: View {
             .sheet(item: $editing) { account in
                 EditAccountForm(account: account, model: model)
             }
+            .task(id: deletionRequest) {
+                guard let account = deletionRequest else { return }
+                let snapshot = await model.prepareDeletion(account)
+                guard !Task.isCancelled, deletionRequest == account else { return }
+                accountToDelete = snapshot
+                deletionRequest = nil
+            }
             .confirmationDialog(
                 "Удалить счёт?",
                 isPresented: Binding(
@@ -249,12 +280,12 @@ public struct AccountsScreen: View {
                 ),
                 titleVisibility: .visible,
                 presenting: accountToDelete
-            ) { account in
+            ) { snapshot in
                 Button("Удалить счёт", role: .destructive) {
-                    Task { await model.delete(account) }
+                    Task { await model.delete(snapshot) }
                 }
-            } message: { account in
-                Text("Счёт «\(account.name)» и все его операции будут удалены.")
+            } message: { snapshot in
+                Text("Счёт «\(snapshot.account.name)» и все его операции будут удалены.")
             }
             .errorAlert(editing == nil ? $model.errorMessage : .constant(nil))
             .task(id: model.accountRetry) { await model.observe() }

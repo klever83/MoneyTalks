@@ -96,7 +96,8 @@ struct AccountsViewModelTests {
         draft.kind = .current
         let edit = try #require(draft.edit)
         #expect(await model.update(edit) == false)
-        await model.delete(opened)
+        #expect(await model.prepareDeletion(opened) == nil)
+        await model.delete(AccountDeletionSnapshot(account: opened, transactions: []))
         #expect(model.errorMessage != nil)
         model.errorMessage = nil
 
@@ -156,6 +157,37 @@ struct AccountsViewModelTests {
         #expect(result.openingBalance == Money(minorUnits: 6050, currency: .byn))
     }
 
+    @Test("После подтверждения с пустым полем можно явно вернуть остаток с 65 на 70 BYN")
+    func clearedBalanceAfterConflict() async throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn, openingBalance: Money(70, currency: .byn))
+        let repository = RecoveringAccounts(card: card)
+        let model = AccountsViewModel(repository: repository)
+        await model.observe()
+        await model.observeBalances()
+        var draft = AccountDraft(card)
+        draft.setBalanceText("", current: model.balance(of: card))
+        draft.name = "Моё имя"
+
+        var external = card
+        external.name = "Другое имя"
+        external.openingBalance = Money(65, currency: .byn)
+        await repository.replace(external)
+        await model.observe()
+        await model.observeBalances()
+        let current = try #require(model.balance(of: external))
+        let pending = try #require(draft.edit)
+        #expect(pending.conflicts(with: external, balance: current))
+        draft.keepChanges(over: external, balance: current)
+        #expect(draft.enteredBalance == "" && draft.edit?.balance == nil)
+        draft.setBalanceText("70", current: current)
+        let edit = try #require(draft.edit)
+        #expect(edit.balance?.from == Money(65, currency: .byn))
+        #expect(await model.update(edit))
+        let saved = try #require(await repository.saved.last)
+        #expect(saved.name == "Моё имя")
+        #expect(saved.openingBalance == Money(70, currency: .byn))
+    }
+
     @Test("Подтверждение сохраняет ввод и не разрешает перезаписать следующую версию счёта")
     func conflictAfterConfirmation() throws {
         let card = Account(name: "Карта", kind: .card, currency: .byn)
@@ -190,7 +222,33 @@ struct AccountsViewModelTests {
         #expect(model.currentAccount(for: card) == nil)
         #expect(await model.update(edit) == false)
         #expect(model.errorMessage != nil)
-        await model.delete(card)
+        #expect(await model.prepareDeletion(card) == nil)
+        await model.delete(AccountDeletionSnapshot(account: card, transactions: []))
+    }
+
+    @Test("Диалог удаления получает снимок по запросу и не обновляет его при подтверждении")
+    func deletionConfirmation() async throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let repository = RecoveringAccounts(card: card)
+        let model = AccountsViewModel(repository: repository)
+        await model.observe()
+        await model.observeBalances()
+        #expect(await repository.deletionReads == 0)
+        let snapshot = try #require(await model.prepareDeletion(card))
+        await repository.insert(FinanceTransaction(
+            accountID: card.id, bookedAt: .now, amount: Money(-5, currency: .byn), merchantRaw: "Тест", source: .manual
+        ))
+        await model.delete(snapshot)
+        #expect(await repository.deletionReads == 1)
+        #expect(await repository.deletionConfirmed == false)
+        #expect(model.errorMessage != nil)
+
+        model.errorMessage = nil
+        let fresh = try #require(await model.prepareDeletion(card))
+        await model.delete(fresh)
+        #expect(await repository.deletionReads == 2)
+        #expect(await repository.deletionConfirmed)
+        #expect(model.errorMessage == nil)
     }
 
     @Test("При ошибке записи форма не получает подтверждение сохранения")
@@ -256,7 +314,12 @@ private struct Snapshot: AccountRepository {
         Issue.record("Неожиданная запись")
     }
 
-    func delete(_ id: Account.ID, matching original: Account?) { Issue.record("Неожиданное удаление") }
+    func deletionSnapshot(for account: Account) throws -> AccountDeletionSnapshot {
+        Issue.record("Неожиданный запрос снимка")
+        throw AccountEditError.changed
+    }
+
+    func delete(_ id: Account.ID, matching snapshot: AccountDeletionSnapshot?) { Issue.record("Неожиданное удаление") }
 }
 
 /// Потоки обрываются независимо. Внешняя запись доступна следующей подписке.
@@ -326,5 +389,21 @@ private actor RecoveringAccounts: AccountRepository {
         card = result
     }
 
-    func delete(_ id: Account.ID, matching original: Account?) { Issue.record("Неожиданное удаление") }
+    private(set) var deletionReads = 0
+    private(set) var deletionConfirmed = false
+    private var transactions: Set<FinanceTransaction> = []
+
+    func insert(_ transaction: FinanceTransaction) { transactions.insert(transaction) }
+
+    func deletionSnapshot(for account: Account) throws -> AccountDeletionSnapshot {
+        deletionReads += 1
+        guard account == card else { throw AccountEditError.changed }
+        return AccountDeletionSnapshot(account: card, transactions: transactions)
+    }
+
+    func delete(_ id: Account.ID, matching snapshot: AccountDeletionSnapshot?) throws {
+        guard id == card.id, snapshot == AccountDeletionSnapshot(account: card, transactions: transactions)
+        else { throw AccountEditError.changed }
+        deletionConfirmed = true
+    }
 }

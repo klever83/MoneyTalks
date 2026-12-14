@@ -118,6 +118,7 @@ struct AccountEditTests {
           arguments: [Currency.usd, Currency(code: "BYN", minorUnitDigits: 3)])
     func changedCurrency(currency: Currency) async throws {
         let opened = try await account()
+        let snapshot = try await accounts.deletionSnapshot(for: opened)
         var external = opened
         external.currency = currency
         external.openingBalance = Money(65, currency: currency)
@@ -125,21 +126,91 @@ struct AccountEditTests {
         let latest = try await account()
         let edit = AccountEdit(original: opened, name: "Новая", kind: .current)
         await #expect(throws: AccountEditError.changed) { try await accounts.update(edit) }
-        await #expect(throws: AccountEditError.changed) { try await accounts.delete(opened.id, matching: opened) }
+        await #expect(throws: AccountEditError.changed) { try await accounts.delete(opened.id, matching: snapshot) }
         #expect(try await account() == latest)
         #expect(try await transactions.transactions(TransactionQuery()).count == 1)
+    }
+
+    @Test("Подтверждение удаления устаревает при новых операциях, даже если итог не изменился",
+          arguments: [false, true])
+    func changedTransactionsBeforeDelete(offsetting: Bool) async throws {
+        let opened = try await account()
+        let snapshot = try await accounts.deletionSnapshot(for: opened)
+        try await transactions.save(offsetting ? [operation(-5), operation(5)] : [operation(-5)])
+        #expect(try await account() == opened)
+        #expect(try await balance() == Money(offsetting ? 70 : 65, currency: .byn))
+        let before = try await transactions.transactions(TransactionQuery())
+
+        await #expect(throws: AccountEditError.changed) { try await accounts.delete(opened.id, matching: snapshot) }
+        #expect(try await accounts.deletedAccountIDs().isEmpty)
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+    }
+
+    @Test("Исчезновение, замена или правка операции отменяют удаление счёта",
+          arguments: ["remove", "replace", "edit"])
+    func historyConflict(change: String) async throws {
+        let opened = try await account()
+        let snapshot = try await accounts.deletionSnapshot(for: opened)
+        var item = try #require(try await transactions.transactions(TransactionQuery()).first)
+        if change == "edit" {
+            item.note = "Новая заметка"
+            try await transactions.save([item])
+        } else {
+            try await transactions.delete(item.id)
+            if change == "replace" { try await transactions.save([operation(-30)]) }
+        }
+        let before = try await transactions.transactions(TransactionQuery())
+        if change != "remove" {
+            #expect(before.count == 1)
+            #expect(try await balance() == Money(70, currency: .byn))
+        }
+        await #expect(throws: AccountEditError.changed) { try await accounts.delete(card.id, matching: snapshot) }
+        #expect(try await account() == opened)
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+    }
+
+    @Test("Изменение второй стороны перевода требует нового подтверждения, посторонняя операция не мешает")
+    func transferConflict() async throws {
+        let opened = try await account()
+        let other = Account(name: "Другой", kind: .current, currency: .byn)
+        try await accounts.save(other)
+        var outgoing = operation(-10)
+        outgoing.kind = .transfer
+        outgoing.transferPairID = UUID()
+        var incoming = operation(10)
+        incoming.accountID = other.id
+        incoming.kind = .transfer
+        incoming.transferPairID = outgoing.transferPairID
+        try await transactions.save([outgoing, incoming])
+        let snapshot = try await accounts.deletionSnapshot(for: opened)
+        incoming.note = "Правка на другом счёте"
+        try await transactions.save([incoming])
+        let before = try await transactions.transactions(TransactionQuery())
+        await #expect(throws: AccountEditError.changed) { try await accounts.delete(card.id, matching: snapshot) }
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+
+        let confirmed = try await accounts.deletionSnapshot(for: opened)
+        var unrelated = operation(20)
+        unrelated.accountID = other.id
+        try await transactions.save([unrelated])
+        try await accounts.delete(card.id, matching: confirmed)
+        #expect(try await transactions.transactions(TransactionQuery()).map(\.id) == [unrelated.id])
+        #expect(try await accounts.deletedAccountIDs() == [card.id])
     }
 
     @Test("Удаление требует свежего подтверждения, сохраняет новый начальный остаток и не допускает воскрешения")
     func softDelete() async throws {
         let opened = try await account()
+        let snapshot = try await accounts.deletionSnapshot(for: opened)
         var external = opened
         external.openingBalance = Money(95, currency: .byn)
         try await accounts.save(external)
-        await #expect(throws: AccountEditError.changed) { try await accounts.delete(opened.id, matching: opened) }
+        await #expect(throws: AccountEditError.changed) { try await accounts.deletionSnapshot(for: opened) }
+        await #expect(throws: AccountEditError.changed) { try await accounts.delete(opened.id, matching: snapshot) }
         #expect(try await balance() == Money(65, currency: .byn))
         let latest = try await account()
-        try await accounts.delete(latest.id, matching: latest)
+        let confirmed = try await accounts.deletionSnapshot(for: latest)
+        try await accounts.delete(latest.id, matching: confirmed)
         let edit = AccountEdit(original: opened, name: "Новая", kind: .current)
         await #expect(throws: AccountEditError.changed) { try await accounts.update(edit) }
         #expect(try await accounts.deletedAccountIDs() == [card.id])

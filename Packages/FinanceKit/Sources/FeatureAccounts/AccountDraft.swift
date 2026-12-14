@@ -40,11 +40,16 @@ struct AccountDraft {
         return AccountEdit(original: original, name: editedName, kind: kind, balance: balance)
     }
 
-    /// Только после сверки пользователем обновляем основу правки. Нетронутые поля берём из базы.
+    /// После подтверждения сохраняем явные правки и принимаем свежие значения остальных полей.
+    /// При пустом поле следующий ввод сравниваем с суммой, показанной к моменту этого ввода.
     mutating func keepChanges(over current: Account, balance: Money) {
         guard current.id == original.id, current.deletedAt == nil, current.currency == original.currency,
               balance.currency == original.currency else { return }
-        if edit?.balance != nil { balanceAtInput = balance }
+        if enteredBalance == "" {
+            balanceAtInput = nil
+        } else if edit?.balance != nil {
+            balanceAtInput = balance
+        }
         if editedName == original.name { name = current.name }
         if kind == original.kind { kind = current.kind }
         original = current
