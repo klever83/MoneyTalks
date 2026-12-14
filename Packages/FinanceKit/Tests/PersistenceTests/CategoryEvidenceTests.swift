@@ -95,6 +95,17 @@ struct CategoryEvidenceTests {
         #expect(rows[1].categoryEvidence?.ruleID == rule.id)
     }
 
+    @Test("Назначение категории нулевой операции не создаёт правило для будущих платежей")
+    func zeroOnly() throws {
+        var zero = purchase("LUNA")
+        zero.amount = Money(minorUnits: 0, currency: .byn)
+        let group = try #require(UncategorizedReview.groups([zero]).first)
+        let choice = UncategorizedReview.assign(group, to: gifts, always: true, rules: [])
+        #expect(choice.rule == nil)
+        let saved = try #require(choice.updated.first)
+        #expect(saved.categoryID == gifts && saved.categoryLocked && saved.categoryEvidence == nil)
+    }
+
     @Test("Копия v15 не получает выдуманных оснований, раскладка заполняет только пустые категории")
     func legacyBackupAndBackfill() async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
