@@ -108,8 +108,9 @@ public enum QuickReview {
     /// Всё, что нужно подсказкам, собранное за один проход по операциям: на каждой карточке анкеты
     /// пересчитывать ключи мерчантов десятков тысяч операций слишком дорого.
     public struct SuggestionIndex: Sendable {
-        /// Операции по ключу мерчанта, без удалённых и переводов.
-        let byMerchant: [String: [FinanceTransaction]]
+        package let sides: MerchantSides
+        /// Операции по ключу и стороне мерчанта, без удалённых и переводов.
+        let byMerchant: [UncategorizedReview.Group.ID: [FinanceTransaction]]
         /// Категории расходов по числу операций, самые частые первыми.
         let frequentExpense: [FinanceCategory.ID]
         /// Категории поступлений по числу операций, самые частые первыми.
@@ -117,16 +118,25 @@ public enum QuickReview {
 
         public init(_ transactions: [FinanceTransaction]) {
             let live = transactions.filter { $0.deletedAt == nil && $0.kind != .transfer }
-            byMerchant = Dictionary(grouping: live.filter {
-                !BankOperation.isSeparateFee($0) && !BankOperation.isCashOperation($0)
-            }) { MerchantNormalizer.key($0.merchantRaw) }
-            frequentExpense = Self.frequent(live.filter(\.amount.isNegative))
-            frequentIncome = Self.frequent(live.filter { !$0.amount.isNegative })
+            let sides = MerchantSides(live)
+            self.sides = sides
+            var grouped: [UncategorizedReview.Group.ID: [FinanceTransaction]] = [:]
+            var expenses: [FinanceCategory.ID] = []
+            var income: [FinanceCategory.ID] = []
+            for item in live {
+                guard let id = sides.groupID(for: item) else { continue }
+                grouped[id, default: []].append(item)
+                guard let category = item.categoryID else { continue }
+                if case .merchant = id { expenses.append(category) } else { income.append(category) }
+            }
+            byMerchant = grouped
+            frequentExpense = Self.frequent(expenses)
+            frequentIncome = Self.frequent(income)
         }
 
         /// Категории по числу операций, самые частые первыми.
-        private static func frequent(_ transactions: [FinanceTransaction]) -> [FinanceCategory.ID] {
-            Dictionary(grouping: transactions.compactMap(\.categoryID)) { $0 }
+        private static func frequent(_ categories: [FinanceCategory.ID]) -> [FinanceCategory.ID] {
+            Dictionary(grouping: categories) { $0 }
                 .sorted { $0.value.count > $1.value.count }
                 .map(\.key)
         }
@@ -152,11 +162,11 @@ public enum QuickReview {
         }
 
         let frequent = group.isExpense ? index.frequentExpense : index.frequentIncome
-        guard case .merchant(let key) = group.id else {
+        guard group.canCreateRule else {
             frequent.forEach(add)
             return result
         }
-        let sameMerchant = index.byMerchant[key] ?? []
+        let sameMerchant = index.byMerchant[group.id] ?? []
         // 1. Тот же мерчант уже разложен в другой операции.
         let known = Dictionary(grouping: sameMerchant.compactMap(\.categoryID)) { $0 }
         known.sorted { $0.value.count > $1.value.count }.forEach { add($0.key) }

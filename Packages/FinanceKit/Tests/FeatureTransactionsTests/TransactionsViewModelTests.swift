@@ -119,7 +119,7 @@ struct TransactionsViewModelTests {
         edited.categoryID = gifts
         let offer = try #require(await model.save(edited, original: current))
         #expect(offer.past.map(\.id) == [pastAuto.id])
-        #expect(offer.rule.conditions == [.merchantKey("evroopt")])
+        #expect(offer.rule.conditions == [.merchantKey("evroopt"), .merchantSide(.expense)])
 
         let afterSave = try await transactions.transactions(TransactionQuery())
         #expect(afterSave.first { $0.id == current.id }?.categoryLocked == true)
@@ -136,6 +136,34 @@ struct TransactionsViewModelTests {
         let categorizer = RuleBasedTransactionCategorizer(repository: rules)
         let next = try await categorizer.categorize([imported("EVROOPT 99 BREST", account: account)])
         #expect(next.first?.categoryID == gifts)
+    }
+
+    @Test("Редактор возврата предлагает только покупки и возвраты, а при подтверждении уважает новое закрепление")
+    func refundOffer() async throws {
+        let account = try await cardAccount()
+        let purchase = imported("LUNA", account: account)
+        let refund = imported("Возврат LUNA", account: account, minor: 500)
+        let income = imported("LUNA", account: account, minor: 500)
+        try await transactions.save([purchase, refund, income])
+        var edited = refund
+        edited.categoryID = gifts
+        let offer = try #require(await model.save(edited, original: refund))
+        #expect(offer.side == .expense && offer.past.map(\.id) == [purchase.id])
+        var locked = purchase
+        locked.categoryLocked = true
+        try await transactions.save([locked])
+        await model.acceptAlways(offer, applyToPast: true)
+
+        var receipt = income
+        receipt.categoryID = FinanceCategory.systemID(for: "salary")
+        let incoming = try #require(await model.save(receipt, original: income))
+        #expect(incoming.side == .income && incoming.past.isEmpty)
+        await model.acceptAlways(incoming, applyToPast: false)
+        let saved = try await transactions.transactions(TransactionQuery())
+        let kept = try #require(saved.first { $0.id == purchase.id })
+        #expect(kept.categoryLocked && kept.categoryID == nil)
+        #expect(saved.first { $0.id == refund.id }?.categoryID == gifts)
+        #expect(Set(try await rules.rules()) == [offer.rule, incoming.rule])
     }
 
     @Test("Повторное «всегда так» для того же мерчанта обновляет правило, а не дублирует")
@@ -156,6 +184,31 @@ struct TransactionsViewModelTests {
         await model.acceptAlways(try #require(await model.save(second, original: saved)), applyToPast: false)
 
         #expect(try await rules.rules().map(\.categoryID) == [groceries])
+    }
+
+    @Test("Редактор разрешает конфликт для прошлых и будущих покупок без перезаписи прежних правил")
+    func savedConflictResolution() async throws {
+        let account = try await cardAccount()
+        let current = imported("EVROOPT 12", account: account)
+        let past = imported("EVROOPT 45", account: account)
+        try await transactions.save([current, past])
+        let first = try #require(AlwaysRule.make(for: current, categoryID: groceries, existing: []))
+        let second = try #require(AlwaysRule.make(for: current, categoryID: gifts, existing: []))
+        try await rules.save(first)
+        try await rules.save(second)
+        var edited = current
+        edited.categoryID = gifts
+        let offer = try #require(await model.save(edited, original: current))
+        #expect(offer.past.map(\.id) == [past.id])
+        await model.acceptAlways(offer, applyToPast: true)
+        let saved = try await rules.rules()
+        #expect(saved.count == 3 && Set(saved) == [first, second, offer.rule])
+        #expect(try await transactions.transactions(TransactionQuery()).allSatisfy { $0.categoryID == gifts })
+        let next = imported("EVROOPT 35", account: account)
+        #expect(RuleCategorizer(rules: saved).suggest(for: next)?.ruleID == offer.id)
+        try await rules.delete(offer.id)
+        let remaining = try await rules.rules()
+        #expect(RuleCategorizer(rules: remaining + BuiltInRules.all).suggest(for: next) == nil)
     }
 
     @Test("Правка без смены категории не предлагает правило; смена знака меняет тип")
@@ -189,6 +242,8 @@ struct TransactionsViewModelTests {
         #expect(model.review.singles.count == 1)
         #expect(model.pickerCategories(isExpense: true).contains { $0.category.id == groceries })
         #expect(!model.pickerCategories(isExpense: true).contains { $0.category.id == FinanceCategory.systemID(for: "salary") })
+        let uncertain = model.pickerCategories(kind: nil)
+        #expect(Set(uncertain.map(\.category.kind)) == [.expense, .income])
 
         let group = try #require(model.review.merchants.first)
         await model.review.assign(group, to: gifts, always: true)
@@ -196,7 +251,7 @@ struct TransactionsViewModelTests {
 
         let saved = try await transactions.transactions(TransactionQuery())
         #expect(Set(saved.filter { $0.categoryID == gifts }.map(\.id)) == [first.id, second.id])
-        #expect(try await rules.rules().map(\.conditions) == [[.merchantKey("kofemaniya")]])
+        #expect(try await rules.rules().map(\.conditions) == [[.merchantKey("kofemaniya"), .merchantSide(.expense)]])
     }
 
     @Test("Анкета: очередь мерчантов, «Не знаю» откладывает, MOBILE BANK становится переводами")
@@ -227,8 +282,85 @@ struct TransactionsViewModelTests {
         #expect(saved.first { $0.id == payment.id }?.kind == .transfer)
     }
 
-    @Test("При ошибке записи операции правило мерчанта тоже откатывается")
-    func rollbackMerchantAnswer() async throws {
+    @Test("Устаревший ответ не меняет группу, не воскрешает операцию и не создаёт правило", arguments: [false, true])
+    func staleAnswer(delete: Bool) async throws {
+        let account = try await cardAccount()
+        var first = imported("LUNA", account: account)
+        let second = imported("LUNA", account: account)
+        try await transactions.save([first, second])
+        let snapshot = try await transactions.transactions(TransactionQuery())
+        let group = try #require(UncategorizedReview.groups(snapshot).first)
+        #expect(group.transactions.count == 2)
+        if delete {
+            try await transactions.delete(first.id)
+        } else {
+            first.categoryID = groceries
+            first.categoryLocked = true
+            try await transactions.save([first])
+        }
+        let saved = await model.review.assign(group, to: gifts, always: true)
+        #expect(!saved)
+        #expect(model.review.errorMessage != nil)
+        let rows = try await transactions.transactions(TransactionQuery())
+        let original = rows.first { $0.id == first.id }
+        if delete {
+            #expect(original == nil)
+        } else {
+            #expect(original?.categoryID == groceries)
+            #expect(original?.categoryLocked == true)
+        }
+        #expect(rows.first { $0.id == second.id }?.categoryID == nil)
+        #expect(try await rules.rules().isEmpty)
+    }
+
+    private func refundGroup() async throws -> (FinanceTransaction, UncategorizedReview.Group) {
+        let account = try await cardAccount()
+        var purchase = imported("LUNA", account: account, categoryID: groceries, locked: true)
+        purchase.importBatchID = UUID()
+        var refund = imported("LUNA", account: account, minor: 500)
+        refund.importBatchID = purchase.importBatchID
+        refund.bookedAt = purchase.bookedAt.addingTimeInterval(3600)
+        try await transactions.save([purchase, refund])
+        let snapshot = try await transactions.transactions(TransactionQuery())
+        let group = try #require(QuickReview.queue(UncategorizedReview.groups(snapshot)).first)
+        #expect(group.transactions.map(\.id) == [refund.id])
+        return (try #require(snapshot.first { $0.id == purchase.id }), group)
+    }
+
+    @Test("Удаление или правка покупки отменяет устаревший ответ по возврату", arguments: [false, true])
+    func staleRefundPurchase(delete: Bool) async throws {
+        let (purchase, group) = try await refundGroup()
+        if delete {
+            try await transactions.delete(purchase.id)
+        } else {
+            var purchase = purchase
+            purchase.amount = Money(minorUnits: -100, currency: .byn)
+            purchase.note = "Исправленная сумма"
+            try await transactions.save([purchase])
+        }
+        let before = try await transactions.transactions(TransactionQuery())
+        let saved = await model.review.assign(group, to: gifts, always: true)
+        #expect(!saved)
+        #expect(model.review.errorMessage != nil)
+        #expect(try await rules.rules().isEmpty)
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+    }
+
+    @Test("Ответ по возврату меняет только возврат, сохраняя закреплённую покупку")
+    func saveRefundOnly() async throws {
+        let (purchase, group) = try await refundGroup()
+        let saved = await model.review.assign(group, to: gifts, always: true)
+        #expect(saved)
+        let rows = try await transactions.transactions(TransactionQuery())
+        #expect(rows.first { $0.id == purchase.id } == purchase)
+        let refund = try #require(rows.first { $0.id == group.transactions.first?.id })
+        let rule = try #require(try await rules.rules().first)
+        #expect(refund.categoryID == gifts)
+        #expect(refund.categoryEvidence?.ruleID == rule.id)
+    }
+
+    @Test("Если операции нет в базе, ответ не создаёт правило и операцию")
+    func missingMerchantAnswer() async throws {
         let missingAccount = Account(name: "Карта", kind: .card, currency: .byn)
         let item = imported("KOFEMANIYA", account: missingAccount)
         let group = try #require(UncategorizedReview.groups([item]).first)
@@ -246,7 +378,7 @@ struct TransactionsViewModelTests {
         let purchase = imported("MOBILE BANK MINSK", account: account)
         let channel = try #require(QuickReview.channelGroups([own, purchase]).first)
         let selected = try #require(channel.selecting([own.id]))
-        // Запись со ссылкой на отсутствующий счёт отклоняется базой.
+        // Операция из снимка отсутствует в базе.
         let failed = await model.review.markAsTransfers(selected)
         #expect(!failed)
         #expect(model.review.errorMessage != nil)
@@ -254,7 +386,9 @@ struct TransactionsViewModelTests {
 
         try await accounts.save(account)
         try await transactions.save([own, purchase])
-        let saved = await model.review.markAsTransfers(selected)
+        let persisted = try await transactions.transactions(TransactionQuery())
+        let retried = try #require(QuickReview.channelGroups(persisted).first?.selecting([own.id]))
+        let saved = await model.review.markAsTransfers(retried)
         #expect(saved)
         let rows = try await transactions.transactions(TransactionQuery())
         #expect(rows.first { $0.id == own.id }?.kind == .transfer)

@@ -28,12 +28,22 @@ public protocol AccountRepository: Sendable {
     func observeBalances() -> AsyncThrowingStream<[Account.ID: Money], any Error>
 }
 
+public enum TransactionReviewError: Error {
+    case changed
+}
+
 public protocol TransactionRepository: Sendable {
     func observeTransactions(_ query: TransactionQuery) -> AsyncThrowingStream<[FinanceTransaction], any Error>
     func transactions(_ query: TransactionQuery) async throws -> [FinanceTransaction]
     func save(_ transactions: [FinanceTransaction]) async throws
     /// Применяет ответ по мерчанту и сохраняет правило одной транзакцией базы.
     func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws
+    /// Атомарно сверяет исходные операции и сохраняет ответ вместе с правилом.
+    /// Дополнительные операции только проверяет. Изменение или удаление любой строки отменяет ответ.
+    func saveReview(
+        _ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction],
+        rule: CategoryRule?, checking dependencies: [FinanceTransaction]
+    ) async throws
     func delete(_ id: FinanceTransaction.ID) async throws
     /// Отпечатки операций счёта для дедупликации при импорте, включая удалённые:
     /// удалённая пользователем операция не возвращается при импорте пересекающейся выписки.
@@ -49,6 +59,12 @@ public protocol TransactionRepository: Sendable {
     /// только тех, кто всё ещё ждёт категорию и не связан переводом.
     /// - Returns: сколько операций стали переводом.
     func markTransfers(_ ids: [FinanceTransaction.ID]) async throws -> Int
+}
+
+public extension TransactionRepository {
+    func saveReview(_ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction], rule: CategoryRule?) async throws {
+        try await saveReview(transactions, replacing: originals, rule: rule, checking: [])
+    }
 }
 
 public protocol CategoryRepository: Sendable {

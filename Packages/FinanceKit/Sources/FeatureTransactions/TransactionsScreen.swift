@@ -47,9 +47,18 @@ final class TransactionsViewModel {
 
     /// Видимые категории расходов или доходов деревом: для выбора категории.
     func pickerCategories(isExpense: Bool) -> [(category: FinanceCategory, depth: Int)] {
-        let kind: FinanceCategory.Kind = isExpense ? .expense : .income
+        pickerCategories(kind: isExpense ? .expense : .income)
+    }
+
+    /// Для спорного зачисления доступны обе стороны. Текущая категория остаётся
+    /// в списке даже после скрытия, пока пользователь сам её не поменяет.
+    func pickerCategories(
+        kind: FinanceCategory.Kind?, current: FinanceCategory.ID? = nil
+    ) -> [(category: FinanceCategory, depth: Int)] {
         let hidden = FinanceCategory.hiddenIDs(categories)
-        return FinanceCategory.tree(categories.filter { $0.kind == kind && !hidden.contains($0.id) })
+        return FinanceCategory.tree(categories.filter {
+            $0.id == current || ((kind == nil || $0.kind == kind) && !hidden.contains($0.id))
+        })
     }
 
     func observe() async {
@@ -132,17 +141,20 @@ final class TransactionsViewModel {
         }
         do {
             try await transactionRepository.save([edited])
-            guard categoryChanged, edited.kind != .transfer, let categoryID = edited.categoryID else { return nil }
+            guard categoryChanged, let categoryID = edited.categoryID,
+                  let key = AlwaysRule.merchantKey(for: edited) else { return nil }
             let rules = try await ruleRepository.rules()
-            guard let rule = AlwaysRule.make(for: edited, categoryID: categoryID, existing: rules) else { return nil }
-            let past = AlwaysRule.affected(
-                by: rule,
-                in: try await transactionRepository.transactions(TransactionQuery())
-            ).filter { $0.id != edited.id }
+            let all = try await transactionRepository.transactions(TransactionQuery())
+            let category = categories.first { $0.id == categoryID }
+            guard let side = MerchantSides(all).side(of: edited),
+                  category == nil || category?.kind == side,
+                  let rule = AlwaysRule.make(key: key, side: side, categoryID: categoryID, existing: rules) else { return nil }
+            let past = AlwaysRule.affected(by: rule, in: all, existing: rules)
             return AlwaysOffer(
                 rule: rule,
-                merchant: rule.conditions.compactMap(\.merchantKeyTitle).first ?? edited.merchantNormalized,
-                category: categories.first { $0.id == categoryID },
+                merchant: key.capitalized(with: Locale(identifier: "ru_BY")),
+                side: side,
+                category: category,
                 past: past
             )
         } catch {
@@ -155,9 +167,25 @@ final class TransactionsViewModel {
     /// Прошлые операции не закрепляются: это решение правила, а не ручной выбор.
     func acceptAlways(_ offer: AlwaysOffer, applyToPast: Bool) async {
         do {
-            try await ruleRepository.save(offer.rule)
-            guard applyToPast, !offer.past.isEmpty else { return }
-            try await transactionRepository.save(AlwaysRule.apply(offer.rule, to: offer.past))
+            guard applyToPast, !offer.past.isEmpty else {
+                try await ruleRepository.save(offer.rule)
+                return
+            }
+            // За время показа диалога операцию могли закрепить или удалить.
+            let shown = Set(offer.past.map(\.id))
+            let past = AlwaysRule.affected(
+                by: offer.rule, in: try await transactionRepository.transactions(TransactionQuery()),
+                existing: try await ruleRepository.rules()
+            )
+            let matching = past.filter { shown.contains($0.id) }
+            let updated = matching.map { transaction in
+                transaction.applying(CategoryEvidence(
+                    categoryID: offer.rule.categoryID, reason: .user, ruleID: offer.rule.id, rulesVersion: nil
+                ))
+            }
+            try await transactionRepository.saveReview(updated, replacing: matching, rule: offer.rule)
+        } catch TransactionReviewError.changed {
+            errorMessage = String(localized: "Операции изменились. Откройте список заново.")
         } catch {
             errorMessage = error.localizedDescription
         }

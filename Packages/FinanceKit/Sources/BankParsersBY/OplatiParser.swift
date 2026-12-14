@@ -131,6 +131,12 @@ public struct OplatiParser: StatementParser {
     /// такой строке добавляется «Перевод:». Без деталей (оплата в ЕРИП) описание — сам тип.
     static func description(type: String, details: String) -> String {
         let compactType = type.filter { !$0.isWhitespace }.lowercased()
+        // В деталях может остаться только название магазина. Тип возврата нужен
+        // и после импорта, когда выписка с исходной покупкой недоступна.
+        if compactType == "возврат" || compactType == "возвратпокупки" {
+            if details.contains(/(?i)\b(?:возврат|refund)\b/) { return details }
+            return details.isEmpty ? "Возврат" : "Возврат \(details)"
+        }
         guard !details.isEmpty else {
             return type.split(separator: " ").joined(separator: " ")
         }

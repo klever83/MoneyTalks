@@ -42,6 +42,10 @@ final class UncategorizedViewModel {
         QuickReview.queue(groups, snoozedUntil: snoozedUntil, now: now)
     }
 
+    func side(of transaction: FinanceTransaction) -> FinanceCategory.Kind? {
+        suggestionIndex.sides.side(of: transaction)
+    }
+
     func suggestions(for group: UncategorizedReview.Group, categories: [FinanceCategory]) -> [FinanceCategory.ID] {
         QuickReview.suggestions(for: group, index: suggestionIndex, categories: categories)
     }
@@ -57,7 +61,7 @@ final class UncategorizedViewModel {
 
     @discardableResult
     func markAsTransfers(_ channel: QuickReview.ChannelGroup) async -> Bool {
-        await save(QuickReview.markAsTransfers(channel))
+        await save(QuickReview.markAsTransfers(channel), replacing: channel.transactions)
     }
 
     /// Сколько и на какую сумму уйдёт из расходов, если ответить «Переводы на свои карты».
@@ -68,13 +72,19 @@ final class UncategorizedViewModel {
 
     @discardableResult
     func assign(_ channel: QuickReview.ChannelGroup, to categoryID: FinanceCategory.ID) async -> Bool {
-        await save(QuickReview.assign(channel, to: categoryID))
+        await save(QuickReview.assign(channel, to: categoryID), replacing: channel.transactions)
     }
 
-    private func save(_ transactions: [FinanceTransaction]) async -> Bool {
+    private func save(
+        _ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction],
+        rule: CategoryRule? = nil, checking dependencies: [FinanceTransaction] = []
+    ) async -> Bool {
         do {
-            try await transactionRepository.save(transactions)
+            try await transactionRepository.saveReview(transactions, replacing: originals, rule: rule, checking: dependencies)
             return true
+        } catch TransactionReviewError.changed {
+            errorMessage = String(localized: "Операции изменились. Откройте список заново.")
+            return false
         } catch {
             errorMessage = error.localizedDescription
             return false
@@ -87,7 +97,7 @@ final class UncategorizedViewModel {
 
     func observe() async {
         do {
-            // Все операции, а не только без категории: по ним видно, есть ли у мерчанта покупки.
+            // Для подсказок и возвратов нужны и уже разобранные покупки.
             for try await items in transactionRepository.observeTransactions(TransactionQuery()) {
                 suggestionIndex = QuickReview.SuggestionIndex(items)
                 groups = UncategorizedReview.groups(items)
@@ -107,12 +117,10 @@ final class UncategorizedViewModel {
                 group, to: categoryID, always: always,
                 rules: try await ruleRepository.rules()
             )
-            if let rule = assignment.rule {
-                try await transactionRepository.save(assignment.updated, with: rule)
-            } else {
-                try await transactionRepository.save(assignment.updated)
-            }
-            return true
+            return await save(
+                assignment.updated, replacing: group.transactions,
+                rule: assignment.rule, checking: group.supportingPurchases
+            )
         } catch {
             errorMessage = error.localizedDescription
             return false
@@ -137,8 +145,6 @@ struct UncategorizedScreen: View {
                     }
                 } header: {
                     Text("По мерчантам")
-                } footer: {
-                    Text("Категория применится ко всем операциям мерчанта.")
                 }
             }
             if !review.singles.isEmpty {
@@ -174,7 +180,8 @@ struct UncategorizedScreen: View {
             QuickReviewView(model: model)
         }
         .sheet(item: $selected) { group in
-            AssignCategorySheet(group: group, categories: model.pickerCategories(isExpense: group.isExpense)) { categoryID, always in
+            let side = group.transactions.first.flatMap { review.side(of: $0) }
+            AssignCategorySheet(group: group, categories: model.pickerCategories(kind: side)) { categoryID, always in
                 Task { await review.assign(group, to: categoryID, always: always) }
             }
         }
@@ -244,14 +251,15 @@ private struct AssignCategorySheet: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                if group.canCreateRule {
+                if let key = group.merchantKey {
                     Section {
-                        Toggle("Всегда так для «\(group.title)»", isOn: $always)
+                        Toggle("Всегда так для «\(key.capitalized)»", isOn: $always)
                     } footer: {
                         if always {
-                            Text("Следующие операции этого мерчанта получат категорию сами.")
+                            let side: FinanceCategory.Kind = group.isExpense ? .expense : .income
+                            Text(side.ruleScope(group.transactions.count))
                         } else {
-                            Text("Категория достанется только этим операциям.")
+                            Text("Операций: \(group.transactions.count)")
                         }
                     }
                 }

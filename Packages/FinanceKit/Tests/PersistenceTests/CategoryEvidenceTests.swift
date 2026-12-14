@@ -35,6 +35,38 @@ struct CategoryEvidenceTests {
         )
     }
 
+    @Test("Ошибка второй операции откатывает и правило мерчанта, и первое назначение")
+    func rollbackMerchantAnswer() async throws {
+        let database = try AppDatabase.inMemory()
+        let transactions = GRDBTransactionRepository(database: database)
+        let rules = GRDBCategoryRuleRepository(database: database)
+        try await GRDBAccountRepository(database: database).save(card)
+        var second = purchase("LUNA")
+        second.bookedAt = date.addingTimeInterval(60)
+        try await transactions.save([purchase("LUNA"), second])
+        let snapshot = try await transactions.transactions(TransactionQuery())
+        let group = try #require(UncategorizedReview.groups(snapshot).first)
+        let answer = UncategorizedReview.assign(group, to: gifts, always: true, rules: [])
+
+        // Ошибка возможна только после записи правила и первой категории в той же транзакции.
+        try await database.writer.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER fail_second_assignment BEFORE UPDATE OF categoryID ON transactions
+                WHEN EXISTS (SELECT 1 FROM categoryRules)
+                 AND EXISTS (SELECT 1 FROM transactions WHERE categoryID IS NOT NULL)
+                BEGIN SELECT RAISE(ABORT, 'Ошибка второго назначения'); END
+                """)
+        }
+        do {
+            try await transactions.saveReview(answer.updated, replacing: group.transactions, rule: answer.rule)
+            Issue.record("Ожидалась ошибка второго назначения")
+        } catch let error as DatabaseError {
+            #expect(error.message == "Ошибка второго назначения")
+        }
+        #expect(try await rules.rules().isEmpty)
+        #expect(try await transactions.transactions(TransactionQuery()) == snapshot)
+    }
+
     @Test("Импорт, правка заметки и восстановление копии сохраняют решение встроенного правила")
     func importAndBackup() async throws {
         let database = try AppDatabase.inMemory()
