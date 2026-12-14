@@ -9,6 +9,12 @@ import Testing
 struct PageExchangePersistenceTests {
     @Test("Смена курса, два холда и повторная выписка без валютной суммы", arguments: [0, 60], [false, true])
     func previousHolds(offset: Int, reverse: Bool) async throws {
+        for unchangedSecond in [false, true] {
+            try await checkHolds(offset: offset, reverse: reverse, unchangedSecond: unchangedSecond)
+        }
+    }
+
+    private func checkHolds(offset: Int, reverse: Bool, unchangedSecond: Bool) async throws {
         let database = try AppDatabase.inMemory()
         let transactions = GRDBTransactionRepository(database: database)
         let imports = GRDBImportRepository(database: database)
@@ -55,6 +61,13 @@ struct PageExchangePersistenceTests {
             current.rows[index].isPending = false
             current.rows[index].amount = newAmount
         }
+        if unchangedSecond {
+            // Отпечаток второй покупки без MCC похож на первый холд.
+            // Первый определяется по коду, значит второй получает оставшийся.
+            current.rows[1].mcc = 5411
+            current.rows[2].mcc = nil
+            current.rows[2].amount = oldAmount
+        }
         if reverse { current.rows.reverse() }
         func replan(_ statement: ParsedStatement) async throws -> ImportPlan {
             let history = try await transactions.transactions(TransactionQuery())
@@ -79,12 +92,15 @@ struct PageExchangePersistenceTests {
         #expect(!repeated.hasChanges && repeated.statement.warnings.isEmpty)
         let history = try await transactions.transactions(TransactionQuery())
         #expect(history.count == 3 && history.allSatisfy { !$0.isPending })
-        #expect(history.reduce(0) { $0 + $1.amount.minorUnits } == 1234 - 2 * 3498)
+        let expected = credit.amount.minorUnits + newAmount.minorUnits
+            + (unchangedSecond ? oldAmount : newAmount).minorUnits
+        let actual = history.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(actual == expected)
 
         try await imports.rollback(posted.batchID)
         let restored = try await transactions.transactions(TransactionQuery())
         #expect(Set(restored.filter(\.isPending).map(\.id)) == Set(posted.supersededHolds))
-        for index in current.rows.indices where current.rows[index].amount == newAmount {
+        for index in current.rows.indices where current.rows[index].amount.isNegative {
             current.rows[index].originalAmount = original
         }
         let retry = try await replan(current)

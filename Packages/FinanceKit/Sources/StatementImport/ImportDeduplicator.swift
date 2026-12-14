@@ -285,6 +285,7 @@ public enum ImportDeduplicator {
             free[base, default: []].append(index)
         }
         let shown = Set(corrected)
+        var confirmed: Set<Int> = []
         for index in changedStatus.sorted() {
             let old = exchanged[index] ?? previous[index]
             let other = rows[index].isPending ? String(old.dropFirst()) : "p" + old
@@ -301,18 +302,18 @@ public enum ImportDeduplicator {
                 corrected.swapAt(index, available)
             }
             comparison[index] = previousRows[index]
+            if exchanged[index] != nil { confirmed.insert(index) }
         }
         // Перенумеровываем и соседние одинаковые покупки. Иначе при подмене
         // одного описания две строки могут получить один отпечаток холда.
         var comparisonKeys = fingerprints(for: comparison, accountID: accountID)
-        for (index, key) in exchanged where comparison[index].description == previousRows[index].description {
-            comparisonKeys[index] = key
-        }
+        let reserved = exchange.comparisonKeys(for: confirmed)
+        for (index, key) in reserved { comparisonKeys[index] = key }
         for index in rows.indices where comparisonKeys[index] != corrected[index] {
             // Повтор с тем же описанием мог только сменить номер. Для него
             // сохраняем штатный поиск по времени, валюте, сумме и продавцу.
             result.previousStatus[corrected[index]] = (
-                comparisonKeys[index], comparison[index].description, changedStatus.contains(index)
+                comparisonKeys[index], comparison[index].description, changedStatus.contains(index) || reserved[index] != nil
             )
         }
         return corrected

@@ -12,6 +12,34 @@ struct PageExchange {
     var previous: [Int: String] = [:]
     var uncertain: Set<Int> = []
 
+    private var candidates: [Int: [String]] = [:]
+    private var assigned: [Int: Option] = [:]
+
+    /// В HoldMatcher передаём распределение целиком, иначе соседний платёж
+    /// с исходным курсом может повторно забрать номер уже занятого холда.
+    /// Учитываем только группы, в которых подтвердился сам перенос.
+    func comparisonKeys(for confirmed: Set<Int>) -> [Int: String] {
+        guard !confirmed.isEmpty else { return [:] }
+        var peers: [String: [Int]] = [:]
+        for (index, keys) in candidates {
+            for key in keys { peers[key, default: []].append(index) }
+        }
+        var pending = Array(confirmed)
+        var seen = confirmed
+        var keys: [Int: String] = [:]
+        while let index = pending.popLast() {
+            if let option = assigned[index], !option.legacy || confirmed.contains(index) {
+                keys[index] = option.key
+            }
+            for key in candidates[index] ?? [] {
+                for peer in peers.removeValue(forKey: key) ?? [] where seen.insert(peer).inserted {
+                    pending.append(peer)
+                }
+            }
+        }
+        return keys
+    }
+
     private struct Option {
         var key: String
         var legacy: Bool
@@ -93,9 +121,10 @@ struct PageExchange {
                 ))
             }
         }
-        let assigned = assign(&options)
+        result.candidates = options.mapValues { $0.map(\.key) }
+        result.assigned = assign(&options)
         for index in boundaries {
-            if let choice = assigned[index] {
+            if let choice = result.assigned[index] {
                 if choice.legacy {
                     result.previous[index] = choice.key
                     result.current.remove(index)
@@ -120,7 +149,17 @@ struct PageExchange {
         var result: [Int: Option] = [:]
         while !options.isEmpty {
             let singles = options.compactMapValues { $0.count == 1 ? $0.first : nil }
-            let groups = Dictionary(grouping: singles, by: { $0.value.key })
+            // Если один платёж подходит только одному холду, сохраняем его
+            // раньше точного совпадения соседа с несколькими альтернативами.
+            // Когда альтернативы есть у обоих, точный отпечаток разрешает выбор.
+            let reserved = Set(singles.values.map(\.key))
+            var proposals = singles
+            for (index, choices) in options where choices.count > 1 {
+                if let exact = choices.first(where: \.exact), !reserved.contains(exact.key) {
+                    proposals[index] = exact
+                }
+            }
+            let groups = Dictionary(grouping: proposals, by: { $0.value.key })
             var used: Set<String> = []
             for (key, group) in groups {
                 let exact = group.filter { $0.value.exact }

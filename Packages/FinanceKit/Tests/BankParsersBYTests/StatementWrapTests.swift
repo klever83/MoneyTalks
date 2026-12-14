@@ -771,7 +771,7 @@ struct StatementWrapTests {
         #expect(plan().transactionsToSave.isEmpty)
     }
 
-    @Test("Переоценка первой покупки не перехватывает точное проведение второго холда", arguments: [0, 1, 2, 3], [0, 60])
+    @Test("Переоценка первой покупки не перехватывает точное проведение второго холда", arguments: [0, 1, 2, 3, 4], [0, 60])
     func exactBeforeExchange(variant: Int, offset: Int) throws {
         let both = variant == 1
         var complete = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
@@ -795,6 +795,7 @@ struct StatementWrapTests {
             old[2].description = hold.merchantRaw
             old[3].amount = old[2].amount
         }
+        if variant == 4 { old[2].description = hold.merchantRaw }
         if variant == 3 {
             old[2].description = hold.merchantRaw
             old[2].mcc = 5411
@@ -818,9 +819,12 @@ struct StatementWrapTests {
                 accountTransactions: active, walletName: "Наличные"
             )
         }
-        if variant >= 2 { complete.rows[3].amount = complete.rows[2].amount }
+        if variant == 2 || variant == 3 { complete.rows[3].amount = complete.rows[2].amount }
         let posting = plan()
-        #expect(posting.replacedHolds.map(\.id) == active.map(\.id))
+        // Вариант 4 без сдвига времени даёт два неразличимых холда.
+        // У второй покупки без смены курса остался точный отпечаток с номером 0.
+        let expected = variant == 4 && offset == 0 ? [active[1].id, active[0].id] : active.map(\.id)
+        #expect(posting.replacedHolds.map(\.id) == expected)
         #expect(posting.newTransactions.map(\.amount) == [complete.rows[2].amount, complete.rows[3].amount])
         existing.formUnion(posting.transactionsToSave.compactMap(\.fingerprint))
         active = posting.newTransactions
