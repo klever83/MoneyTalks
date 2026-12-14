@@ -57,21 +57,28 @@ public struct AlfabankParser: StatementParser {
             }
         }
         guard let accountCurrency else { throw .missingColumn("Валюта счета") }
-        let tableLines = TableExtractor.tableLines(
-            in: layout,
-            isHeader: Self.isHeaderTail,
-            isFooter: { $0.text.wholeMatch(of: /\d+ \/ \d+/) != nil }
-        ).map(Self.joiningAmounts)
-        guard let boundaries = Self.columnBoundaries(lines, table: tableLines) else { throw .missingColumn("Шапка таблицы") }
-        let table = TableExtractor.rows(tableLines, boundaries: boundaries) { cells in
-            cells[0].wholeMatch(of: /\d{2}\.\d{2}\.\d{4}/) != nil
+        let pages = layout.pages.map { page in
+            TableExtractor.tableLines(
+                in: TextLayout(pages: [page]),
+                isHeader: Self.isHeaderTail,
+                isFooter: { $0.text.wholeMatch(of: /\d+ \/ \d+/) != nil }
+            ).map(Self.joiningAmounts)
+        }
+        guard let boundaries = Self.columnBoundaries(lines, table: pages.flatMap({ $0 })) else {
+            throw .missingColumn("Шапка таблицы")
+        }
+        var table = PagedStatementTable(descriptionColumn: 1, centerColumn: 0)
+        for (index, page) in layout.pages.enumerated() {
+            table.append(pages[index], pageIndex: index, page: page, boundaries: boundaries) { cells in
+                cells[0].wholeMatch(of: /\d{2}\.\d{2}\.\d{4}/) != nil
+            }
         }
 
         var rows: [ParsedRow] = []
-        var warnings: [ParseWarning] = []
-        for (index, cells) in table.enumerated() {
+        var warnings = table.warnings
+        for (index, cells) in table.rows.enumerated() {
             guard let postedAt = BYDate.date(cells[0]),
-                  let amount = Self.money(cells[2]), amount.currency == accountCurrency
+                  let amount = StatementAmount.money(cells[2]), amount.currency == accountCurrency
             else {
                 warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
                 continue
@@ -86,7 +93,7 @@ public struct AlfabankParser: StatementParser {
                 note = String(note[match.range.upperBound...])
             }
             var original: Money?
-            if let operation = Self.money(cells[3]), operation.currency != accountCurrency {
+            if let operation = StatementAmount.money(cells[3]), operation.currency != accountCurrency {
                 original = operation
             }
             rows.append(ParsedRow(bookedAt: bookedAt, amount: amount, originalAmount: original, description: note))
@@ -161,11 +168,11 @@ public struct AlfabankParser: StatementParser {
         while index < words.count {
             defer { index += 1 }
             guard words[index].text.wholeMatch(of: /[A-Z]{3}/) != nil,
-                  words[index - 1].text.wholeMatch(of: /-?\d+(?:\.\d+)?/) != nil
+                  words[index - 1].text.wholeMatch(of: /-?\d+(?:[.,]\d+)?/) != nil
             else { continue }
             var start = index - 1
             while start > 0,
-                  words[start].text.wholeMatch(of: /\d{3}(?:\.\d+)?/) != nil,
+                  words[start].text.wholeMatch(of: /\d{3}(?:[.,]\d+)?/) != nil,
                   words[start - 1].text.wholeMatch(of: /-?\d{1,3}/) != nil,
                   words[start].frame.minX - words[start - 1].frame.maxX < words[start].frame.height * 0.6 {
                 start -= 1
@@ -177,13 +184,5 @@ public struct AlfabankParser: StatementParser {
             index = start + 1
         }
         return TextLine(words: words)
-    }
-
-    /// `-21.3 BYN`, `1 250.00 USD`
-    private static func money(_ text: String) -> Money? {
-        guard let match = text.wholeMatch(of: /(-?[\d ]*\d(?:\.\d+)?) ([A-Z]{3})/),
-              let value = AmountParser.decimal(from: String(match.1))
-        else { return nil }
-        return Money(value, currency: Currency(code: String(match.2)))
     }
 }

@@ -63,22 +63,22 @@ public struct BNBBankParser: StatementParser {
         guard let accountCurrency else { throw .missingColumn("Валюта счёта") }
 
         // Каждая страница таблицы со своей шапкой: колонки берутся по ней, а данные идут до номера страницы.
-        var table: [[String]] = []
-        for page in layout.pages {
+        var table = PagedStatementTable(descriptionColumn: 3)
+        for (index, page) in layout.pages.enumerated() {
             guard let header = Self.header(in: page.lines) else { continue }
             let boundaries = TableExtractor.columnBoundaries(for: Array(page.lines[header]), minGap: 4)
             guard boundaries.count == Self.columnCount - 1 else { throw .missingColumn("Шапка таблицы") }
             let body = page.lines[(header.upperBound)...]
             let end = body.firstIndex { $0.text.wholeMatch(of: /\d+\/\d+/) != nil } ?? page.lines.endIndex
-            table += TableExtractor.rows(Array(page.lines[header.upperBound..<end]), boundaries: boundaries) { cells in
+            table.append(Array(body[..<end]), pageIndex: index, page: page, boundaries: boundaries) { cells in
                 cells[1].firstMatch(of: /^\d{2}\.\d{2}\.\d{4}/) != nil
             }
         }
 
         var rows: [ParsedRow] = []
-        var warnings: [ParseWarning] = []
+        var warnings = table.warnings
         var pendingDates: [Date] = []
-        for (index, cells) in table.enumerated() {
+        for (index, cells) in table.rows.enumerated() {
             guard let bookedAt = BYDate.dateTime(cells[1]),
                   let amount = Self.money(cells[5]), amount.currency == accountCurrency
             else {
@@ -159,9 +159,8 @@ public struct BNBBankParser: StatementParser {
 
     /// `- 11.45 BYN`, `100.00 BYN`, `- 1 250.00 USD`
     private static func money(_ text: String) -> Money? {
-        let compact = text.filter { !$0.isWhitespace }
-        guard let match = compact.wholeMatch(of: /([+-]?\d+(?:\.\d+)?)([A-Z]{3})/),
-              let value = AmountParser.decimal(from: String(match.1))
+        guard let match = text.wholeMatch(of: /(.+?) ?([A-Z]{3})/),
+              let value = StatementAmount.wrappedDecimal(String(match.1))
         else { return nil }
         return Money(value, currency: Currency(code: String(match.2)))
     }

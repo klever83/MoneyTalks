@@ -67,32 +67,36 @@ public struct BelinvestbankParser: StatementParser {
         let boundaries = TableExtractor.columnBoundaries(for: Array(lines[headerIndex..<headerEnd]), minGap: 5)
         guard boundaries.count == Self.columnCount - 1 else { throw .missingColumn("Шапка таблицы") }
 
-        // На каждой странице таблица начинается с первой операции и идёт до номера страницы или итогов.
-        let tableLines = layout.pages.flatMap { page -> [TextLine] in
-            guard let start = page.lines.firstIndex(where: Self.startsWithDate) else { return [] }
-            let rest = page.lines[start...]
-            let end = rest.firstIndex { line in
-                line.words.first.map { ["Стр.", "Приход:", "Расход:"].contains($0.text) } ?? false
-            } ?? page.lines.endIndex
-            return Array(page.lines[start..<end])
-        }
-        let table = TableExtractor.rows(tableLines, boundaries: boundaries) { cells in
-            cells[0].firstMatch(of: /^\d{4}-\d{2}-\d{2}/) != nil
+        // На следующем листе до первой даты может продолжаться «Место проведения».
+        var table = PagedStatementTable(descriptionColumn: 6)
+        for (index, page) in layout.pages.enumerated() {
+            let first = page.lines.firstIndex(where: Self.startsWithDate) ?? page.lines.endIndex
+            let prefix = page.lines[..<first]
+            var start = page.lines.startIndex
+            if prefix.contains(where: { $0.words.contains { $0.text == "Карточки" } }) {
+                start = prefix.lastIndex(where: { $0.text == "операции" }).map { $0 + 1 } ?? first
+            }
+            let body = page.lines[start...].prefix { line in
+                !["Стр.", "Приход:", "Расход:"].contains(line.words.first?.text ?? "")
+            }
+            table.append(Array(body), pageIndex: index, page: page, boundaries: boundaries) { cells in
+                cells[0].firstMatch(of: /^\d{4}-\d{2}-\d{2}/) != nil
+            }
         }
 
         var rows: [ParsedRow] = []
-        var warnings: [ParseWarning] = []
+        var warnings = table.warnings
         var blocked = 0
         /// Остаток после операции и её полная сумма (с комиссией), по порядку выписки.
         var chain: [(balance: Decimal, total: Decimal)] = []
-        for (index, cells) in table.enumerated() {
+        for (index, cells) in table.rows.enumerated() {
             if cells[10].replacingOccurrences(of: " ", with: "").hasPrefix("ЗАБЛОКИРОВ") {
                 blocked += 1
                 continue
             }
             guard let bookedAt = Self.dateTime(cells[0]),
                   let (amount, fee) = Self.amountAndFee(cells[8], currency: accountCurrency),
-                  let balance = Self.decimal(cells[9])
+                  let balance = Self.balance(cells[9], currency: accountCurrency)
             else {
                 warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
                 continue
@@ -103,7 +107,7 @@ public struct BelinvestbankParser: StatementParser {
                 ? place
                 : [type, place].filter { !$0.isEmpty }.joined(separator: " ")
             var original: Money?
-            if let operation = Self.money(cells[7]), operation.currency != accountCurrency {
+            if let operation = StatementAmount.money(cells[7]), operation.currency != accountCurrency {
                 original = operation
             }
             // Код авторизации повторяется со временем, поэтому в паре с моментом операции.
@@ -176,27 +180,20 @@ public struct BelinvestbankParser: StatementParser {
         ))
     }
 
-    /// `-1.15/0.00 BYN`: сумма и комиссия в валюте счёта.
+    /// В ячейке «сумма/комиссия» перевод строки рядом с косой чертой становится пробелом.
     private static func amountAndFee(_ text: String, currency: Currency) -> (Decimal, Decimal)? {
-        guard let match = text.wholeMatch(of: /(-?\d+(?:\.\d+)?)\/(-?\d+(?:\.\d+)?)(?: ([A-Z]{3}))?/),
+        guard let match = text.wholeMatch(of: /([-0-9., ]+?) ?\/ ?([-0-9., ]+?)(?: ([A-Z]{3}))?/),
               match.3.map({ String($0) == currency.code }) ?? true,
-              let amount = AmountParser.decimal(from: String(match.1)),
-              let fee = AmountParser.decimal(from: String(match.2))
+              let amount = StatementAmount.decimal(String(match.1)),
+              let fee = StatementAmount.decimal(String(match.2))
         else { return nil }
         return (amount, fee)
     }
 
-    /// `32.51 BYN` или `24.46`
-    private static func decimal(_ text: String) -> Decimal? {
-        guard let match = text.wholeMatch(of: /(-?\d+(?:\.\d+)?)(?: [A-Z]{3})?/) else { return nil }
-        return AmountParser.decimal(from: String(match.1))
-    }
-
-    /// `-1.15 BYN`
-    private static func money(_ text: String) -> Money? {
-        guard let match = text.wholeMatch(of: /(-?\d+(?:\.\d+)?) ([A-Z]{3})/),
-              let value = AmountParser.decimal(from: String(match.1))
-        else { return nil }
-        return Money(value, currency: Currency(code: String(match.2)))
+    /// «32.51 BYN» или «24.46».
+    private static func balance(_ text: String, currency: Currency) -> Decimal? {
+        guard let match = text.wholeMatch(of: /([-0-9., ]+)(?: ([A-Z]{3}))?/),
+              match.2.map({ String($0) == currency.code }) ?? true else { return nil }
+        return StatementAmount.decimal(String(match.1))
     }
 }
