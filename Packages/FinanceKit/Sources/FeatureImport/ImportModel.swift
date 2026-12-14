@@ -45,8 +45,11 @@ final class ImportModel {
     private(set) var alreadyImported: ImportBatch?
     var errorMessage: String?
     private var fileHash: String?
-    /// Только текущая задача вправе менять превью, в том числе при ошибке.
-    private var work: (id: UUID, cancel: () -> Void)?
+    /// Только текущая задача вправе менять превью. При её замене наблюдатель
+    /// наследует признак того, что показанный план можно оставить после отмены.
+    private var work: (id: UUID, keepPreviewOnCancel: Bool, cancel: () -> Void)?
+    /// Предупреждение об откате относится к партии и ждёт её первого обновлённого превью.
+    private var pendingCategoryWarning = false
     private var document: StatementDocument?
     private var statement: ParsedStatement?
     private var bank: BankInfo?
@@ -415,13 +418,16 @@ final class ImportModel {
 
     /// Категорию могли скрыть или удалить на вкладке настроек, пока открыто превью.
     /// При изменении списка пересчитываем и подсказки правил, и ручные назначения.
-    /// При уходе с вкладки можно оставить готовое превью, если обновлялся только справочник.
+    /// Повторный запуск наблюдения сохраняет правки при отмене обновления справочника.
+    /// Если расчёт начался со смены счёта или решения, прежний план уже неприменим.
     func observePreviewCategories() async {
         let batch = batchID
         do {
             for try await items in categoryRepository.observeCategories() {
                 guard phase == .preview, batchID == batch, !Task.isCancelled else { return }
-                if items != categories.all { await replan(keepPreviewOnCancel: !isPlanning) }
+                if items != categories.all {
+                    await replan(keepPreviewOnCancel: work?.keepPreviewOnCancel ?? true)
+                }
             }
         } catch {
             guard batchID == batch, !Task.isCancelled else { return }
@@ -453,6 +459,7 @@ final class ImportModel {
     /// Фиксируем именно показанные платежи до смены фазы и остановки наблюдения.
     /// В том числе разрешена партия только с решениями, без движения денег.
     /// Результат записи относится только к той партии, которую подтвердили.
+    /// Если категорию удалили, об откате сообщит расчёт, который обновит превью.
     func confirm() async {
         guard phase == .preview, !Task.isCancelled, let plan, plan.hasChanges, !isPlanning, !overlapBlocksImport else { return }
         var snapshot = plan.snapshot
@@ -504,18 +511,17 @@ final class ImportModel {
             // Для повторной сверки пар нужен тот же снимок, что и в исходном превью.
             phase = .preview
             acceptedOverlap = []
+            pendingCategoryWarning = true
             await replan()
-            if phase == .preview, batchID == plan.batchID, !isPlanning {
-                errorMessage = String(localized: "Одну из категорий удалили. Проверьте операции и повторите импорт.")
-            }
         } catch {
             phase = .failed(Self.message(for: error))
         }
     }
 
-    /// Закрытие превью не оставляет ни решений в базе, ни выбора для следующего файла.
+    /// Закрытие превью отменяет расчёт и сбрасывает выбор и отложенное предупреждение этой партии.
     func reset() {
         cancelWork()
+        pendingCategoryWarning = false
         fileName = ""
         postingResult = nil
         postingSelection = [:]
@@ -545,6 +551,7 @@ final class ImportModel {
 
     /// Выполняет один этап вне главного актора. Отмена вызывающей задачи прерывает
     /// и фоновую работу. Поздний результат или ошибка не затрагивают следующий этап.
+    /// - Parameter keepPreviewOnCancel: можно ли вернуть управление с прежним планом при отмене.
     /// - Returns: результат текущего этапа или nil, если его отменили или заменили.
     private func perform<Value: Sendable>(
         _ operation: @escaping @Sendable () async throws -> Value, keepPreviewOnCancel: Bool = false
@@ -555,7 +562,7 @@ final class ImportModel {
             try Task.checkCancellation()
             return try await operation()
         }
-        work = (id, { task.cancel() })
+        work = (id, keepPreviewOnCancel, { task.cancel() })
         let result = await withTaskCancellationHandler {
             await task.result
         } onCancel: {
@@ -608,7 +615,8 @@ final class ImportModel {
 
     /// Фиксируем счёт, выписку и решения до первого ожидания. Расчёт читает только
     /// этот снимок и репозитории. Новая команда прерывает предыдущий поиск пар.
-    /// - Parameter keepPreviewOnCancel: только для обновления справочника без новых решений.
+    /// Только опубликованный план получает предупреждение об откате, даже при смене наблюдателя.
+    /// - Parameter keepPreviewOnCancel: разрешён только при обновлении справочника без новых решений.
     private func replan(keepPreviewOnCancel: Bool = false) async {
         guard let statement, let bank, let proposedAccount else { return }
         // Во время запросов к базе поток observeAccounts может принести новый счёт.
@@ -745,6 +753,10 @@ final class ImportModel {
             self.categories = categories
             self.plan = plan
             phase = .preview
+            if pendingCategoryWarning {
+                pendingCategoryWarning = false
+                errorMessage = String(localized: "Одну из категорий удалили. Проверьте операции и повторите импорт.")
+            }
         } catch ImportCommitError.stalePreview {
             invalidatePreview()
         } catch {

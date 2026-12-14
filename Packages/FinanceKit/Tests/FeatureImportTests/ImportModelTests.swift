@@ -51,14 +51,17 @@ final class ImportModelTests {
         try? FileManager.default.removeItem(at: folder)
     }
 
-    func makeModel(_ parser: FakeParser = FakeParser(rows: rows)) -> ImportModel {
+    /// В тестах чередования задач можно приостановить категоризацию после поиска пар.
+    func makeModel(
+        _ parser: FakeParser = FakeParser(rows: rows), categorizer: (any TransactionCategorizer)? = nil
+    ) -> ImportModel {
         ImportModel(
             registry: ParserRegistry(parsers: [parser]),
             accounts: accounts,
             transactions: transactions,
             imports: GRDBImportRepository(database: database),
             categories: GRDBCategoryRepository(database: database),
-            categorizer: RuleBasedTransactionCategorizer(repository: GRDBCategoryRuleRepository(database: database))
+            categorizer: categorizer ?? RuleBasedTransactionCategorizer(repository: GRDBCategoryRuleRepository(database: database))
         )
     }
 

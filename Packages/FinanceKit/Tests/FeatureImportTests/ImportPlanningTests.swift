@@ -30,11 +30,7 @@ final class PausedCategorizer: TransactionCategorizer {
 extension ImportModelTests {
     private func preview(_ gate: PausedCategorizer) -> ImportModel {
         let cash = ParsedRow(bookedAt: Self.day, amount: Self.rows[0].amount, description: "ATM BLR")
-        return ImportModel(
-            registry: ParserRegistry(parsers: [FakeParser(rows: [cash])]),
-            accounts: accounts, transactions: transactions, imports: GRDBImportRepository(database: database),
-            categories: GRDBCategoryRepository(database: database), categorizer: gate
-        )
+        return makeModel(FakeParser(rows: [cash]), categorizer: gate)
     }
 
     @Test("Смена счёта прерывает старый расчёт. Его завершение не открывает превью после записи")
@@ -94,8 +90,9 @@ extension ImportModelTests {
         #expect(model.phase == .done(imported: 1))
     }
 
-    @Test("Остановка наблюдения за категориями не закрывает превью и не стирает правки")
-    func cancelCategoryRefresh() async throws {
+    @Test("Остановка наблюдения за категориями не закрывает превью и не стирает правки",
+          arguments: [1, 2])
+    func cancelCategoryRefresh(observerCount: Int) async throws {
         let gate = PausedCategorizer()
         let model = preview(gate)
         await model.open(try file())
@@ -107,20 +104,56 @@ extension ImportModelTests {
         var hidden = try #require(model.categories.all.first { $0.systemKey == "taxi" })
         hidden.isHidden = true
         try await GRDBCategoryRepository(database: database).save(hidden)
-        let observation = Task { await model.observePreviewCategories() }
-        try await waitUntil { gate.waiting.count == 1 }
-        observation.cancel()
+        // Следующее появление вкладки возможно до выхода отменённого расчёта.
+        var observations: [Task<Void, Never>] = []
+        for count in 1...observerCount {
+            let observation = Task { await model.observePreviewCategories() }
+            observations.append(observation)
+            try await waitUntil { gate.waiting.count == count }
+            observation.cancel()
+        }
         gate.pause = false
-        gate.resume()
-        await observation.value
-        #expect(gate.cancellations == [true])
-        #expect(model.phase == .preview && !model.isPlanning)
+        for observation in observations {
+            gate.resume()
+            await observation.value
+        }
+        #expect(gate.cancellations == Array(repeating: true, count: observerCount))
+        try #require(model.phase == .preview && !model.isPlanning)
+        #expect(model.plan?.links.first?.isExcluded == true)
         #expect(model.plan?.newTransactions.first?.categoryID == category)
         let restarted = Task { await model.observePreviewCategories() }
         defer { restarted.cancel() }
         try await waitUntil { model.categories.all.contains { $0.id == hidden.id && $0.isHidden } }
         #expect(model.plan?.links.first?.isExcluded == true)
         #expect(model.plan?.newTransactions.first?.categoryID == category)
+    }
+
+    @Test("Отмена наблюдения во время снятия связи не позволяет записать старый план")
+    func cancelRefreshDuringLinkChange() async throws {
+        let gate = PausedCategorizer()
+        let model = preview(gate)
+        await model.open(try file())
+        let link = try #require(model.plan?.links.first)
+        var hidden = try #require(model.categories.all.first { $0.systemKey == "taxi" })
+        hidden.isHidden = true
+        try await GRDBCategoryRepository(database: database).save(hidden)
+
+        gate.pause = true
+        let change = Task { await model.setIncluded(false, link: link) }
+        try await waitUntil { gate.waiting.count == 1 }
+        let observing = Task { await model.observePreviewCategories() }
+        try await waitUntil { gate.waiting.count == 2 }
+        observing.cancel()
+        gate.pause = false
+        gate.resume()
+        await change.value
+        gate.resume()
+        await observing.value
+
+        #expect(gate.cancellations == [true, true])
+        #expect(model.phase == .idle && model.plan == nil && !model.isPlanning)
+        await model.confirm()
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
     }
 
     enum Interruption: CaseIterable { case reset, cancel, replace }
