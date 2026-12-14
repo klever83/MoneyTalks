@@ -1,6 +1,83 @@
 {
   "sourceLanguage": "ru",
   "strings": {
+    "Приорбанк": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Priorbank"
+          }
+        }
+      }
+    },
+    "Беларусбанк": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Belarusbank"
+          }
+        }
+      }
+    },
+    "Альфа-Банк": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alfa-Bank"
+          }
+        }
+      }
+    },
+    "БНБ-Банк": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "BNB-Bank"
+          }
+        }
+      }
+    },
+    "БСБ Банк": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "BSB Bank"
+          }
+        }
+      }
+    },
+    "Белинвестбанк": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Belinvestbank"
+          }
+        }
+      }
+    },
+    "Оплати": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Oplati"
+          }
+        }
+      }
+    },
     "Выбрано": {
       "localizations": {
         "en": {

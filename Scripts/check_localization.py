@@ -184,6 +184,11 @@ def check_table(table, keys, catalog, resources):
                     yield f"{label} — нет русского текста."
 
 
+def bank_keys(source):
+    """Имена выбираются парсером динамически и не попадают в извлечение SwiftUI."""
+    return set(re.findall(r'BankInfo\(\s*id:\s*"by\.[^"]+",\s*name:\s*"([^"]+)"', source))
+
+
 def main(derived_data):
     build = derived_data / "Build"
     apps = list((build / "Products").glob("*-iphonesimulator/MoneyTalks.app"))
@@ -196,17 +201,20 @@ def main(derived_data):
     swift_keys = set().union(*package.values(), *target.values())
     source = Path("Packages/FinanceKit/Sources/Persistence/SystemCategories.swift")
     categories = category_keys(source.read_text(encoding="utf-8"))
+    banks = bank_keys(Path("Packages/FinanceKit/Sources/BankParsersBY/BankParsersBY.swift").read_text(encoding="utf-8"))
     issues = list(missing_scenarios(package))
+    if not banks:
+        issues.append("Не удалось извлечь названия банков для проверки перевода.")
     info = plistlib.loads((app / "Info.plist").read_bytes())
     if info.get("CFBundleDevelopmentRegion") != "ru" or not info.get(FACE_ID):
         issues.append("Проверьте исходный язык и описание запроса Face ID в Info.plist.")
-    for table, keys in (("Localizable", swift_keys | categories), ("InfoPlist", {FACE_ID})):
+    for table, keys in (("Localizable", swift_keys | categories | banks), ("InfoPlist", {FACE_ID})):
         catalog = json.loads(Path(f"MoneyTalks/{table}.xcstrings").read_text(encoding="utf-8"))
         resources = {lang: bundled(app, table, lang) for lang in ("ru", "en")}
         issues.extend(check_table(table, keys, catalog, resources))
     for issue in issues:
         print(issue)
-    print(f"Ключей Swift — {len(swift_keys)}, категорий — {len(categories)}, проверен Face ID. Замечаний — {len(issues)}.")
+    print(f"Ключей Swift — {len(swift_keys)}, категорий — {len(categories)}, банков и кошельков — {len(banks)}, проверен Face ID. Замечаний — {len(issues)}.")
     return 1 if issues else 0
 
 

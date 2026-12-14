@@ -2,7 +2,7 @@
 import unittest
 
 from check_localization import (
-    FACE_ID, SCENARIOS, arguments, category_keys, check_table, missing_scenarios, translated,
+    FACE_ID, SCENARIOS, arguments, bank_keys, category_keys, check_table, missing_scenarios, translated,
 )
 
 
@@ -37,6 +37,12 @@ class LocalizationTests(unittest.TestCase):
                 errors = list(missing_scenarios(sources))
                 self.assertEqual(len(errors), 1)
                 self.assertIn(source, errors[0])
+
+    def test_bank_keys(self):
+        source = 'BankInfo(id: "by.test", name: "Банк", country: "BY", hasOverlappingFormats: true)'
+        self.assertEqual(bank_keys(source), {"Банк"})
+        self.assertTrue(issues("Банк", "Банк"))
+        self.assertFalse(issues("Банк", "Bank"))
 
     def test_explicit_russian_for_dynamic_categories(self):
         keys = category_keys('    expense("food", "Еда", "fork", "#fff"),\n    income("pay", "Оплата", "star", "#aaa")')
