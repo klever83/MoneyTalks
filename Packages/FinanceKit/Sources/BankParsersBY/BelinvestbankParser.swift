@@ -139,7 +139,12 @@ public struct BelinvestbankParser: StatementParser {
                 let oldPlace = previous.text
                 let old = type == "Покупка" ? oldPlace
                     : [type, oldPlace].filter { !$0.isEmpty }.joined(separator: " ")
+                // Перенос у разделителя, пробелы в числе и десятичная
+                // запятая не проходили проверку суммы в прежней версии.
+                let skipped = previous.values[8].wholeMatch(of: /-?\d+(?:\.\d+)?\/-?\d+(?:\.\d+)?(?: [A-Z]{3})?/) == nil
+                    || previous.values[9].wholeMatch(of: /-?\d+(?:\.\d+)?(?: [A-Z]{3})?/) == nil
                 for offset in first..<rows.count {
+                    rows[offset].previouslySkippedAmount = skipped
                     rows[offset].previousPageBreaks = previous.boundaries
                     rows[offset].previousPageDescription = offset == first ? old : "Комиссия: \(old)"
                 }

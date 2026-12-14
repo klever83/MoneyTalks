@@ -288,6 +288,48 @@ struct StatementWrapTests {
         return (account, Set(previous), hold)
     }
 
+    @Test("Пропуск зачисления прежним парсером не мешает проведению соседнего холда",
+          arguments: [false, true])
+    func previousSkippedCredit(_ comma: Bool) throws {
+        var pdf = fixture(.bnb, .pageWrap)
+        if comma {
+            let index = try #require(pdf.pages[1].firstIndex { $0.x == 379 && $0.y == 769 })
+            pdf.pages[1][index].text = "12,34"
+        }
+        let file = try parse(pdf, bank: .bnb)
+        let (account, _, hold) = try previousHold(in: file)
+        var pending = hold
+        pending.note = "Сохранённая заметка"
+        let hashes = ImportDeduplicator.fingerprints(for: file.rows, accountID: account.id)
+        let north = FinanceTransaction(accountID: account.id, bookedAt: file.rows[0].bookedAt,
+                                       amount: file.rows[0].amount, merchantRaw: file.rows[0].description,
+                                       source: .imported, fingerprint: hashes[0])
+        func plan(_ saved: [FinanceTransaction]) -> ImportPlan {
+            ImportPlanner.plan(
+                statement: file, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
+                existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: [account],
+                earliestTransactionDate: north.bookedAt, recentTransactions: [], accountTransactions: saved,
+                walletName: "Наличные"
+            )
+        }
+        var active = [north, pending]
+        var result = plan(active)
+        if !comma {
+            // Отсутствие соседней покупки само по себе не подтверждает перенос.
+            #expect(result.newTransactions.map(\.merchantRaw) == ["EAST PART-EAST"])
+            #expect(result.statement.warnings.contains { $0.message.contains("Отложены") })
+            active += result.newTransactions
+            result = plan(active)
+        }
+        #expect(result.supersededHolds == [pending.id])
+        #expect(result.newTransactions.last?.note == pending.note)
+        active.removeAll { $0.id == pending.id }
+        active += result.newTransactions
+        #expect(active.count == 3)
+        #expect(active.reduce(account.openingBalance.minorUnits) { $0 + $1.amount.minorUnits } == 11_232)
+        #expect(!plan(active).hasChanges)
+    }
+
     @Test("Смена статуса холда не дублирует соседнее зачисление со старым описанием")
     func previousVersionPosted() throws {
         let statement = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
@@ -886,11 +928,14 @@ struct StatementWrapTests {
         try #require(file.rows.count == 3)
         #expect(file.rows[1].description == "EAST PART-EAST" && file.rows[1].bankReference == nil)
         let bank = BankParsersBY.belinvestbank
-        let account = ImportPlanner.proposedAccount(for: file, bank: bank, now: .now)
-        // Прежний парсер не принимал перенос после косой черты.
+        // При пропуске строки прежняя версия не вычисляла остатки по цепочке.
         var old = file
         old.rows.removeLast()
         old.rows[1].description = "EAST"
+        old.openingBalance = nil
+        old.closingBalance = nil
+        var account = ImportPlanner.proposedAccount(for: old, bank: bank, now: .now)
+        #expect(account.openingBalance.isZero)
         func plan(_ statement: ParsedStatement, _ saved: [FinanceTransaction]) -> ImportPlan {
             ImportPlanner.plan(
                 statement: statement, bank: bank, account: account, isNewAccount: saved.isEmpty,
@@ -900,10 +945,18 @@ struct StatementWrapTests {
             )
         }
         let history = plan(old, []).newTransactions
+        // Наличие независимой покупки SOUTH не требуется для проверки
+        // двух строк на стыке и восстановления начального остатка.
+        let only = plan(file, [history[1]])
+        #expect(only.duplicates == 1 && only.updatesOpeningBalance)
+        #expect(only.newTransactions.map(\.merchantRaw) == ["SOUTH PART-SOUTH", "NORTH PART-NORTH"])
         let updated = plan(file, history)
         #expect(updated.newTransactions.map(\.merchantRaw) == ["NORTH PART-NORTH"])
-        #expect(updated.duplicates == 2 || updated.statement.warnings.contains { $0.message.contains("Отложены") })
-        #expect(!updated.updatesOpeningBalance || updated.duplicates == 2)
+        #expect(updated.duplicates == 2 && updated.updatesOpeningBalance)
+        #expect(updated.previousOpeningBalance?.isZero == true)
+        account = updated.account
+        let actual = (history + updated.transactionsToSave).reduce(account.openingBalance.minorUnits) { $0 + $1.amount.minorUnits }
+        #expect(actual == 11_232)
         let replay = plan(file, history + updated.transactionsToSave)
         #expect(replay.transactionsToSave.isEmpty && replay.duplicates == file.rows.count)
     }

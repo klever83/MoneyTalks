@@ -142,6 +142,8 @@ public struct BNBBankParser: StatementParser {
             if let previous = table.previousCells[index], let last = rows.indices.last {
                 rows[last].previousPageBreaks = previous.boundaries
                 rows[last].previousPageDescription = description(of: previous.values)
+                // Предыдущая версия распознавала в сумме по счёту только точку.
+                rows[last].previouslySkippedAmount = previous.values[5].contains(",")
             }
         }
 

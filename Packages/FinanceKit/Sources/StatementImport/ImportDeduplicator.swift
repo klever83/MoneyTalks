@@ -258,8 +258,11 @@ public enum ImportDeduplicator {
         // пока проверка всей границы не подтвердит её соответствие.
         if accountHistory != nil {
             for index in rows.indices where rows[index].previousPageDescription != nil {
-                if existing.contains(previous[index]), currentIndex[previous[index]] == nil,
-                   !existing.contains(current[index]) {
+                let key = previous[index]
+                let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
+                let otherStatus = saved?[alternate].map { compatible(rows[index], $0) } == true
+                if existing.contains(key) || otherStatus || exchanged[index] != nil,
+                   currentIndex[key] == nil, !existing.contains(current[index]) {
                     result.uncertain.insert(index)
                 }
             }
@@ -280,6 +283,17 @@ public enum ImportDeduplicator {
                !compatible(rows[other], posted) { return false }
             return true
         }
+        // При повторной загрузке часть стыка может быть из старого
+        // импорта, а часть — из нового. Требуем сохранённую операцию
+        // с совпадающими реквизитами, одного отпечатка соседа недостаточно.
+        func priorIsRecorded(at peer: Int, includingSameStatus: Bool) -> Bool {
+            let old = previous[peer]
+            let opposite = rows[peer].isPending ? String(old.dropFirst()) : "p" + old
+            if includingSameStatus, let item = history.saved[old], compatible(rows[peer], item) {
+                return true
+            }
+            return history.saved[opposite].map { compatible(rows[peer], $0) } == true
+        }
         for indices in boundaries.values where indices.count >= 2 {
             if !ambiguousExchange.isDisjoint(with: indices) {
                 result.uncertain.formUnion(indices)
@@ -299,7 +313,18 @@ public enum ImportDeduplicator {
                     // принадлежать соседней строке, а обе уже есть в истории.
                     return currentIndex[key] != nil && existing.contains(current[index])
                 }
-                return existing.contains(key) || existing.contains(alternate)
+                if existing.contains(key) || existing.contains(alternate) { return true }
+                guard !incomplete else { return false }
+                if rows[index].previouslySkippedAmount {
+                    return indices.contains { peer in
+                        peer != index && !rows[peer].previouslySkippedAmount
+                            && priorIsRecorded(at: peer, includingSameStatus: true)
+                    }
+                }
+                guard let neighbor = history.saved[current[index]], compatible(rows[index], neighbor) else {
+                    return false
+                }
+                return indices.contains { $0 != index && priorIsRecorded(at: $0, includingSameStatus: false) }
             }) else { continue }
             for index in indices {
                 let key = previous[index]
