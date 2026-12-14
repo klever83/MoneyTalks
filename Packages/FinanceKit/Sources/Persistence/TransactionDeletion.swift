@@ -19,6 +19,22 @@ func repairBrokenTransferPairs(in db: Database) throws {
     _ = try releasePartners(affected, removing: [], at: .now, in: db)
 }
 
+/// Проверяет исходную строку счёта и выбирает все операции, которые может затронуть удаление,
+/// включая другие валюты, заменённые холды и обе стороны переводов. Без пар достаточно индекса по счёту.
+/// Используется внутри транзакции при подготовке диалога и при подтверждении.
+func transactionsForAccountDeletion(_ account: Account, in db: Database) throws -> RecordCursor<TransactionRecord> {
+    guard account.deletedAt == nil,
+          try AccountRecord.fetchOne(db, key: account.id.rawValue)?.domain == account
+    else { throw AccountEditError.changed }
+    let own = Column("accountID") == account.id.rawValue
+    let pairIDs = TransactionRecord.filter(own && Column("transferPairID") != nil).select(Column("transferPairID"))
+    var affected = own && activeOrSuperseded
+    if try !pairIDs.isEmpty(db) {
+        affected = affected || pairIDs.contains(Column("transferPairID"))
+    }
+    return try TransactionRecord.filter(affected).fetchCursor(db)
+}
+
 /// Вызывается внутри записи GRDB. Возвращает оставшиеся операции для повторной категоризации при откате.
 func deleteTransactions(
     _ request: QueryInterfaceRequest<TransactionRecord>, at now: Date, in db: Database
