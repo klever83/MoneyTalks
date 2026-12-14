@@ -128,10 +128,14 @@ public enum TableExtractor {
                     let atBottom = start == page.startIndex && table[last].columns[column].count == 1
                         && pageHeights.indices.contains(previous)
                         && (pages[previous].last?.frame.maxY ?? 0) >= pageHeights[previous] * 0.85
-                    if !atBottom, first + 1 < (anchors.dropFirst().first ?? page.endIndex) {
+                    // Между строками места банк может разместить текст соседней колонки.
+                    // Ищем продолжение только в той же колонке и до следующей операции.
+                    if !atBottom, first < page.endIndex,
+                       let next = ((first + 1)..<(anchors.dropFirst().first ?? page.endIndex))
+                        .first(where: { !cells[$0][column].isEmpty }) {
                         let top = page[first].frame.midY - page[start].frame.midY
-                        let bottom = page[first + 1].frame.midY - page[first].frame.midY
-                        if !cells[first + 1][column].isEmpty && abs(top - bottom) <= 1 { break }
+                        let bottom = page[next].frame.midY - page[first].frame.midY
+                        if abs(top - bottom) <= 1 { break }
                     }
                     let line = cells[start]
                     guard !line[column].isEmpty,

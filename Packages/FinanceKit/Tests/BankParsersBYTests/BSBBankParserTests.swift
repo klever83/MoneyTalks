@@ -169,6 +169,19 @@ struct BSBBankParserTests {
         #expect(rows.map(\.description) == ["Оплата NORTH PART-NORTH", "Возврат EAST PART-EAST", "Оплата TOP SOUTH PART-SOUTH"])
     }
 
+    @Test("Центрирование места не зависит от строк в соседней колонке")
+    func centeredPlaceBesideDescription() throws {
+        var pdf = Self.twoPages(secondPageY: 390, wrapAmount: false, fullPage: true)
+        pdf.pages[1].removeAll { $0.x == 387 && $0.y == 390 }
+        pdf.text("Оплата", x: 387, y: 382.5)
+        pdf.text("услуг", x: 387, y: 397.5)
+        pdf.text("TOP", x: 531, y: 375)
+        let rows = try Self.parse(pdf).rows
+        #expect(rows.map(\.description) == [
+            "Оплата NORTH PART-NORTH", "Возврат EAST PART-EAST", "Оплата услуг TOP SOUTH PART-SOUTH",
+        ])
+    }
+
     @Test("Продолжение предыдущего места и центрированная ячейка на одном листе")
     func continuationBeforeCenteredPlace() throws {
         var pdf = Self.twoPages(secondPageY: 425, wrapAmount: false, wrapPlace: true)
