@@ -233,6 +233,26 @@ extension AppDatabase {
                 """)
         }
 
+        migrator.registerMigration("v16-category-evidence") { db in
+            // Снимок правила в JSON. Для старых операций основание неизвестно.
+            try db.alter(table: "transactions") { t in
+                t.add(column: "categoryEvidence", .text)
+            }
+            // При прямом UPDATE (например, связывании перевода) старое основание теряет силу.
+            // Новое назначение записывает категорию и её снимок одновременно.
+            try db.execute(sql: """
+                CREATE TRIGGER transactions_clear_category_evidence
+                AFTER UPDATE OF categoryID, categoryLocked, kind ON transactions
+                WHEN NEW.categoryEvidence IS NOT NULL AND (
+                    NEW.categoryID IS NULL OR NEW.categoryLocked OR NEW.kind = 'transfer'
+                    OR (NEW.categoryID IS NOT OLD.categoryID AND NEW.categoryEvidence IS OLD.categoryEvidence)
+                )
+                BEGIN
+                    UPDATE transactions SET categoryEvidence = NULL WHERE id = NEW.id;
+                END
+                """)
+        }
+
         return migrator
     }
 

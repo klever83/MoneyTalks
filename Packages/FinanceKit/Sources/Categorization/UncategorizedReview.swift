@@ -95,19 +95,24 @@ public enum UncategorizedReview {
         always: Bool,
         rules: [CategoryRule]
     ) -> Assignment {
-        if always, group.canCreateRule, let rule = rule(for: group, categoryID: categoryID, existing: rules) {
-            return Assignment(rule: rule, updated: group.transactions.map { transaction in
-                var transaction = transaction
-                transaction.categoryID = categoryID
-                return transaction
-            })
+        let candidate = always && group.canCreateRule ? rule(for: group, categoryID: categoryID, existing: rules) : nil
+        // Нулевая сумма не имеет знака. Выбор сохраняем вручную, не создавая
+        // по нему правило для будущих поступлений.
+        let rule = candidate.flatMap { rule in
+            group.transactions.contains { $0.amount.minorUnits != 0 && rule.matches($0) } ? rule : nil
         }
-        return Assignment(rule: nil, updated: group.transactions.map { transaction in
+        let updated = group.transactions.map { transaction in
+            if let rule, transaction.amount.minorUnits != 0, rule.matches(transaction) {
+                return transaction.applying(CategoryEvidence(
+                    categoryID: categoryID, reason: .user, ruleID: rule.id, rulesVersion: nil
+                ))
+            }
             var transaction = transaction
             transaction.categoryID = categoryID
             transaction.categoryLocked = true
             return transaction
-        })
+        }
+        return Assignment(rule: rule, updated: updated)
     }
 
     private static func rule(for group: Group, categoryID: FinanceCategory.ID, existing: [CategoryRule]) -> CategoryRule? {
