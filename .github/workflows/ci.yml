@@ -9,28 +9,41 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+
 jobs:
   package-tests:
     name: FinanceKit tests
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-      - name: Select latest Xcode
-        run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+      - name: Проверить Xcode
+        run: xcodebuild -version
+      - name: Проверить фиксацию зависимостей и отсутствие выписок
+        run: python3 Scripts/check_repository.py
       - name: swift test
-        run: swift test --package-path Packages/FinanceKit
+        run: swift test --package-path Packages/FinanceKit --force-resolved-versions
 
   app-build:
     name: iOS app build
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-      - name: Select latest Xcode
-        run: sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+      - name: Проверить Xcode
+        run: xcodebuild -version
       - name: xcodebuild
         run: >
           xcodebuild build
           -project MoneyTalks.xcodeproj
           -scheme MoneyTalks
           -destination 'generic/platform=iOS Simulator'
+          -derivedDataPath "$RUNNER_TEMP/MoneyTalksBuild"
+          -onlyUsePackageVersionsFromResolvedFile
+          SWIFT_EMIT_LOC_STRINGS=YES
           CODE_SIGNING_ALLOWED=NO
+      - name: Проверить строки приложения и модулей FinanceKit
+        run: python3 Scripts/check_localization.py "$RUNNER_TEMP/MoneyTalksBuild"
