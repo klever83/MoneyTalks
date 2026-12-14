@@ -54,6 +54,7 @@ public struct AppRootView: View {
                     accounts: dependencies.accounts,
                     transactions: dependencies.transactions,
                     imports: dependencies.imports,
+                    categories: dependencies.categories,
                     categorizer: dependencies.categorizer,
                     incomingFile: $incomingFile,
                     onReviewCategories: {

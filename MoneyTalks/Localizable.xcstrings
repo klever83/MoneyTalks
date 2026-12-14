@@ -1075,12 +1075,12 @@
         }
       }
     },
-    "Выгрузите выписку в приложении или интернет-банке в PDF и выберите файл.": {
+    "Выгрузите выписку в приложении или интернет-банке в PDF и выберите файл. Или нажмите «Поделиться» в приложении банка и откройте файл в MoneyTalks.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Export a PDF statement from your bank's app or online banking and choose the file."
+            "value": "Export a PDF statement from your bank’s app or website and select the file. You can also tap Share in your bank’s app and open the file in MoneyTalks."
           }
         }
       }
@@ -1325,12 +1325,162 @@
         }
       }
     },
-    "Поддерживаются выписки в PDF и CSV.": {
+    "История импорта": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "PDF and CSV statements are supported."
+            "value": "Import history"
+          }
+        }
+      }
+    },
+    "операций: %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "transactions: %lld"
+          }
+        }
+      }
+    },
+    "Смахните, чтобы отменить импорт: его операции удалятся, и выписку можно будет загрузить заново.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Swipe to undo an import. Its transactions will be deleted and you can import the statement again."
+          }
+        }
+      }
+    },
+    "Отменить": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Undo"
+          }
+        }
+      }
+    },
+    "Отменить импорт?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Undo import?"
+          }
+        }
+      }
+    },
+    "Отменить импорт": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Undo import"
+          }
+        }
+      }
+    },
+    "Отменить и удалить счёт «%@»": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Undo and delete the account “%@”"
+          }
+        }
+      }
+    },
+    "Операции из «%@» (%lld) будут удалены. Переводы с операциями других выписок снимутся.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transactions from “%@” (%lld) will be deleted. Transfers linked to transactions from other statements will be unlinked."
+          }
+        }
+      }
+    },
+    "Этот файл уже импортирован %@. Повторные операции отсеются как дубли.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This file was already imported on %@. Duplicate transactions will be skipped."
+          }
+        }
+      }
+    },
+    "Выписка начинается раньше операций счёта: начальный остаток счёта возьмётся из неё.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The statement starts before the first transaction in this account. Its opening balance will become the account’s opening balance."
+          }
+        }
+      }
+    },
+    "Между концом выписки и первой операцией счёта больше недели. Если за это время были операции, остаток сойдётся после импорта недостающего периода.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "There’s a gap of more than a week between the end of the statement and the first transaction in this account. If there were transactions during that time, import the missing period to reconcile the balance."
+          }
+        }
+      }
+    },
+    "Из них в обработке": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending"
+          }
+        }
+      }
+    },
+    "Проведены операции в обработке": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending transactions posted"
+          }
+        }
+      }
+    },
+    "Отменены банком из обработки": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending transactions canceled by the bank"
+          }
+        }
+      }
+    },
+    "Категория выбрана вручную": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manually selected category"
+          }
+        }
+      }
+    },
+    "Формат файла не поддерживается.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This file format is not supported."
           }
         }
       }

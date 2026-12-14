@@ -2,6 +2,7 @@ import CryptoKit
 import Domain
 import Foundation
 import StatementImport
+import UniformTypeIdentifiers
 
 /// Импорт выписки: файл → банк → превью → сохранение.
 @MainActor
@@ -32,6 +33,7 @@ final class ImportModel {
     private(set) var accounts: [Account] = []
     private(set) var bankOptions: [BankOption] = []
     private(set) var plan: ImportPlan?
+    private(set) var categories = PreviewCategories([])
     private(set) var proposedAccount: Account?
     private(set) var fileName = ""
     private(set) var target: Target = .new
@@ -48,12 +50,15 @@ final class ImportModel {
     private var statement: ParsedStatement?
     private var bank: BankInfo?
     private var excluded: Set<UUID> = []
+    private var categoryEdits: [FinanceTransaction.ID: PreviewCategoryEdit] = [:]
     private var batchID = UUID()
 
+    let allowedContentTypes: [UTType]
     private let registry: ParserRegistry
     private let accountRepository: any AccountRepository
     private let transactionRepository: any TransactionRepository
     private let importRepository: any ImportRepository
+    private let categoryRepository: any CategoryRepository
     private let categorizer: any TransactionCategorizer
 
     init(
@@ -61,9 +66,15 @@ final class ImportModel {
         accounts: any AccountRepository,
         transactions: any TransactionRepository,
         imports: any ImportRepository,
+        categories: any CategoryRepository,
         categorizer: any TransactionCategorizer
     ) {
         self.registry = registry
+        let formats = Set(registry.parsers.flatMap(\.formats))
+        // Только форматы, для которых есть и чтение файла, и парсер банка.
+        allowedContentTypes = (formats.contains(.pdf) ? [.pdf] : [])
+            + (formats.contains(.csv) ? [.commaSeparatedText, .plainText] : [])
+        categoryRepository = categories
         accountRepository = accounts
         transactionRepository = transactions
         importRepository = imports
@@ -194,6 +205,29 @@ final class ImportModel {
         await replan()
     }
 
+    /// Категорию могли скрыть или удалить на вкладке настроек, пока открыто превью.
+    /// При изменении списка пересчитываем и подсказки правил, и ручные назначения.
+    func observePreviewCategories() async {
+        do {
+            for try await items in categoryRepository.observeCategories() {
+                guard phase == .preview, !Task.isCancelled else { return }
+                if items != categories.all { await replan() }
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func setCategory(_ categoryID: FinanceCategory.ID?, for id: FinanceTransaction.ID) {
+        guard phase == .preview, !isPlanning, var plan,
+              let index = plan.newTransactions.firstIndex(where: { $0.id == id })
+        else { return }
+        let edit = PreviewCategoryEdit(categoryID: categoryID)
+        guard edit.apply(to: &plan.newTransactions[index], categories: categories) else { return }
+        categoryEdits[id] = edit
+        self.plan = plan
+    }
+
     func setIncluded(_ included: Bool, link: ImportLink) async {
         if included { excluded.remove(link.id) } else { excluded.insert(link.id) }
         await replan()
@@ -239,6 +273,7 @@ final class ImportModel {
         proposedAccount = nil
         bankOptions = []
         excluded = []
+        categoryEdits = [:]
         target = .new
         fileHash = nil
         alreadyImported = nil
@@ -329,7 +364,18 @@ final class ImportModel {
             // снова делает операции расходом и доходом, и они получают категорию при пересчёте.
             plan.newTransactions = try await categorizer.categorize(plan.newTransactions)
             plan.walletTransactions = try await categorizer.categorize(plan.walletTransactions)
+            let categories = PreviewCategories(try await categoryRepository.categories())
             guard current == generation else { return }
+            // ID строки стабилен в пределах счёта. У перевода правка остаётся в памяти
+            // на случай повторного снятия связи, но не попадает в план записи.
+            let edits = categoryEdits
+            if !edits.isEmpty {
+                for index in plan.newTransactions.indices {
+                    let id = plan.newTransactions[index].id
+                    edits[id]?.apply(to: &plan.newTransactions[index], categories: categories)
+                }
+            }
+            self.categories = categories
             self.plan = plan
             phase = .preview
         } catch {
@@ -372,7 +418,7 @@ final class ImportModel {
                 String(localized: "Не удалось разобрать выписку: строка \(line), \(field) «\(value)».")
             }
         case ImportFileError.unsupported:
-            String(localized: "Поддерживаются выписки в PDF и CSV.")
+            String(localized: "Формат файла не поддерживается.")
         case ImportFileError.unreadable:
             String(localized: "Не удалось прочитать файл.")
         case ImportCommitError.transactionChanged:

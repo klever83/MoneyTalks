@@ -52,6 +52,7 @@ final class ImportModelTests {
             accounts: accounts,
             transactions: transactions,
             imports: GRDBImportRepository(database: database),
+            categories: GRDBCategoryRepository(database: database),
             categorizer: RuleBasedTransactionCategorizer(repository: GRDBCategoryRuleRepository(database: database))
         )
     }
@@ -197,7 +198,7 @@ final class ImportModelTests {
     func failures() async throws {
         let model = makeModel(FakeParser(rows: []))
         await model.open(try file("statement.xlsx"))
-        #expect(model.phase == .failed("Поддерживаются выписки в PDF и CSV."))
+        #expect(model.phase == .failed("Формат файла не поддерживается."))
 
         await model.open(try file())
         #expect(model.phase == .failed("В выписке нет операций."))

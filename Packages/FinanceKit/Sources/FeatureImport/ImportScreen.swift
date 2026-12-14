@@ -20,6 +20,7 @@ public struct ImportScreen: View {
         accounts: any AccountRepository,
         transactions: any TransactionRepository,
         imports: any ImportRepository,
+        categories: any CategoryRepository,
         categorizer: any TransactionCategorizer,
         incomingFile: Binding<URL?> = .constant(nil),
         onReviewCategories: (() -> Void)? = nil
@@ -32,6 +33,7 @@ public struct ImportScreen: View {
             accounts: accounts,
             transactions: transactions,
             imports: imports,
+            categories: categories,
             categorizer: categorizer
         ))
     }
@@ -43,7 +45,7 @@ public struct ImportScreen: View {
                 .toolbar { toolbar }
                 .fileImporter(
                     isPresented: $isPickingFile,
-                    allowedContentTypes: [.pdf, .commaSeparatedText, .plainText]
+                    allowedContentTypes: model.allowedContentTypes
                 ) { result in
                     if case let .success(url) = result {
                         Task { await model.open(url) }
@@ -89,6 +91,7 @@ public struct ImportScreen: View {
         case .preview:
             if let plan = model.plan {
                 ImportPreviewView(model: model, plan: plan, fileName: model.fileName)
+                    .task { await model.observePreviewCategories() }
             }
         case let .done(imported):
             ContentUnavailableView {
@@ -155,7 +158,11 @@ private struct SupportedBanksView: View {
             Section {
                 Button("Выбрать файл выписки", systemImage: "doc.badge.plus", action: pickFile)
             } footer: {
-                Text("Выгрузите выписку в приложении или интернет-банке в PDF и выберите файл. Или нажмите «Поделиться» в приложении банка и откройте файл в MoneyTalks.")
+                if model.allowedContentTypes == [.pdf] {
+                    Text("Выгрузите выписку в приложении или интернет-банке в PDF и выберите файл. Или нажмите «Поделиться» в приложении банка и откройте файл в MoneyTalks.")
+                } else {
+                    Text("Выгрузите выписку в приложении банка и поделитесь файлом с MoneyTalks.")
+                }
             }
             if !model.batches.isEmpty {
                 Section {
@@ -337,7 +344,7 @@ struct ImportPreviewView: View {
 
             Section("Операции") {
                 ForEach(plan.newTransactions) { transaction in
-                    PreviewRow(transaction: transaction)
+                    PreviewRow(model: model, transaction: transaction)
                 }
             }
         }
@@ -371,6 +378,7 @@ private struct LinkRow: View {
 }
 
 private struct PreviewRow: View {
+    let model: ImportModel
     let transaction: FinanceTransaction
 
     var body: some View {
@@ -386,9 +394,41 @@ private struct PreviewRow: View {
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                if transaction.kind != .transfer {
+                    categoryMenu
+                        .disabled(model.isPlanning)
+                }
             }
             Spacer()
             MoneyText(transaction.amount)
         }
+    }
+
+    private var categoryMenu: some View {
+        let name = model.categories.category(for: transaction)?.displayName ?? String(localized: "Без категории")
+        return Menu {
+            Button("Без категории") { model.setCategory(nil, for: transaction.id) }
+            ForEach(model.categories.options(for: transaction.kind), id: \.category.id) { item in
+                Button {
+                    model.setCategory(item.category.id, for: transaction.id)
+                } label: {
+                    CategoryPickerLabel(category: item.category, depth: item.depth)
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if transaction.categoryLocked {
+                    Image(systemName: "lock.fill")
+                }
+                Text(name)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .font(.subheadline)
+        .accessibilityLabel(transaction.categoryLocked ? Text("Категория выбрана вручную") : Text("Категория"))
+        .accessibilityValue(Text(name))
     }
 }

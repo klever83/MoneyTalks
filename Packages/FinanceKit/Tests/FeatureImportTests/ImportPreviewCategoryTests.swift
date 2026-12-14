@@ -1,0 +1,158 @@
+import Domain
+@testable import FeatureImport
+import Persistence
+import StatementImport
+import Testing
+
+extension ImportModelTests {
+    @Test("Правка и снятие категории у одинаковых строк сохраняются только после подтверждения")
+    func editPreviewCategories() async throws {
+        let purchase = Self.rows[0]
+        let cash = ParsedRow(bookedAt: Self.day, amount: purchase.amount, description: "ATM BLR")
+        let model = makeModel(FakeParser(rows: [purchase, purchase, cash]))
+        await model.open(try file())
+        let plan = try #require(model.plan)
+        let link = try #require(plan.links.first)
+        let purchases = plan.newTransactions.filter { $0.kind == .expense }
+        try #require(purchases.count == 2)
+        #expect(purchases.allSatisfy { $0.categoryID == FinanceCategory.systemID(for: "groceries") && !$0.categoryLocked })
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        model.setCategory(cafes, for: purchases[0].id)
+        model.setCategory(nil, for: purchases[1].id)
+        #expect(model.plan?.newTransactions.map(\.categoryID) == [cafes, nil, nil])
+        #expect(model.plan?.newTransactions.map(\.categoryLocked) == [true, true, false])
+
+        await model.setIncluded(false, link: link)
+        model.setCategory(cafes, for: link.outgoing.id)
+        #expect(model.plan?.newTransactions.last?.categoryID == cafes)
+        await model.setIncluded(true, link: link)
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+
+        await model.confirm()
+        #expect(model.phase == .done(imported: 3))
+        let saved = try await transactions.transactions(TransactionQuery())
+        let first = try #require(saved.first { $0.id == purchases[0].id })
+        let second = try #require(saved.first { $0.id == purchases[1].id })
+        #expect(first.categoryID == cafes && first.categoryLocked)
+        #expect(second.categoryID == nil && second.categoryLocked)
+        let transfers = saved.filter { $0.kind == .transfer }
+        #expect(transfers.count == 2)
+        #expect(transfers.allSatisfy { $0.categoryID == nil && !$0.categoryLocked })
+    }
+
+    @Test("Правки обеих сторон возвращаются при снятии связи, но не попадают в перевод")
+    func togglePreviewTransfer() async throws {
+        let rows = [-500, 500].map {
+            ParsedRow(bookedAt: Self.day, amount: Money(minorUnits: Int64($0), currency: .byn), description: "Перевод 123456")
+        }
+        let model = makeModel(FakeParser(rows: rows))
+        await model.open(try file())
+        let link = try #require(model.plan?.links.first)
+        let expense = FinanceCategory.systemID(for: "taxi")
+        let income = FinanceCategory.systemID(for: "salary")
+
+        await model.setIncluded(false, link: link)
+        model.setCategory(expense, for: link.outgoing.id)
+        model.setCategory(income, for: link.incoming.id)
+        await model.setIncluded(true, link: link)
+        model.setCategory(nil, for: link.outgoing.id)
+        model.setCategory(income, for: link.incoming.id)
+        let transfers = try #require(model.plan?.transactionsToSave)
+        #expect(transfers.count == 2)
+        #expect(transfers.allSatisfy { $0.kind == .transfer && $0.categoryID == nil && !$0.categoryLocked })
+
+        await model.setIncluded(false, link: link)
+        let unlinked = try #require(model.plan?.newTransactions)
+        #expect(unlinked.map(\.categoryID) == [expense, income])
+        #expect(unlinked.allSatisfy { $0.categoryLocked })
+    }
+
+    @Test("Снятие связи позволяет изменить только новую сторону перевода")
+    func savedTransferSideIsNotEditable() async throws {
+        let card = Account(name: "Другая карта", kind: .card, currency: .byn)
+        try await accounts.save(card)
+        let saved = FinanceTransaction(
+            accountID: card.id, bookedAt: Self.day, amount: Money(minorUnits: 500, currency: .byn),
+            merchantRaw: "Перевод", categoryID: FinanceCategory.systemID(for: "other_income"), source: .imported
+        )
+        try await transactions.save([saved])
+        let row = ParsedRow(bookedAt: Self.day, amount: saved.amount.negated, description: "Перевод")
+        let model = makeModel(FakeParser(rows: [row]))
+        await model.open(try file())
+        let link = try #require(model.plan?.links.first)
+        #expect(link.incoming.id == saved.id)
+        await model.setIncluded(false, link: link)
+        let category = FinanceCategory.systemID(for: "gifts")
+        model.setCategory(category, for: link.outgoing.id)
+        model.setCategory(FinanceCategory.systemID(for: "salary"), for: saved.id)
+        await model.confirm()
+
+        let result = try await transactions.transactions(TransactionQuery())
+        let old = try #require(result.first { $0.id == saved.id })
+        let new = try #require(result.first { $0.id == link.outgoing.id })
+        #expect(old.categoryID == saved.categoryID && !old.categoryLocked)
+        #expect(new.categoryID == category && new.categoryLocked)
+    }
+
+    @Test("Для расхода доступны только видимые расходы из репозитория, включая подкатегории")
+    func previewCategoryOptions() async throws {
+        let repository = GRDBCategoryRepository(database: database)
+        let parent = FinanceCategory(name: "Быт", systemImage: "house", colorHex: "#003344", kind: .expense)
+        let child = FinanceCategory(
+            name: "Ремонт", systemImage: "hammer", colorHex: "#003344", parentID: parent.id, kind: .expense
+        )
+        try await repository.save(parent)
+        try await repository.save(child)
+        let model = makeModel()
+        let url = try file()
+        await model.open(url)
+        let purchase = try #require(model.plan?.newTransactions.first)
+        let options = model.categories.options(for: .expense)
+        #expect(options.allSatisfy { $0.category.kind == .expense })
+        #expect(options.first { $0.category.id == child.id }?.depth == 1)
+        #expect(model.categories.options(for: .transfer).isEmpty)
+        model.setCategory(child.id, for: purchase.id)
+        let edited = try #require(model.plan?.newTransactions.first)
+        #expect(model.categories.category(for: edited)?.name == child.name)
+        #expect(edited.categoryLocked)
+
+        let observing = Task { await model.observePreviewCategories() }
+        defer { observing.cancel() }
+        var hidden = parent
+        hidden.isHidden = true
+        try await repository.save(hidden)
+        try await waitUntil { model.categories.all.contains { $0.id == parent.id && $0.isHidden } }
+        let row = try #require(model.plan?.newTransactions.first)
+        #expect(row.categoryID == purchase.categoryID && !row.categoryLocked)
+        let ids = model.categories.options(for: .expense).map(\.category.id)
+        #expect(!ids.contains(parent.id) && !ids.contains(child.id))
+        for invalid in [child.id, FinanceCategory.systemID(for: "salary"), FinanceCategory.ID()] {
+            model.setCategory(invalid, for: row.id)
+            #expect(model.plan?.newTransactions.first == row)
+        }
+    }
+
+    @Test("Смена счёта не переносит правку на другую операцию, новый импорт сбрасывает правки")
+    func previewEditScope() async throws {
+        let account = Account(name: "Карта", kind: .card, currency: .byn, bankID: "test.bank", maskedNumber: "1234")
+        try await accounts.save(account)
+        let model = makeModel()
+        let observing = Task { await model.observeAccounts() }
+        defer { observing.cancel() }
+        try await waitUntil { model.accounts.count == 1 }
+
+        let url = try file()
+        await model.open(url)
+        let row = try #require(model.plan?.newTransactions.first)
+        let category = FinanceCategory.systemID(for: "travel")
+        model.setCategory(category, for: row.id)
+        await model.setTarget(.new)
+        #expect(model.plan?.newTransactions.first?.categoryLocked == false)
+        await model.setTarget(.existing(account.id))
+        #expect(model.plan?.newTransactions.first?.categoryID == category)
+        await model.open(url)
+        #expect(model.plan?.newTransactions.first?.id == row.id)
+        #expect(model.plan?.newTransactions.first?.categoryID == row.categoryID)
+        #expect(model.plan?.newTransactions.first?.categoryLocked == false)
+    }
+}
