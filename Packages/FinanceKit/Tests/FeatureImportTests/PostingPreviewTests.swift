@@ -56,4 +56,36 @@ extension ImportModelTests {
         now.reset()
         #expect(now.postingCounts[batch.id] == nil)
     }
+
+    @Test("Выписки без периода и по одной покупке пересекаются по дню проведения", arguments: [false, true])
+    func postingWithoutPeriod(contractFirst: Bool) async throws {
+        let bank = BankInfo(id: "test.bank", name: "Тестбанк", country: "BY", hasOverlappingFormats: true)
+        let date = Self.day.addingTimeInterval(2 * 86400)
+        let contract = ParsedRow(bookedAt: Self.day, postedAt: date, amount: Self.rows[0].amount, description: "SHOP")
+        let byAccount = ParsedRow(bookedAt: date, postedAt: date, amount: Self.rows[0].amount, description: "Покупка")
+        let first = makeModel(FakeParser(bank: bank, rows: [contractFirst ? contract : byAccount]))
+        let a = Task { await first.observeAccounts() }
+        let b = Task { await first.observeBatches() }
+        defer { a.cancel(); b.cancel() }
+        await first.open(try file())
+        try await waitUntil { !first.overlapBlocksImport }
+        await first.confirm()
+        try await waitUntil { first.accounts.count == 1 && first.batches.count == 1 }
+        let batch = try #require(first.batches.first)
+        let second = makeModel(FakeParser(bank: bank, rows: [contractFirst ? byAccount : contract]))
+        let c = Task { await second.observeAccounts() }
+        let d = Task { await second.observeBatches() }
+        defer { c.cancel(); d.cancel() }
+        try await waitUntil { second.accounts.count == 1 && second.batches.count == 1 }
+        await second.open(try file("other.csv", "Вторая выписка"))
+        #expect(second.overlapBlocksImport)
+        let observing = Task { await second.observePostingMatches() }
+        defer { observing.cancel() }
+        try await waitUntil { second.postingCounts[batch.id] == 1 }
+        await second.confirm()
+        #expect(second.phase == .preview)
+        second.overlapAccepted = true
+        await second.confirm()
+        #expect(second.phase == .done(imported: 1))
+    }
 }
