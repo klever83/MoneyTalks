@@ -165,6 +165,110 @@ struct TransferDeletionTests {
         #expect(released.first?.kind == .transfer && released.first?.transferPairID == nil)
     }
 
+    @Test("Откат после удаления в старой версии с повторным открытием базы и без него",
+          arguments: [false, true], [false, true])
+    func rollbackLegacyDeletion(wasTransfer: Bool, reopen: Bool) async throws {
+        var saved = side(other, -500, pair: nil, fingerprint: "h:saved")
+        if !wasTransfer { saved.kind = .expense }
+        try await transactions.save([saved])
+        let pair = UUID()
+        let batch = ImportBatch(id: UUID(), accountID: card.id, bankName: "Банк", fileName: "1", transactionCount: 1)
+        let removed = side(card, 500, pair: pair, batch: batch.id, fingerprint: "h:removed")
+        try await imports.commitImport(
+            batch: batch, accounts: [], transactions: [removed],
+            links: [TransferLink(transactionID: saved.id, pairID: pair)]
+        )
+        // До #17 удаление меняло только даты, оставляя идентификатор пары на обеих строках.
+        try await queue.write { db in
+            try db.execute(sql: "UPDATE transactions SET deletedAt = ?, updatedAt = ? WHERE id = ?",
+                           arguments: [Date.now, Date.now, removed.id.rawValue])
+        }
+
+        if reopen {
+            _ = try AppDatabase(queue)
+            let priorCount = try await queue.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM importPriorTransfers")
+            }
+            #expect(priorCount == 0)
+            #expect(try await transactions.fingerprints(accountID: card.id) == ["h:removed"])
+        }
+        let released = try await imports.rollback(batch.id)
+        #expect(released.map(\.id) == (reopen ? [] : [saved.id]))
+        let remaining = try #require(try await transactions.transactions(TransactionQuery()).first)
+        #expect(remaining.id == saved.id && remaining.kind == saved.kind && remaining.transferPairID == nil)
+        #expect(try await transactions.fingerprints(accountID: card.id).isEmpty)
+        #expect(try await transactions.fingerprints(accountID: other.id) == ["h:saved"])
+        #expect(try await imports.rollback(batch.id).isEmpty)
+        let linked = try await queue.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM transactions WHERE transferPairID IS NOT NULL")
+        }
+        #expect(linked == 0)
+    }
+
+    @Test("Открытие базы исправляет старые связи один раз, не затрагивая новую пару с тем же ID")
+    func repairLegacyPairs() async throws {
+        let broken = UUID(), reused = UUID()
+        var removed = side(card, -500, pair: broken, fingerprint: "h:removed")
+        removed.deletedAt = .now
+        let credit = side(other, 500, pair: broken, fingerprint: "h:credit")
+        var orphan = side(other, -200, pair: UUID(), fingerprint: "h:orphan")
+        orphan.merchantRaw = "Payment From Client Contract"
+        orphan.transferDeclined = true
+        var stale = side(card, -300, pair: reused, fingerprint: "h:old")
+        stale.deletedAt = .now
+        let first = side(other, -300, pair: reused)
+        let second = side(wallet, 300, pair: reused)
+        try await transactions.save([removed, credit, orphan, stale, first, second])
+
+        _ = try AppDatabase(queue)
+        let repaired = try await transactions.transactions(TransactionQuery())
+        #expect(Set(repaired.map(\.id)) == [credit.id, orphan.id, first.id, second.id])
+        let income = try #require(repaired.first { $0.id == credit.id })
+        #expect(income.kind == .income && income.transferPairID == nil)
+        #expect(income.note == credit.note && income.fingerprint == credit.fingerprint)
+        let expense = try #require(repaired.first { $0.id == orphan.id })
+        #expect(expense.kind == .expense && expense.transferPairID == nil && expense.transferDeclined)
+        #expect(repaired.filter { $0.transferPairID == reused && $0.kind == .transfer }.count == 2)
+        #expect(try await transactions.fingerprints(accountID: card.id) == ["h:removed", "h:old"])
+
+        _ = try AppDatabase(queue)
+        #expect(try await transactions.transactions(TransactionQuery()) == repaired)
+        let linked = try await queue.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM transactions WHERE transferPairID IS NOT NULL")
+        }
+        #expect(linked == 2)
+    }
+
+    @Test("При ошибке восстановления зависимых сторон все изменения откатываются")
+    func atomicLegacyRepair() async throws {
+        let cashPair = UUID(), manualPair = UUID(), batch = UUID()
+        var bank = side(card, -500, pair: cashPair, batch: batch, fingerprint: "h:bank")
+        var manual = side(card, -200, pair: manualPair, source: .manual)
+        bank.deletedAt = .now
+        manual.deletedAt = .now
+        let cash = side(wallet, 500, pair: cashPair, batch: batch, fingerprint: "cash:h:bank")
+        let partner = side(other, 200, pair: manualPair, source: .manual)
+        try await transactions.save([bank, manual, cash, partner])
+
+        // Ошибка при очистке старых ссылок, когда зависимые строки уже обработаны.
+        try await queue.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER rejectRepair BEFORE UPDATE OF transferPairID ON transactions
+                WHEN OLD.deletedAt IS NOT NULL
+                BEGIN SELECT RAISE(ABORT, 'Ошибка восстановления'); END
+                """)
+        }
+        #expect(throws: DatabaseError.self) { _ = try AppDatabase(queue) }
+        let unchanged = try await transactions.transactions(TransactionQuery())
+        #expect(Set(unchanged.map(\.id)) == [cash.id, partner.id])
+        #expect(Set(unchanged.compactMap(\.transferPairID)) == [cashPair, manualPair])
+
+        try await queue.write { db in try db.execute(sql: "DROP TRIGGER rejectRepair") }
+        _ = try AppDatabase(queue)
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+        #expect(try await transactions.fingerprints(accountID: wallet.id) == ["cash:h:bank"])
+    }
+
     @Test("При удалении счёта его внутренние переводы исчезают, а внешние строки сохраняются")
     func severalPairs() async throws {
         let internalPair = UUID(), outgoing = UUID(), incoming = UUID()
@@ -222,6 +326,9 @@ struct TransferDeletionTests {
             batch: batch, accounts: [], transactions: [], links: [], supersededHolds: [hold.id]
         )
 
+        _ = try AppDatabase(queue)
+        let visible = try #require(try await transactions.transactions(TransactionQuery()).first)
+        #expect(visible.id == posted.id && visible.transferPairID == pair)
         if deleteHoldAccount {
             try await accounts.delete(other.id)
         } else {

@@ -5,13 +5,35 @@ import GRDB
 // Заменённый холд временно скрыт. Если не разорвать и его связь, откат вернёт устаревшую пару.
 private let activeOrSuperseded: SQLExpression = Column("deletedAt") == nil || Column("supersededByBatchID") != nil
 
+/// До #17 на удалённых строках оставался ID пары. Проверяем и одиночные строки без второй стороны.
+/// Заменённый холд остаётся стороной пары до отката заменившей его выписки.
+func repairBrokenTransferPairs(in db: Database) throws {
+    let suspectIDs = TransactionRecord
+        .filter(Column("transferPairID") != nil)
+        .group(Column("transferPairID"))
+        .having(count(Column("id")) == 1 || max(!activeOrSuperseded))
+        .select(Column("transferPairID"), as: UUID.self)
+    // На исправной базе не делаем второй проход по операциям.
+    guard try suspectIDs.fetchOne(db) != nil else { return }
+    let affected = TransactionRecord.filter(suspectIDs.contains(Column("transferPairID")))
+    _ = try releasePartners(affected, removing: [], at: .now, in: db)
+}
+
 /// Вызывается внутри записи GRDB. Возвращает оставшиеся операции для повторной категоризации при откате.
 func deleteTransactions(
     _ request: QueryInterfaceRequest<TransactionRecord>, at now: Date, in db: Database
 ) throws -> [FinanceTransaction] {
-    let targets = request.filter(activeOrSuperseded)
-    let released = try releasePartners(of: targets, at: now, in: db)
-    try markDeleted(targets, at: now, in: db)
+    // При откате учитываем и строки, удалённые старой версией до отката партии.
+    let paired = request.filter(Column("transferPairID") != nil)
+    let removing = try paired.select(Column("id"), as: UUID.self).fetchSet(db)
+    var released: [FinanceTransaction] = []
+    if !removing.isEmpty {
+        // Подзапрос не ограничивает размер счёта числом параметров SQLite.
+        let pairIDs = paired.select(Column("transferPairID"))
+        let affected = TransactionRecord.filter(pairIDs.contains(Column("transferPairID")))
+        released = try releasePartners(affected, removing: removing, at: now, in: db)
+    }
+    try markDeleted(request.filter(activeOrSuperseded), at: now, in: db)
     return released
 }
 
@@ -25,25 +47,22 @@ private func markDeleted(
 }
 
 private func releasePartners(
-    of targets: QueryInterfaceRequest<TransactionRecord>, at now: Date, in db: Database
+    _ affected: QueryInterfaceRequest<TransactionRecord>, removing: Set<UUID>, at now: Date, in db: Database
 ) throws -> [FinanceTransaction] {
-    let paired = targets.filter(Column("transferPairID") != nil)
-    let removing = try paired.select(Column("id"), as: UUID.self).fetchSet(db)
-    guard !removing.isEmpty else { return [] }
-
-    // Подзапрос не ограничивает размер счёта числом параметров SQLite.
-    let pairIDs = paired.select(Column("transferPairID"))
-    let affected = try TransactionRecord
-        .filter(activeOrSuperseded)
-        .filter(pairIDs.contains(Column("transferPairID")))
-        .fetchAll(db)
+    let records = try affected.fetchAll(db)
+    guard !records.isEmpty else { return [] }
+    let deleted = affected.filter(!activeOrSuperseded)
+    let alreadyDeleted = try records.contains(where: { $0.deletedAt != nil })
+        ? deleted.select(Column("id"), as: UUID.self).fetchSet(db) : []
     var released: [FinanceTransaction] = []
-    for group in Dictionary(grouping: affected, by: \.transferPairID).values {
-        guard let removed = group.first(where: { removing.contains($0.id) }) else { continue }
-        // При удалении счёта или партии обе стороны могут входить в выборку.
-        for var partner in group where !removing.contains(partner.id) {
-            // При повреждённой связи с несколькими партнёрами ничего лишнего не удаляем.
-            if group.count == 2 && partner.isDependentSide(of: removed) {
+    for (pairID, group) in Dictionary(grouping: records, by: \.transferPairID) {
+        let active = group.filter { !alreadyDeleted.contains($0.id) }
+        // Старый ID на удалённой строке не должен разорвать новую пару или стереть её историю.
+        if active.count >= 2 && !active.contains(where: { removing.contains($0.id) }) { continue }
+        for var partner in active where !removing.contains(partner.id) {
+            // Каскад допустим только при однозначно известной второй стороне.
+            let removed = group.count == 2 ? group.first { $0.id != partner.id } : nil
+            if let removed, partner.isDependentSide(of: removed) {
                 try markDeleted(TransactionRecord.filter(key: partner.id), at: now, in: db)
                 continue
             }
@@ -53,9 +72,13 @@ private func releasePartners(
             try partner.update(db, columns: ["kind", "transferPairID", "updatedAt"])
             if partner.deletedAt == nil { released.append(partner.domain) }
         }
+        // Прежний тип нужен только до разрыва связи.
+        _ = try Table("importPriorTransfers").filter(Column("pairID") == pairID).deleteAll(db)
     }
-    // Прежний тип нужен только до разрыва связи. Убираем его и при удалении более ранней стороны.
-    _ = try Table("importPriorTransfers").filter(pairIDs.contains(Column("pairID"))).deleteAll(db)
+    if !alreadyDeleted.isEmpty {
+        // Не меняем дату удаления и отпечаток, который защищает от повторного импорта.
+        _ = try deleted.updateAll(db, Column("transferPairID").set(to: nil), Column("updatedAt").set(to: now))
+    }
     return released
 }
 
@@ -79,14 +102,17 @@ private extension TransactionRecord {
         return fingerprint == "cash:" + original
     }
 
-    func kindBeforePairing(with removed: TransactionRecord, in db: Database) throws -> FinanceTransaction.Kind {
-        // Сохранённая ранее операция могла быть переводом и без пары.
-        if let batchID = removed.importBatchID, try Bool.fetchOne(db, sql: """
-            SELECT EXISTS(SELECT 1 FROM importPriorTransfers
-              WHERE batchID = ? AND transactionID = ? AND pairID = ?)
-            """, arguments: [batchID, id, transferPairID]) == true {
-            return .transfer
-        }
-        return amountMinor < 0 ? .expense : .income
+    func kindBeforePairing(with removed: TransactionRecord?, in db: Database) throws -> FinanceTransaction.Kind {
+        // Если вторая строка утрачена, прежний тип можно найти по самой операции и ID пары.
+        var prior = Table("importPriorTransfers")
+            .filter(Column("transactionID") == id && Column("pairID") == transferPairID)
+        if let removed { prior = prior.filter(Column("batchID") == removed.importBatchID) }
+        if try prior.fetchCount(db) > 0 { return .transfer }
+
+        // Если эта строка импортирована второй, прежнего типа в истории нет.
+        var standalone = domain
+        standalone.transferPairID = nil
+        standalone.kind = amountMinor < 0 ? .expense : .income
+        return OwnTransfers.marked(standalone).kind
     }
 }
