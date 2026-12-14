@@ -17,6 +17,8 @@ final class BackupModel {
     private(set) var exportDocument: BackupDocument?
     // Система закрывает окно до вызова обработчика. Сохраняем документ до завершения экспорта.
     var isExporting = false
+    private weak var dismissedDocument: BackupDocument?
+    private var pickerResult: URL?
     var pendingRestore: URL?
     var message: String?
 
@@ -43,10 +45,11 @@ final class BackupModel {
 
     func prepareExport() async {
         guard canStart, case let .settings(service) = mode else { return }
+        dismissedDocument = nil
         isWorking = true
         defer { isWorking = false }
-        let document = BackupDocument()
         do {
+            let document = try BackupDocument()
             try await service.exportBackup(to: document.url)
             guard !lock.isLocked else { return }
             exportDocument = document
@@ -56,11 +59,38 @@ final class BackupModel {
         }
     }
 
+    /// В iOS закрытие sheet и ответ UIDocumentPicker приходят в любом порядке.
+    /// При закрытии свайпом ответа может вообще не быть. Файл очищаем сразу,
+    /// а поздний успех принимаем только от этого же диалога до новой операции.
+    func dismissPicker() {
+        guard !isExporting, let document = exportDocument else { return }
+        let result = pickerResult
+        finishExport(result.map { .success($0) })
+        if result == nil { dismissedDocument = document }
+    }
+
+    func finishPicker(_ document: BackupDocument, destination: URL?) {
+        guard !lock.isLocked else { return }
+        if document === exportDocument {
+            pickerResult = destination
+            isExporting = false
+        } else if document === dismissedDocument, canStart {
+            dismissedDocument = nil
+            reportExport(destination.map { .success($0) })
+        }
+    }
+
     func finishExport(_ result: Result<URL, any Error>?) {
+        dismissedDocument = nil
+        pickerResult = nil
         guard let document = exportDocument else { return }
         document.remove()
         exportDocument = nil
         isExporting = false
+        reportExport(result)
+    }
+
+    private func reportExport(_ result: Result<URL, any Error>?) {
         switch result {
         case .success:
             message = String(localized: "Резервная копия сохранена.")
@@ -72,6 +102,7 @@ final class BackupModel {
     }
 
     func finishImport(_ result: Result<[URL], any Error>?) {
+        dismissedDocument = nil
         pendingRestore = nil
         guard canStart else { return }
         switch result {
@@ -110,28 +141,6 @@ final class BackupModel {
     }
 }
 
-/// Каждый экспорт владеет отдельным файлом, в том числе при ошибке или закрытии экрана.
-final class BackupDocument: FileDocument {
-    static let readableContentTypes: [UTType] = [.data]
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("MoneyTalks-\(UUID()).sqlite")
-
-    init() {}
-
-    init(configuration: ReadConfiguration) throws {
-        throw CocoaError(.featureUnsupported)
-    }
-
-    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
-        try FileWrapper(url: url)
-    }
-
-    func remove() {
-        try? FileManager.default.removeItem(at: url)
-    }
-
-    deinit { remove() }
-}
-
 public struct BackupSection: View {
     @State private var model: BackupModel
     @State private var isImporting = false
@@ -154,6 +163,28 @@ public struct BackupSection: View {
             switch model.mode {
             case .settings:
                 Button("Сохранить резервную копию") { confirmsExport = true }
+                    #if os(iOS)
+                    .sheet(isPresented: $model.isExporting, onDismiss: model.dismissPicker) {
+                        if let document = model.exportDocument {
+                            BackupExportPicker(source: document.url) { destination in
+                                model.finishPicker(document, destination: destination)
+                            }
+                            .ignoresSafeArea()
+                            .disabled(false)
+                        }
+                    }
+                    #else
+                    .fileExporter(
+                        isPresented: $model.isExporting,
+                        document: model.exportDocument,
+                        contentTypes: [.data],
+                        defaultFilename: model.exportDocument?.url.lastPathComponent
+                    ) { [document = model.exportDocument] result in
+                        if let document, document === model.exportDocument { model.finishExport(result) }
+                    } onCancellation: { [document = model.exportDocument] in
+                        if let document, document === model.exportDocument { model.finishExport(nil) }
+                    }
+                    #endif
             case .recovery:
                 Button("Повторить попытку") { model.retry() }
             }
@@ -172,16 +203,6 @@ public struct BackupSection: View {
             Button("Отмена", role: .cancel) {}
         } message: {
             Text("Файл SQLite содержит финансовую историю без пароля. Любой, у кого есть файл, сможет её прочитать. Настройки приложения на этом устройстве, включая блокировку, в копию не входят.")
-        }
-        .fileExporter(
-            isPresented: $model.isExporting,
-            document: model.exportDocument,
-            contentTypes: [.data],
-            defaultFilename: BackupModel.fileName()
-        ) { result in
-            model.finishExport(result)
-        } onCancellation: {
-            model.finishExport(nil)
         }
         .fileImporter(isPresented: $isImporting, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
             model.finishImport(result)

@@ -78,6 +78,49 @@ struct BackupModelTests {
         #expect(await service.restored.isEmpty)
     }
 
+    @Test("Старое окно после блокировки не может закрыть новый экспорт")
+    func lateDismissal() async throws {
+        let model = settings(FakeBackup())
+        await model.prepareExport()
+        let first = try #require(model.exportDocument)
+        model.finishExport(nil)
+        await model.prepareExport()
+        let next = try #require(model.exportDocument)
+        model.finishPicker(first, destination: url)
+        #expect(model.isExporting && model.exportDocument === next)
+        #expect(model.message == nil)
+        #expect(FileManager.default.fileExists(atPath: next.url.path))
+        model.finishPicker(next, destination: url)
+        model.dismissPicker()
+        #expect(!model.isExporting && model.exportDocument == nil && model.message != nil)
+        #expect(!FileManager.default.fileExists(atPath: next.url.path))
+    }
+
+    @Test("После закрытия системного диалога может прийти успех или не быть ответа")
+    func interruptedPicker() async throws {
+        let model = settings(FakeBackup())
+        await model.prepareExport()
+        let dismissed = try #require(model.exportDocument)
+        model.isExporting = false
+        model.dismissPicker()
+        #expect(!FileManager.default.fileExists(atPath: dismissed.url.path))
+        #expect(model.canStart && model.message == nil)
+        model.finishPicker(dismissed, destination: url)
+        #expect(model.message != nil)
+        model.message = nil
+        await model.prepareExport()
+        let cancelled = try #require(model.exportDocument)
+        model.isExporting = false
+        model.dismissPicker()
+        await model.prepareExport()
+        let active = try #require(model.exportDocument)
+        model.finishPicker(cancelled, destination: url)
+        #expect(model.message == nil && model.exportDocument === active)
+        model.finishPicker(active, destination: nil)
+        model.dismissPicker()
+        #expect(model.message == nil && model.canStart)
+    }
+
     @Test("Временная копия живёт до завершения системного экспорта, включая отмену и ошибку")
     func exportCleanup() async throws {
         let service = FakeBackup()
