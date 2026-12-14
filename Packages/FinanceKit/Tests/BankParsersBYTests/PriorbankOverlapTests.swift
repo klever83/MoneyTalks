@@ -12,7 +12,7 @@ import Testing
 struct PriorbankOverlapTests {
     /// Шесть вымышленных платежей на 418,34 BYN с учётом начального остатка.
     /// В контракте они совершены 8–9 октября, в выписке по счёту проведены 10-го.
-    private func document(_ format: CategoryPDF, in folder: URL) throws -> URL {
+    private func document(_ format: CategoryPDF, in folder: URL, revised: Bool = false) throws -> URL {
         let statement = CategoryStatement(format: format, currency: .byn, set: .holdout,
                                           includeMCC: false, afterReview: false)
         var pdf = statement.pdf()
@@ -21,7 +21,12 @@ struct PriorbankOverlapTests {
                 pdf.pages[0][index].text = "10.10.2026"
             }
         }
-        let url = folder.appendingPathComponent(statement.fileName)
+        if revised {
+            for index in pdf.pages[0].indices {
+                pdf.pages[0][index].text = pdf.pages[0][index].text.replacingOccurrences(of: "HOTEL LARCH", with: "LARCH INN")
+            }
+        }
+        let url = folder.appendingPathComponent((revised ? "v2-" : "") + statement.fileName)
         try pdf.data().write(to: url)
         return url
     }
@@ -114,5 +119,34 @@ struct PriorbankOverlapTests {
         model.overlapAccepted = true
         await model.confirm()
         #expect(model.overlapBlocksImport && model.accounts.count == 1)
+
+        // Новый PDF с той же маской требует выбора счёта заново. Пять решений
+        // подходят точно, для изменённого описания нужен повторный выбор.
+        let changed = try document(contractFirst ? .priorAccount : .priorCard, in: folder, revised: true)
+        await model.open(changed)
+        try #require(model.target == .new)
+        await model.setTarget(.existing(original.id))
+        try #require(model.plan?.duplicates == 5 && model.plan?.newTransactions.count == 1)
+        let updated = Task { await model.observePostingMatches() }
+        defer { updated.cancel() }
+        try await wait { model.postingMatches != nil }
+        let revision = try #require(model.postingMatches)
+        try #require(revision.possibleCount == 1)
+        let group = try #require(revision.groups.first)
+        #expect(group.incoming.first?.merchantRaw.contains("LARCH INN") == true)
+        #expect(group.saved.first?.merchantRaw.contains("HOTEL LARCH") == true)
+        #expect(model.postingSelection.isEmpty && model.overlapBlocksImport)
+        await model.setAllSinglePostings(true, reviewID: revision.id)
+        model.overlapAccepted = true
+        await model.confirm()
+        try #require(model.phase == .done(imported: 0))
+        #expect(Set(try await transactions.transactions(TransactionQuery())) == Set(before))
+        var unchanged = accounts.observeBalances().makeAsyncIterator()
+        #expect(try await unchanged.next() == balance)
+        for url in [second, changed] {
+            await model.open(url)
+            #expect(model.target == .existing(original.id))
+            #expect(model.plan?.duplicates == 6 && model.plan?.hasChanges == false)
+        }
     }
 }

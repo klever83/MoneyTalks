@@ -8,7 +8,7 @@ import Testing
 /// Приостанавливает расчёт после настоящего поиска пар. Возвращает управление
 /// только по сигналу теста, даже если вызывающая задача уже отменена.
 @MainActor
-private final class PausedCategorizer: TransactionCategorizer {
+final class PausedCategorizer: TransactionCategorizer {
     var pause = false
     private(set) var waiting: [CheckedContinuation<Void, Never>] = []
     private(set) var cancellations: [Bool] = []
