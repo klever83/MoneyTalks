@@ -360,6 +360,9 @@ struct StatementWrapTests {
         }
         #expect(plan(incoming).transactionsToSave.isEmpty)
         if !reverse {
+            var changedCase = incoming
+            changedCase.rows[2].description = "south part-south"
+            #expect(plan(changedCase).transactionsToSave.isEmpty)
             active.removeAll()
             #expect(plan(incoming).transactionsToSave.isEmpty)
         }
@@ -648,8 +651,8 @@ struct StatementWrapTests {
         #expect(plan(first.transactionsToSave).transactionsToSave.isEmpty)
     }
 
-    @Test("После пересчёта курса повторная покупка не занимает место первого холда")
-    func revaluedAfterRepeat() throws {
+    @Test("После пересчёта курса повторная покупка не занимает место первого холда", arguments: [false, true])
+    func revaluedAfterRepeat(deleted: Bool) throws {
         var complete = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
         let (account, _, hold) = try previousHold(in: complete)
         var first = complete.rows[2]
@@ -681,6 +684,7 @@ struct StatementWrapTests {
                 accountTransactions: active, walletName: "Наличные"
             )
         }
+        if deleted { active.removeLast() }
         let posting = plan()
         #expect(posting.replacedHolds.map(\.id) == [active[0].id])
         #expect(posting.newTransactions.map(\.mcc) == [5411])
@@ -731,8 +735,9 @@ struct StatementWrapTests {
         #expect(plan().transactionsToSave.isEmpty)
     }
 
-    @Test("Переоценка первой покупки не перехватывает точное проведение второго холда", arguments: [false, true], [0, 60])
-    func exactBeforeExchange(both: Bool, offset: Int) throws {
+    @Test("Переоценка первой покупки не перехватывает точное проведение второго холда", arguments: [0, 1, 2], [0, 60])
+    func exactBeforeExchange(variant: Int, offset: Int) throws {
+        let both = variant == 1
         var complete = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
         let (account, _, hold) = try previousHold(in: complete)
         let euro = Money(minorUnits: -1000, currency: Currency(code: "EUR"))
@@ -770,6 +775,7 @@ struct StatementWrapTests {
                 accountTransactions: active, walletName: "Наличные"
             )
         }
+        if variant == 2 { complete.rows[3].amount = complete.rows[2].amount }
         let posting = plan()
         #expect(posting.replacedHolds.map(\.id) == active.map(\.id))
         #expect(posting.newTransactions.map(\.amount) == [complete.rows[2].amount, complete.rows[3].amount])

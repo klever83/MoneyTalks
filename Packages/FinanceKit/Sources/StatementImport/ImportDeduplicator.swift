@@ -333,7 +333,23 @@ public enum ImportDeduplicator {
                 && item.fingerprint.map(existing.contains) == true
         }
         let byAmount = Dictionary(grouping: possible, by: \.originalAmount)
+        // Сначала распределяем холды, которым соответствуют обычные строки
+        // без переноса. Поиск по прежнему описанию не может занять их место.
+        let plain = actual.indices.compactMap { index -> FinanceTransaction? in
+            let row = actual[index]
+            guard row.previousPageDescription == nil, row.originalAmount != nil,
+                  !existing.contains(current[index]) else { return nil }
+            return FinanceTransaction(
+                accountID: accountID, bookedAt: row.bookedAt, amount: row.amount,
+                originalAmount: row.originalAmount, merchantRaw: row.description, mcc: row.mcc,
+                source: .imported, fingerprint: current[index], isPending: row.isPending
+            )
+        }
         let currentKeys = Set(current)
+        let availableHistory = possible.filter { $0.fingerprint.map(currentKeys.contains) != true }
+        let forward = HoldMatcher.pairs(availableHistory.filter(\.isPending), plain.filter { !$0.isPending })
+        let reverse = HoldMatcher.pairs(plain.filter(\.isPending), availableHistory.filter { !$0.isPending })
+        let reservedIDs = Set(forward.map(\.hold.id)).union(reverse.map(\.posted.id))
         let shown = Set(previous).union(currentKeys)
         var matches: [Int: String] = [:]
         for index in indices {
@@ -344,13 +360,8 @@ public enum ImportDeduplicator {
             // Отдельный точный холд с актуальным названием оставляем повтору.
             if existing.contains(opposite) { continue }
             if existing.contains(key), !currentKeys.contains(key) { continue }
-            if existing.contains(current[index]), !active.contains(current[index]) {
-                // Удалённое проведение оставляет только отпечаток. Не возвращаем
-                // соседнее зачисление при повторном импорте той же выписки.
-                direct.insert(index)
-                continue
-            }
-            guard let candidates = byAmount[row.originalAmount] else { continue }
+            let deleted = existing.contains(current[index]) && !active.contains(current[index])
+            let candidates = byAmount[row.originalAmount] ?? []
             let transaction = FinanceTransaction(
                 accountID: accountID, bookedAt: row.bookedAt, amount: row.amount,
                 originalAmount: row.originalAmount, merchantRaw: row.description, mcc: row.mcc,
@@ -369,21 +380,25 @@ public enum ImportDeduplicator {
                 return candidate
             }
             let keys = candidates.compactMap { item -> String? in
-                guard let candidate = available(item),
+                guard !reservedIDs.contains(item.id), let candidate = available(item),
                       HoldMatcher.matches(hold: row.isPending ? transaction : item,
                                           posted: row.isPending ? item : transaction) else { return nil }
                 return candidate
             }
-            if keys.isEmpty && candidates.contains(where: { item in
+            // Удалённое проведение оставляет только отпечаток. Не принимаем
+            // его за новую покупку, когда ей подходит отдельный старый холд.
+            if keys.isEmpty && (deleted || candidates.contains(where: { item in
                 if item.isPending == row.isPending {
                     return item.fingerprint.map(currentKeys.contains) == true
                         && item.amount == fresh.amount && item.bookedAt == fresh.bookedAt
-                        && item.merchantRaw == fresh.merchantRaw && item.mcc == fresh.mcc
+                        && item.merchantRaw.lowercased().filter { !$0.isWhitespace }
+                            == fresh.merchantRaw.lowercased().filter { !$0.isWhitespace }
+                        && item.mcc == fresh.mcc
                 }
                 return available(item) != nil && HoldMatcher.matches(
                     hold: row.isPending ? fresh : item, posted: row.isPending ? item : fresh
                 )
-            }) {
+            })) {
                 direct.insert(index)
                 continue
             }
