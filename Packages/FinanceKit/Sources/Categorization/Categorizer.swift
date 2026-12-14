@@ -22,9 +22,10 @@ public struct CategorySuggestion: Hashable, Sendable {
     }
 }
 
-/// Подсказывает категорию для операции. Позже за этим протоколом встанет цепочка
-/// «правила → Core ML-модель → общий словарь мерчантов».
+/// Подбирает категорию для отдельной операции без изменения хранилища.
 public protocol Categorizer: Sendable {
+    /// Возвращает подсказку вместе с её основанием или `nil`, если выбрать категорию
+    /// нельзя. Отсутствие подсказки не даёт права сбросить категорию пользователя.
     func suggest(for transaction: FinanceTransaction) -> CategorySuggestion?
 }
 
@@ -44,6 +45,10 @@ public struct RuleCategorizer: Categorizer {
         ranks = sorted.map(\.rank)
     }
 
+    /// Проверяет признаки самой операции, включая направление платежа.
+    ///
+    /// При разборе группы используйте `apply(to:visible:)`. Он учитывает связанные
+    /// покупки при выборе стороны возврата и сохраняет закреплённый пользователем выбор.
     public func suggest(for transaction: FinanceTransaction) -> CategorySuggestion? {
         suggest(for: transaction, side: transaction.merchantSide)
     }

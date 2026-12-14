@@ -27,6 +27,10 @@ extension AppDatabase {
 
     /// Проверяем только отдельный файл, без соседних журналов исходной базы.
     /// Оба пути восстановления используют одни и те же проверки.
+    ///
+    /// - Parameter destination: свободный путь во временной папке. Миграции могут
+    ///   изменить этот файл, поэтому путь рабочей базы здесь недопустим.
+    /// - Returns: открытая очередь проверенной копии. Закройте её до удаления папки.
     static func validatedBackup(from url: URL, at destination: URL) throws -> DatabaseQueue {
         let files = FileManager.default
         guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
