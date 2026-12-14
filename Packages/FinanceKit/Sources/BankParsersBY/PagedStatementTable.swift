@@ -137,10 +137,14 @@ struct PagedStatementTable {
         cells: (Int) -> [String], isAnchor: ([String]) -> Bool
     ) -> Int {
         guard first > 0, first < lines.endIndex else { return first }
-        // У БНБ знак суммы может быть единственным словом прямо над числом.
-        if lines[first - 1].words.count == 1,
-           let column = amountColumns.first(where: { ["-", "−", "+"].contains(cells(first - 1)[$0]) }),
-           cells(first)[column].first?.isNumber == true,
+        // У БНБ оба знака могут стоять над датой. Каждый должен быть прямо над своей суммой.
+        let signs = cells(first - 1)
+        let amounts = cells(first)
+        let occupied = signs.indices.filter { !signs[$0].isEmpty }
+        if !occupied.isEmpty, occupied.allSatisfy({ column in
+            amountColumns.contains(column) && ["-", "−", "+"].contains(signs[column])
+                && amounts[column].first?.isNumber == true
+        }),
            lines[first].frame.minY - lines[first - 1].frame.maxY < lines[first - 1].frame.height {
             return first - 1
         }

@@ -206,14 +206,26 @@ struct StatementWrapTests {
         #expect(plan.newTransactions.filter { rule.matches($0) }.map(\.merchantRaw) == (hasTail ? [notes[1]] : []))
     }
 
-    @Test("БНБ сохраняет минус над первой датой листа в колонке суммы счёта", arguments: ["-", "−"])
-    func signAboveDate(_ minus: String) throws {
+    @Test("БНБ сохраняет минусы над первой датой листа в одной или обеих колонках сумм",
+          arguments: ["-", "−"], [false, true])
+    func signAboveDate(_ minus: String, _ bothColumns: Bool) throws {
         var pdf = fixture(.bnb, .amountWrap)
         let i = try #require(pdf.pages[2].firstIndex { $0.x == 379 && $0.text == "- 0.01" })
         pdf.pages[2][i].text = "0.01"
         pdf.text(minus, x: 379, y: 110)
+        if bothColumns {
+            let amount = try #require(pdf.pages[2].firstIndex { $0.x == 325 && $0.text == "-0.01" })
+            pdf.pages[2][amount].text = "0.01"
+            pdf.text(minus, x: 325, y: 110)
+            // В другой валюте парсер сохраняет исходную сумму, и можно проверить оба знака.
+            let currency = try #require(pdf.pages[2].firstIndex { $0.x == 339 && $0.text == "BYN" })
+            pdf.pages[2][currency].text = "USD"
+        }
         let statement = try parse(pdf, bank: .bnb)
         try checkRows(statement, bank: .bnb)
+        if bothColumns {
+            #expect(statement.rows.last?.originalAmount == Money(minorUnits: -1, currency: .usd))
+        }
         #expect(statement.warnings.isEmpty, "\(statement.warnings)")
     }
 
