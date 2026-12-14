@@ -84,22 +84,19 @@ public struct BNBBankParser: StatementParser {
                 let continuation = Self.continuation(
                     in: body, above: above, boundaries: lastBoundaries, currency: accountCurrency, table: table
                 )
-                // Соседние строки (знак и начало названия) уже учтены при
-                // проверке продолжения. Отдельно проверяем дальний перенос.
-                if let boundaries = lastBoundaries, !continuation.incomplete, !continuation.rows.isEmpty, above.isEmpty {
-                    // До первой даты на листе без шапки тоже может быть хвост предыдущей покупки.
-                    // Новые строки уже сверены с прежними границами во всех денежных колонках.
-                    let prefix = lines[..<start].reversed().prefix { line in
+                if let boundaries = lastBoundaries, !continuation.incomplete {
+                    // Ближние строки со знаками и названием уже вошли в проверенные операции.
+                    // Хвост предыдущего описания ищем выше них, до первого разрыва в колонке.
+                    let prefix = lines[..<above.startIndex].reversed().prefix { line in
                         let cells = TableExtractor.cells(of: line, boundaries: boundaries)
                         return !cells[3].isEmpty && cells.indices.allSatisfy { $0 == 3 || cells[$0].isEmpty }
                     }
-                    table.append(Array(prefix.reversed()) + Array(body), pageIndex: index, page: page, boundaries: boundaries) { cells in
-                        Self.looksLikeOperation(cells.filter { !$0.isEmpty }.joined(separator: " "))
-                    }
+                    table.appendPage(
+                        continuation.rows, prefix: Array(prefix.reversed()), body: lines[above.startIndex..<body.endIndex],
+                        pageIndex: index, page: page, boundaries: boundaries, previousIncludedPrefix: false
+                    )
                 } else {
-                    table.appendValidated(continuation.rows)
-                }
-                if continuation.incomplete {
+                    table.appendPartial(continuation.rows)
                     warnings.append(ParseWarning(
                         line: nil,
                         message: "Импорт неполный. Проверьте операции на странице \(index + 1) без шапки таблицы."

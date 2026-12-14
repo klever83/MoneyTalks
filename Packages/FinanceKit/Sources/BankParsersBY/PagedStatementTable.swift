@@ -8,8 +8,7 @@ struct PagedStatementTable {
     private let centerColumn: Int?
     private let amountColumns: [Int]
     private var pageEndingAtBottom: (index: Int, number: PrintedNumber?)?
-    /// В прежней версии хвост последней строки листа попадал в начало следующей.
-    /// Для сверки со старым импортом восстанавливаем строго эти две ячейки.
+    /// Для сверки со старым импортом восстанавливаем обе ячейки на границе листов.
     private(set) var previousCells: [Int: (boundary: Int, text: String)] = [:]
     private(set) var rows: [[String]] = []
     private(set) var warnings: [ParseWarning] = []
@@ -20,8 +19,8 @@ struct PagedStatementTable {
         self.amountColumns = amountColumns
     }
 
-    /// Продолжение без шапки уже прошло проверку по прежним границам.
-    mutating func appendValidated(_ continuation: [[String]]) {
+    /// При неполном разборе нельзя подтвердить соседство операций на стыке листов.
+    mutating func appendPartial(_ continuation: [[String]]) {
         rows += continuation
         pageEndingAtBottom = nil
     }
@@ -37,23 +36,32 @@ struct PagedStatementTable {
         let start = firstRowStart(in: lines, pageIndex: pageIndex, first: first, cells: cells, isAnchor: isAnchor)
         let body = joiningCents(Array(lines[start...]), boundaries: boundaries, isAnchor: isAnchor)
         let local = TableExtractor.rows(body, boundaries: boundaries, isAnchor: isAnchor)
-        if start > 0 {
+        appendPage(local, prefix: Array(lines[..<start]), body: lines[start...],
+                   pageIndex: pageIndex, page: page, boundaries: boundaries, previousIncludedPrefix: true)
+    }
+
+    mutating func appendPage(
+        _ local: [[String]], prefix: [TextLine], body: ArraySlice<TextLine>,
+        pageIndex: Int, page: TextPage, boundaries: [CGFloat], previousIncludedPrefix: Bool
+    ) {
+        if let line = prefix.first {
             let column = descriptionColumn
-            let fragment = cells(0)
-            let frame = lines[0].frame
+            let fragment = TableExtractor.cells(of: line, boundaries: boundaries)
+            let frame = line.frame
             // Перенос должен отдельно стоять у верхнего поля сразу после заполненного листа.
             // Смешанные колонки и фрагменты вплотную к новой строке оставляем на проверку.
             var attached = false
-            if start == 1, let previous = pageEndingAtBottom, previous.index == pageIndex - 1,
+            if prefix.count == 1, let previous = pageEndingAtBottom, previous.index == pageIndex - 1,
                page.uncertainWords == 0, PrintedNumber.consecutive(previous.number, PrintedNumber(page)),
                frame.minY < page.size.height * 0.2, onlyDescription(fragment),
                let last = rows.indices.last, !rows[last][column].isEmpty, rows[last][column] != "-",
                let next = local.first, !next[column].isEmpty, next[column] != "-" {
-                // Старая версия относила даже спорный фрагмент к следующей строке.
-                // Это нужно только для сверки с историей, а не для показа или категоризации.
+                // Без шапки БНБ раньше отбрасывал дальний фрагмент. В остальных
+                // случаях он попадал в следующую строку. Сверяем пару в обоих случаях.
                 previousCells[last] = (pageIndex, rows[last][column])
-                previousCells[last + 1] = (pageIndex, fragment[column] + " " + next[column])
-                if start == lines.endIndex || lines[start].frame.minY - frame.maxY >= frame.height {
+                let oldNext = previousIncludedPrefix ? fragment[column] + " " + next[column] : next[column]
+                previousCells[last + 1] = (pageIndex, oldNext)
+                if let first = body.first, first.frame.minY - frame.maxY >= frame.height {
                     rows[last][column] += " " + fragment[column]
                     attached = true
                 }
@@ -67,7 +75,7 @@ struct PagedStatementTable {
         }
 
         rows += local
-        if !local.isEmpty, page.uncertainWords == 0, let bottom = lines.last?.frame.maxY,
+        if !local.isEmpty, page.uncertainWords == 0, let bottom = body.last?.frame.maxY,
            bottom >= page.size.height * 0.85 {
             pageEndingAtBottom = (pageIndex, PrintedNumber(page))
         } else {
@@ -153,23 +161,28 @@ struct PagedStatementTable {
         cells: (Int) -> [String], isAnchor: ([String]) -> Bool
     ) -> Int {
         guard first > 0, first < lines.endIndex else { return first }
-        // У БНБ оба знака могут стоять над датой. Каждый должен быть прямо над своей суммой.
-        let signs = cells(first - 1)
-        let amounts = cells(first)
-        // Название магазина и остальные поля в этой строке не отменяют
-        // знак в денежной колонке. Не отбрасываем и спорный знак: невалидную
-        // комбинацию проверит разбор суммы, иначе расход стал бы доходом.
-        if amountColumns.contains(where: { column in
-            ["-", "−", "+"].contains(signs[column]) && !amounts[column].isEmpty
-        }) {
-            return first - 1
+        // У БНБ знаки двух сумм и название могут занимать разные строки.
+        // Включаем название между знаком и датой, оставляя текст выше знаков для проверки переноса.
+        var start = first
+        if !amountColumns.isEmpty {
+            let amounts = cells(first)
+            for i in (0..<first).reversed() {
+                let upper = cells(i)
+                if amountColumns.contains(where: { ["-", "−", "+"].contains(upper[$0]) && !amounts[$0].isEmpty }) {
+                    start = i
+                } else if !onlyDescription(upper) {
+                    break
+                }
+                // Для центрированных ячеек отдельно проверяем симметрию вокруг даты.
+                if centerColumn != nil { break }
+            }
+            if start < first { return start }
         }
         guard let centerColumn else { return first }
         guard pageIndex > 0 else { return 0 }
         let next = lines.indices.dropFirst(first + 1).first { isAnchor(cells($0)) } ?? lines.endIndex
         guard let center = (first..<next).first(where: { !cells($0)[centerColumn].isEmpty }) else { return first }
 
-        var start = first
         while start > 0 {
             let above = lines[start - 1].frame
             guard lines[start].frame.minY - above.maxY < above.height else { break }

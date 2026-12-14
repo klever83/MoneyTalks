@@ -482,6 +482,37 @@ struct StatementWrapTests {
         #expect(statement.warnings.isEmpty)
     }
 
+    @Test("БНБ без шапки сверяет пару старых описаний без удалённого фрагмента")
+    func previousVersionHeaderless() throws {
+        var pdf = fixture(.bnb, .pageWrap)
+        pdf.pages[2].removeAll { $0.y < 90 }
+        let rows = try parse(pdf, bank: .bnb).rows
+        try #require(rows.count == 3)
+        var old = rows
+        old[1].description = "EAST"
+        old[2].description = "SOUTH PART-SOUTH"
+        let account = Account.ID()
+        let previous = ImportDeduplicator.fingerprints(for: old, accountID: account)
+        let updated = ImportDeduplicator.split(rows, accountID: account, existing: Set(previous))
+        #expect(updated.new.isEmpty && updated.duplicates.count == 3)
+        let unpaired = ImportDeduplicator.split(rows, accountID: account, existing: [previous[1]])
+        #expect(unpaired.new.count == 3)
+    }
+
+    @Test("БНБ без шапки сохраняет хвост предыдущей покупки перед отдельным минусом новой")
+    func headerlessTailBeforeSign() throws {
+        var pdf = fixture(.bnb, .pageWrap)
+        pdf.pages[2].removeAll { $0.y < 90 }
+        let tail = try #require(pdf.pages[2].firstIndex { $0.text == "PART-EAST" })
+        pdf.pages[2][tail].y = 60
+        let amount = try #require(pdf.pages[2].firstIndex { $0.x == 379 && $0.text == "- 0.01" })
+        pdf.pages[2][amount].text = "0.01"
+        pdf.text("-", x: 379, y: 110)
+        let statement = try parse(pdf, bank: .bnb)
+        try checkRows(statement, bank: .bnb)
+        #expect(statement.warnings.isEmpty)
+    }
+
     @Test("Перенос и центрированное примечание новой операции не перемешиваются")
     func centeredNote() throws {
         var pdf = fixture(.alfabank, .pageWrap)

@@ -188,6 +188,26 @@ struct BNBBankParserTests {
         #expect(statement.warnings.isEmpty)
     }
 
+    @Test("При повторной шапке минусы на разных строках над названием сохраняются в обеих суммах",
+          arguments: ["-", "−"], ["BYN", "USD"])
+    func signsAboveShopWithHeader(sign: String, currency: String) throws {
+        var pdf = Self.continuation(netZero: false)
+        pdf.pages[2] += Self.statement().pages[2].filter { $0.y < 90 }
+        for i in pdf.pages[2].indices where pdf.pages[2][i].text == "- 0.01" {
+            pdf.pages[2][i].text = "0.01"
+        }
+        let code = try #require(pdf.pages[2].firstIndex { $0.x == 339 && $0.text == "BYN" })
+        pdf.pages[2][code].text = currency
+        pdf.text(sign, x: 325, y: 90)
+        pdf.text(sign, x: 379, y: 100)
+        pdf.text("SHOP", x: 263, y: 110)
+        let statement = try Self.parse(pdf)
+        #expect(statement.rows.map(\.amount.minorUnits) == [-1, 1_234, -1])
+        #expect(statement.rows.last?.originalAmount == (currency == "USD" ? Money(minorUnits: -1, currency: .usd) : nil))
+        #expect(statement.rows.last?.description == "SHOP SOUTH PART-SOUTH")
+        #expect(statement.warnings.isEmpty)
+    }
+
     @Test("Без повторной шапки дробную часть склеиваем до проверки суммы")
     func fractionInContinuation() throws {
         var pdf = Self.continuation(netZero: false)
