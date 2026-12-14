@@ -18,7 +18,9 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
         self.builtIn = builtIn
     }
 
+    /// При отмене задачи прекращает подбор категорий без частичного результата.
     public func categorize(_ transactions: [FinanceTransaction]) async throws -> [FinanceTransaction] {
+        try Task.checkCancellation()
         guard transactions.contains(where: Self.needsCategory) else { return transactions }
         var userRules = try await repository.rules()
         let visible: Set<FinanceCategory.ID>?
@@ -30,7 +32,10 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
             visible = nil
         }
         // Скрытая категория по MCC не должна уступать слабому совпадению в названии.
-        return RuleCategorizer(rules: userRules + builtIn).apply(to: transactions, visible: visible)
+        try Task.checkCancellation()
+        return try RuleCategorizer(rules: userRules + builtIn).apply(
+            to: transactions, visible: visible, checkCancellation: Task.checkCancellation
+        )
     }
 
     static func needsCategory(_ transaction: FinanceTransaction) -> Bool {
@@ -43,9 +48,14 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
 
 public extension RuleCategorizer {
     /// Проставляет подсказанные категории операциям без категории (см. `TransactionCategorizer`).
-    func apply(to transactions: [FinanceTransaction], visible: Set<FinanceCategory.ID>? = nil) -> [FinanceTransaction] {
+    /// - Parameter checkCancellation: проверяется перед подбором правил для каждой операции.
+    func apply(
+        to transactions: [FinanceTransaction], visible: Set<FinanceCategory.ID>? = nil,
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> [FinanceTransaction] {
         let sides = MerchantSides(transactions)
-        return transactions.map { transaction in
+        return try transactions.map { transaction in
+            try checkCancellation?()
             guard RuleBasedTransactionCategorizer.needsCategory(transaction),
                   let suggestion = suggest(for: transaction, side: sides.side(of: transaction)),
                   visible?.contains(suggestion.categoryID) != false else { return transaction }

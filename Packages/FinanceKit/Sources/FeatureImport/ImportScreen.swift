@@ -151,7 +151,9 @@ public struct ImportScreen: View {
                 }
                 .disabled(model.overlapBlocksImport || model.isPlanning || model.plan?.hasChanges != true)
             }
-        case .choosingBank:
+        case .choosingBank,
+             .working where model.isPlanning:
+            // Чтение и поиск пар можно прервать до записи в базу.
             ToolbarItem(placement: .cancellationAction) {
                 Button("Отмена") { model.reset() }
             }
