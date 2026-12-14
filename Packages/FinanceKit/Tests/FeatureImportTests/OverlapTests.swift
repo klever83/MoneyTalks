@@ -42,6 +42,39 @@ extension ImportModelTests {
         #expect(!model.overlapAccepted)
     }
 
+    @Test("Без периода сравниваем дни Минска даже после изменения типа счёта",
+          arguments: [true, false], [true, false])
+    func overlappingDay(lateFirst: Bool, changeKind: Bool) async throws {
+        let bank = BankInfo(id: "test.bank", name: "Тестбанк", country: "BY", hasOverlappingFormats: true)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = ExchangeRateKey.minsk
+        let day = calendar.startOfDay(for: Self.day)
+        func row(late: Bool) -> ParsedRow {
+            ParsedRow(bookedAt: day.addingTimeInterval(late ? 14 * 3600 : 0),
+                      amount: Self.rows[0].amount, description: late ? "Магазин" : "Покупка")
+        }
+        let first = makeModel(FakeParser(bank: bank, rows: [row(late: lateFirst)]))
+        let a = Task { await first.observeAccounts() }
+        let b = Task { await first.observeBatches() }
+        defer { a.cancel(); b.cancel() }
+        await first.open(try file())
+        try await waitUntil { !first.overlapBlocksImport }
+        await first.confirm()
+        try await waitUntil { first.accounts.count == 1 && first.batches.count == 1 }
+        if changeKind {
+            var card = try #require(first.accounts.first)
+            card.kind = .cash
+            try await accounts.save(card)
+        }
+        let second = makeModel(FakeParser(bank: bank, rows: [row(late: !lateFirst)]))
+        let c = Task { await second.observeAccounts() }
+        let d = Task { await second.observeBatches() }
+        defer { c.cancel(); d.cancel() }
+        try await waitUntil { second.accounts.count == 1 && second.batches.count == 1 }
+        await second.open(try file("other.csv", "Иной формат"))
+        #expect(second.overlaps.count == 1 && second.overlapBlocksImport)
+    }
+
     @Test("Предупреждения нет для другой валюты или непересекающегося периода", arguments: [true, false])
     func unrelatedPeriod(otherCurrency: Bool) async throws {
         let bank = BankInfo(id: "test.bank", name: "Тестбанк", country: "BY", hasOverlappingFormats: true)

@@ -89,13 +89,17 @@ final class ImportModel {
             dates.max().map { DateInterval(start: first, end: $0) }
         }) else { return [] }
         let candidates = Set(accounts.filter {
-            $0.currency == plan.account.currency && $0.deletedAt == nil && $0.kind != .cash
+            $0.currency == plan.account.currency && $0.deletedAt == nil
         }.map(\.id))
+        // По счёту банк может указывать только день, а по контракту — ещё и время.
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = ExchangeRateKey.minsk
         return batches.filter { batch in
             guard batch.bankName == plan.bank.name, batch.rolledBackAt == nil,
                   batch.transactionCount > 0, candidates.contains(batch.accountID),
                   let other = batch.period else { return false }
-            return period.start <= other.end && other.start <= period.end
+            return calendar.startOfDay(for: period.start) <= other.end
+                && calendar.startOfDay(for: other.start) <= period.end
         }
     }
 
