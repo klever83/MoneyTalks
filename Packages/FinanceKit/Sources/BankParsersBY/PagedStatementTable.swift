@@ -6,13 +6,15 @@ import StatementImport
 struct PagedStatementTable {
     private let descriptionColumn: Int
     private let centerColumn: Int?
-    private var pageEndingAtBottom: Int?
+    private let amountColumns: [Int]
+    private var pageEndingAtBottom: (index: Int, number: PrintedNumber?)?
     private(set) var rows: [[String]] = []
     private(set) var warnings: [ParseWarning] = []
 
-    init(descriptionColumn: Int, centerColumn: Int? = nil) {
+    init(descriptionColumn: Int, centerColumn: Int? = nil, amountColumns: [Int] = []) {
         self.descriptionColumn = descriptionColumn
         self.centerColumn = centerColumn
+        self.amountColumns = amountColumns
     }
 
     mutating func append(
@@ -24,17 +26,19 @@ struct PagedStatementTable {
         }
         let first = lines.indices.first { isAnchor(cells($0)) } ?? lines.endIndex
         let start = firstRowStart(in: lines, pageIndex: pageIndex, first: first, cells: cells, isAnchor: isAnchor)
-        let local = TableExtractor.rows(Array(lines[start...]), boundaries: boundaries, isAnchor: isAnchor)
+        let body = joiningCents(Array(lines[start...]), boundaries: boundaries, isAnchor: isAnchor)
+        let local = TableExtractor.rows(body, boundaries: boundaries, isAnchor: isAnchor)
         if start > 0 {
             let column = descriptionColumn
             let fragment = cells(0)
             let frame = lines[0].frame
             // Перенос должен отдельно стоять у верхнего поля сразу после заполненного листа.
             // Смешанные колонки и фрагменты вплотную к новой строке оставляем на проверку.
-            if start == 1, pageEndingAtBottom == pageIndex - 1, page.uncertainWords == 0,
+            if start == 1, let previous = pageEndingAtBottom, previous.index == pageIndex - 1,
+               page.uncertainWords == 0, PrintedNumber.consecutive(previous.number, PrintedNumber(page)),
                frame.minY < page.size.height * 0.2,
                start == lines.endIndex || lines[start].frame.minY - frame.maxY >= frame.height,
-               !fragment[column].isEmpty, fragment.indices.allSatisfy({ $0 == column || fragment[$0].isEmpty }),
+               onlyDescription(fragment),
                let last = rows.indices.last, !rows[last][column].isEmpty, rows[last][column] != "-",
                let next = local.first, !next[column].isEmpty, next[column] != "-" {
                 rows[last][column] += " " + fragment[column]
@@ -49,8 +53,75 @@ struct PagedStatementTable {
         rows += local
         if !local.isEmpty, page.uncertainWords == 0, let bottom = lines.last?.frame.maxY,
            bottom >= page.size.height * 0.85 {
-            pageEndingAtBottom = pageIndex
+            pageEndingAtBottom = (pageIndex, PrintedNumber(page))
+        } else {
+            pageEndingAtBottom = nil
         }
+    }
+
+    private func onlyDescription(_ cells: [String]) -> Bool {
+        !cells[descriptionColumn].isEmpty && cells.indices.allSatisfy { $0 == descriptionColumn || cells[$0].isEmpty }
+    }
+
+    /// Соседние листы PDF могут быть несоседними в выписке. Если нумерация есть
+    /// только с одной стороны разрыва, принадлежность фрагмента тоже не подтверждена.
+    private struct PrintedNumber {
+        let current: Int
+        let total: Int?
+
+        init?(_ page: TextPage) {
+            guard let footer = page.lines.last?.text else { return nil }
+            if let match = footer.wholeMatch(of: /(\d+) ?\/ ?(\d+)/),
+               let current = Int(match.1), let total = Int(match.2) {
+                self.current = current
+                self.total = total
+            } else if let match = footer.wholeMatch(of: /Стр\. (\d+)/), let current = Int(match.1) {
+                self.current = current
+                self.total = nil
+            } else {
+                return nil
+            }
+        }
+
+        static func consecutive(_ previous: Self?, _ next: Self?) -> Bool {
+            guard let previous, let next else { return previous == nil && next == nil }
+            return previous.current > 0 && next.current - 1 == previous.current
+                && next.total == previous.total && next.current <= (next.total ?? Int.max)
+        }
+    }
+
+    /// До склейки строк ещё можно отличить перенос «12.3» / «4» от пробела внутри «12.3 4».
+    /// Переносим только одну цифру из той же колонки, не пересекая дату новой операции.
+    private func joiningCents(
+        _ lines: [TextLine], boundaries: [CGFloat], isAnchor: ([String]) -> Bool
+    ) -> [TextLine] {
+        guard !amountColumns.isEmpty else { return lines }
+        func column(_ word: TextWord) -> Int {
+            boundaries.firstIndex { word.frame.midX < $0 } ?? boundaries.count
+        }
+        var result = lines
+        // Между двумя частями суммы Беларусбанк может печатать текст другой колонки.
+        var fractionLine: [Int: Int] = [:]
+        for (i, line) in lines.enumerated() {
+            let cells = TableExtractor.cells(of: line, boundaries: boundaries)
+            if isAnchor(cells) { fractionLine.removeAll() }
+            for amount in amountColumns where !cells[amount].isEmpty {
+                let upper = fractionLine.removeValue(forKey: amount)
+                if cells[amount].contains(/[0-9][.,][0-9]$/) {
+                    fractionLine[amount] = i
+                    continue
+                }
+                guard let upper, cells[amount].wholeMatch(of: /[0-9](?: [A-Z]{3})?/) != nil,
+                      let end = result[upper].words.lastIndex(where: { column($0) == amount }),
+                      let start = result[i].words.firstIndex(where: { column($0) == amount }) else { continue }
+                let above = result[upper].words[end].frame
+                let digit = result[i].words[start]
+                guard digit.frame.minY - above.maxY < above.height else { continue }
+                result[upper].words[end].text += digit.text
+                result[i].words.remove(at: start)
+            }
+        }
+        return result.filter { !$0.words.isEmpty }
     }
 
     /// В Альфе середина строки приходится на дату, в Беларусбанке — на «Приход/Расход».
@@ -60,7 +131,15 @@ struct PagedStatementTable {
         in lines: [TextLine], pageIndex: Int, first: Int,
         cells: (Int) -> [String], isAnchor: ([String]) -> Bool
     ) -> Int {
-        guard let centerColumn, first > 0, first < lines.endIndex else { return first }
+        guard first > 0, first < lines.endIndex else { return first }
+        // У БНБ знак суммы может быть единственным словом прямо над числом.
+        if lines[first - 1].words.count == 1,
+           let column = amountColumns.first(where: { ["-", "−", "+"].contains(cells(first - 1)[$0]) }),
+           cells(first)[column].first?.isNumber == true,
+           lines[first].frame.minY - lines[first - 1].frame.maxY < lines[first - 1].frame.height {
+            return first - 1
+        }
+        guard let centerColumn else { return first }
         guard pageIndex > 0 else { return 0 }
         let next = lines.indices.dropFirst(first + 1).first { isAnchor(cells($0)) } ?? lines.endIndex
         guard let center = (first..<next).first(where: { !cells($0)[centerColumn].isEmpty }) else { return first }
@@ -71,6 +150,9 @@ struct PagedStatementTable {
             guard lines[start].frame.minY - above.maxY < above.height else { break }
             let mirror = 2 * lines[center].frame.midY - above.midY
             let upper = cells(start - 1)
+            // После заполненного листа одной симметрии недостаточно: верхняя строка
+            // описания может быть хвостом предыдущей операции даже вплотную к дате.
+            if start == 1, pageEndingAtBottom?.index == pageIndex - 1, onlyDescription(upper) { break }
             guard (center..<next).contains(where: { index in
                 guard abs(lines[index].frame.midY - mirror) <= 1.5 else { return false }
                 let lower = cells(index)

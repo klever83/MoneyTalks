@@ -49,11 +49,11 @@ public struct BelarusbankParser: StatementParser {
                let start = BYDate.date(String(match.1)), let end = BYDate.date(String(match.2)) {
                 period = DateInterval(start: start, end: end.addingTimeInterval(86_399))
             }
-            if let match = text.firstMatch(of: /^Остаток на начало периода: (-?[\d ]+\.\d{2})/) {
-                opening = AmountParser.decimal(from: String(match.1))
+            if let match = text.wholeMatch(of: /Остаток на начало периода: (-?[\d ]+[.,]\d{2})(?: [A-Z]{3})?/) {
+                opening = StatementAmount.decimal(String(match.1))
             }
-            if let match = text.firstMatch(of: /^Остаток на конец периода: (-?[\d ]+\.\d{2})/) {
-                closing = AmountParser.decimal(from: String(match.1))
+            if let match = text.wholeMatch(of: /Остаток на конец периода: (-?[\d ]+[.,]\d{2})(?: [A-Z]{3})?/) {
+                closing = StatementAmount.decimal(String(match.1))
             }
         }
         guard let accountCurrency else { throw .missingColumn("Валюта счета") }
@@ -87,7 +87,10 @@ public struct BelarusbankParser: StatementParser {
                 && (index == fromData.count - 1 || fromData[index] < headerBoundaries[index + 1])
         }
         let boundaries = sameColumns ? fromData : headerBoundaries
-        var table = PagedStatementTable(descriptionColumn: Column.place.rawValue, centerColumn: Column.direction.rawValue)
+        var table = PagedStatementTable(
+            descriptionColumn: Column.place.rawValue, centerColumn: Column.direction.rawValue,
+            amountColumns: [Column.amount.rawValue, Column.accountAmount.rawValue]
+        )
         for (index, page) in layout.pages.enumerated() {
             table.append(pages[index], pageIndex: index, page: page, boundaries: boundaries) { cells in
                 cells[Column.performedAt.rawValue].wholeMatch(of: /\d{2}\.\d{2}\.\d{4}.*/) != nil
@@ -146,6 +149,8 @@ public struct BelarusbankParser: StatementParser {
                     message: "Сумма операций не сходится с балансом выписки: ожидалось \(closing), получилось \(total)"
                 ))
             }
+        } else {
+            warnings.append(BankParsersBY.noCheckWarning)
         }
 
         return ParsedStatement(

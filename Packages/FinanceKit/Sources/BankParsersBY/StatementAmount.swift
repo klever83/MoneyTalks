@@ -15,9 +15,9 @@ enum StatementAmount {
     /// В узких колонках БНБ и Беларусбанка после разделителя копейки могут перейти
     /// на новую строку. Между целыми числами пробел сохраняем для проверки разрядов.
     static func wrappedDecimal(_ text: String) -> Decimal? {
-        guard let match = text.wholeMatch(of: /([+-]?) ?([0-9][0-9 ]*(?:[.,] ?[0-9]{1,2})?)/) else { return nil }
+        guard let match = text.wholeMatch(of: /([+−-]?) ?([0-9][0-9 ]*(?:[.,] ?[0-9]{1,2})?)/) else { return nil }
         let number = match.2.replacingOccurrences(of: ". ", with: ".").replacingOccurrences(of: ", ", with: ",")
-        return decimal((match.1 == "-" ? "-" : "") + number)
+        return decimal((match.1 == "-" || match.1 == "−" ? "-" : "") + number)
     }
 
     static func money(_ text: String) -> Money? {

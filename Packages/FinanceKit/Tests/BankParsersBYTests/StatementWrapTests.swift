@@ -38,6 +38,11 @@ struct StatementWrapTests {
             pdf = BelinvestbankParserTests.card()
             pdf.pages = [pdf.pages[0].filter { $0.y < 236 }]
         }
+        if variant == .comma, bank == .alfabank || bank == .belarusbank {
+            for i in pdf.pages[0].indices where pdf.pages[0][i].text.contains("периода") {
+                pdf.pages[0][i].text = pdf.pages[0][i].text.replacingOccurrences(of: ".", with: ",")
+            }
+        }
 
         for i in 0...2 {
             let index = bank == .belinvestbank ? 2 - i : i
@@ -154,17 +159,22 @@ struct StatementWrapTests {
     @Test("Суммы и принадлежность каждого фрагмента описания", arguments: Bank.allCases, Variant.allCases)
     func rows(_ bank: Bank, _ variant: Variant) throws {
         let statement = try parse(fixture(bank, variant), bank: bank)
-        var notes = ["NORTH PART-NORTH", "EAST PART-EAST", "SOUTH PART-SOUTH"]
+        try checkRows(statement, bank: bank, big: variant == .thousands)
+        #expect(statement.warnings.isEmpty, "\(statement.warnings)")
+    }
+
+    private func checkRows(_ statement: ParsedStatement, bank: Bank, big: Bool = false, hasTail: Bool = true) throws {
+        let east = hasTail ? "EAST PART-EAST" : "EAST"
+        var notes = ["NORTH PART-NORTH", east, "SOUTH PART-SOUTH"]
         if bank == .belinvestbank { notes.reverse() }
         if bank == .belarusbank {
-            notes = ["Оплата NORTH PART-NORTH", "Возврат EAST PART-EAST", "Оплата SOUTH PART-SOUTH"]
+            notes = ["Оплата NORTH PART-NORTH", "Возврат \(east)", "Оплата SOUTH PART-SOUTH"]
         }
-        let amounts: [Int64] = [-1, variant == .thousands ? 123_456 : 1_234, -1]
+        let amounts: [Int64] = [-1, big ? 123_456 : 1_234, -1]
         #expect(statement.rows.map(\.description) == notes)
         #expect(statement.rows.map(\.amount.minorUnits) == amounts)
         #expect(statement.openingBalance?.minorUnits == 10_000)
-        #expect(statement.closingBalance?.minorUnits == (variant == .thousands ? 133_454 : 11_232))
-        #expect(statement.warnings.isEmpty, "\(statement.warnings)")
+        #expect(statement.closingBalance?.minorUnits == (big ? 133_454 : 11_232))
 
         let info = try #require(BankParsersBY.banks.first { $0.id == "by." + bank.rawValue })
         let plan = ImportPlanner.plan(
@@ -173,7 +183,80 @@ struct StatementWrapTests {
             recentTransactions: [], walletName: "Наличные"
         )
         let rule = CategoryRule(conditions: [.merchantContains("PART-EAST")], categoryID: FinanceCategory.ID(), origin: .user)
-        #expect(plan.newTransactions.filter { rule.matches($0) }.map(\.merchantRaw) == [notes[1]])
+        #expect(plan.newTransactions.map(\.merchantRaw) == notes)
+        #expect(plan.newTransactions.map(\.amount.minorUnits) == amounts)
+        #expect(plan.newTransactions.filter { rule.matches($0) }.map(\.merchantRaw) == (hasTail ? [notes[1]] : []))
+    }
+
+    @Test("БНБ сохраняет минус над первой датой листа в колонке суммы счёта", arguments: ["-", "−"])
+    func signAboveDate(_ minus: String) throws {
+        var pdf = fixture(.bnb, .amountWrap)
+        let i = try #require(pdf.pages[2].firstIndex { $0.x == 379 && $0.text == "- 0.01" })
+        pdf.pages[2][i].text = "0.01"
+        pdf.text(minus, x: 379, y: 110)
+        let statement = try parse(pdf, bank: .bnb)
+        try checkRows(statement, bank: .bnb)
+        #expect(statement.warnings.isEmpty, "\(statement.warnings)")
+    }
+
+    @Test("Неоднозначный остаток исключает сверку", arguments: [Bank.alfabank, .belarusbank])
+    func badBalance(_ bank: Bank) throws {
+        var pdf = fixture(bank, .comma)
+        let i = try #require(pdf.pages[0].firstIndex { $0.text.contains("конец периода") })
+        pdf.pages[0][i].text = pdf.pages[0][i].text.replacingOccurrences(of: "112,32", with: "112,321")
+        let statement = try parse(pdf, bank: bank)
+        #expect(statement.openingBalance?.minorUnits == 10_000)
+        #expect(statement.closingBalance == nil)
+        #expect(statement.warnings.contains { $0.message.contains("сверка не выполнена") })
+    }
+
+    @Test("Перенос между цифрами копеек", arguments: [Bank.bnb, .belarusbank], ["12.3", "12,3"])
+    func splitFraction(_ bank: Bank, _ first: String) throws {
+        var pdf = fixture(bank, .amountWrap)
+        let page = pdf.pages.count - 2
+        let upper = try #require(pdf.pages[page].firstIndex { $0.text == "12." })
+        let lower = try #require(pdf.pages[page].firstIndex { $0.text == "34" })
+        pdf.pages[page][upper].text = first
+        pdf.pages[page][lower].text = "4"
+        let statement = try parse(pdf, bank: bank)
+        try checkRows(statement, bank: bank)
+        #expect(statement.warnings.isEmpty, "\(statement.warnings)")
+    }
+
+    @Test("Пропуск в печатной нумерации запрещает перенос на соседний лист PDF",
+          arguments: [Bank.alfabank, .bnb, .belinvestbank])
+    func skippedPrintedPage(_ bank: Bank) throws {
+        var pdf = fixture(bank, .pageWrap)
+        let numbers = [
+            "1 / 2": "1 / 3", "2 / 2": "3 / 3",
+            "1/3": "1/4", "2/3": "2/4", "3/3": "4/4", "Стр. 2": "Стр. 3",
+        ]
+        for page in pdf.pages.indices {
+            for i in pdf.pages[page].indices {
+                if let value = numbers[pdf.pages[page][i].text] { pdf.pages[page][i].text = value }
+            }
+        }
+        let statement = try parse(pdf, bank: bank)
+        try checkRows(statement, bank: bank, hasTail: false)
+        #expect(statement.warnings.contains { $0.message.contains("Страница \(pdf.pages.count)") })
+    }
+
+    @Test("Альфа не присоединяет спорный фрагмент к новой операции и сохраняет её дату",
+          arguments: ["SOUTH", "20261001 SOUTH"])
+    func ambiguousCenteredNote(_ note: String) throws {
+        var pdf = fixture(.alfabank, .pageWrap)
+        let fragment = try #require(pdf.pages[1].firstIndex { $0.text == "PART-EAST" })
+        pdf.pages[1][fragment].y = 102
+        let next = try #require(pdf.pages[1].firstIndex { $0.text == "SOUTH" })
+        pdf.pages[1][next].text = note
+        let statement = try parse(pdf, bank: .alfabank)
+        try checkRows(statement, bank: .alfabank, hasTail: false)
+        let last = try #require(statement.rows.last)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "Europe/Minsk"))
+        let date = calendar.dateComponents([.year, .month, .day], from: last.bookedAt)
+        #expect(date == DateComponents(year: 2026, month: 10, day: note == "SOUTH" ? 3 : 1))
+        #expect(statement.warnings.contains { $0.message.contains("Страница 2") })
     }
 
     @Test("Начало примечания над первой датой выписки сохраняется без переноса с другого листа")
@@ -199,8 +282,7 @@ struct StatementWrapTests {
         var pdf = fixture(bank, .pageWrap)
         pdf.pages.insert([], at: pdf.pages.count - 1)
         let statement = try parse(pdf, bank: bank)
-        #expect(statement.rows.count == 3)
-        #expect(!statement.rows.contains { $0.description.contains("PART-EAST") })
+        try checkRows(statement, bank: bank, hasTail: false)
         #expect(statement.warnings.contains { $0.message.contains("Страница \(pdf.pages.count)") })
     }
 
@@ -214,7 +296,7 @@ struct StatementWrapTests {
     }
 
     @Test("Неоднозначная или повреждённая сумма пропускается с предупреждением",
-          arguments: Bank.allCases, ["1,234", "1.234", "1,2.34", "1 2.34", "12X34"])
+          arguments: Bank.allCases, ["1,234", "1.234", "1,2.34", "1 2.34", "12.3 4", "12X34"])
     func badAmount(_ bank: Bank, _ value: String) throws {
         var pdf = fixture(bank, .comma)
         let page = pdf.pages.count - 2

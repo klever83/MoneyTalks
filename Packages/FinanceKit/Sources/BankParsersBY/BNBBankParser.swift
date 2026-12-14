@@ -63,7 +63,7 @@ public struct BNBBankParser: StatementParser {
         guard let accountCurrency else { throw .missingColumn("Валюта счёта") }
 
         // Каждая страница таблицы со своей шапкой: колонки берутся по ней, а данные идут до номера страницы.
-        var table = PagedStatementTable(descriptionColumn: 3)
+        var table = PagedStatementTable(descriptionColumn: 3, amountColumns: [4, 5])
         for (index, page) in layout.pages.enumerated() {
             guard let header = Self.header(in: page.lines) else { continue }
             let boundaries = TableExtractor.columnBoundaries(for: Array(page.lines[header]), minGap: 4)

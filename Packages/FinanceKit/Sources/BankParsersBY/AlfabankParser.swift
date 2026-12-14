@@ -46,11 +46,11 @@ public struct AlfabankParser: StatementParser {
                let start = BYDate.date(String(match.1)), let end = BYDate.date(String(match.2)) {
                 period = DateInterval(start: start, end: end.addingTimeInterval(86_399))
             }
-            if opening == nil, let match = text.firstMatch(of: /^Баланс на начало периода (-?[\d ]*\d(?:\.\d+)?) [A-Z]{3}/) {
-                opening = AmountParser.decimal(from: String(match.1))
+            if opening == nil, let match = text.firstMatch(of: /^Баланс на начало периода ([-0-9., ]+) [A-Z]{3}\b/) {
+                opening = StatementAmount.decimal(String(match.1))
             }
-            if closing == nil, let match = text.firstMatch(of: /^Баланс на конец периода (-?[\d ]*\d(?:\.\d+)?) [A-Z]{3}/) {
-                closing = AmountParser.decimal(from: String(match.1))
+            if closing == nil, let match = text.firstMatch(of: /^Баланс на конец периода ([-0-9., ]+) [A-Z]{3}\b/) {
+                closing = StatementAmount.decimal(String(match.1))
             }
             if card == nil, text.hasPrefix("Привязанные карты"), let match = text.firstMatch(of: /\(\d\*+(\d{4})\)/) {
                 card = String(match.1)
@@ -113,6 +113,8 @@ public struct AlfabankParser: StatementParser {
                     message: "Сумма операций не сходится с балансом выписки: ожидалось \(closing), получилось \(total)"
                 ))
             }
+        } else {
+            warnings.append(BankParsersBY.noCheckWarning)
         }
 
         return ParsedStatement(
