@@ -13,7 +13,7 @@ struct BackupDocumentTests {
         try files.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? files.removeItem(at: root) }
 
-        let document = try BackupDocument(in: root)
+        let document = try BackupDocument(in: BackupExportDirectory(root: root))
         try Data([1]).write(to: document.url)
         let legacy = root.appendingPathComponent("MoneyTalks-\(UUID()).sqlite")
         try Data([2]).write(to: legacy)
@@ -43,12 +43,41 @@ struct BackupDocumentTests {
         #expect(files.fileExists(atPath: linkedFolder.path))
     }
 
-    @Test("Повторная инициализация при живом процессе не прерывает экспорт")
+    @Test("Содержимое чужого файла и ссылка рядом со снимком остаются на месте")
+    func unrelatedContents() throws {
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        let document = try BackupDocument(in: BackupExportDirectory(root: root))
+        try Data([1]).write(to: document.url)
+        let journal = URL(fileURLWithPath: document.url.path + "-wal")
+        try Data([2]).write(to: journal)
+        let folder = document.url.deletingLastPathComponent()
+        let kept = folder.appendingPathComponent("keep.txt")
+        try Data([3]).write(to: kept)
+        let link = folder.appendingPathComponent("MoneyTalks-2020-01-01.sqlite")
+        try files.createSymbolicLink(at: link, withDestinationURL: kept)
+
+        BackupDocument.cleanAbandoned(in: root)
+        document.remove()
+        #expect(!files.fileExists(atPath: document.url.path))
+        #expect(!files.fileExists(atPath: journal.path))
+        #expect(try Data(contentsOf: kept) == Data([3]))
+        #expect(try files.destinationOfSymbolicLink(atPath: link.path) == kept.path)
+    }
+
+    @Test("Повторная инициализация в одном процессе не прерывает экспорт")
     func active() throws {
-        let first = try BackupDocument()
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        let abandoned = root.appendingPathComponent("MoneyTalks-\(UUID()).sqlite")
+        try Data([0]).write(to: abandoned)
+        let directory = BackupExportDirectory(root: root)
+        #expect(!files.fileExists(atPath: abandoned.path))
+        let first = try BackupDocument(in: directory)
         try Data([1]).write(to: first.url)
-        prepareBackupExports()
-        let next = try BackupDocument()
+        let next = try BackupDocument(in: directory)
         try Data([2]).write(to: next.url)
         #expect(try Data(contentsOf: first.url) == Data([1]))
         first.remove()

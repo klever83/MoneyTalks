@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -5,8 +6,26 @@ import UniformTypeIdentifiers
 import UIKit
 #endif
 
-/// Вызывается до открытия рабочей базы, включая путь восстановления после сбоя.
-package func prepareBackupExports() { BackupDocument.prepareForLaunch() }
+/// Готовим общую папку до открытия базы, в том числе при запуске в режиме восстановления.
+package func prepareBackupExports() { _ = BackupExportDirectory.shared }
+
+/// Один экземпляр на весь процесс. Повторный запуск сцены не затронет
+/// файл, который в это время сохраняется в другом окне.
+struct BackupExportDirectory: Sendable {
+    #if os(iOS)
+    static let shared = Self(root: FileManager.default.temporaryDirectory)
+    #else
+    // Вне контейнера приложения не сканируем общую временную папку Mac.
+    static let shared = Self(root: FileManager.default.temporaryDirectory, clean: false)
+    #endif
+
+    let root: URL
+
+    init(root: URL, clean: Bool = true) {
+        self.root = root
+        if clean { BackupDocument.cleanAbandoned(in: root) }
+    }
+}
 
 /// Экспорт владеет одной временной папкой. Её имя отделяет наши снимки
 /// от документов, которые система передала приложению через «Открыть в».
@@ -16,21 +35,8 @@ final class BackupDocument: FileDocument {
 
     private static let prefix = "MoneyTalks-export-"
 
-    /// Единожды за процесс до открытия базы, в том числе при запуске
-    /// в режиме восстановления. Вторая сцена не удалит действующую копию.
-    static func prepareForLaunch() {
-        _ = prepared
-    }
-
-    private static let prepared: Void = {
-        #if os(iOS)
-        cleanAbandoned(in: FileManager.default.temporaryDirectory)
-        #endif
-    }()
-
-    init(in root: URL = FileManager.default.temporaryDirectory, date: Date = .now) throws {
-        Self.prepareForLaunch()
-        let folder = root.appendingPathComponent(Self.prefix + UUID().uuidString, isDirectory: true)
+    init(in directory: BackupExportDirectory = .shared, date: Date = .now) throws {
+        let folder = directory.root.appendingPathComponent(Self.prefix + UUID().uuidString, isDirectory: true)
         url = folder.appendingPathComponent(BackupModel.fileName(on: date))
         var attributes: [FileAttributeKey: Any] = [:]
         #if os(iOS)
@@ -61,7 +67,7 @@ final class BackupDocument: FileDocument {
                   let info = try? path.resourceValues(forKeys: keys), info.isSymbolicLink == false else { continue }
             if info.isDirectory == true, name.hasPrefix(prefix),
                UUID(uuidString: String(name.dropFirst(prefix.count))) != nil {
-                try? files.removeItem(at: path)
+                removeSnapshot(in: path)
             } else if info.isRegularFile == true, let suffix = suffixes.first(where: name.hasSuffix),
                       UUID(uuidString: String(name.dropFirst("MoneyTalks-".count).dropLast(suffix.count))) != nil {
                 try? files.removeItem(at: path)
@@ -69,9 +75,27 @@ final class BackupDocument: FileDocument {
         }
     }
 
-    func remove() {
-        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+    /// Даже в нашей папке не удаляем посторонние файлы и ссылки. rmdir
+    /// не затронет содержимое, появившееся после чтения списка.
+    private static func removeSnapshot(in folder: URL) {
+        let files = FileManager.default
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isRegularFileKey]
+        guard let directory = try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              directory.isDirectory == true, directory.isSymbolicLink == false,
+              let contents = try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys))
+        else { return }
+        let name = /MoneyTalks-[0-9]{4}-[0-9]{2}-[0-9]{2}\.sqlite(?:-wal|-shm|-journal)?/
+        for item in contents where item.lastPathComponent.wholeMatch(of: name) != nil {
+            guard let info = try? item.resourceValues(forKeys: keys), info.isSymbolicLink == false,
+                  info.isRegularFile == true else { continue }
+            try? files.removeItem(at: item)
+        }
+        folder.withUnsafeFileSystemRepresentation { path in
+            if let path { _ = Darwin.rmdir(path) }
+        }
     }
+
+    func remove() { Self.removeSnapshot(in: url.deletingLastPathComponent()) }
 
     deinit { remove() }
 }
