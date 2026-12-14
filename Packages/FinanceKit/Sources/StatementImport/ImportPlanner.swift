@@ -171,7 +171,7 @@ public enum ImportPlanner {
             new: imported,
             existing: accountTransactions.filter { $0.accountID == account.id },
             statementFingerprints: Set(ImportDeduplicator.fingerprints(for: statement.rows, accountID: account.id)),
-            period: statement.period
+            period: statement.warnings.allSatisfy(\.isInformational) ? statement.period : nil
         )
         imported.removeAll { holds.alreadyPosted.contains($0.id) }
         for index in imported.indices {

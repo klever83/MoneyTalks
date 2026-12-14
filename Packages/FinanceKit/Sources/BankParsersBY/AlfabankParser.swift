@@ -81,6 +81,7 @@ public struct AlfabankParser: StatementParser {
             // Карточная операция: «20261104 MINSK Покупка товара / …», дата совершения в начале.
             // В пределах 60 дней год может отличаться максимум на один. Иначе это просто номер.
             if let match = note.firstMatch(of: /^(\d{4})(\d{2})(\d{2})\s/),
+               !note[match.range.upperBound...].lowercased().hasPrefix("перевод"),
                let year = Int(match.1), abs(year - BYDate.calendar.component(.year, from: postedAt)) <= 1 {
                 guard let date = BYDate.date(year: match.1, month: match.2, day: match.3) else {
                     warnings.append(ParseWarning(line: nil, message: "Неверная дата операции №\(index + 1): \(match.1)\(match.2)\(match.3)"))

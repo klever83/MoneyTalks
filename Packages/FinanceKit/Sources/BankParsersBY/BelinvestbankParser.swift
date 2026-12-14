@@ -151,8 +151,11 @@ public struct BelinvestbankParser: StatementParser {
             warnings.append(BankParsersBY.noCheckWarning)
         }
 
-        let closing = chain.first?.balance
-        let opening = chain.last.map { $0.balance - $0.total }
+        // Если пропустили проведённую операцию, из остатков соседних строк
+        // нельзя восстановить начальный или конечный баланс счёта.
+        let complete = chain.count + blocked == table.count
+        let closing = complete ? chain.first?.balance : nil
+        let opening = complete ? chain.last.map { $0.balance - $0.total } : nil
         return ParsedStatement(
             accountHint: AccountHint(maskedNumber: card, currency: accountCurrency),
             period: period,

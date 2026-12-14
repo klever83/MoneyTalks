@@ -84,18 +84,24 @@ public struct BSBBankParser: StatementParser {
         var previousBalance: Decimal?
         var lastBalance: Decimal?
         var overdraftRepayments = 0
+        var skippedOperation = false
         for (index, cells) in table.enumerated() {
             guard let postedAt = Self.date(cells[0]),
                   let bookedAt = cells[1].isEmpty ? postedAt : Self.date(cells[1])
             else {
                 // Для знака следующей операции нужен остаток непосредственно перед ней.
+                skippedOperation = true
                 previousBalance = AmountParser.decimal(from: cells[8])
-                warnings.append(ParseWarning(line: nil, message: "Неверная дата операции №\(index + 1): \(cells[0]) | \(cells[1])"))
+                warnings.append(ParseWarning(
+                    line: nil,
+                    message: "Не удалось разобрать операцию №\(index + 1) из-за неверной даты \(cells[0]) | \(cells[1])"
+                ))
                 continue
             }
             guard let amount = AmountParser.decimal(from: cells[7]),
                   let balance = AmountParser.decimal(from: cells[8])
             else {
+                skippedOperation = true
                 warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
                 continue
             }
@@ -156,7 +162,7 @@ public struct BSBBankParser: StatementParser {
         }
 
         let card = cards.max { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key }?.key
-        let closing = lastBalance
+        let closing = skippedOperation ? nil : lastBalance
         let opening = closing.map { $0 - income + expense }
         return ParsedStatement(
             accountHint: AccountHint(maskedNumber: card, currency: currency),

@@ -1,5 +1,6 @@
 @testable import BankParsersBY
 import Foundation
+import Domain
 import StatementImport
 import Testing
 
@@ -42,13 +43,13 @@ struct BYDateTests {
         check(result, original, omitting: 3, invalid: "20240230")
     }
 
-    @Test("Альфа сохраняет восьмизначный номер в начале примечания")
-    func alfaReference() throws {
+    @Test("Альфа сохраняет восьмизначный номер в начале примечания", arguments: ["12345678", "20261234", "20261005"])
+    func alfaReference(_ reference: String) throws {
         var pdf = AlfabankParserTests.statement()
-        try pdf.replace("Зачисление перевода TEST PAYOUT от 05.10.2026", with: "12345678 Перевод")
+        try pdf.replace("Зачисление перевода TEST PAYOUT от 05.10.2026", with: "\(reference) Перевод")
         let result = try AlfabankParserTests.parse(pdf)
         let row = try #require(result.rows.dropFirst().first)
-        #expect(row.description == "12345678 Перевод")
+        #expect(row.description == "\(reference) Перевод")
         #expect(row.bookedAt == BYDate.date("06.10.2026"))
         #expect(result.warnings.isEmpty)
     }
@@ -64,6 +65,26 @@ struct BYDateTests {
         check(result, original, omitting: 1, invalid: invalid)
     }
 
+    @Test("Пропуск строки с неверной датой не подтверждает отмену сохранённого холда")
+    func incompleteStatement() throws {
+        var pdf = BNBBankParserTests.statement()
+        try pdf.replace("31.10.2026", with: "31.09.2026", page: 2)
+        let result = try BNBBankParserTests.parse(pdf)
+        let account = Account(name: "Карта", kind: .card, currency: .byn)
+        let hold = FinanceTransaction(
+            accountID: account.id, bookedAt: try #require(BYDate.date("01.10.2026")),
+            amount: Money(minorUnits: -441, currency: .byn), merchantRaw: "SHOP TEST",
+            source: .imported, isPending: true
+        )
+        let plan = ImportPlanner.plan(
+            statement: result, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
+            existingFingerprints: [], existingAccounts: [account], earliestTransactionDate: hold.bookedAt,
+            recentTransactions: [], accountTransactions: [hold], walletName: "Наличные"
+        )
+        #expect(!result.warnings.isEmpty)
+        #expect(plan.cancelledHolds.isEmpty)
+    }
+
     @Test("БСБ не подменяет ошибочную дату транзакции датой операции", arguments: ["30-02-2024", "2024-02-30"])
     func bsbTransaction(_ invalid: String) throws {
         var pdf = BSBBankParserTests.statement()
@@ -74,6 +95,7 @@ struct BYDateTests {
         try pdf.replace("11-10-2026", with: invalid, x: 172)
         let result = try BSBBankParserTests.parse(pdf)
         check(result, original, omitting: 1, invalid: invalid)
+        #expect(result.openingBalance == nil && result.closingBalance == nil)
     }
 
     @Test("БСБ проверяет дату операции и при наличии даты транзакции", arguments: ["30-02-2024", "2024-02-30"])
@@ -128,6 +150,7 @@ struct BYDateTests {
         try pdf.replace(invalid.contains(":") ? "23:59:59" : "2024-02-29", with: invalid)
         let result = try BelinvestbankParserTests.parseCard(pdf)
         check(result, original, omitting: 2, invalid: invalid)
+        #expect(result.openingBalance == nil && result.closingBalance == nil)
     }
 
     @Test("Оплати предупреждает о несуществующей дате операции")
