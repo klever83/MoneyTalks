@@ -56,10 +56,22 @@ public enum ImportDeduplicator {
         var new: [(row: ParsedRow, fingerprint: String)] = []
         var duplicates: [ParsedRow] = []
         var fingerprints: Set<String> = []
+        fileprivate var uncertain: Set<Int> = []
+        var deferredCount = 0
         var previousStatus: [String: (fingerprint: String, description: String)] = [:]
 
-        /// Для замены холда требуем обе строки на стыке. В неполной выписке
-        /// одиночный старый отпечаток может только отложить проведение.
+        /// Отпечатки удалённых строк нужны для дедупликации, но не должны
+        /// подменять описание при поиске действующего холда.
+        mutating func limitStatusChanges(to transactions: [FinanceTransaction]) {
+            guard !previousStatus.isEmpty else { return }
+            let active = Set(transactions.compactMap { $0.deletedAt == nil ? $0.fingerprint : nil })
+            previousStatus = previousStatus.filter { _, old in
+                let key = old.fingerprint
+                return active.contains(key.hasPrefix("p") ? String(key.dropFirst()) : "p" + key)
+            }
+        }
+
+        /// Для замены холда по прежнему описанию требуем обе строки на стыке.
         func forHoldMatching(_ item: FinanceTransaction) -> FinanceTransaction {
             guard let key = item.fingerprint, let previous = previousStatus[key] else { return item }
             var copy = item
@@ -77,11 +89,13 @@ public enum ImportDeduplicator {
         let matched = matchingFingerprints(
             rows, accountID: accountID, existing: existing, incomplete: incomplete, result: &result
         )
-        for (row, fingerprint) in zip(rows, matched) {
+        for (index, fingerprint) in matched.enumerated() {
             if existing.contains(fingerprint) {
-                result.duplicates.append(row)
+                result.duplicates.append(rows[index])
+            } else if result.uncertain.contains(index) {
+                result.deferredCount += 1
             } else {
-                result.new.append((row, fingerprint))
+                result.new.append((rows[index], fingerprint))
             }
         }
         result.fingerprints = Set(matched)
@@ -114,12 +128,13 @@ public enum ImportDeduplicator {
             }
         }
         if incomplete {
-            // Соседняя строка могла не пройти разбор. Для отсрочки проверим
-            // точный отпечаток старого холда, не меняя отпечаток самой покупки.
-            for indices in boundaries.values where indices.count == 1 {
-                let index = indices[0]
-                if !rows[index].isPending, existing.contains("p" + previous[index]) {
-                    changedStatus.insert(index)
+            // Без соседней строки прежний отпечаток может относиться и к списанию,
+            // и к холду. Не записываем спорную строку до проверки полной выписки.
+            for index in rows.indices where previous[index] != current[index] {
+                let key = previous[index]
+                let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
+                if existing.contains(key) || existing.contains(alternate) {
+                    result.uncertain.insert(index)
                 }
             }
         }
@@ -146,6 +161,8 @@ public enum ImportDeduplicator {
         // проверена до сверки со старыми описаниями.
         guard paired.allSatisfy({ existing.contains(corrected[$0]) }),
               existing.intersection(corrected).count >= existing.intersection(current).count else { return current }
+        result.uncertain.subtract(paired)
+        result.uncertain.subtract(changedStatus)
         for index in changedStatus {
             let key = corrected[index]
             let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key

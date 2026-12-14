@@ -151,7 +151,7 @@ public enum ImportPlanner {
             )
         }
         let incomplete = statement.warnings.contains { !$0.isInformational }
-        let split = ImportDeduplicator.resolve(
+        var split = ImportDeduplicator.resolve(
             statement.rows, accountID: account.id, existing: existingFingerprints, incomplete: incomplete
         )
         var imported = split.new.map { row, fingerprint in
@@ -175,6 +175,8 @@ public enum ImportPlanner {
 
         // Холды: проведённые строки заменяют сохранённые холды, а холды старой выписки,
         // уже сохранённые проведёнными, не импортируются.
+        let accountHistory = accountTransactions.filter { $0.accountID == account.id }
+        split.limitStatusChanges(to: accountHistory)
         let exactOnly: Set<FinanceTransaction.ID> = split.previousStatus.isEmpty ? [] : Set(imported.compactMap { item in
             guard let key = item.fingerprint, split.previousStatus[key] != nil else { return nil }
             return item.id
@@ -183,7 +185,7 @@ public enum ImportPlanner {
         // проведение холда. Не снимаем его ни по совпадению, ни по давности.
         let holds = HoldMatcher.resolve(
             new: split.previousStatus.isEmpty ? imported : imported.map(split.forHoldMatching),
-            existing: accountTransactions.filter { $0.accountID == account.id },
+            existing: accountHistory,
             statementFingerprints: split.fingerprints,
             period: statement.period,
             incomplete: incomplete,
@@ -191,13 +193,14 @@ public enum ImportPlanner {
         )
         imported.removeAll { holds.alreadyPosted.contains($0.id) }
         var statement = statement
-        if !holds.deferred.isEmpty {
+        let deferredCount = holds.deferred.count + split.deferredCount
+        if deferredCount > 0 {
             // До полной выписки не списываем сумму второй раз и не удаляем старый холд.
             // Отложенные строки не получают отпечатка и доступны при повторном импорте.
             imported.removeAll { holds.deferred.contains($0.id) }
             statement.warnings.append(ParseWarning(
                 line: nil,
-                message: "Отложены операции, похожие на сохранённые холды (\(holds.deferred.count)). Импортируйте полную выписку без ошибок."
+                message: "Отложены операции с возможными дублями или холдами (\(deferredCount)). Импортируйте полную выписку без ошибок."
             ))
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false

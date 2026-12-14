@@ -336,6 +336,53 @@ struct StatementWrapTests {
         #expect(retry.replacedHolds.map(\.id) == [hold.id])
     }
 
+    @Test("БНБ не дублирует прежнее списание на стыке без соседней строки", arguments: [false, true])
+    func incompletePreviousPurchase(deletedHold: Bool) throws {
+        var pdf = fixture(.bnb, .pageWrap)
+        let complete = try parse(pdf, bank: .bnb)
+        let (account, fingerprints, hold) = try previousHold(in: complete)
+        var previous = fingerprints
+        var item = hold
+        if deletedHold {
+            // Отпечаток удалённого холда остаётся, но в балансе есть только другой, действующий.
+            item.bookedAt = hold.bookedAt.addingTimeInterval(-3600)
+            item.merchantRaw = complete.rows[2].description
+            item.fingerprint = "p-other"
+            previous.insert("p-other")
+        } else {
+            let hash = try #require(hold.fingerprint)
+            item.isPending = false
+            item.fingerprint = String(hash.dropFirst())
+            previous.remove(hash)
+            previous.insert(String(hash.dropFirst()))
+        }
+        let amount = try #require(pdf.pages[1].firstIndex { $0.x == 379 && $0.y == 769 })
+        pdf.pages[1][amount].text = "12X34"
+        let incomplete = try parse(pdf, bank: .bnb)
+        func plan(_ statement: ParsedStatement, added: [FinanceTransaction] = []) -> ImportPlan {
+            ImportPlanner.plan(
+                statement: statement, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
+                existingFingerprints: previous.union(added.compactMap(\.fingerprint)), existingAccounts: [account],
+                earliestTransactionDate: complete.rows.first?.bookedAt, recentTransactions: [],
+                accountTransactions: [item] + added, walletName: "Наличные"
+            )
+        }
+        let partial = plan(incomplete)
+        #expect(partial.duplicates == 1)
+        #expect(partial.transactionsToSave.isEmpty)
+        #expect(partial.supersededHolds.isEmpty)
+        #expect(!partial.updatesOpeningBalance)
+        #expect(partial.statement.warnings.contains { $0.message.contains("Отложены") })
+        let retry = plan(complete, added: partial.transactionsToSave)
+        if deletedHold {
+            #expect(retry.replacedHolds.map(\.id) == [item.id])
+            #expect(retry.newTransactions.map(\.merchantRaw) == ["SOUTH PART-SOUTH"])
+        } else {
+            #expect(retry.duplicates == 3)
+            #expect(retry.newTransactions.isEmpty)
+        }
+    }
+
     @Test("Соседний холд с другим отпечатком не заменяет и не откладывает покупку на стыке страниц",
           arguments: [false, true])
     func previousVersionExactOnly(incomplete: Bool) throws {
