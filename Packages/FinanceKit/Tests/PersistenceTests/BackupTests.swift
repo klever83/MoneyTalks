@@ -126,6 +126,10 @@ final class BackupTests: Sendable {
 
     @Test("Повреждение схемы, ссылок или истории миграций не меняет рабочие данные", arguments: [
         "DROP TABLE exchangeRates",
+        "CREATE UNIQUE INDEX grdb_legacy ON accounts(currencyCode)",
+        "DELETE FROM transactions; UPDATE accounts SET id = X'01'",
+        "UPDATE transactions SET transferPairID = X'01'",
+        "UPDATE accounts SET updatedAt = 'invalid-date'",
         "ALTER TABLE exchangeRates RENAME COLUMN bynRate TO wrong",
         "DROP INDEX transactions_booked_at",
         "UPDATE transactions SET accountID = randomblob(16)",

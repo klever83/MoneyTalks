@@ -60,6 +60,7 @@ extension AppDatabase {
             try source.read { db in
                 guard try migrator.hasCompletedMigrations(db) else { throw BackupError.notBackup }
                 try validateContents(db, migrator: migrator)
+                try validateRecords(db)
             }
             return source
         } catch let error as BackupError {
@@ -79,6 +80,48 @@ extension AppDatabase {
             throw BackupError.notBackup
         }
         try db.checkForeignKeys()
+        // GRDB при сравнении схем пропускает имена со своим префиксом.
+        // В наших миграциях допустима только служебная таблица истории.
+        let extras = try Int.fetchOne(db, sql: """
+            SELECT COUNT(*) FROM sqlite_master WHERE lower(name) GLOB 'grdb_*'
+                AND NOT (type = 'table' AND name = 'grdb_migrations')
+            """)
+        guard extras == 0 else { throw BackupError.notBackup }
+
+        // В схеме MoneyTalks все BLOB — UUID, включая ссылки, которых нет
+        // в Codable-записи. Проверяем до чтения строк миграциями старых баз.
+        let tables = try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table'")
+        for table in tables {
+            let ids = try db.columns(in: table).filter { $0.type.uppercased() == "BLOB" }
+            guard !ids.isEmpty else { continue }
+            let invalid: String = ids.map { column -> String in
+                let field = column.name.quotedDatabaseIdentifier
+                return "(\(field) IS NOT NULL AND (typeof(\(field)) != 'blob' OR length(\(field)) != 16))"
+            }.joined(separator: " OR ")
+            let query: String = "SELECT 1 FROM \(table.quotedDatabaseIdentifier) WHERE \(invalid) LIMIT 1"
+            guard try Int.fetchOne(db, sql: query) == nil else { throw BackupError.notBackup }
+        }
+    }
+
+    /// Проверка SQLite не проверяет Swift-типы. Декодируем по одной записи,
+    /// чтобы не держать в памяти всю историю операций.
+    private static func validateRecords(_ db: Database) throws {
+        func decode<T: FetchableRecord & TableRecord>(_ type: T.Type) throws {
+            let cursor = try T.fetchCursor(db)
+            while try cursor.next() != nil {}
+        }
+        try decode(AccountRecord.self)
+        try decode(CategoryRecord.self)
+        try decode(TransactionRecord.self)
+        try decode(CategoryRuleRecord.self)
+        try decode(ImportBatchRecord.self)
+        struct Rate: Decodable, FetchableRecord, TableRecord {
+            static let databaseTableName = "exchangeRates"
+            let currencyCode: String
+            let day: String
+            let bynRate: String
+        }
+        try decode(Rate.self)
     }
 }
 
