@@ -88,7 +88,7 @@ final class ImportModel {
     /// У прежних импортов формат неизвестен. Поэтому предупреждаем о возможном
     /// пересечении и оставляем пользователю выбор, не объединяя разные счета.
     var overlaps: [ImportBatch] {
-        guard let plan, plan.bank.hasOverlappingFormats, !plan.newTransactions.isEmpty else { return [] }
+        guard let plan, plan.bank.hasOverlappingFormats, plan.hasChanges else { return [] }
         let dates = plan.statement.rows.map(\.bookedAt)
         guard let period = plan.statement.period ?? dates.min().flatMap({ first in
             dates.max().map { DateInterval(start: first, end: $0) }
