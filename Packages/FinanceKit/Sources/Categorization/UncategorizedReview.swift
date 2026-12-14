@@ -6,6 +6,8 @@ public enum UncategorizedReview {
         public enum ID: Hashable, Sendable {
             /// Операции одного мерчанта (ключ `MerchantNormalizer.key`), покупки вместе с возвратами.
             case merchant(String)
+            /// Поступления от той же организации разбираются отдельно.
+            case income(String)
             /// Операция без мерчанта в описании: переводы, ЕРИП, платежи из приложения банка.
             /// За что она, по выписке не видно, поэтому разбирается отдельно.
             case single(FinanceTransaction.ID)
@@ -18,15 +20,16 @@ public enum UncategorizedReview {
         public let transactions: [FinanceTransaction]
         /// Суммы по валютам, сначала самая большая по модулю.
         public let totals: [Money]
-        /// Категории расходов, а не доходов. У мерчанта с покупками (среди всех операций, не только
-        /// ожидающих) и возвраты получают категорию расходов: возврат в «Кафе» уменьшает расход на кафе,
-        /// так их считает аналитика и так раскладывает правило мерчанта при импорте.
         public let isExpense: Bool
 
-        /// Для группы можно создать правило «всегда так»: у неё есть мерчант.
-        public var canCreateRule: Bool {
-            if case .merchant = id { true } else { false }
+        package var merchantKey: String? {
+            switch id {
+            case .merchant(let key), .income(let key): key
+            case .single: nil
+            }
         }
+
+        public var canCreateRule: Bool { merchantKey != nil }
     }
 
     /// Результат разбора группы: правило «всегда так», если его просили, и операции с новой категорией.
@@ -42,28 +45,21 @@ public enum UncategorizedReview {
 
     /// Группы операций без категории: сначала мерчанты с наибольшим числом операций,
     /// потом операции без мерчанта, новые сверху.
-    /// - Parameter transactions: все операции: по ним видно, есть ли у мерчанта покупки.
     public static func groups(_ transactions: [FinanceTransaction]) -> [Group] {
+        let sides = MerchantSides(transactions)
         let pending = transactions.filter(isPending).sorted { $0.bookedAt > $1.bookedAt }
         var order: [Group.ID] = []
         var buckets: [Group.ID: [FinanceTransaction]] = [:]
         for transaction in pending {
-            let id: Group.ID = AlwaysRule.merchantKey(for: transaction).map { .merchant($0) } ?? .single(transaction.id)
+            let id = sides.groupID(for: transaction) ?? .single(transaction.id)
             if buckets[id] == nil { order.append(id) }
             buckets[id, default: []].append(transaction)
         }
-        let pendingKeys = Set(order.compactMap { id -> String? in
-            if case .merchant(let key) = id { key } else { nil }
-        })
-        let keysWithPurchases = Set(transactions.compactMap { transaction -> String? in
-            guard transaction.amount.isNegative, transaction.kind != .transfer, transaction.deletedAt == nil else { return nil }
-            guard let key = AlwaysRule.merchantKey(for: transaction) else { return nil }
-            return pendingKeys.contains(key) ? key : nil
-        })
         let groups = order.map { id in
             let items = buckets[id] ?? []
             let isExpense: Bool = switch id {
-            case .merchant(let key): keysWithPurchases.contains(key)
+            case .merchant: true
+            case .income: false
             case .single: items.first?.amount.isNegative ?? true
             }
             return Group(
@@ -83,42 +79,23 @@ public enum UncategorizedReview {
         return merchants + groups.filter { !$0.canCreateRule }
     }
 
-    /// Категория для всей группы.
-    ///
-    /// С `always` и мерчантом получается правило «всегда так» для мерчанта, а операции группы
-    /// (это все его операции без категории) не закрепляются: так же их разложит правило при импорте.
-    /// У мерчанта без покупок правило только для поступлений: доходная категория не должна
-    /// достаться будущим покупкам. Без правила категория закрепляется за операциями группы как ручной выбор.
+    /// С правилом выбор касается только этой стороны мерчанта. Без него
+    /// закрепляем категорию за показанными операциями как ручной выбор.
     public static func assign(
         _ group: Group,
         to categoryID: FinanceCategory.ID,
         always: Bool,
         rules: [CategoryRule]
     ) -> Assignment {
-        if always, group.canCreateRule, let rule = rule(for: group, categoryID: categoryID, existing: rules) {
-            return Assignment(rule: rule, updated: group.transactions.map { transaction in
-                var transaction = transaction
-                transaction.categoryID = categoryID
-                return transaction
-            })
-        }
-        return Assignment(rule: nil, updated: group.transactions.map { transaction in
+        let rule = always ? group.merchantKey.map {
+            AlwaysRule.make(key: $0, side: group.isExpense ? .expense : .income, categoryID: categoryID, existing: rules)
+        } : nil
+        return Assignment(rule: rule, updated: group.transactions.map { transaction in
             var transaction = transaction
             transaction.categoryID = categoryID
-            transaction.categoryLocked = true
+            transaction.categoryLocked = rule == nil
             return transaction
         })
-    }
-
-    private static func rule(for group: Group, categoryID: FinanceCategory.ID, existing: [CategoryRule]) -> CategoryRule? {
-        guard let sample = group.transactions.first,
-              var rule = AlwaysRule.make(for: sample, categoryID: categoryID, existing: existing) else { return nil }
-        guard !group.isExpense else { return rule }
-        rule.conditions.append(.amountSign(.positive))
-        let previous = existing.first { $0.origin == .user && $0.conditions == rule.conditions }
-        rule.id = previous?.id ?? CategoryRule.ID()
-        rule.priority = previous?.priority ?? 0
-        return rule
     }
 
     private static func totals(of transactions: [FinanceTransaction]) -> [Money] {

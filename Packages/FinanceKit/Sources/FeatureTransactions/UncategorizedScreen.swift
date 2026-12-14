@@ -42,6 +42,10 @@ final class UncategorizedViewModel {
         QuickReview.queue(groups, snoozedUntil: snoozedUntil, now: now)
     }
 
+    func side(of transaction: FinanceTransaction) -> FinanceCategory.Kind {
+        suggestionIndex.sides.side(of: transaction)
+    }
+
     func suggestions(for group: UncategorizedReview.Group, categories: [FinanceCategory]) -> [FinanceCategory.ID] {
         QuickReview.suggestions(for: group, index: suggestionIndex, categories: categories)
     }
@@ -87,7 +91,7 @@ final class UncategorizedViewModel {
 
     func observe() async {
         do {
-            // Все операции, а не только без категории: по ним видно, есть ли у мерчанта покупки.
+            // Для подсказок и возвратов нужны и уже разобранные покупки.
             for try await items in transactionRepository.observeTransactions(TransactionQuery()) {
                 suggestionIndex = QuickReview.SuggestionIndex(items)
                 groups = UncategorizedReview.groups(items)
@@ -137,8 +141,6 @@ struct UncategorizedScreen: View {
                     }
                 } header: {
                     Text("По мерчантам")
-                } footer: {
-                    Text("Категория применится ко всем операциям мерчанта.")
                 }
             }
             if !review.singles.isEmpty {
@@ -244,14 +246,15 @@ private struct AssignCategorySheet: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                if group.canCreateRule {
+                if let key = group.merchantKey {
                     Section {
-                        Toggle("Всегда так для «\(group.title)»", isOn: $always)
+                        Toggle("Всегда так для «\(key.capitalized)»", isOn: $always)
                     } footer: {
                         if always {
-                            Text("Следующие операции этого мерчанта получат категорию сами.")
+                            let side: FinanceCategory.Kind = group.isExpense ? .expense : .income
+                            Text(side.ruleScope(group.transactions.count))
                         } else {
-                            Text("Категория достанется только этим операциям.")
+                            Text("Операций: \(group.transactions.count)")
                         }
                     }
                 }

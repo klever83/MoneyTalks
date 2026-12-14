@@ -140,8 +140,11 @@ struct QuickReviewView: View {
         switch step {
         case .merchant(let group):
             VStack(alignment: .leading, spacing: 16) {
-                header(title: group.title, count: group.transactions.count, totals: group.totals)
+                header(title: group.merchantKey?.capitalized ?? group.title, count: group.transactions.count, totals: group.totals)
                 samples(group.transactions)
+                Text(FinanceCategory.Kind.expense.ruleScope(group.transactions.count))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
                 Text("Что это за место?")
                     .font(.headline)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 150))], spacing: 8) {

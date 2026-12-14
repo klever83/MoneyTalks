@@ -8,6 +8,7 @@ struct AlwaysOffer: Identifiable {
     let rule: CategoryRule
     /// Мерчант для показа: `Evroopt`.
     let merchant: String
+    let side: FinanceCategory.Kind
     let category: FinanceCategory?
     /// Прошлые операции мерчанта, которым правило поменяет категорию.
     let past: [FinanceTransaction]
@@ -81,6 +82,8 @@ struct TransactionDetailView: View {
         )
         let edited = binding.wrappedValue.applied(to: transaction)
         let isTransfer = transaction.kind == .transfer
+        let item = edited ?? transaction
+        let isRefund = !item.amount.isNegative && model.review.side(of: item) == .expense
 
         Form {
             Section {
@@ -89,7 +92,11 @@ struct TransactionDetailView: View {
                 } else {
                     Picker("Тип", selection: binding.isExpense) {
                         Text("Расход").tag(true)
-                        Text("Доход").tag(false)
+                        if isRefund {
+                            Text("Возврат").tag(false)
+                        } else {
+                            Text("Доход").tag(false)
+                        }
                     }
                     .pickerStyle(.segmented)
                     LabeledContent("Сумма") {
@@ -120,7 +127,7 @@ struct TransactionDetailView: View {
                 } else {
                     Picker("Категория", selection: binding.categoryID) {
                         Text("Без категории").tag(FinanceCategory.ID?.none)
-                        ForEach(categories(isExpense: binding.wrappedValue.isExpense, current: transaction.categoryID), id: \.category.id) { item in
+                        ForEach(categories(isExpense: binding.wrappedValue.isExpense || isRefund, current: transaction.categoryID), id: \.category.id) { item in
                             CategoryPickerLabel(category: item.category, depth: item.depth).tag(Optional(item.category.id))
                         }
                     }
@@ -194,6 +201,8 @@ struct TransactionDetailView: View {
             }
             Button(offer.past.isEmpty ? "Всегда так" : "Всегда, только для новых") { accept(offer, applyToPast: false) }
             Button("Только эту операцию", role: .cancel) {}
+        } message: { offer in
+            Text(offer.side.ruleScope(offer.past.count))
         }
     }
 
@@ -218,10 +227,13 @@ struct TransactionDetailView: View {
     }
 }
 
-extension CategoryRule.Condition {
-    /// Ключ мерчанта для показа в предложении «всегда так»: `yandex go` → `Yandex Go`.
-    var merchantKeyTitle: String? {
-        guard case let .merchantKey(key) = self else { return nil }
-        return key.capitalized(with: Locale(identifier: "ru_BY"))
+extension FinanceCategory.Kind {
+    func ruleScope(_ count: Int) -> String {
+        switch self {
+        case .expense:
+            String(localized: "Расходы и возвраты на всех счетах. Подходящих операций в истории: \(count).")
+        case .income:
+            String(localized: "Поступления без возвратов на всех счетах. Подходящих операций в истории: \(count).")
+        }
     }
 }

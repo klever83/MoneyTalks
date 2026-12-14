@@ -119,7 +119,7 @@ struct TransactionsViewModelTests {
         edited.categoryID = gifts
         let offer = try #require(await model.save(edited, original: current))
         #expect(offer.past.map(\.id) == [pastAuto.id])
-        #expect(offer.rule.conditions == [.merchantKey("evroopt")])
+        #expect(offer.rule.conditions == [.merchantKey("evroopt"), .merchantSide(.expense)])
 
         let afterSave = try await transactions.transactions(TransactionQuery())
         #expect(afterSave.first { $0.id == current.id }?.categoryLocked == true)
@@ -136,6 +136,34 @@ struct TransactionsViewModelTests {
         let categorizer = RuleBasedTransactionCategorizer(repository: rules)
         let next = try await categorizer.categorize([imported("EVROOPT 99 BREST", account: account)])
         #expect(next.first?.categoryID == gifts)
+    }
+
+    @Test("Редактор возврата предлагает только покупки и возвраты, а при подтверждении уважает новое закрепление")
+    func refundOffer() async throws {
+        let account = try await cardAccount()
+        let purchase = imported("LUNA", account: account)
+        let refund = imported("Возврат LUNA", account: account, minor: 500)
+        let income = imported("LUNA", account: account, minor: 500)
+        try await transactions.save([purchase, refund, income])
+        var edited = refund
+        edited.categoryID = gifts
+        let offer = try #require(await model.save(edited, original: refund))
+        #expect(offer.side == .expense && offer.past.map(\.id) == [purchase.id])
+        var locked = purchase
+        locked.categoryLocked = true
+        try await transactions.save([locked])
+        await model.acceptAlways(offer, applyToPast: true)
+
+        var receipt = income
+        receipt.categoryID = FinanceCategory.systemID(for: "salary")
+        let incoming = try #require(await model.save(receipt, original: income))
+        #expect(incoming.side == .income && incoming.past.isEmpty)
+        await model.acceptAlways(incoming, applyToPast: false)
+        let saved = try await transactions.transactions(TransactionQuery())
+        let kept = try #require(saved.first { $0.id == purchase.id })
+        #expect(kept.categoryLocked && kept.categoryID == nil)
+        #expect(saved.first { $0.id == refund.id }?.categoryID == gifts)
+        #expect(Set(try await rules.rules()) == [offer.rule, incoming.rule])
     }
 
     @Test("Повторное «всегда так» для того же мерчанта обновляет правило, а не дублирует")
@@ -196,7 +224,7 @@ struct TransactionsViewModelTests {
 
         let saved = try await transactions.transactions(TransactionQuery())
         #expect(Set(saved.filter { $0.categoryID == gifts }.map(\.id)) == [first.id, second.id])
-        #expect(try await rules.rules().map(\.conditions) == [[.merchantKey("kofemaniya")]])
+        #expect(try await rules.rules().map(\.conditions) == [[.merchantKey("kofemaniya"), .merchantSide(.expense)]])
     }
 
     @Test("Анкета: очередь мерчантов, «Не знаю» откладывает, MOBILE BANK становится переводами")

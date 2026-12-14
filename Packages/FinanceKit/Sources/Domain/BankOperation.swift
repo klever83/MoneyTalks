@@ -1,5 +1,28 @@
 import Foundation
 
+package extension FinanceTransaction {
+    /// Возврат покупки уменьшает расходы, хотя сумма в выписке положительная.
+    var merchantSide: FinanceCategory.Kind {
+        if amount.isNegative { return .expense }
+        return merchantRaw.contains(/(?i)\b(?:возврат|refund)\b/) ? .expense : .income
+    }
+
+    /// «Возврат» уже исключён нормализатором. Убираем и составную пометку банка,
+    /// не меняя нормализацию сохранённых ключей и отпечатков операций.
+    var ruleMerchantKey: String {
+        guard kind != .transfer, transferPairID == nil, deletedAt == nil, !amount.isZero,
+              !BankOperation.isFee(merchantRaw), !BankOperation.isCashOperation(self),
+              !OwnTransfers.matches(self), !TransferWords.appear(in: merchantRaw) else { return "" }
+        // У некоторых банков вместо названия места остаётся только вид услуги.
+        if merchantRaw.contains(/(?i)\b(?:р2р|person to person|между счетами физических лиц|услуг банка|единого вознаграждения)\b/) {
+            return ""
+        }
+        guard !amount.isNegative else { return MerchantNormalizer.key(merchantRaw) }
+        let name = merchantRaw.replacing(/(?i)\b(?:возврат\s+(?:покупки|товара)|refund)\b/, with: " ")
+        return MerchantNormalizer.key(name)
+    }
+}
+
 /// Общие признаки для импорта и применения правил к ранее загруженным операциям.
 package enum BankOperation {
     /// Отдельная строка комиссии Белинвестбанка содержит и название самой покупки.
@@ -17,7 +40,7 @@ package enum BankOperation {
     /// «NO FEE» в описании P2P Приорбанка значит обратное и комиссией не считается.
     package static func isFee(_ text: String) -> Bool {
         let lowered = text.lowercased().replacingOccurrences(of: "no fee", with: "")
-        return lowered.contains("комисс") || lowered.contains("плата за") || lowered.contains(/\bfee\b/)
+        return lowered.contains("комисс") || lowered.contains(/\bплата за\b/) || lowered.contains(/\bfee\b/)
     }
 
     package static func isCashOperation(_ transaction: FinanceTransaction) -> Bool {

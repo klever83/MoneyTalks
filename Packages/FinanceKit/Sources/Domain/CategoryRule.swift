@@ -23,6 +23,8 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
         /// Ключ мерчанта (`MerchantNormalizer.key`) совпадает: правило «всегда так» из правки категории.
         /// `EVROOPT 123 MINSK BY` и `EVROOPT 45 GRODNO` дают один ключ.
         case merchantKey(String)
+        /// Покупки вместе с возвратами либо прочие поступления. Старые правила по знаку сохраняют свой смысл.
+        case merchantSide(FinanceCategory.Kind)
         case mccRange(ClosedRange<Int>)
         case amountSign(Sign)
         case account(Account.ID)
@@ -52,7 +54,7 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
         var cached: String?
         return matches(transaction) {
             if let cached { return cached }
-            let key = MerchantNormalizer.key(transaction.merchantRaw)
+            let key = transaction.ruleMerchantKey
             cached = key
             return key
         }
@@ -61,16 +63,29 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
     /// Проверка с уже посчитанным ключом мерчанта: при переборе многих правил ключ считается
     /// один раз на операцию, а не на каждое правило.
     public func matches(_ transaction: FinanceTransaction, merchantKey: () -> String) -> Bool {
-        !conditions.isEmpty && conditions.allSatisfy { $0.matches(transaction, merchantKey: merchantKey) }
+        matches(transaction, merchantKey: merchantKey, side: transaction.merchantSide)
+    }
+
+    /// При разборе выписки сторона может учитывать покупку из той же партии.
+    package func matches(
+        _ transaction: FinanceTransaction, merchantKey: () -> String, side: FinanceCategory.Kind
+    ) -> Bool {
+        !conditions.isEmpty && conditions.allSatisfy { $0.matches(transaction, merchantKey: merchantKey, side: side) }
     }
 }
 
 extension CategoryRule.Condition {
     public func matches(_ transaction: FinanceTransaction) -> Bool {
-        matches(transaction) { MerchantNormalizer.key(transaction.merchantRaw) }
+        matches(transaction) { transaction.ruleMerchantKey }
     }
 
     public func matches(_ transaction: FinanceTransaction, merchantKey: () -> String) -> Bool {
+        matches(transaction, merchantKey: merchantKey, side: transaction.merchantSide)
+    }
+
+    fileprivate func matches(
+        _ transaction: FinanceTransaction, merchantKey: () -> String, side: FinanceCategory.Kind
+    ) -> Bool {
         switch self {
         case .merchantContains(let text):
             transaction.merchantNormalized.localizedCaseInsensitiveContains(text)
@@ -82,6 +97,8 @@ extension CategoryRule.Condition {
                 || Self.containsWord(word, in: transaction.merchantRaw)
         case .merchantKey(let key):
             !key.isEmpty && merchantKey() == key.lowercased()
+        case .merchantSide(let expected):
+            !transaction.amount.isZero && side == expected
         case .mccRange(let range):
             transaction.mcc.map(range.contains) ?? false
         case .amountSign(.negative):

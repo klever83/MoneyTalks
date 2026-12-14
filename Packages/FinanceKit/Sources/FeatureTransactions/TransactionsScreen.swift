@@ -132,17 +132,20 @@ final class TransactionsViewModel {
         }
         do {
             try await transactionRepository.save([edited])
-            guard categoryChanged, edited.kind != .transfer, let categoryID = edited.categoryID else { return nil }
+            guard categoryChanged, let categoryID = edited.categoryID,
+                  let key = AlwaysRule.merchantKey(for: edited) else { return nil }
             let rules = try await ruleRepository.rules()
-            guard let rule = AlwaysRule.make(for: edited, categoryID: categoryID, existing: rules) else { return nil }
-            let past = AlwaysRule.affected(
-                by: rule,
-                in: try await transactionRepository.transactions(TransactionQuery())
-            ).filter { $0.id != edited.id }
+            let all = try await transactionRepository.transactions(TransactionQuery())
+            let side = MerchantSides(all).side(of: edited)
+            let category = categories.first { $0.id == categoryID }
+            guard category == nil || category?.kind == side else { return nil }
+            let rule = AlwaysRule.make(key: key, side: side, categoryID: categoryID, existing: rules)
+            let past = AlwaysRule.affected(by: rule, in: all, existing: rules)
             return AlwaysOffer(
                 rule: rule,
-                merchant: rule.conditions.compactMap(\.merchantKeyTitle).first ?? edited.merchantNormalized,
-                category: categories.first { $0.id == categoryID },
+                merchant: key.capitalized(with: Locale(identifier: "ru_BY")),
+                side: side,
+                category: category,
                 past: past
             )
         } catch {
@@ -155,14 +158,22 @@ final class TransactionsViewModel {
     /// Прошлые операции не закрепляются: это решение правила, а не ручной выбор.
     func acceptAlways(_ offer: AlwaysOffer, applyToPast: Bool) async {
         do {
-            try await ruleRepository.save(offer.rule)
-            guard applyToPast, !offer.past.isEmpty else { return }
-            let updated = offer.past.map { transaction in
+            guard applyToPast, !offer.past.isEmpty else {
+                try await ruleRepository.save(offer.rule)
+                return
+            }
+            // За время показа диалога операцию могли закрепить или удалить.
+            let shown = Set(offer.past.map(\.id))
+            let past = AlwaysRule.affected(
+                by: offer.rule, in: try await transactionRepository.transactions(TransactionQuery()),
+                existing: try await ruleRepository.rules()
+            )
+            let updated = past.filter { shown.contains($0.id) }.map { transaction in
                 var transaction = transaction
                 transaction.categoryID = offer.rule.categoryID
                 return transaction
             }
-            try await transactionRepository.save(updated)
+            try await transactionRepository.save(updated, with: offer.rule)
         } catch {
             errorMessage = error.localizedDescription
         }

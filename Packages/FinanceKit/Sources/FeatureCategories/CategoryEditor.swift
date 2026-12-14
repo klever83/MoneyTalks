@@ -182,6 +182,10 @@ extension CategoryRule {
                 "«\(text)»"
             case .mccRange(let range):
                 range.lowerBound == range.upperBound ? "MCC \(range.lowerBound)" : "MCC \(range.lowerBound)–\(range.upperBound)"
+            case .merchantSide(.expense):
+                String(localized: "расходы и возвраты")
+            case .merchantSide(.income):
+                String(localized: "поступления без возвратов")
             case .amountSign(.negative):
                 String(localized: "расход")
             case .amountSign(.positive):

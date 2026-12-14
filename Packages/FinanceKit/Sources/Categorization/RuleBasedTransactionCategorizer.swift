@@ -44,9 +44,10 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
 public extension RuleCategorizer {
     /// Проставляет подсказанные категории операциям без категории (см. `TransactionCategorizer`).
     func apply(to transactions: [FinanceTransaction], visible: Set<FinanceCategory.ID>? = nil) -> [FinanceTransaction] {
-        transactions.map { transaction in
+        let sides = MerchantSides(transactions)
+        return transactions.map { transaction in
             guard RuleBasedTransactionCategorizer.needsCategory(transaction),
-                  let suggestion = suggest(for: transaction),
+                  let suggestion = suggest(for: transaction, side: sides.side(of: transaction)),
                   visible?.contains(suggestion.categoryID) != false else { return transaction }
             var categorized = transaction
             categorized.categoryID = suggestion.categoryID
