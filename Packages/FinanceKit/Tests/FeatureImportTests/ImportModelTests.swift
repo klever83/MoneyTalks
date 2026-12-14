@@ -183,6 +183,25 @@ final class ImportModelTests {
         }
     }
 
+    @Test("Если чтение не удалось, собственная копия остаётся для повторной попытки")
+    func unreadableCopy() async throws {
+        let docs = folder.appendingPathComponent("Documents")
+        let manager = FileManager.default
+        try manager.createDirectory(at: docs.appendingPathComponent("Inbox"), withIntermediateDirectories: true)
+        let url = try file("Documents/Inbox/statement.csv")
+        try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+        defer { try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
+        // При запуске от root ограничение чтения может игнорироваться.
+        guard !manager.isReadableFile(atPath: url.path) else { return }
+        let model = makeModel()
+        await model.open(url, source: .openIn, inbox: ImportModel.Inbox(documents: docs))
+        guard case .failed = model.phase else {
+            Issue.record("Ожидалась ошибка чтения")
+            return
+        }
+        #expect(manager.fileExists(atPath: url.path))
+    }
+
     @Test("Внешние оригиналы сохраняются при выборе, отмене, Open In и ошибке")
     func externalFiles() async throws {
         let model = makeModel()
