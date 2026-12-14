@@ -157,15 +157,16 @@ struct AccountsViewModelTests {
         #expect(result.openingBalance == Money(minorUnits: 6050, currency: .byn))
     }
 
-    @Test("После подтверждения с пустым полем можно явно вернуть остаток с 65 на 70 BYN")
-    func clearedBalanceAfterConflict() async throws {
+    @Test("После подтверждения можно явно вернуть остаток с 65 на 70 BYN",
+          arguments: ["", "70", "70,00", "70.00"])
+    func clearedBalanceAfterConflict(previousText: String) async throws {
         let card = Account(name: "Карта", kind: .card, currency: .byn, openingBalance: Money(70, currency: .byn))
         let repository = RecoveringAccounts(card: card)
         let model = AccountsViewModel(repository: repository)
         await model.observe()
         await model.observeBalances()
         var draft = AccountDraft(card)
-        draft.setBalanceText("", current: model.balance(of: card))
+        draft.setBalanceText(previousText, current: model.balance(of: card))
         draft.name = "Моё имя"
 
         var external = card
@@ -178,7 +179,11 @@ struct AccountsViewModelTests {
         let pending = try #require(draft.edit)
         #expect(pending.conflicts(with: external, balance: current))
         draft.keepChanges(over: external, balance: current)
-        #expect(draft.enteredBalance == "" && draft.edit?.balance == nil)
+        #expect(draft.enteredBalance == (previousText.isEmpty ? "" : nil))
+        #expect(draft.edit?.balance == nil)
+        let untouched = try #require(draft.edit)
+        #expect(try untouched.applying(to: external, balance: current).openingBalance == current)
+        draft.setBalanceText("", current: current)
         draft.setBalanceText("70", current: current)
         let edit = try #require(draft.edit)
         #expect(edit.balance?.from == Money(65, currency: .byn))

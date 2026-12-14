@@ -45,10 +45,14 @@ struct AccountDraft {
     mutating func keepChanges(over current: Account, balance: Money) {
         guard current.id == original.id, current.deletedAt == nil, current.currency == original.currency,
               balance.currency == original.currency else { return }
-        if enteredBalance == "" {
-            balanceAtInput = nil
-        } else if edit?.balance != nil {
+        // Если пользователь только повторил прежнюю сумму, подставляем
+        // свежий остаток. Следующий ввод сравниваем с ним, даже если
+        // пользователь снова укажет сумму из исходной версии счёта.
+        if let edit, let change = edit.balance, change.to != balance {
             balanceAtInput = balance
+        } else if edit != nil {
+            balanceAtInput = nil
+            if enteredBalance != "" { enteredBalance = nil }
         }
         if editedName == original.name { name = current.name }
         if kind == original.kind { kind = current.kind }
