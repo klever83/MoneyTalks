@@ -127,6 +127,25 @@ struct ImportPlannerTests {
         )
     }
 
+    @Test("Дата проведения сохраняется при пересчёте превью и не меняет отпечаток")
+    func postedAt() throws {
+        var statement = statement
+        let account = ImportPlanner.proposedAccount(for: statement, bank: bank)
+        let original = plan(account: account)
+        let cash = try #require(original.links.first { $0.kind == .cash })
+        let posted = start.addingTimeInterval(86_400)
+        statement.rows[1].postedAt = posted
+        let recalculated = ImportPlanner.plan(
+            statement: statement, bank: bank, account: account, isNewAccount: true,
+            existingFingerprints: [], existingAccounts: [], earliestTransactionDate: nil,
+            recentTransactions: [], walletName: "Наличные", excludedLinks: [cash.id]
+        )
+        #expect(recalculated.newTransactions.map(\.postedAt) == [nil, posted, nil, nil])
+        #expect(recalculated.newTransactions.map(\.bookedAt) == original.newTransactions.map(\.bookedAt))
+        #expect(recalculated.newTransactions.map(\.fingerprint) == original.newTransactions.map(\.fingerprint))
+        #expect(recalculated.walletTransactions.isEmpty)
+    }
+
     @Test("Последовательный импорт покупки валюты и своего перевода даёт одну пару в обоих порядках")
     func sequentialCurrencyExchange() throws {
         let rubles = Account(name: "Рубли", kind: .card, currency: .byn)

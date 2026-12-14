@@ -188,6 +188,7 @@ struct PriorbankAccountStatementTests {
         let first = try #require(statement.rows.first)
         #expect(calendar.dateComponents([.year, .month, .day, .hour], from: first.bookedAt)
             == DateComponents(year: 2024, month: 11, day: 6, hour: 0))
+        #expect(statement.rows.allSatisfy { $0.postedAt == $0.bookedAt })
     }
 
     @Test("Погашенный технический овердрафт пропускается, обороты и остаток сходятся")
