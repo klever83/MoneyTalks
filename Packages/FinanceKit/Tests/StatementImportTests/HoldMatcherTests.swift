@@ -100,6 +100,18 @@ struct HoldMatcherTests {
         #expect(result.replaced == [first.id: a, second.id: b])
     }
 
+    @Test("Числовой продавец с тем же отпечатком не удваивает списание в обоих порядках импорта")
+    func numericMerchant() {
+        var hold = transaction(-500, "777", pending: true, fingerprint: "ph:777")
+        var posted = transaction(-500, "777", fingerprint: "h:777")
+        hold.mcc = 5411
+        posted.mcc = 5411
+        let forward = HoldMatcher.resolve(new: [posted], existing: [hold], statementFingerprints: ["h:777"], period: nil)
+        let reverse = HoldMatcher.resolve(new: [hold], existing: [posted], statementFingerprints: ["ph:777"], period: nil)
+        #expect(forward.replaced[posted.id] == hold)
+        #expect(reverse.alreadyPosted == [hold.id])
+    }
+
     @Test("Холд, которого нет в выписке спустя месяц, отменён; свежий и всё ещё в обработке остаются")
     func cancels() {
         let old = transaction(-500, "OLD", pending: true, fingerprint: "ph:old")

@@ -44,6 +44,9 @@ public enum HoldMatcher {
         }
         let merchant = description(hold)
         guard !merchant.isEmpty, merchant == description(posted) else { return false }
+        // Числовой идентификатор торговой точки может терять все слова в ключе.
+        // Одинаковый отпечаток строки уже учитывает дату, сумму и повтор покупки.
+        if let fingerprint = posted.fingerprint, hold.fingerprint == "p" + fingerprint { return true }
         let key = MerchantNormalizer.key(merchant)
         return (!key.isEmpty && !MerchantNormalizer.channelKeys.contains(key)) || CashWithdrawals.isCashOperation(hold)
     }

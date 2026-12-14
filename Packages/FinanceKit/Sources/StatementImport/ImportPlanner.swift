@@ -174,7 +174,8 @@ public enum ImportPlanner {
             new: imported,
             existing: accountTransactions.filter { $0.accountID == account.id },
             statementFingerprints: Set(ImportDeduplicator.fingerprints(for: statement.rows, accountID: account.id)),
-            period: statement.period
+            // Если парсер предупредил о проблемах, отсутствие строки ещё не означает отмену.
+            period: statement.warnings.isEmpty ? statement.period : nil
         )
         imported.removeAll { holds.alreadyPosted.contains($0.id) }
         for index in imported.indices {

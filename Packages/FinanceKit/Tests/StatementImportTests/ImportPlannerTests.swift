@@ -37,9 +37,11 @@ struct ImportPlannerTests {
             period: DateInterval(start: start, duration: 40 * 86_400), rows: [payment])
         let old = FinanceTransaction(accountID: account.id, bookedAt: start, amount: payment.amount,
                                      merchantRaw: "CAFE", source: .imported, isPending: true)
-        func plan(_ holds: [FinanceTransaction]) -> ImportPlan {
-            ImportPlanner.plan(
-                statement: statement, bank: bank, account: account, isNewAccount: false,
+        func plan(_ holds: [FinanceTransaction], incomplete: Bool = false) -> ImportPlan {
+            var input = statement
+            if incomplete { input.warnings = [ParseWarning(line: 2, message: "Не удалось разобрать операцию")] }
+            return ImportPlanner.plan(
+                statement: input, bank: bank, account: account, isNewAccount: false,
                 existingFingerprints: [ImportDeduplicator.fingerprint(for: payment, accountID: account.id, occurrence: 0)],
                 existingAccounts: [account], earliestTransactionDate: start,
                 recentTransactions: [], accountTransactions: holds, walletName: "Наличные"
@@ -49,6 +51,8 @@ struct ImportPlannerTests {
         #expect(result.newTransactions.isEmpty && result.hasChanges)
         #expect(result.supersededHolds == [old.id])
         #expect(!plan([]).hasChanges)
+        let incomplete = plan([old], incomplete: true)
+        #expect(incomplete.cancelledHolds.isEmpty && !incomplete.hasChanges)
     }
 
     @Test("Счёт находится по банку, валюте и последним цифрам")
