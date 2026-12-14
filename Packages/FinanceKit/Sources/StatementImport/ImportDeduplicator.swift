@@ -89,6 +89,9 @@ public enum ImportDeduplicator {
         let matched = matchingFingerprints(
             rows, accountID: accountID, existing: existing, incomplete: incomplete, result: &result
         )
+        if !result.uncertain.isEmpty {
+            includeRepeats(of: &result.uncertain, in: rows, accountID: accountID)
+        }
         for (index, fingerprint) in matched.enumerated() {
             if existing.contains(fingerprint) {
                 result.duplicates.append(rows[index])
@@ -102,6 +105,40 @@ public enum ImportDeduplicator {
         return result
     }
 
+    private static func previousRow(_ row: ParsedRow) -> ParsedRow {
+        var old = row
+        old.description = row.previousPageDescription ?? row.description
+        old.bookedAt = row.previousPageDate ?? row.bookedAt
+        return old
+    }
+
+    /// После восстановления соседней строки у одинаковых покупок может
+    /// сдвинуться номер повтора. Откладываем всю связанную группу, учитывая
+    /// оба описания. Каждый ключ и каждую строку обходим не более одного раза.
+    private static func includeRepeats(
+        of uncertain: inout Set<Int>, in rows: [ParsedRow], accountID: Account.ID
+    ) {
+        var groups: [String: [Int]] = [:]
+        let keys = rows.enumerated().map { index, row in
+            let current = fingerprint(for: row, accountID: accountID, occurrence: 0)
+            let previous = row.previousPageDescription == nil
+                ? current : fingerprint(for: previousRow(row), accountID: accountID, occurrence: 0)
+            groups[current, default: []].append(index)
+            if previous != current { groups[previous, default: []].append(index) }
+            return (current, previous)
+        }
+        var pending = Array(uncertain)
+        while let index = pending.popLast() {
+            let (current, previous) = keys[index]
+            for key in [current, previous] {
+                guard let group = groups.removeValue(forKey: key) else { continue }
+                for other in group where uncertain.insert(other).inserted {
+                    pending.append(other)
+                }
+            }
+        }
+    }
+
     /// В прежнем импорте хвост первой покупки попадал к следующей. Требуем обе
     /// старые строки на конкретной границе страниц. Считаем повторы после выбора
     /// описаний, иначе следующая идентичная покупка займёт чужой порядковый номер.
@@ -111,12 +148,7 @@ public enum ImportDeduplicator {
         let current = fingerprints(for: rows, accountID: accountID)
         guard !existing.isEmpty, rows.contains(where: { $0.previousPageDescription != nil }),
               !current.allSatisfy(existing.contains) else { return current }
-        let previousRows = rows.map { row in
-            var old = row
-            old.description = row.previousPageDescription ?? row.description
-            old.bookedAt = row.previousPageDate ?? row.bookedAt
-            return old
-        }
+        let previousRows = rows.map(previousRow)
         let previous = fingerprints(for: previousRows, accountID: accountID)
         var selected = rows
         var paired: Set<Int> = []
