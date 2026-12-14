@@ -118,7 +118,8 @@ public struct BNBBankParser: StatementParser {
                 line: nil,
                 message: "Операции в обработке (\(pendingDates.count)) импортированы с отметкой. "
                     + String(format: "Следующую выписку выгрузите начиная с %02d.%02d.%04d", day.day ?? 0, day.month ?? 0, day.year ?? 0)
-                    + ", тогда они заменятся проведёнными"
+                    + ", тогда они заменятся проведёнными",
+                isInformational: true
             ))
         }
         if layout.uncertainWords > 0 {

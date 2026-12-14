@@ -49,7 +49,7 @@ public enum QuickReview {
     /// Расходы без категории через канал платежа, по одному на канал, самые крупные первыми.
     public static func channelGroups(_ transactions: [FinanceTransaction]) -> [ChannelGroup] {
         let pending = transactions
-            .filter { UncategorizedReview.isPending($0) && $0.amount.isNegative }
+            .filter { UncategorizedReview.isPending($0) && $0.amount.isNegative && !BankOperation.isSeparateFee($0) }
             .sorted { $0.bookedAt > $1.bookedAt }
         var byKey: [String: [FinanceTransaction]] = [:]
         for item in pending {
@@ -117,7 +117,9 @@ public enum QuickReview {
 
         public init(_ transactions: [FinanceTransaction]) {
             let live = transactions.filter { $0.deletedAt == nil && $0.kind != .transfer }
-            byMerchant = Dictionary(grouping: live) { MerchantNormalizer.key($0.merchantRaw) }
+            byMerchant = Dictionary(grouping: live.filter {
+                !BankOperation.isSeparateFee($0) && !BankOperation.isCashOperation($0)
+            }) { MerchantNormalizer.key($0.merchantRaw) }
             frequentExpense = Self.frequent(live.filter(\.amount.isNegative))
             frequentIncome = Self.frequent(live.filter { !$0.amount.isNegative })
         }
@@ -159,7 +161,7 @@ public enum QuickReview {
         let known = Dictionary(grouping: sameMerchant.compactMap(\.categoryID)) { $0 }
         known.sorted { $0.value.count > $1.value.count }.forEach { add($0.key) }
         // 2. MCC из операции, где он есть.
-        let byMCC = RuleCategorizer(rules: BuiltInRules.all)
+        let byMCC = RuleCategorizer(rules: BuiltInRules.mccRules)
         for transaction in sameMerchant where transaction.mcc != nil {
             add(byMCC.suggest(for: transaction)?.categoryID)
         }

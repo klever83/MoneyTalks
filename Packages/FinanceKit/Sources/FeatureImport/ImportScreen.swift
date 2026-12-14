@@ -48,7 +48,7 @@ public struct ImportScreen: View {
                     allowedContentTypes: model.allowedContentTypes
                 ) { result in
                     if case let .success(url) = result {
-                        Task { await model.open(url) }
+                        Task { await model.open(url, source: .picker) }
                     }
                 }
         }
@@ -64,7 +64,7 @@ public struct ImportScreen: View {
     private func openIncomingFile() {
         guard let url = incomingFile, model.phase != .working else { return }
         incomingFile = nil
-        Task { await model.open(url) }
+        Task { await model.open(url, source: .openIn) }
     }
 
     @ViewBuilder

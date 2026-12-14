@@ -21,9 +21,14 @@ public enum BuiltInRules {
     /// 6: ключ по последнему коду страны (`v13-merchant-key-last-country`).
     /// 7: комиссии Альфы и БСБ, связь через ЕРИП БНБ, отмена P2P БСБ.
     /// 8: «Плата за …» только отдельным словом.
-    public static let version = 8
+    /// 9: комиссии отдельно от покупок, общие слова уступают MCC.
+    public static let version = 9
 
     public static let all: [CategoryRule] = merchantRules + mccRules + keywordRules
+
+    /// Эти слова встречаются и в названиях магазинов, и в названиях заведений.
+    private static let ambiguous: Set<String> = ["GREEN", "ГРИН", "SANTA", "САНТА", "MILA", "МИЛА"]
+    static let ambiguousPriority = 45
 
     // MARK: - Мерчанты
 
@@ -98,7 +103,7 @@ public enum BuiltInRules {
         ("beauty", [
             "ZOLOTOE YABLOKO", "GOLDAPPLE", "ЗОЛОТОЕ ЯБЛОКО", "PERFUMES", "COSMETICS", "KOSMETIKA", "КОСМЕТИКА",
             "LETUAL", "ЛЭТУАЛЬ", "SALON KRASOTY", "САЛОН КРАСОТЫ", "BARBERSHOP", "PARIKMAKHER", "ПАРИКМАХЕР",
-        ], ["MILA", "МИЛА"]),
+        ], ["MILA", "МИЛА", "NAIL BAR", "BROW BAR", "LASH BAR"]),
         ("sport", [
             "PRIME GYM", "PRAYM DZHIM", "FITNES", "ФИТНЕС", "TOURISTSHOP", "DECATHLON",
         ], []),
@@ -123,9 +128,15 @@ public enum BuiltInRules {
                 rules.append(rule(entry.key, [.merchantContains(text)], priority: merchantPriority, name: "contains:\(text)"))
             }
             for word in entry.words {
-                rules.append(rule(entry.key, [.merchantWord(word)], priority: merchantPriority, name: "word:\(word)"))
+                let priority = ambiguous.contains(word) ? ambiguousPriority : merchantPriority
+                rules.append(rule(entry.key, [.merchantWord(word)], priority: priority, name: "word:\(word)"))
             }
         }
+        // 7997 охватывает разные клубы. Спорт выбираем только при явном признаке зала.
+        rules.append(rule(
+            "sport", [.merchantWord("GYM"), .mccRange(7997...7997)],
+            priority: merchantPriority, name: "gym:7997"
+        ))
         // Зарплата: только поступления. «Зачисление по ведомости» — зарплата в выписке по счёту Приорбанка.
         for text in ["ЗАРАБОТН", "ЗАРПЛАТ", "SALARY", "ПО ВЕДОМОСТИ"] {
             rules.append(rule("salary", [.merchantContains(text), .amountSign(.positive)], priority: merchantPriority, name: "salary:\(text)"))
@@ -182,7 +193,7 @@ public enum BuiltInRules {
         ("electronics", [5045...5045, 5732...5732]),
     ]
 
-    private static let mccRules: [CategoryRule] = mcc.flatMap { entry in
+    static let mccRules: [CategoryRule] = mcc.flatMap { entry in
         entry.ranges.map { range in
             rule(entry.key, [.mccRange(range)], priority: mccPriority, name: "mcc:\(range.lowerBound)-\(range.upperBound)")
         }
