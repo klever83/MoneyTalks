@@ -84,7 +84,8 @@ public struct RuleCategorizer: Categorizer {
         var cachedKey: String?
         let merchantKey: () -> String = {
             if let cachedKey { return cachedKey }
-            let key = MerchantNormalizer.key(transaction.merchantRaw)
+            let raw = transaction.merchantRaw
+            let key = RuleMerchantKey.preservingService(MerchantNormalizer.key(raw), raw: raw)
             cachedKey = key
             return key
         }
@@ -120,8 +121,10 @@ public struct RuleCategorizer: Categorizer {
                     return .choose(conflict)
                 }
             }
-            if !rule.confirmed(for: transaction), let key = rule.merchantKey {
-                let known = history.categories(for: RuleMerchantKey.canonical(key), side: side)
+            if !rule.confirmed(for: transaction), rule.merchantKey != nil {
+                // После совпадения «refund …» и покупки проверяются по одному
+                // текущему ключу. Сохранённое имя может относиться к другой версии.
+                let known = history.categories(for: RuleMerchantKey.canonical(scopedKey()), side: side)
                 if known.contains(where: { $0 != rule.categoryID }) {
                     return .choose(MerchantConflict(.categories, [rule.categoryID] + known.sorted { $0.rawValue < $1.rawValue }))
                 }
@@ -149,12 +152,13 @@ public struct RuleCategorizer: Categorizer {
     }
 
     /// Уточнение одного счёта сильнее прежнего группового ответа только на этом
-    /// счёте. Приоритет разрешает спор внутри одного набора подтверждений,
-    /// иначе повторный выбор в A мог бы затереть независимый ответ в B.
+    /// счёте. Новый явный ответ разрешает неоднозначность прежней версии
+    /// только здесь. Приоритет сравниваем внутри одного набора подтверждений.
     private static func preferred(_ candidates: [CategoryRule], for item: FinanceTransaction) -> [CategoryRule] {
         guard candidates.count > 1 else { return candidates }
         let local = candidates.filter { $0.confirmed(for: item) }
-        let applicable = local.isEmpty ? candidates : local
+        let current = local.filter { $0.keyVersion == RuleMerchantKey.version }
+        let applicable = current.isEmpty ? (local.isEmpty ? candidates : local) : current
         return applicable.filter { candidate in
             return !applicable.contains { other in
                 if other.confirmation == candidate.confirmation { return other.priority > candidate.priority }

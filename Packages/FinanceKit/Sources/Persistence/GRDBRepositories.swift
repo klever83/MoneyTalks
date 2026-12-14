@@ -345,8 +345,9 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
         }
     }
 
-    /// По одному образцу на описание, сторону, MCC и категорию. Для сопоставления
-    /// нужен исходный текст, не редактируемое название. Ничего не дописываем в историю.
+    /// По одному образцу на описание, сторону, MCC и категорию. Отбор по ключам
+    /// выполняет общая проекция истории. Отбор только по текущему ключу потерял бы
+    /// строки другого сервиса, с которым продавец раньше делил один ключ.
     public func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory {
         guard !keys.isEmpty else { return MerchantHistory() }
         return try await database.writer.read { db in
@@ -360,11 +361,9 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
             var history = MerchantHistory()
             while let row = try rows.next() {
                 let item = try TransactionRecord(row: row).domain
-                let rawKey = RuleMerchantKey.scoped(for: item)
-                let key = RuleMerchantKey.canonical(rawKey)
-                guard keys.contains(key), RuleMerchantKey.canLearn(rawKey, raw: item.merchantRaw) else { continue }
+                guard let key = RuleMerchantKey(item) else { continue }
                 let kind = FinanceCategory.Kind(rawValue: row["categoryKind"]) ?? .expense
-                history.record(item, key: key, side: MerchantHistory.side(of: item, categoryKind: kind))
+                history.record(item, key: key, side: MerchantHistory.side(of: item, categoryKind: kind), matching: keys)
             }
             return history
         }

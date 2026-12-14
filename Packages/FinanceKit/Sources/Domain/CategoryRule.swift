@@ -89,10 +89,13 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
         matches(transaction) { MerchantNormalizer.key(transaction.merchantRaw) }
     }
 
-    /// Переданный ключ соответствует сохранённым правилам без условия стороны.
+    /// Переданный ключ соответствует правилам без условия стороны. Признак
+    /// отдельного сервиса сохраняем и для них, даже если его убрал нормализатор.
     public func matches(_ transaction: FinanceTransaction, merchantKey: () -> String) -> Bool {
-        matches(transaction, merchantKey: merchantKey, scopedKey: { RuleMerchantKey.scoped(for: transaction) },
-                side: transaction.merchantSide)
+        matches(
+            transaction, merchantKey: { RuleMerchantKey.preservingService(merchantKey(), raw: transaction.merchantRaw) },
+            scopedKey: { RuleMerchantKey.scoped(for: transaction) }, side: transaction.merchantSide
+        )
     }
 
     private var usesMerchantSide: Bool {
@@ -102,10 +105,9 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
         }
     }
 
-    /// У старых правил ключ содержит исходные слова «refund» или «покупки».
-    /// Удалять их можно только для правил, созданных с условием стороны.
-    /// Для неизвестной версии ищем совпадающего кандидата по обеим формам имени,
-    /// чтобы движок запросил подтверждение до применения встроенного словаря.
+    /// Оба ключа уже учитывают сервис. У старых правил без стороны ключ
+    /// содержит исходные слова «refund» или «покупки». Варианты имени разрешены
+    /// только при наличии версии, которую затем проверяет движок категоризации.
     package func matches(
         _ transaction: FinanceTransaction, merchantKey: () -> String, scopedKey: () -> String, side: FinanceCategory.Kind
     ) -> Bool {
@@ -116,8 +118,7 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
         }
         return !conditions.isEmpty && conditions.allSatisfy { condition in
             if case .merchantKey(let saved) = condition, confirmation != nil {
-                let key = usesMerchantSide ? scopedKey()
-                    : RuleMerchantKey.preservingService(merchantKey(), raw: transaction.merchantRaw)
+                let key = usesMerchantSide ? scopedKey() : merchantKey()
                 return !saved.isEmpty && RuleMerchantKey.canonical(key) == RuleMerchantKey.canonical(saved.lowercased())
             }
             return condition.matches(transaction, merchantKey: {
@@ -129,13 +130,15 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
 
 extension CategoryRule.Condition {
     /// Сопоставляет отдельный признак. Уточнение сервиса из исходного описания
-    /// учитывается также для старых правил по слову и подстроке.
+    /// сохраняет силу и при совпадении по отредактированному названию.
     public func matches(_ transaction: FinanceTransaction) -> Bool {
         matches(transaction) { MerchantNormalizer.key(transaction.merchantRaw) }
     }
 
     public func matches(_ transaction: FinanceTransaction, merchantKey: () -> String) -> Bool {
-        matches(transaction, merchantKey: merchantKey, side: transaction.merchantSide)
+        matches(transaction, merchantKey: {
+            RuleMerchantKey.preservingService(merchantKey(), raw: transaction.merchantRaw)
+        }, side: transaction.merchantSide)
     }
 
     fileprivate func matches(
@@ -148,12 +151,13 @@ extension CategoryRule.Condition {
                 && !RuleMerchantKey.isBankService(of: text.lowercased(), raw: transaction.merchantRaw)
         case .merchantEquals(let text):
             transaction.merchantNormalized.caseInsensitiveCompare(text) == .orderedSame
+                && !RuleMerchantKey.isBankService(of: text.lowercased(), raw: transaction.merchantRaw)
         case .merchantWord(let word):
             (Self.containsWord(word, in: transaction.merchantNormalized)
                 || Self.containsWord(word, in: transaction.merchantRaw))
                 && !RuleMerchantKey.isBankService(of: word.lowercased(), raw: transaction.merchantRaw)
         case .merchantKey(let key):
-            !key.isEmpty && RuleMerchantKey.preservingService(merchantKey(), raw: transaction.merchantRaw) == key.lowercased()
+            !key.isEmpty && merchantKey() == key.lowercased()
         case .merchantSide(let expected):
             !transaction.amount.isZero && side == expected
         case .mccRange(let range):

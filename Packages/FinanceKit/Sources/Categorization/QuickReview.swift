@@ -134,8 +134,8 @@ public enum QuickReview {
             var unknownCodes: [UncategorizedReview.Group.ID: Int] = [:]
             for item in live {
                 guard let side = sides.historySide(of: item, categoryKinds: categoryKinds),
-                      let key = AlwaysRule.merchantKey(for: item) else { continue }
-                let id: UncategorizedReview.Group.ID = side == .expense ? .merchant(key) : .income(key)
+                      let key = RuleMerchantKey(item) else { continue }
+                let id: UncategorizedReview.Group.ID = side == .expense ? .merchant(key.current) : .income(key.current)
                 grouped[id, default: []].append(item)
                 if let code = item.mcc {
                     if let byCode = BuiltInRules.category(forMCC: code) {

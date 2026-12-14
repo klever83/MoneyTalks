@@ -55,22 +55,19 @@ public enum AlwaysRule {
         }
     }
 
-    /// Проверенный ключ для создания, группировки и подсказок. Платёжный канал,
-    /// общее слово или обрезанное название не идентифицируют продавца.
+    /// Только актуальный ключ подходит для создания, группировки и подсказок.
+    /// Прежние формы нужны проверке конфликтов. Платёжный канал, общее слово
+    /// или обрезанное название не идентифицируют продавца.
     public static func merchantKey(for transaction: FinanceTransaction) -> String? {
-        let key = RuleMerchantKey.scoped(for: transaction)
-        guard RuleMerchantKey.canLearn(key, raw: transaction.merchantRaw) else { return nil }
-        return RuleMerchantKey.canonical(key)
+        RuleMerchantKey(transaction)?.current
     }
 
     private static let bsbDescription = MerchantNormalizer.bsbDescription
 
-    /// Канал MOBILE BANK распознаём по исходной строке. У БСБ после BLR может
+    /// Канал распознаём по исходной строке. У БСБ после BLR может
     /// стоять настоящий магазин, поэтому там отдельно проверяем хвост описания.
     static func channelKey(for raw: String) -> String? {
-        if RuleMerchantKey.isMobileBank(raw) { return "mobile" }
-        let key = MerchantNormalizer.key(raw)
-        guard MerchantNormalizer.channelKeys.contains(key) else { return nil }
+        guard let key = RuleMerchantKey.channelKey(MerchantNormalizer.key(raw), raw: raw) else { return nil }
         if key == bsbKey {
             let words = raw.uppercased().split { !$0.isLetter && !$0.isNumber }
             let prefix = bsbDescription.uppercased().split { !$0.isLetter && !$0.isNumber }

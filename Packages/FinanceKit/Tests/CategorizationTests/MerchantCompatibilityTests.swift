@@ -4,6 +4,78 @@ import Foundation
 import Testing
 
 extension QuickReviewTests {
+    @Test("Банковская услуга и магазин различаются для любого продавца и обоих направлений", arguments: [
+        ("I.-SHOP -WILDBERRIES.BY-", "WILDBERRIES BANK", "WILDBERRIES"),
+        ("ЕВРООПТ", "EVROOPT-BANK", "EVROOPT"),
+        ("LUNA", "Retail BLR MINSK LUNA BANK 12", "LUNA"),
+        ("NOVA", "БАНК NOVA", "NOVA"),
+    ])
+    func bankAndMerchant(shopName: String, bankName: String, brand: String) throws {
+        let shop = transaction(shopName)
+        let bank = transaction(bankName, account: otherBank)
+        let retail = try #require(AlwaysRule.make(for: shop, categoryID: groceries, existing: []))
+        let service = try #require(AlwaysRule.make(for: bank, categoryID: taxi, existing: [retail]))
+        #expect(!retail.matches(bank) && !service.matches(shop))
+        #expect(!CategoryRule.Condition.merchantContains(brand).matches(bank))
+        #expect(!CategoryRule.Condition.merchantWord(brand).matches(bank))
+        var renamed = bank
+        renamed.merchantNormalized = brand
+        #expect(!CategoryRule.Condition.merchantEquals(brand).matches(renamed))
+        #expect(!retail.matches(renamed))
+        #expect(RuleCategorizer(rules: [retail] + BuiltInRules.all).suggest(for: bank) == nil)
+        #expect(UncategorizedReview.groups([shop, bank]).count == 2)
+        let engine = RuleCategorizer(rules: [retail, service] + BuiltInRules.all)
+        #expect(engine.suggest(for: transaction(bankName))?.ruleID == service.id)
+        #expect(engine.suggest(for: transaction(brand, account: otherBank))?.ruleID == retail.id)
+        #expect(AlwaysRule.affected(by: retail, in: [bank]).isEmpty)
+        // История банка ограничивает старый общий ключ, но не новое правило магазина.
+        let historical = transaction(bankName) { $0.categoryID = taxi }
+        let next = transaction(brand, account: otherBank)
+        #expect(engine.apply(to: [historical, next]).last?.categoryEvidence?.ruleID == retail.id)
+    }
+
+    @Test("Канал внутри описания не учит правилу по вводным словам", arguments: [
+        "INTERNET BANK", "МОБИЛЬНЫЙ БАНК", "ИНТЕРНЕТ-БАНКИНГ", "InternetBanking", "SMS_BANK",
+    ])
+    func paymentChannelWithPrefix(channel: String) throws {
+        let first = transaction("Оплата через \(channel) 123")
+        let next = transaction("Оплата через \(channel) 456", account: otherBank)
+        let oldKey = MerchantNormalizer.key(first.merchantRaw)
+        #expect(AlwaysRule.make(for: first, categoryID: cafes, existing: []) == nil)
+        let items = [first, next]
+        for condition in [CategoryRule.Condition.merchantKey(oldKey), .merchantContains("через")] {
+            let old = CategoryRule(conditions: [condition], categoryID: cafes, origin: .user)
+            #expect(RuleCategorizer(rules: [old] + BuiltInRules.all).apply(to: items) == items)
+            #expect(AlwaysRule.affected(by: old, in: items).isEmpty)
+            let groups = UncategorizedReview.groups(items, rules: [old])
+            #expect(groups.count == 2 && groups.allSatisfy { !$0.canCreateRule })
+            #expect(QuickReview.queue(groups).isEmpty)
+        }
+        let group = try #require(QuickReview.channelGroups(items).first)
+        #expect(Set(group.transactions) == Set(items))
+        let selected = try #require(group.selecting([first.id]))
+        let saved = QuickReview.assign(selected, to: groceries)
+        #expect(saved.count == 1 && saved.first?.categoryLocked == true)
+        #expect(QuickReview.channelGroups(saved + [next]).first?.transactions == [next])
+    }
+
+    @Test("Признак банка и вводные слова сами по себе не усиливают слабый ключ",
+          arguments: ["AB BANK", "SHOP BANK", "Оплата через BANK", "ИНТЕРНЕТ МАГАЗИН БАНК"])
+    func weakService(raw: String) {
+        #expect(AlwaysRule.merchantKey(for: transaction(raw)) == nil)
+    }
+
+    @Test("Правило v4 для неизменившегося продавца сохраняет варианты имени и контекст")
+    func previousConfirmedMerchant() throws {
+        let source = transaction("ЕВРООПТ", mcc: 5411)
+        let target = transaction("EVROOPT", account: otherBank)
+        var old = try #require(AlwaysRule.make(for: source, categoryID: groceries, existing: []))
+        old.confirmation = .init(keyVersion: 4, contexts: [.init(source)])
+        let result = RuleCategorizer(rules: [old]).apply(to: [source, target])
+        #expect(result.allSatisfy { $0.categoryID == groceries && $0.categoryEvidence?.merchantKeyVersion == 4 })
+        #expect(result.allSatisfy { $0.categoryEvidence?.ruleID == old.id })
+    }
+
     @Test("Правило магазина OZON и банковский сервис не пересекаются в обе стороны",
           arguments: ["OZON BANK", "Retail BLR MINSK Ozon-Bank 15", "ОЗОН БАНК", "OZON_BANK"])
     func separateOzonServices(bankName: String) throws {

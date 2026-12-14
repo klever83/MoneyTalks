@@ -90,7 +90,7 @@ public protocol CategoryRuleRepository: Sendable {
     /// Направления уже назначенных категорий, включая скрытые. Позволяют
     /// распознать возвраты в готовом снимке без повторного чтения операций.
     func categoryKinds() async throws -> [FinanceCategory.ID: FinanceCategory.Kind]
-    /// Категории из ранее сохранённых операций только для проверяемых ключей.
+    /// Категории и MCC по текущим ключам, признаки расхождения по прежним.
     /// При импорте сами операции в аргументы категоризатора не входят.
     func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory
     func save(_ rule: CategoryRule) async throws

@@ -23,7 +23,8 @@ public enum BuiltInRules {
     /// 8: «Плата за …» только отдельным словом.
     /// 9: комиссии отдельно от покупок, общие слова уступают MCC.
     /// 10: перенос подтверждённых решений с проверкой MCC и версии ключа.
-    public static let version = 10
+    /// 11: разделение магазинов и банковских сервисов, проверка прежних ключей возвратов.
+    public static let version = 11
 
     public static let all: [CategoryRule] = merchantRules + mccRules + keywordRules
 

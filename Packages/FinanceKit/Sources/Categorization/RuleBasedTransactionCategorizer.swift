@@ -18,7 +18,8 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
         self.builtIn = builtIn
     }
 
-    /// Читаем историю только при возможном переносе на новый счёт или MCC.
+    /// Читаем историю при возможном переносе на новый счёт, MCC или после
+    /// изменения ключа. У прежних версий даже на своём счёте мог совпасть другой сервис.
     /// Встроенные назначения сами по себе такой проверки и обучения не запускают.
     public func categorize(_ transactions: [FinanceTransaction]) async throws -> [FinanceTransaction] {
         try await categorize(transactions, completeHistory: false)
@@ -56,8 +57,8 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
             .apply(to: transactions, visible: visible, categoryKinds: kinds)
     }
 
-    /// Ключи, по которым предстоит проверить перенос. Сверяем только правила
-    /// этого продавца, не перебирая весь список для каждой строки выписки.
+    /// Правило может совпасть по прежнему имени, а его MCC и категория храниться
+    /// под общим ключом покупок и возвратов. Запрашиваем обе формы за одно чтение.
     private static func transferKeys(for transactions: [FinanceTransaction], rules: [CategoryRule]) -> Set<String> {
         var byKey: [String: [CategoryRule]] = [:]
         for rule in rules {
@@ -67,9 +68,14 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
         guard !byKey.isEmpty else { return [] }
         var result = Set<String>()
         for item in transactions where needsCategory(item) {
-            guard let key = AlwaysRule.merchantKey(for: item), let candidates = byKey[key],
-                  candidates.contains(where: { !$0.confirmed(for: item) }) else { continue }
-            result.insert(key)
+            guard let key = RuleMerchantKey(item) else { continue }
+            for form in key.lookupKeys {
+                guard let candidates = byKey[form], candidates.contains(where: {
+                    $0.keyVersion != RuleMerchantKey.version || !$0.confirmed(for: item)
+                }) else { continue }
+                result.insert(form)
+                result.insert(key.current)
+            }
         }
         return result
     }
@@ -107,7 +113,7 @@ public extension RuleCategorizer {
         if rules.contains(where: { $0.merchantKey != nil }) {
             for item in transactions where item.categoryID != nil {
                 guard let side = sides.historySide(of: item, categoryKinds: categoryKinds),
-                      let key = AlwaysRule.merchantKey(for: item) else { continue }
+                      let key = RuleMerchantKey(item) else { continue }
                 engine.history.record(item, key: key, side: side)
             }
         }

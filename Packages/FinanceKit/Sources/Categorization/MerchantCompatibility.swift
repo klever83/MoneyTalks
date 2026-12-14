@@ -28,10 +28,16 @@ extension CategoryRule {
         return nil
     }
 
-    /// Сравниваем именно со счетами и MCC ответа. Автоматически обработанные
-    /// операции в других банках никогда не пополняют этот набор.
+    /// У версий 4 и 5 один формат подтверждения. Совпадение счёта и MCC
+    /// не отменяет проверку старого ключа по истории сервисов.
+    private var knownConfirmation: Bool {
+        keyVersion == RuleMerchantKey.variantVersion || keyVersion == RuleMerchantKey.version
+    }
+
+    /// Сравниваем только со счетами и MCC явного ответа. Автоматические
+    /// назначения в других банках никогда не пополняют этот набор.
     func confirmed(for transaction: FinanceTransaction) -> Bool {
-        keyVersion == RuleMerchantKey.version && confirmation?.contexts.contains(.init(transaction)) == true
+        knownConfirmation && confirmation?.contexts.contains(.init(transaction)) == true
     }
 
     /// Проверяет уже совпавшее правило. Точное старое пользовательское правило
@@ -44,7 +50,14 @@ extension CategoryRule {
         guard RuleMerchantKey.canLearn(key, raw: transaction.merchantRaw) else {
             return MerchantConflict(.weakKey, [])
         }
-        if let confirmation, confirmation.keyVersion != RuleMerchantKey.version || confirmation.contexts.isEmpty {
+        if let confirmation, !knownConfirmation || confirmation.contexts.isEmpty {
+            return MerchantConflict(.keyVersion, [categoryID])
+        }
+        let current = RuleMerchantKey.canonical(key)
+        // Счёт, MCC и категория могут совпасть даже у разных сервисов.
+        // Уточнить значение прежнего ключа нужно до проверки локального исключения.
+        if keyVersion != RuleMerchantKey.version, let saved = merchantKey,
+           history.hasCollision(saved: RuleMerchantKey.canonical(saved), current: current, side: side) {
             return MerchantConflict(.keyVersion, [categoryID])
         }
         guard !confirmed(for: transaction) else { return nil }
@@ -54,7 +67,7 @@ extension CategoryRule {
         let sourceCodes = Set(confirmation?.contexts.compactMap(\.mcc) ?? [])
         // У старого правила нет снимка исходного счёта. Наблюдавшиеся коды
         // могут выявить исключение, но не подтверждают неизвестный MCC.
-        var codes = confirmation == nil ? history.codes(for: RuleMerchantKey.canonical(key), side: side) : sourceCodes
+        var codes = confirmation == nil ? history.codes(for: current, side: side) : sourceCodes
         if let mcc = transaction.mcc { codes.insert(mcc) }
         for code in codes.sorted() {
             if let byCode = BuiltInRules.category(forMCC: code) {
