@@ -270,9 +270,9 @@ struct ImportPlannerTests {
         #expect(ImportDeduplicator.fingerprint(for: atm, accountID: card.id, occurrence: 0)
             == "p" + ImportDeduplicator.fingerprint(for: posted, accountID: card.id, occurrence: 0))
 
-        func plan(_ rows: [ParsedRow], saved: [FinanceTransaction] = []) -> ImportPlan {
+        func plan(_ rows: [ParsedRow], saved: [FinanceTransaction] = [], warnings: [ParseWarning] = []) -> ImportPlan {
             ImportPlanner.plan(
-                statement: ParsedStatement(accountHint: AccountHint(currency: .byn), rows: rows),
+                statement: ParsedStatement(accountHint: AccountHint(currency: .byn), rows: rows, warnings: warnings),
                 bank: bank, account: card, isNewAccount: false,
                 existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: [card],
                 earliestTransactionDate: saved.map(\.bookedAt).min(),
@@ -292,6 +292,13 @@ struct ImportPlannerTests {
         hold.categoryID = groceries
         hold.categoryLocked = true
         hold.note = "в долг"
+        // При пропуске другой строки не подтверждаем замену и не списываем сумму дважды.
+        let partial = plan([posted], saved: [hold], warnings: [.init(line: 2, message: "Неверная дата")])
+        #expect(partial.supersededHolds.isEmpty && partial.newTransactions.isEmpty)
+        #expect(partial.snapshot.supersededHolds.isEmpty)
+        #expect(partial.walletTransactions.isEmpty && partial.duplicates == 0)
+        #expect(partial.statement.warnings.last?.message.contains("Отложены") == true)
+        // В исправленной выписке операция доступна для обычного сопоставления.
         let second = plan([posted], saved: [hold])
         #expect(second.replacedHolds.map(\.id) == [hold.id])
         #expect(second.supersededHolds == [hold.id])
@@ -307,5 +314,7 @@ struct ImportPlannerTests {
         savedPosted.fingerprint = ImportDeduplicator.fingerprint(for: posted, accountID: card.id, occurrence: 0)
         let repeated = plan([atm], saved: [savedPosted])
         #expect(repeated.newTransactions.isEmpty && repeated.duplicates == 1)
+        let incomplete = plan([atm], saved: [savedPosted], warnings: [.init(line: 2, message: "Неверная дата")])
+        #expect(incomplete.newTransactions.isEmpty && incomplete.duplicates == 1)
     }
 }

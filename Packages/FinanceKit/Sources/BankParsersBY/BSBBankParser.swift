@@ -77,7 +77,7 @@ public struct BSBBankParser: StatementParser {
         let table = TableExtractor.rows(
             in: pages, boundaries: boundaries, continuingColumn: 4, pageHeights: layout.pages.map { $0.size.height }
         ) { cells in
-            cells[0].wholeMatch(of: /\d{2}-\d{2}-\d{4}/) != nil
+            cells[0].wholeMatch(of: /\d{2}-\d{2}-\d{4}|\d{4}-\d{2}-\d{2}/) != nil
         }
 
         var rows: [ParsedRow] = []
@@ -90,8 +90,19 @@ public struct BSBBankParser: StatementParser {
         var skippedOperation = false
         for (index, row) in table.enumerated() {
             let cells = row.cells
-            guard let bookedAt = Self.date(cells[1]) ?? Self.date(cells[0]),
-                  let amount = Self.decimal(row.columns[7]),
+            guard let postedAt = Self.date(cells[0]),
+                  let bookedAt = cells[1].isEmpty ? postedAt : Self.date(cells[1])
+            else {
+                // Для знака следующей операции нужен остаток непосредственно перед ней.
+                skippedOperation = true
+                previousBalance = Self.decimal(row.columns[8])
+                warnings.append(ParseWarning(
+                    line: nil,
+                    message: "Не удалось разобрать операцию №\(index + 1) из-за неверной даты \(cells[0]) | \(cells[1])"
+                ))
+                continue
+            }
+            guard let amount = Self.decimal(row.columns[7]),
                   let balance = Self.decimal(row.columns[8])
             else {
                 skippedOperation = true
@@ -197,10 +208,10 @@ public struct BSBBankParser: StatementParser {
     /// `14-10-2026` или `2026-10-14`
     private static func date(_ text: String) -> Date? {
         if let match = text.wholeMatch(of: /(\d{2})-(\d{2})-(\d{4})/) {
-            return BYDate.calendar.date(from: DateComponents(year: Int(match.3), month: Int(match.2), day: Int(match.1)))
+            return BYDate.date(year: match.3, month: match.2, day: match.1)
         }
         if let match = text.wholeMatch(of: /(\d{4})-(\d{2})-(\d{2})/) {
-            return BYDate.calendar.date(from: DateComponents(year: Int(match.1), month: Int(match.2), day: Int(match.3)))
+            return BYDate.date(year: match.1, month: match.2, day: match.3)
         }
         return nil
     }

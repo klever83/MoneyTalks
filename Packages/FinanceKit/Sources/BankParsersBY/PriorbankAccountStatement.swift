@@ -76,8 +76,9 @@ enum PriorbankAccountStatement {
                 break
             }
             let cells = TableExtractor.cells(of: line, boundaries: boundaries)
-            if let date = BYDate.date(cells[Column.date.rawValue]) {
-                drafts.append(Draft(number: drafts.count + 1, bookedAt: date, cells: cells.map { $0.isEmpty ? [] : [$0] }))
+            // Даже невозможная дата начинает отдельную операцию вместе со всеми её переносами.
+            if isDateCell(cells[Column.date.rawValue]) {
+                drafts.append(Draft(number: drafts.count + 1, cells: cells.map { $0.isEmpty ? [] : [$0] }))
             } else if !drafts.isEmpty {
                 // Продолжение ячеек последней операции, в том числе с начала следующей страницы.
                 for (column, cell) in cells.enumerated() where !cell.isEmpty {
@@ -91,7 +92,8 @@ enum PriorbankAccountStatement {
         var debited: Decimal = 0
         var credited: Decimal = 0
         for draft in drafts {
-            guard let debit = AmountParser.decimal(from: draft.cell(.debit)),
+            guard let bookedAt = BYDate.date(draft.cell(.date)),
+                  let debit = AmountParser.decimal(from: draft.cell(.debit)),
                   let credit = AmountParser.decimal(from: draft.cell(.credit)),
                   (debit == 0) != (credit == 0)
             else {
@@ -101,7 +103,7 @@ enum PriorbankAccountStatement {
             debited += debit
             credited += credit
             let row = ParsedRow(
-                bookedAt: draft.bookedAt,
+                bookedAt: bookedAt,
                 amount: Money(credit - debit, currency: currency),
                 description: draft.description
             )
@@ -166,10 +168,13 @@ enum PriorbankAccountStatement {
 
     // MARK: - Операция
 
+    private static func isDateCell(_ text: String) -> Bool {
+        text.wholeMatch(of: /\d{2}\.\d{2}\.\d{4}/) != nil
+    }
+
     private struct Draft {
         /// Порядковый номер операции в выписке: для сообщений.
         var number: Int
-        var bookedAt: Date
         /// Строки текста каждой колонки сверху вниз.
         var cells: [[String]]
 
@@ -227,7 +232,7 @@ enum PriorbankAccountStatement {
         let headerLines = following.prefix { line in
             line.frame.minY > header.frame.minY
                 && !line.text.hasPrefix("Входящий остаток")
-                && BYDate.date(line.words.first?.text ?? "") == nil
+                && !isDateCell(line.words.first?.text ?? "")
         }
         let words = ([header] + headerLines).flatMap(\.words)
         func word(_ text: String) -> TextWord? { words.first { $0.text == text } }
