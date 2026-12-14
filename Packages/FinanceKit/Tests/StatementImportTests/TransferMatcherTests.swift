@@ -109,6 +109,40 @@ struct TransferMatcherTests {
         #expect(TransferMatcher.pairs(in: [out, near, twin]).isEmpty)
     }
 
+    @Test("На разных счетах учитываем конкурента с обеих сторон строго ближе минуты",
+          arguments: [false, true], [59, 60])
+    func ambiguityBoundary(extraDebit: Bool, seconds: Int) {
+        let debit = transaction(card, -500)
+        let deposit = transaction(deposit, 500)
+        let other = transaction(usd, extraDebit ? -500 : 500, hours: Double(seconds) / 3600)
+        let pair = TransferMatcher.Pair(outgoing: debit.id, incoming: deposit.id)
+        let expected = seconds < 60 ? [] : [pair]
+        #expect(TransferMatcher.pairs(in: [debit, deposit, other]) == expected)
+        #expect(TransferMatcher.pairs(in: [other, deposit, debit]) == expected)
+    }
+
+    @Test("Уже связанная операция не мешает второй паре на другом счёте")
+    func usedCompetitor() {
+        let first = transaction(card, -500)
+        let second = transaction(card, -500, hours: 2)
+        let a = transaction(deposit, 500)
+        let b = transaction(usd, 500, hours: 4)
+        let pairs = TransferMatcher.pairs(in: [first, second, a, b])
+        #expect(pairs == [
+            TransferMatcher.Pair(outgoing: first.id, incoming: a.id),
+            TransferMatcher.Pair(outgoing: second.id, incoming: b.id),
+        ])
+    }
+
+    @Test("Пятьсот переводов на одинаковую сумму не теряют порядок и не образуют лишних пар")
+    func denseTransfers() {
+        let debits = (0..<500).map { _ in transaction(card, -500) }
+        let credits = (0..<500).map { _ in transaction(deposit, 500) }
+        let pairs = TransferMatcher.pairs(in: debits + credits)
+        let expected = zip(debits, credits).map { TransferMatcher.Pair(outgoing: $0.id, incoming: $1.id) }
+        #expect(pairs == expected)
+    }
+
     @Test("Два одинаковых перевода между теми же счетами склеиваются оба")
     func repeatedTransfers() {
         let pairs = TransferMatcher.pairs(in: [
