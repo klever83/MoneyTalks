@@ -197,6 +197,20 @@ struct BelinvestbankParserTests {
         #expect(components == DateComponents(month: 8, day: 11, hour: 18, minute: 3))
     }
 
+    @Test("Оплати: тип возврата переносится в описание, даже если в деталях только название")
+    func walletRefund() throws {
+        var pdf = Self.wallet()
+        pdf.pages[0].removeAll { $0.y >= 204 && $0.y < 236 && ($0.x == 126 || $0.x == 293) }
+        pdf.text("Возв", x: 126, y: 204)
+        pdf.text("рат", x: 126, y: 211)
+        pdf.text("LUNA", x: 293, y: 204)
+        let result = try Self.parseWallet(pdf)
+        let row = try #require(result.rows.first { $0.bankReference == "oplati:600000002" })
+        #expect(result.warnings.isEmpty)
+        #expect(row.description == "Возврат LUNA")
+        #expect(row.amount.minorUnits == 5000)
+    }
+
     @Test("Оплати: пополнение с карты и вывод на карту склеиваются с операциями карты в переводы")
     func walletTransfers() throws {
         let rows = try Self.parseWallet(Self.wallet()).rows

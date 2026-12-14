@@ -186,6 +186,31 @@ struct TransactionsViewModelTests {
         #expect(try await rules.rules().map(\.categoryID) == [groceries])
     }
 
+    @Test("Редактор разрешает конфликт для прошлых и будущих покупок без перезаписи прежних правил")
+    func savedConflictResolution() async throws {
+        let account = try await cardAccount()
+        let current = imported("EVROOPT 12", account: account)
+        let past = imported("EVROOPT 45", account: account)
+        try await transactions.save([current, past])
+        let first = try #require(AlwaysRule.make(for: current, categoryID: groceries, existing: []))
+        let second = try #require(AlwaysRule.make(for: current, categoryID: gifts, existing: []))
+        try await rules.save(first)
+        try await rules.save(second)
+        var edited = current
+        edited.categoryID = gifts
+        let offer = try #require(await model.save(edited, original: current))
+        #expect(offer.past.map(\.id) == [past.id])
+        await model.acceptAlways(offer, applyToPast: true)
+        let saved = try await rules.rules()
+        #expect(saved.count == 3 && Set(saved) == [first, second, offer.rule])
+        #expect(try await transactions.transactions(TransactionQuery()).allSatisfy { $0.categoryID == gifts })
+        let next = imported("EVROOPT 35", account: account)
+        #expect(RuleCategorizer(rules: saved).suggest(for: next)?.ruleID == offer.id)
+        try await rules.delete(offer.id)
+        let remaining = try await rules.rules()
+        #expect(RuleCategorizer(rules: remaining + BuiltInRules.all).suggest(for: next) == nil)
+    }
+
     @Test("Правка без смены категории не предлагает правило; смена знака меняет тип")
     func plainEdit() async throws {
         let account = try await cardAccount()
@@ -217,6 +242,8 @@ struct TransactionsViewModelTests {
         #expect(model.review.singles.count == 1)
         #expect(model.pickerCategories(isExpense: true).contains { $0.category.id == groceries })
         #expect(!model.pickerCategories(isExpense: true).contains { $0.category.id == FinanceCategory.systemID(for: "salary") })
+        let uncertain = model.pickerCategories(kind: nil)
+        #expect(Set(uncertain.map(\.category.kind)) == [.expense, .income])
 
         let group = try #require(model.review.merchants.first)
         await model.review.assign(group, to: gifts, always: true)

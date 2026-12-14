@@ -87,7 +87,7 @@ public enum UncategorizedReview {
         always: Bool,
         rules: [CategoryRule]
     ) -> Assignment {
-        let rule = always ? group.merchantKey.map {
+        let rule = always ? group.merchantKey.flatMap {
             AlwaysRule.make(key: $0, side: group.isExpense ? .expense : .income, categoryID: categoryID, existing: rules)
         } : nil
         return Assignment(rule: rule, updated: group.transactions.map { transaction in

@@ -47,9 +47,18 @@ final class TransactionsViewModel {
 
     /// Видимые категории расходов или доходов деревом: для выбора категории.
     func pickerCategories(isExpense: Bool) -> [(category: FinanceCategory, depth: Int)] {
-        let kind: FinanceCategory.Kind = isExpense ? .expense : .income
+        pickerCategories(kind: isExpense ? .expense : .income)
+    }
+
+    /// Для спорного зачисления доступны обе стороны. Текущая категория остаётся
+    /// в списке даже после скрытия, пока пользователь сам её не поменяет.
+    func pickerCategories(
+        kind: FinanceCategory.Kind?, current: FinanceCategory.ID? = nil
+    ) -> [(category: FinanceCategory, depth: Int)] {
         let hidden = FinanceCategory.hiddenIDs(categories)
-        return FinanceCategory.tree(categories.filter { $0.kind == kind && !hidden.contains($0.id) })
+        return FinanceCategory.tree(categories.filter {
+            $0.id == current || ((kind == nil || $0.kind == kind) && !hidden.contains($0.id))
+        })
     }
 
     func observe() async {
@@ -136,10 +145,10 @@ final class TransactionsViewModel {
                   let key = AlwaysRule.merchantKey(for: edited) else { return nil }
             let rules = try await ruleRepository.rules()
             let all = try await transactionRepository.transactions(TransactionQuery())
-            let side = MerchantSides(all).side(of: edited)
             let category = categories.first { $0.id == categoryID }
-            guard category == nil || category?.kind == side else { return nil }
-            let rule = AlwaysRule.make(key: key, side: side, categoryID: categoryID, existing: rules)
+            guard let side = MerchantSides(all).side(of: edited),
+                  category == nil || category?.kind == side,
+                  let rule = AlwaysRule.make(key: key, side: side, categoryID: categoryID, existing: rules) else { return nil }
             let past = AlwaysRule.affected(by: rule, in: all, existing: rules)
             return AlwaysOffer(
                 rule: rule,

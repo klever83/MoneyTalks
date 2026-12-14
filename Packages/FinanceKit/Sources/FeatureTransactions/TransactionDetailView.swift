@@ -83,7 +83,8 @@ struct TransactionDetailView: View {
         let edited = binding.wrappedValue.applied(to: transaction)
         let isTransfer = transaction.kind == .transfer
         let item = edited ?? transaction
-        let isRefund = !item.amount.isNegative && model.review.side(of: item) == .expense
+        let side = model.review.side(of: item)
+        let isRefund = !item.amount.isNegative && side == .expense
 
         Form {
             Section {
@@ -127,7 +128,7 @@ struct TransactionDetailView: View {
                 } else {
                     Picker("Категория", selection: binding.categoryID) {
                         Text("Без категории").tag(FinanceCategory.ID?.none)
-                        ForEach(categories(isExpense: binding.wrappedValue.isExpense || isRefund, current: transaction.categoryID), id: \.category.id) { item in
+                        ForEach(model.pickerCategories(kind: side, current: transaction.categoryID), id: \.category.id) { item in
                             CategoryPickerLabel(category: item.category, depth: item.depth).tag(Optional(item.category.id))
                         }
                     }
@@ -216,14 +217,6 @@ struct TransactionDetailView: View {
     /// доводит view model, которая живёт дольше карточки.
     private func accept(_ offer: AlwaysOffer, applyToPast: Bool) {
         Task { await model.acceptAlways(offer, applyToPast: applyToPast) }
-    }
-
-    /// Видимые категории нужного типа деревом; текущая категория операции остаётся в списке,
-    /// даже если она скрыта или другого типа.
-    private func categories(isExpense: Bool, current: FinanceCategory.ID?) -> [(category: FinanceCategory, depth: Int)] {
-        let kind: FinanceCategory.Kind = isExpense ? .expense : .income
-        let hidden = FinanceCategory.hiddenIDs(model.categories)
-        return FinanceCategory.tree(model.categories.filter { ($0.kind == kind && !hidden.contains($0.id)) || $0.id == current })
     }
 }
 

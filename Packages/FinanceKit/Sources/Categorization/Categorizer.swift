@@ -50,14 +50,21 @@ public struct RuleCategorizer: Categorizer {
         suggest(for: transaction, side: transaction.merchantSide)
     }
 
-    func suggest(for transaction: FinanceTransaction, side: FinanceCategory.Kind) -> CategorySuggestion? {
-        guard transaction.kind != .transfer, !BankOperation.isCashOperation(transaction) else { return nil }
+    func suggest(for transaction: FinanceTransaction, side: FinanceCategory.Kind?) -> CategorySuggestion? {
+        guard let side, transaction.kind != .transfer, !BankOperation.isCashOperation(transaction) else { return nil }
         let fee = BankOperation.isSeparateFee(transaction)
         var cachedKey: String?
         let merchantKey: () -> String = {
             if let cachedKey { return cachedKey }
-            let key = AlwaysRule.merchantKey(for: transaction) ?? ""
+            let key = MerchantNormalizer.key(transaction.merchantRaw)
             cachedKey = key
+            return key
+        }
+        var cachedScopedKey: String?
+        let scopedKey: () -> String = {
+            if let cachedScopedKey { return cachedScopedKey }
+            let key = AlwaysRule.merchantKey(for: transaction) ?? ""
+            cachedScopedKey = key
             return key
         }
         // Даже правило «всегда так» для магазина не распространяется на отдельную
@@ -66,7 +73,7 @@ public struct RuleCategorizer: Categorizer {
         for (index, candidate) in rules.enumerated() {
             if let best, ranks[index] != ranks[best] { break }
             if fee && (candidate.origin != .builtIn || candidate.categoryID != Self.fees) { continue }
-            guard candidate.matches(transaction, merchantKey: merchantKey, side: side) else { continue }
+            guard candidate.matches(transaction, merchantKey: merchantKey, scopedKey: scopedKey, side: side) else { continue }
             if let best {
                 if candidate.categoryID != rules[best].categoryID { return nil }
             } else {
@@ -126,9 +133,12 @@ private extension CategoryRule {
             case .mccRange(let range):
                 if range.lowerBound >= 0 { width = min(width, range.upperBound - range.lowerBound) }
             case .amountSign(.positive):
-                // Старый «плюс» включает и возвраты, и доходы. Уточнение стороны важнее.
+                // Для поступления явный выбор стороны важнее старого условия по знаку.
                 precision -= 1
-            case .merchantSide, .amountSign(.negative), .account:
+            case .amountSign(.negative):
+                // Правило только на списания точнее правила на списания с возвратами.
+                if origin == .user { precision += 1 }
+            case .merchantSide, .account:
                 break
             }
         }

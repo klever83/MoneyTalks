@@ -2,7 +2,7 @@ import Domain
 import Foundation
 
 /// Приорбанк и Альфа могут оставить от возврата только название торговой точки.
-/// Ищем исходное списание в той же выписке по полному описанию, а не по общему ключу сети.
+/// Сравниваем полное описание в одной выписке, включая номер точки, а не ключ сети.
 package struct MerchantSides {
     private struct Purchase: Hashable {
         let batch: UUID
@@ -10,36 +10,69 @@ package struct MerchantSides {
         let currency: Currency
         let raw: String
 
-        init?(_ item: FinanceTransaction) {
-            guard item.source == .imported, let batch = item.importBatchID, item.mcc == nil else { return nil }
+        init?(_ item: FinanceTransaction, explicitRefund: Bool) {
+            guard item.source == .imported, let batch = item.importBatchID, item.mcc == nil || explicitRefund,
+                  item.deletedAt == nil, !item.isPending, item.kind != .transfer, item.transferPairID == nil,
+                  !item.amount.isZero else { return nil }
             self.batch = batch
             account = item.accountID
             currency = item.amount.currency
-            raw = item.merchantRaw
+            raw = explicitRefund
+                ? item.merchantRaw.replacing(/(?i)\b(?:возврат(?:\s+(?:покупки|товара))?|refund)\b/, with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                : item.merchantRaw
         }
     }
 
-    private var purchases: [Purchase: [(date: Date, amount: UInt64)]] = [:]
+    private var refunds: Set<FinanceTransaction.ID> = []
+    private var uncertain: Set<FinanceTransaction.ID> = []
 
     package init(_ transactions: [FinanceTransaction]) {
-        for item in transactions where item.amount.isNegative && item.deletedAt == nil && item.kind != .transfer {
-            guard !item.isPending, let key = Purchase(item) else { continue }
-            purchases[key, default: []].append((item.bookedAt, item.amount.minorUnits.magnitude))
+        var purchases: [Purchase: [(date: Date, amount: UInt64)]] = [:]
+        var credits: [Purchase: [(id: FinanceTransaction.ID, date: Date, amount: UInt64)]] = [:]
+        var lastRefund: [Purchase: Date] = [:]
+        for item in transactions {
+            let explicit = !item.amount.isNegative && item.merchantSide == .expense
+            guard let key = Purchase(item, explicitRefund: explicit) else { continue }
+            let amount = item.amount.minorUnits.magnitude
+            if explicit {
+                lastRefund[key] = max(lastRefund[key] ?? .distantPast, item.bookedAt)
+            } else if item.amount.isNegative {
+                purchases[key, default: []].append((item.bookedAt, amount))
+            } else if !key.raw.contains(/(?i)\b(?:зачисление|поступление|зарплата|salary|income)\b/) {
+                credits[key, default: []].append((item.id, item.bookedAt, amount))
+            }
         }
+
+        for (key, incoming) in credits {
+            guard let debits = purchases[key], let start = debits.map(\.date).min() else { continue }
+            uncertain.formUnion(incoming.filter { $0.date > start }.map(\.id))
+            for debit in debits {
+                // Банк уже указал возврат. Без ссылки на исходную покупку
+                // не используем предшествующие списания для новых предположений.
+                if let confirmed = lastRefund[key], confirmed >= debit.date { continue }
+                // Одно списание подтверждает максимум один возврат. Полное совпадение
+                // сильнее частичного, при равных вариантах оставляем выбор человеку.
+                let eligible = incoming.filter { $0.date > debit.date && $0.amount <= debit.amount }
+                let exact = eligible.filter { $0.amount == debit.amount }
+                let candidates = exact.isEmpty ? eligible : exact
+                if candidates.count == 1, let match = candidates.first {
+                    refunds.insert(match.id)
+                }
+            }
+        }
+        uncertain.subtract(refunds)
     }
 
-    package func side(of transaction: FinanceTransaction) -> FinanceCategory.Kind {
-        let side = transaction.merchantSide
-        guard side == .income, !transaction.amount.isZero, let key = Purchase(transaction),
-              let debits = purchases[key],
-              !key.raw.contains(/(?i)\b(?:зачисление|поступление|зарплата|salary|income)\b/),
-              debits.contains(where: { $0.date < transaction.bookedAt && $0.amount >= transaction.amount.minorUnits.magnitude })
-        else { return side }
-        return .expense
+    /// Спорное зачисление нельзя автоматически считать ни возвратом, ни доходом.
+    package func side(of transaction: FinanceTransaction) -> FinanceCategory.Kind? {
+        if transaction.amount.isNegative { return .expense }
+        if uncertain.contains(transaction.id) { return nil }
+        return refunds.contains(transaction.id) ? .expense : transaction.merchantSide
     }
 
     func groupID(for transaction: FinanceTransaction) -> UncategorizedReview.Group.ID? {
-        guard let key = AlwaysRule.merchantKey(for: transaction) else { return nil }
-        return side(of: transaction) == .expense ? .merchant(key) : .income(key)
+        guard let side = side(of: transaction), let key = AlwaysRule.merchantKey(for: transaction) else { return nil }
+        return side == .expense ? .merchant(key) : .income(key)
     }
 }

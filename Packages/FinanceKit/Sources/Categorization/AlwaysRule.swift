@@ -15,18 +15,23 @@ public enum AlwaysRule {
 
     package static func make(
         key: String, side: FinanceCategory.Kind, categoryID: FinanceCategory.ID, existing: [CategoryRule]
-    ) -> CategoryRule {
+    ) -> CategoryRule? {
         let conditions: [CategoryRule.Condition] = [.merchantKey(key), .merchantSide(side)]
         let scope = Set(conditions)
-        let previous = existing.filter { $0.origin == .user && Set($0.conditions) == scope }
-            .max { ($0.priority, $0.id.rawValue) < ($1.priority, $1.id.rawValue) }
-        return CategoryRule(
-            id: previous?.id ?? CategoryRule.ID(),
-            conditions: conditions,
-            categoryID: categoryID,
-            priority: previous?.priority ?? 0,
-            origin: .user
-        )
+        let matching = existing.filter { $0.origin == .user && Set($0.conditions) == scope }
+        var priority = matching.map(\.priority).max() ?? 0
+        let leaders = matching.filter { $0.priority == priority }
+        if leaders.count == 1, var previous = leaders.first {
+            previous.categoryID = categoryID
+            return previous
+        }
+        if !leaders.isEmpty {
+            // Выбор поверх конфликта сохраняем отдельно. Удаление такого правила
+            // вернёт исходные варианты, ни один из них не меняется по UUID.
+            guard priority < Int.max else { return nil }
+            priority += 1
+        }
+        return CategoryRule(conditions: conditions, categoryID: categoryID, priority: priority, origin: .user)
     }
 
     /// Ключ мерчанта операции для правила или `nil`, если мерчанта в описании нет.

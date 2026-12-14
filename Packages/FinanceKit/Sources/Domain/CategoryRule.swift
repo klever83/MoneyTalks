@@ -23,7 +23,7 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
         /// Ключ мерчанта (`MerchantNormalizer.key`) совпадает: правило «всегда так» из правки категории.
         /// `EVROOPT 123 MINSK BY` и `EVROOPT 45 GRODNO` дают один ключ.
         case merchantKey(String)
-        /// Покупки вместе с возвратами либо прочие поступления. Старые правила по знаку сохраняют свой смысл.
+        /// Покупки вместе с возвратами либо прочие поступления.
         case merchantSide(FinanceCategory.Kind)
         case mccRange(ClosedRange<Int>)
         case amountSign(Sign)
@@ -51,32 +51,42 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
     }
 
     public func matches(_ transaction: FinanceTransaction) -> Bool {
-        var cached: String?
-        return matches(transaction) {
-            if let cached { return cached }
-            let key = transaction.ruleMerchantKey
-            cached = key
-            return key
+        matches(transaction) { MerchantNormalizer.key(transaction.merchantRaw) }
+    }
+
+    /// Переданный ключ соответствует сохранённым правилам без условия стороны.
+    public func matches(_ transaction: FinanceTransaction, merchantKey: () -> String) -> Bool {
+        matches(transaction, merchantKey: merchantKey, scopedKey: { transaction.ruleMerchantKey }, side: transaction.merchantSide)
+    }
+
+    private var usesMerchantSide: Bool {
+        conditions.contains { condition in
+            if case .merchantSide = condition { return true }
+            return false
         }
     }
 
-    /// Проверка с уже посчитанным ключом мерчанта: при переборе многих правил ключ считается
-    /// один раз на операцию, а не на каждое правило.
-    public func matches(_ transaction: FinanceTransaction, merchantKey: () -> String) -> Bool {
-        matches(transaction, merchantKey: merchantKey, side: transaction.merchantSide)
-    }
-
-    /// При разборе выписки сторона может учитывать покупку из той же партии.
+    /// У старых правил ключ содержит исходные слова «refund» или «покупки».
+    /// Удалять их можно только для правил, созданных с условием стороны.
     package func matches(
-        _ transaction: FinanceTransaction, merchantKey: () -> String, side: FinanceCategory.Kind
+        _ transaction: FinanceTransaction, merchantKey: () -> String, scopedKey: () -> String, side: FinanceCategory.Kind
     ) -> Bool {
-        !conditions.isEmpty && conditions.allSatisfy { $0.matches(transaction, merchantKey: merchantKey, side: side) }
+        if side == .expense, !transaction.amount.isNegative, conditions.contains(.amountSign(.positive)),
+           !conditions.contains(.merchantSide(.expense)) {
+            // До появления сторон «ключ + плюс» означал правило для поступлений.
+            return false
+        }
+        return !conditions.isEmpty && conditions.allSatisfy { condition in
+            condition.matches(transaction, merchantKey: {
+                usesMerchantSide ? scopedKey() : merchantKey()
+            }, side: side)
+        }
     }
 }
 
 extension CategoryRule.Condition {
     public func matches(_ transaction: FinanceTransaction) -> Bool {
-        matches(transaction) { transaction.ruleMerchantKey }
+        matches(transaction) { MerchantNormalizer.key(transaction.merchantRaw) }
     }
 
     public func matches(_ transaction: FinanceTransaction, merchantKey: () -> String) -> Bool {

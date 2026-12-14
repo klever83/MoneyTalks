@@ -42,7 +42,7 @@ final class UncategorizedViewModel {
         QuickReview.queue(groups, snoozedUntil: snoozedUntil, now: now)
     }
 
-    func side(of transaction: FinanceTransaction) -> FinanceCategory.Kind {
+    func side(of transaction: FinanceTransaction) -> FinanceCategory.Kind? {
         suggestionIndex.sides.side(of: transaction)
     }
 
@@ -176,7 +176,8 @@ struct UncategorizedScreen: View {
             QuickReviewView(model: model)
         }
         .sheet(item: $selected) { group in
-            AssignCategorySheet(group: group, categories: model.pickerCategories(isExpense: group.isExpense)) { categoryID, always in
+            let side = group.transactions.first.flatMap { review.side(of: $0) }
+            AssignCategorySheet(group: group, categories: model.pickerCategories(kind: side)) { categoryID, always in
                 Task { await review.assign(group, to: categoryID, always: always) }
             }
         }

@@ -13,16 +13,21 @@ public enum CategoryBackfill {
         transactions: any TransactionRepository,
         categorizer: any TransactionCategorizer
     ) async throws -> Int {
-        let pending = try await transactions.transactions(TransactionQuery())
-            .filter(RuleBasedTransactionCategorizer.needsCategory)
+        let all = try await transactions.transactions(TransactionQuery())
+        let pending = all.filter(RuleBasedTransactionCategorizer.needsCategory)
         guard !pending.isEmpty else { return 0 }
         // Переводы на свой счёт без второй стороны: не расход, категория им не нужна.
         let own = pending.filter(OwnTransfers.shouldMark)
         let marked = try await transactions.markTransfers(own.map(\.id))
         let ownIDs = Set(own.map(\.id))
+        // Покупки с уже назначенной категорией нужны для распознавания возвратов.
+        // В запись допускаем только строки, ожидавшие выбора в исходном снимке.
+        let targets = Set(pending.map(\.id)).subtracting(ownIDs)
+        guard !targets.isEmpty else { return marked }
+        let result = try await categorizer.categorize(all.filter { !ownIDs.contains($0.id) })
         var categories: [FinanceTransaction.ID: FinanceCategory.ID] = [:]
-        for transaction in try await categorizer.categorize(pending.filter { !ownIDs.contains($0.id) }) {
-            if let categoryID = transaction.categoryID { categories[transaction.id] = categoryID }
+        for transaction in result where targets.contains(transaction.id) {
+            categories[transaction.id] = transaction.categoryID
         }
         // Только категория и только у тех, кто её всё ещё ждёт: раскладка идёт при запуске,
         // и пользователь может в это время править операции.
