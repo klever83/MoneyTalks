@@ -1,7 +1,7 @@
 import BankParsersBY
 import Domain
 import Foundation
-import StatementImport
+@testable import StatementImport
 import Testing
 
 @Suite("PDF банков • переносы описаний и сумм")
@@ -231,6 +231,8 @@ struct StatementWrapTests {
         let previous = ImportDeduplicator.fingerprints(for: old, accountID: account.id)
         let hold = FinanceTransaction(accountID: account.id, bookedAt: old[2].bookedAt, amount: old[2].amount,
                                       merchantRaw: old[2].description, source: .imported, fingerprint: previous[2], isPending: true)
+        let comparison = ImportDeduplicator.resolve(statement.rows, accountID: account.id, existing: Set(previous))
+        #expect(comparison.previousStatus.values.first?.description == hold.merchantRaw)
         let plan = ImportPlanner.plan(
             statement: statement, bank: bank, account: account, isNewAccount: false,
             existingFingerprints: Set(previous), existingAccounts: [account], earliestTransactionDate: old[0].bookedAt,

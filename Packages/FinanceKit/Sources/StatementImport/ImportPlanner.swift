@@ -170,7 +170,7 @@ public enum ImportPlanner {
         // Холды: проведённые строки заменяют сохранённые холды, а холды старой выписки,
         // уже сохранённые проведёнными, не импортируются.
         let holds = HoldMatcher.resolve(
-            new: imported,
+            new: split.previousStatus.isEmpty ? imported : imported.map(split.forHoldMatching),
             existing: accountTransactions.filter { $0.accountID == account.id },
             statementFingerprints: split.fingerprints,
             period: statement.period

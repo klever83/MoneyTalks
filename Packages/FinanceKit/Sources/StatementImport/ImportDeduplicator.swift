@@ -52,28 +52,45 @@ public enum ImportDeduplicator {
         return (result.new, result.duplicates)
     }
 
+    struct Match {
+        var new: [(row: ParsedRow, fingerprint: String)] = []
+        var duplicates: [ParsedRow] = []
+        var fingerprints: Set<String> = []
+        var previousStatus: [String: (fingerprint: String, description: String)] = [:]
+
+        /// Сверяем статус по прежнему описанию и отпечатку только при наличии
+        /// второй стороны в истории. В базу пойдёт исходная, уже исправленная строка.
+        func forHoldMatching(_ item: FinanceTransaction) -> FinanceTransaction {
+            guard let key = item.fingerprint, let previous = previousStatus[key] else { return item }
+            var copy = item
+            copy.fingerprint = previous.fingerprint
+            copy.merchantRaw = previous.description
+            return copy
+        }
+    }
+
     /// Отпечатки, по которым нашли дубли, нужны также для сверки сохранённых холдов.
     static func resolve(
         _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>
-    ) -> (new: [(row: ParsedRow, fingerprint: String)], duplicates: [ParsedRow], fingerprints: Set<String>) {
-        var new: [(row: ParsedRow, fingerprint: String)] = []
-        var duplicates: [ParsedRow] = []
-        let matched = matchingFingerprints(rows, accountID: accountID, existing: existing)
+    ) -> Match {
+        var result = Match()
+        let matched = matchingFingerprints(rows, accountID: accountID, existing: existing, result: &result)
         for (row, fingerprint) in zip(rows, matched) {
             if existing.contains(fingerprint) {
-                duplicates.append(row)
+                result.duplicates.append(row)
             } else {
-                new.append((row, fingerprint))
+                result.new.append((row, fingerprint))
             }
         }
-        return (new, duplicates, Set(matched))
+        result.fingerprints = Set(matched)
+        return result
     }
 
     /// В прежнем импорте хвост первой покупки попадал к следующей. Требуем обе
     /// старые строки на конкретной границе страниц. Считаем повторы после выбора
     /// описаний, иначе следующая идентичная покупка займёт чужой порядковый номер.
     private static func matchingFingerprints(
-        _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>
+        _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, result: inout Match
     ) -> [String] {
         let current = fingerprints(for: rows, accountID: accountID)
         guard !existing.isEmpty, rows.contains(where: { $0.previousPageDescription != nil }),
@@ -87,6 +104,7 @@ public enum ImportDeduplicator {
         let previous = fingerprints(for: previousRows, accountID: accountID)
         var selected = rows
         var paired: Set<Int> = []
+        var changedStatus: Set<Int> = []
         let boundaries = Dictionary(grouping: rows.indices.filter {
             rows[$0].previousPageDescription != nil && rows[$0].previousPageBreak != nil
         }, by: { rows[$0].previousPageBreak })
@@ -98,17 +116,27 @@ public enum ImportDeduplicator {
                 let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
                 return existing.contains(key) || existing.contains(alternate)
             }) else { continue }
-            for index in indices where existing.contains(previous[index]) {
-                selected[index] = previousRows[index]
-                paired.insert(index)
+            for index in indices {
+                if existing.contains(previous[index]) {
+                    selected[index] = previousRows[index]
+                    paired.insert(index)
+                } else {
+                    changedStatus.insert(index)
+                }
             }
         }
-        guard !paired.isEmpty else { return current }
+        guard !paired.isEmpty || !changedStatus.isEmpty else { return current }
         let corrected = fingerprints(for: selected, accountID: accountID)
-        // Выбор в пользу прежней раскладки допустим только при дополнительных
-        // точных совпадениях. Полностью актуальная история всегда приоритетна.
+        // Не теряем точные совпадения. Полностью актуальная история
+        // проверена до сверки со старыми описаниями.
         guard paired.allSatisfy({ existing.contains(corrected[$0]) }),
-              existing.intersection(corrected).count > existing.intersection(current).count else { return current }
+              existing.intersection(corrected).count >= existing.intersection(current).count else { return current }
+        for index in changedStatus {
+            let key = corrected[index]
+            let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
+            guard !existing.contains(key), !existing.contains(alternate) else { continue }
+            result.previousStatus[key] = (previous[index], previousRows[index].description)
+        }
         return corrected
     }
 }
