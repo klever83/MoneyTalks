@@ -5,6 +5,73 @@ import StatementImport
 import Testing
 
 extension ImportModelTests {
+    @Test("Возврат с MCC 5411 можно перенести в другую расходную категорию, сохранив положительную сумму")
+    func editRefundCategory() async throws {
+        let refund = ParsedRow(
+            bookedAt: Self.day, amount: Money(minorUnits: 1_000, currency: .byn), description: "Возврат", mcc: 5411
+        )
+        let model = makeModel(FakeParser(rows: [refund]))
+        await model.open(try file())
+        let row = try #require(model.plan?.newTransactions.first)
+        #expect(row.kind == .income && !row.categoryLocked)
+        #expect(row.categoryID == FinanceCategory.systemID(for: "groceries"))
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        let options = model.categories.options(for: row.kind).map(\.category.id)
+        #expect(options.contains(cafes))
+        #expect(options.contains(FinanceCategory.systemID(for: "salary")))
+
+        model.setCategory(cafes, for: row.id)
+        await model.confirm()
+        let saved = try #require(try await transactions.transactions(TransactionQuery()).first)
+        #expect(saved.amount == refund.amount && saved.kind == .income)
+        #expect(saved.categoryID == cafes && saved.categoryLocked)
+    }
+
+    @Test("Удаление категории до обновления превью отменяет всю запись и позволяет повторить импорт")
+    func deletedCategoryBeforeConfirm() async throws {
+        let repository = GRDBCategoryRepository(database: database)
+        let custom = FinanceCategory(name: "Быт", systemImage: "house", colorHex: "#003344", kind: .expense)
+        try await repository.save(custom)
+        let model = makeModel()
+        await model.open(try file())
+        let plan = try #require(model.plan)
+        try #require(plan.newTransactions.count == 2)
+        let first = plan.newTransactions[0]
+        let second = plan.newTransactions[1]
+        let travel = FinanceCategory.systemID(for: "travel")
+        model.setCategory(custom.id, for: first.id)
+        model.setCategory(travel, for: second.id)
+
+        // Наблюдатель ещё не доставил изменение, подтверждаем старый план.
+        try await repository.delete(custom.id)
+        #expect(model.plan?.newTransactions.first?.categoryID == custom.id)
+        await model.confirm()
+
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+        for try await list in accounts.observeAccounts() {
+            #expect(list.isEmpty)
+            break
+        }
+        for try await batches in GRDBImportRepository(database: database).observeBatches() {
+            #expect(batches.isEmpty)
+            break
+        }
+        try #require(model.phase == .preview)
+        #expect(model.errorMessage != nil)
+        #expect(!model.categories.all.contains { $0.id == custom.id })
+        let refreshed = try #require(model.plan?.newTransactions)
+        #expect(refreshed.map(\.categoryID) == [first.categoryID, travel])
+        #expect(refreshed.map(\.categoryLocked) == [false, true])
+
+        model.errorMessage = nil
+        model.setCategory(travel, for: first.id)
+        await model.confirm()
+        #expect(model.phase == .done(imported: 2))
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.count == 2)
+        #expect(saved.allSatisfy { $0.categoryID == travel && $0.categoryLocked })
+    }
+
     @Test("Правка и снятие категории у одинаковых строк сохраняются только после подтверждения")
     func editPreviewCategories() async throws {
         let purchase = Self.rows[0]
@@ -57,6 +124,7 @@ extension ImportModelTests {
         await model.setIncluded(true, link: link)
         model.setCategory(nil, for: link.outgoing.id)
         model.setCategory(income, for: link.incoming.id)
+        model.setCategory(expense, for: link.incoming.id)
         let transfers = try #require(model.plan?.transactionsToSave)
         #expect(transfers.count == 2)
         #expect(transfers.allSatisfy { $0.kind == .transfer && $0.categoryID == nil && !$0.categoryLocked })

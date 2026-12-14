@@ -259,6 +259,11 @@ final class ImportModel {
                 supersededHolds: plan.supersededHolds
             )
             phase = .done(imported: plan.newTransactions.count)
+        } catch ImportCommitError.categoryDeleted {
+            await replan()
+            if phase == .preview {
+                errorMessage = String(localized: "Одну из категорий удалили. Проверьте операции и повторите импорт.")
+            }
         } catch {
             phase = .failed(Self.message(for: error))
         }

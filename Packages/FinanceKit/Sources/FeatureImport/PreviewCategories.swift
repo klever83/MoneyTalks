@@ -7,13 +7,14 @@ struct PreviewCategories {
 
     let all: [FinanceCategory]
     private let expenses: [Item]
-    private let income: [Item]
+    private let incomeAndRefunds: [Item]
 
     init(_ categories: [FinanceCategory]) {
         all = categories
         let visible = FinanceCategory.visible(categories)
         expenses = FinanceCategory.tree(visible.filter { $0.kind == .expense })
-        income = FinanceCategory.tree(visible.filter { $0.kind == .income })
+        // Поступление может быть возвратом покупки и уменьшать расходы по её категории.
+        incomeAndRefunds = FinanceCategory.tree(visible.filter { $0.kind == .income }) + expenses
     }
 
     func category(for transaction: FinanceTransaction) -> FinanceCategory? {
@@ -24,7 +25,7 @@ struct PreviewCategories {
     func options(for kind: FinanceTransaction.Kind) -> [Item] {
         switch kind {
         case .expense: expenses
-        case .income: income
+        case .income: incomeAndRefunds
         case .transfer: []
         }
     }

@@ -1495,6 +1495,16 @@
         }
       }
     },
+    "Одну из категорий удалили. Проверьте операции и повторите импорт.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A category was deleted. Review the transactions and try importing again."
+          }
+        }
+      }
+    },
     "Операции изменились, пока шёл импорт. Выберите файл ещё раз.": {
       "localizations": {
         "en": {

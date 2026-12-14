@@ -94,6 +94,8 @@ public struct TransferLink: Hashable, Sendable {
 public enum ImportCommitError: Error, Equatable, Sendable {
     /// Операция для перевода изменилась или удалена, пока шло превью: импорт откатывается.
     case transactionChanged
+    /// Категория операции удалена после подготовки превью. Перед повтором нужен пересчёт.
+    case categoryDeleted
 }
 
 public protocol ImportRepository: Sendable {
