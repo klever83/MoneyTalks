@@ -87,21 +87,28 @@ public enum ImportDeduplicator {
         let previous = fingerprints(for: previousRows, accountID: accountID)
         var selected = rows
         var paired: Set<Int> = []
-        for i in rows.indices.dropFirst() {
-            let j = i - 1
-            guard let page = rows[i].previousPageBreak, page == rows[j].previousPageBreak,
-                  rows[i].previousPageDescription != nil, rows[j].previousPageDescription != nil,
-                  !existing.contains(current[j]) || !existing.contains(current[i]),
-                  existing.contains(previous[j]), existing.contains(previous[i]) else { continue }
-            selected[j] = previousRows[j]
-            selected[i] = previousRows[i]
-            paired.insert(j)
-            paired.insert(i)
+        let boundaries = Dictionary(grouping: rows.indices.filter {
+            rows[$0].previousPageDescription != nil && rows[$0].previousPageBreak != nil
+        }, by: { rows[$0].previousPageBreak })
+        for indices in boundaries.values where indices.count >= 2 {
+            // В соседней строке мог поменяться статус. Старый холд подтверждает
+            // перенос, но проведённая покупка должна пройти обычную замену холда.
+            guard indices.allSatisfy({ index in
+                let key = previous[index]
+                let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
+                return existing.contains(key) || existing.contains(alternate)
+            }) else { continue }
+            for index in indices where existing.contains(previous[index]) {
+                selected[index] = previousRows[index]
+                paired.insert(index)
+            }
         }
         guard !paired.isEmpty else { return current }
         let corrected = fingerprints(for: selected, accountID: accountID)
-        // В смешанной истории повтор мог сдвинуться. Не принимаем неполную пару.
-        guard paired.allSatisfy({ existing.contains(corrected[$0]) }) else { return current }
+        // Выбор в пользу прежней раскладки допустим только при дополнительных
+        // точных совпадениях. Полностью актуальная история всегда приоритетна.
+        guard paired.allSatisfy({ existing.contains(corrected[$0]) }),
+              existing.intersection(corrected).count > existing.intersection(current).count else { return current }
         return corrected
     }
 }

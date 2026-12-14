@@ -218,6 +218,47 @@ struct StatementWrapTests {
         #expect(plan.supersededHolds.isEmpty)
     }
 
+    @Test("Смена статуса холда не дублирует соседнее зачисление со старым описанием")
+    func previousVersionPosted() throws {
+        let statement = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+        var old = statement.rows
+        try #require(old.count == 3)
+        old[1].description = "EAST"
+        old[2].description = "PART-EAST SOUTH PART-SOUTH"
+        old[2].isPending = true
+        let bank = BankParsersBY.bnb
+        let account = ImportPlanner.proposedAccount(for: statement, bank: bank)
+        let previous = ImportDeduplicator.fingerprints(for: old, accountID: account.id)
+        let hold = FinanceTransaction(accountID: account.id, bookedAt: old[2].bookedAt, amount: old[2].amount,
+                                      merchantRaw: old[2].description, source: .imported, fingerprint: previous[2], isPending: true)
+        let plan = ImportPlanner.plan(
+            statement: statement, bank: bank, account: account, isNewAccount: false,
+            existingFingerprints: Set(previous), existingAccounts: [account], earliestTransactionDate: old[0].bookedAt,
+            recentTransactions: [], accountTransactions: [hold], walletName: "Наличные"
+        )
+        #expect(plan.duplicates == 2)
+        #expect(plan.newTransactions.map(\.merchantRaw) == ["SOUTH PART-SOUTH"])
+        #expect(plan.supersededHolds == [hold.id])
+    }
+
+    @Test("Белинвестбанк без кода авторизации сверяет прежнее описание на границе листов",
+          arguments: [false, true])
+    func previousVersionWithoutReference(_ both: Bool) throws {
+        var pdf = fixture(.belinvestbank, .pageWrap)
+        for i in pdf.pages.indices {
+            pdf.pages[i].removeAll { $0.text == "111111" || (both && $0.text == "111112") }
+        }
+        let statement = try parse(pdf, bank: .belinvestbank)
+        var old = statement.rows
+        try #require(old.count == 3)
+        #expect(old[1].bankReference == nil)
+        old[1].description = "EAST"
+        old[2].description = "PART-EAST NORTH PART-NORTH"
+        let account = Account.ID()
+        let previous = Set(ImportDeduplicator.fingerprints(for: old, accountID: account))
+        #expect(ImportDeduplicator.split(statement.rows, accountID: account, existing: previous).new.isEmpty)
+    }
+
     @Test("Суммы и принадлежность каждого фрагмента описания", arguments: Bank.allCases, Variant.allCases)
     func rows(_ bank: Bank, _ variant: Variant) throws {
         let statement = try parse(fixture(bank, variant), bank: bank)
@@ -272,6 +313,20 @@ struct StatementWrapTests {
             #expect(statement.rows.last?.originalAmount == Money(minorUnits: -1, currency: .usd))
         }
         #expect(statement.warnings.isEmpty, "\(statement.warnings)")
+    }
+
+    @Test("Верхняя строка с названием не отменяет знаки денежных колонок БНБ")
+    func signWithMerchant() throws {
+        var pdf = fixture(.bnb, .amountWrap)
+        for x: CGFloat in [325, 379] {
+            let item = try #require(pdf.pages[2].firstIndex { $0.x == x && $0.text.contains("0.01") })
+            pdf.pages[2][item].text = "0.01"
+            pdf.text("-", x: x, y: 110)
+        }
+        pdf.text("SHOP", x: 263, y: 110)
+        let statement = try parse(pdf, bank: .bnb)
+        #expect(statement.rows.map(\.amount.minorUnits) == [-1, 1_234, -1])
+        #expect(statement.rows.last?.description == "SHOP SOUTH PART-SOUTH")
     }
 
     @Test("Неоднозначный остаток исключает сверку", arguments: [Bank.alfabank, .belarusbank])
@@ -339,6 +394,10 @@ struct StatementWrapTests {
         let account = Account.ID()
         let previous = Set(ImportDeduplicator.fingerprints(for: old, accountID: account))
         #expect(ImportDeduplicator.split(statement.rows, accountID: account, existing: previous).new.isEmpty)
+        let repeated = ParsedRow(bookedAt: last.bookedAt, amount: last.amount, description: last.description)
+        let history = Set(ImportDeduplicator.fingerprints(for: old + [repeated], accountID: account))
+        let result = ImportDeduplicator.split(statement.rows + [repeated], accountID: account, existing: history)
+        #expect(result.new.isEmpty && result.duplicates.count == 4)
         #expect(statement.warnings.contains { $0.message.contains("Страница 2") })
     }
 

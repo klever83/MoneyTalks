@@ -112,6 +112,7 @@ public struct BelinvestbankParser: StatementParser {
             }
             // Код авторизации повторяется со временем, поэтому в паре с моментом операции.
             let reference = cells[3].isEmpty ? nil : "\(Int64(bookedAt.timeIntervalSince1970))/\(cells[3])"
+            let first = rows.count
             rows.append(ParsedRow(
                 bookedAt: bookedAt,
                 amount: Money(amount, currency: accountCurrency),
@@ -127,6 +128,16 @@ public struct BelinvestbankParser: StatementParser {
                     description: "Комиссия: \(description)",
                     bankReference: reference.map { "\($0)/fee" }
                 ))
+            }
+            // При отсутствии кода авторизации отпечаток зависит от текста
+            // места. Сопоставляем и отдельную комиссию той же операции.
+            if let previous = table.previousCells[index] {
+                let old = type == "Покупка" ? previous.text
+                    : [type, previous.text].filter { !$0.isEmpty }.joined(separator: " ")
+                for offset in first..<rows.count {
+                    rows[offset].previousPageBreak = previous.boundary
+                    rows[offset].previousPageDescription = offset == first ? old : "Комиссия: \(old)"
+                }
             }
             chain.append((balance, amount - abs(fee)))
         }

@@ -145,12 +145,12 @@ struct PagedStatementTable {
         // У БНБ оба знака могут стоять над датой. Каждый должен быть прямо над своей суммой.
         let signs = cells(first - 1)
         let amounts = cells(first)
-        let occupied = signs.indices.filter { !signs[$0].isEmpty }
-        if !occupied.isEmpty, occupied.allSatisfy({ column in
-            amountColumns.contains(column) && ["-", "−", "+"].contains(signs[column])
-                && amounts[column].first?.isNumber == true
-        }),
-           lines[first].frame.minY - lines[first - 1].frame.maxY < lines[first - 1].frame.height {
+        // Название магазина и остальные поля в этой строке не отменяют
+        // знак в денежной колонке. Не отбрасываем и спорный знак: невалидную
+        // комбинацию проверит разбор суммы, иначе расход стал бы доходом.
+        if amountColumns.contains(where: { column in
+            ["-", "−", "+"].contains(signs[column]) && !amounts[column].isEmpty
+        }) {
             return first - 1
         }
         guard let centerColumn else { return first }
