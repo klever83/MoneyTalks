@@ -197,13 +197,14 @@ struct BNBBankParserTests {
         #expect(statement.warnings.isEmpty)
     }
 
-    @Test("Отдельный далёкий знак не превращает расход в доход")
-    func distantSign() throws {
+    @Test("Отдельный далёкий знак не превращает расход в доход",
+          arguments: ["-", "−", "‒", "–", "—", "﹣", "－"])
+    func distantSign(_ sign: String) throws {
         var pdf = Self.continuation(netZero: false)
         for i in pdf.pages[2].indices where pdf.pages[2][i].text == "- 0.01" {
             pdf.pages[2][i].text = "0.01"
         }
-        pdf.text("-", x: 379, y: 40)
+        pdf.text(sign, x: 379, y: 40)
         let statement = try Self.parse(pdf)
         #expect(statement.rows.map(\.amount.minorUnits) == [-1, 1_234])
         #expect(statement.warnings.contains { $0.message.contains("странице 3") })

@@ -203,7 +203,11 @@ public struct BNBBankParser: StatementParser {
     }
 
     private static func containsSign(_ line: TextLine, boundaries: [CGFloat]) -> Bool {
-        TableExtractor.cells(of: line, boundaries: boundaries)[4...5].contains { ["-", "−", "+"].contains($0) }
+        // Учитываем и другие тире: неподдерживаемый знак должен привести
+        // к предупреждению, а не к положительной сумме.
+        TableExtractor.cells(of: line, boundaries: boundaries)[4...5].contains {
+            $0.contains(/[+−\p{Pd}]/) && !$0.contains(/\d/)
+        }
     }
 
     /// На странице без шапки ищем признаки операции независимо от координат: при сдвиге
