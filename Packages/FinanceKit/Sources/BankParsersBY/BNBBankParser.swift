@@ -5,7 +5,7 @@ import StatementImport
 /// БНБ-Банк: «Выписка по счёту» из интернет-банка, PDF.
 ///
 /// Первая страница — сводка (период, валюта, карта, остатки и обороты), со второй идёт таблица
-/// из девяти колонок, шапка повторяется на каждой странице: дата отображения по счёту, дата и время
+/// из девяти колонок с необязательным повтором шапки: дата отображения по счёту, дата и время
 /// совершения, тип операции, описание, сумма в валюте операции, сумма в валюте счёта, остаток,
 /// город, MCC. Ячейки многострочные и выровнены по верху, суммы со знаком через пробел: `- 11.45 BYN`.
 ///
@@ -62,21 +62,39 @@ public struct BNBBankParser: StatementParser {
         }
         guard let accountCurrency else { throw .missingColumn("Валюта счёта") }
 
-        // Каждая страница таблицы со своей шапкой: колонки берутся по ней, а данные идут до номера страницы.
         var table: [[String]] = []
-        for page in layout.pages {
-            guard let header = Self.header(in: page.lines) else { continue }
-            let boundaries = TableExtractor.columnBoundaries(for: Array(page.lines[header]), minGap: 4)
-            guard boundaries.count == Self.columnCount - 1 else { throw .missingColumn("Шапка таблицы") }
-            let body = page.lines[(header.upperBound)...]
-            let end = body.firstIndex { $0.text.wholeMatch(of: /\d+\/\d+/) != nil } ?? page.lines.endIndex
-            table += TableExtractor.rows(Array(page.lines[header.upperBound..<end]), boundaries: boundaries) { cells in
-                cells[1].firstMatch(of: /^\d{2}\.\d{2}\.\d{4}/) != nil
+        var warnings: [ParseWarning] = []
+        var lastBoundaries: [CGFloat]?
+        for (index, page) in layout.pages.enumerated() {
+            let header = Self.header(in: page.lines)
+            // Номер над таблицей не обрезает данные. После первой операции
+            // номер отделяет нижний колонтитул, который не должен менять описание.
+            let lines = page.lines[(header?.upperBound ?? 0)...]
+            let start = header == nil ? lines.firstIndex { Self.looksLikeOperation($0.text) } : lines.startIndex
+            let body = lines[(start ?? lines.endIndex)...].prefix { $0.text.wholeMatch(of: /\d+\/\d+/) == nil }
+            if let header {
+                let boundaries = TableExtractor.columnBoundaries(for: Array(page.lines[header]), minGap: 4)
+                guard boundaries.count == Self.columnCount - 1 else { throw .missingColumn("Шапка таблицы") }
+                lastBoundaries = boundaries
+                table += TableExtractor.rows(Array(body), boundaries: boundaries) { cells in
+                    cells[1].firstMatch(of: /^\d{2}\.\d{2}\.\d{4}/) != nil
+                }
+            } else if let start {
+                let above = Self.linesAbove(start, in: lines, boundaries: lastBoundaries)
+                let continuation = Self.continuation(
+                    in: body, above: above, boundaries: lastBoundaries, currency: accountCurrency
+                )
+                table += continuation.rows
+                if continuation.incomplete {
+                    warnings.append(ParseWarning(
+                        line: nil,
+                        message: "Импорт неполный. Проверьте операции на странице \(index + 1) без шапки таблицы."
+                    ))
+                }
             }
         }
 
         var rows: [ParsedRow] = []
-        var warnings: [ParseWarning] = []
         var pendingDates: [Date] = []
         for (index, cells) in table.enumerated() {
             guard let bookedAt = BYDate.dateTime(cells[1]),
@@ -150,6 +168,91 @@ public struct BNBBankParser: StatementParser {
         )
     }
 
+    private static func looksLikeOperation(_ text: String) -> Bool {
+        // Две даты либо статус и дата. Если одна дата потеряна, ищем как минимум
+        // две суммы, чтобы не принять дату справки и одиночную сумму за операцию.
+        if text.contains(/^(?:В обработке|\d{2}\.\d{2}\.\d{4}(?: [\d:]+)?) \d{2}\.\d{2}\.\d{4}/) { return true }
+        return text.contains(/\d{2}\.\d{2}\.\d{4}/)
+            && text.matches(of: /(?:^| )[+-]?\d+[.,]\d{2}(?= |$)/).count >= 2
+    }
+
+    /// От первой даты идём вверх по соседним строкам. Большой просвет или номер
+    /// страницы отделяет служебный текст от многострочной операции.
+    private static func linesAbove(
+        _ start: Int, in lines: ArraySlice<TextLine>, boundaries: [CGFloat]?
+    ) -> ArraySlice<TextLine> {
+        let height = lines[start].frame.height
+        var top = start
+        while top > lines.startIndex {
+            let previous = lines[top - 1]
+            guard previous.text.wholeMatch(of: /\d+\/\d+/) == nil else { break }
+            let gap = lines[top].frame.minY - previous.frame.maxY
+            // Знак может быть единственным словом через пустую строку.
+            // Отдалённую полную сумму из служебной шапки не присоединяем.
+            if gap > height {
+                guard let boundaries, gap <= 2 * height,
+                      containsSign(previous, boundaries: boundaries) else { break }
+            }
+            top -= 1
+        }
+        // Пропускать отдельный знак молча нельзя. При слишком большом
+        // расстоянии передаём его на проверку, не меняя знак самой покупки.
+        if let boundaries, let sign = lines[..<top].lastIndex(where: { containsSign($0, boundaries: boundaries) }) {
+            top = sign
+        }
+        return lines[top..<start]
+    }
+
+    private static func containsSign(_ line: TextLine, boundaries: [CGFloat]) -> Bool {
+        // Учитываем и другие тире: неподдерживаемый знак должен привести
+        // к предупреждению, а не к положительной сумме.
+        TableExtractor.cells(of: line, boundaries: boundaries)[4...5].contains {
+            $0.contains(/[+−\p{Pd}]/) && !$0.contains(/\d/)
+        }
+    }
+
+    /// На странице без шапки ищем признаки операции независимо от координат: при сдвиге
+    /// колонок нужно предупредить о пропуске, даже если итоговый остаток сошёлся.
+    private static func continuation(
+        in lines: ArraySlice<TextLine>, above: ArraySlice<TextLine>, boundaries: [CGFloat]?, currency: Currency
+    ) -> (rows: [[String]], incomplete: Bool) {
+        guard let boundaries else { return ([], true) }
+        // Знаки и начало описания могут занимать разные строки. Цифры с отдельной
+        // строки склеивать опасно: «1» и «0.01» дадут «10.01».
+        let amounts = above.flatMap { TableExtractor.cells(of: $0, boundaries: boundaries)[4...5] }
+        let hasAmount = amounts.contains { $0.contains(/[\d+−\p{Pd}]/) }
+        let distantSign = zip(above, above.dropFirst() + lines.prefix(1)).contains { upper, lower in
+            lower.frame.minY - upper.frame.maxY > 2 * lower.frame.height
+        }
+        let skipFirst = hasAmount && (distantSign || !amounts.allSatisfy { ["", "-", "−", "+"].contains($0) })
+        let onlyPlace = !above.isEmpty && above.allSatisfy { line in
+            let cells = TableExtractor.cells(of: line, boundaries: boundaries)
+            return !cells[3].isEmpty && cells.indices.allSatisfy { $0 == 3 || cells[$0].isEmpty }
+        }
+        var body = Array(lines)
+        if (hasAmount || onlyPlace) && !skipFirst { body.insert(contentsOf: above, at: 0) }
+        let candidates = TableExtractor.rows(body, boundaries: boundaries) { cells in
+            looksLikeOperation(cells.filter { !$0.isEmpty }.joined(separator: " "))
+        }
+        // Импортируем только строки, совпадающие с разметкой последней шапки.
+        let rows = candidates.dropFirst(skipFirst ? 1 : 0).filter { cells in
+            // При сдвиге страницы сумма может попасть в соседнюю колонку, а на её
+            // место — остаток. Проверяем три денежных поля независимо друг от друга.
+            guard let operation = money(cells[4]), let account = money(cells[5]),
+                  account.currency == currency else { return false }
+            let balance = cells[6].filter { !$0.isWhitespace }
+            guard money(balance)?.currency == currency || balance.wholeMatch(of: /[+-]?\d+\.\d{2}/) != nil else {
+                return false
+            }
+            if cells[2] == "Безналичная оплата", operation.currency == currency, operation != account {
+                return false
+            }
+            return (cells[0].hasPrefix("В обработке") || cells[0].contains(/^\d{2}\.\d{2}\.\d{4}/))
+                && BYDate.dateTime(cells[1]) != nil && !cells[2].isEmpty
+        }
+        return (rows, rows.isEmpty || rows.count != candidates.count)
+    }
+
     /// Строки шапки таблицы на странице: от строки с «Остаток» до строки, которая начинается со «счёту».
     private static func header(in lines: [TextLine]) -> Range<Int>? {
         guard let end = lines.firstIndex(where: { $0.words.first?.text == "счёту" && $0.words.contains { $0.text == "совершения" } }),
@@ -161,7 +264,7 @@ public struct BNBBankParser: StatementParser {
     /// `- 11.45 BYN`, `100.00 BYN`, `- 1 250.00 USD`
     private static func money(_ text: String) -> Money? {
         let compact = text.filter { !$0.isWhitespace }
-        guard let match = compact.wholeMatch(of: /([+-]?\d+(?:\.\d+)?)([A-Z]{3})/),
+        guard let match = compact.wholeMatch(of: /([+−-]?\d+(?:\.\d+)?)([A-Z]{3})/),
               let value = AmountParser.decimal(from: String(match.1))
         else { return nil }
         return Money(value, currency: Currency(code: String(match.2)))

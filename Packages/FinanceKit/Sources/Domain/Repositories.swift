@@ -98,6 +98,8 @@ public struct ImportSnapshot: Sendable {
     public let earliest: Date?
     public let relatedAccounts: Set<Account>
     public let supersededHolds: [FinanceTransaction]
+    /// nil — форматы банка не пересекаются. Пустое множество — пересечений в превью не было.
+    package var acceptedOverlap: Set<UUID>?
 
     public init(
         account: Account?, fingerprints: Set<String>, earliest: Date?,

@@ -37,10 +37,14 @@ public struct BankInfo: Hashable, Sendable {
     /// ISO 3166-1 alpha-2, например `BY`.
     public let country: String
 
-    public init(id: String, name: String, country: String) {
+    /// У банка несколько представлений одного счёта с несовместимыми отпечатками.
+    public let hasOverlappingFormats: Bool
+
+    public init(id: String, name: String, country: String, hasOverlappingFormats: Bool = false) {
         self.id = id
         self.name = name
         self.country = country
+        self.hasOverlappingFormats = hasOverlappingFormats
     }
 }
 
