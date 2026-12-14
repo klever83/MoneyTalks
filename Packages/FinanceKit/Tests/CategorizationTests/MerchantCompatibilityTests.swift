@@ -4,6 +4,92 @@ import Foundation
 import Testing
 
 extension QuickReviewTests {
+    @Test("Правило магазина OZON и банковский сервис не пересекаются в обе стороны",
+          arguments: ["OZON BANK", "Retail BLR MINSK Ozon-Bank 15", "ОЗОН БАНК", "OZON_BANK"])
+    func separateOzonServices(bankName: String) throws {
+        let shop = transaction("OMBSHOP OZON")
+        let bank = transaction(bankName, account: otherBank)
+        let shopRule = try #require(AlwaysRule.make(for: shop, categoryID: groceries, existing: []))
+        let old = CategoryRule(conditions: [.merchantKey("ozon")], categoryID: groceries, origin: .user)
+        let engine = RuleCategorizer(rules: [old, shopRule] + BuiltInRules.all)
+        #expect(engine.suggest(for: transaction("OZON", account: otherBank))?.categoryID == groceries)
+        #expect(!shopRule.matches(bank) && !old.matches(bank))
+        for condition in [CategoryRule.Condition.merchantWord("OZON"), .merchantContains("ozon"), .merchantWord("ОЗОН")] {
+            #expect(!condition.matches(bank))
+        }
+        #expect(engine.suggest(for: bank) == nil)
+        #expect(AlwaysRule.affected(by: shopRule, in: [bank]).isEmpty)
+        #expect(UncategorizedReview.groups([shop, bank]).count == 2)
+        let bankRule = try #require(AlwaysRule.make(for: bank, categoryID: taxi, existing: [shopRule]))
+        let both = RuleCategorizer(rules: [shopRule, bankRule])
+        #expect(both.suggest(for: transaction(bankName))?.ruleID == bankRule.id)
+        #expect(both.suggest(for: transaction("OZON", account: otherBank))?.ruleID == shopRule.id)
+    }
+
+    @Test("Вводные слова и номера платежей не превращают MOBILE BANK в продавца",
+          arguments: ["Оплата через MOBILE BANK", "Платеж через mobile-bank", "Оплата через MobileBank", "Оплата_через_MOBILE_BANK"])
+    func embeddedChannel(prefix: String) throws {
+        let first = transaction("\(prefix) 123")
+        let second = transaction("\(prefix) 456", account: otherBank)
+        #expect(AlwaysRule.make(for: first, categoryID: cafes, existing: []) == nil)
+        let key = MerchantNormalizer.key(first.merchantRaw)
+        for condition in [CategoryRule.Condition.merchantKey(key), .merchantContains("MOBILE")] {
+            let old = CategoryRule(conditions: [condition], categoryID: cafes, origin: .user)
+            #expect(RuleCategorizer(rules: [old] + BuiltInRules.all).suggest(for: second) == nil)
+            #expect(AlwaysRule.affected(by: old, in: [first, second]).isEmpty)
+        }
+        let groups = UncategorizedReview.groups([first, second])
+        #expect(groups.count == 2 && groups.allSatisfy { !$0.canCreateRule })
+        #expect(QuickReview.queue(groups).isEmpty)
+        let channel = try #require(QuickReview.channelGroups([first, second]).first)
+        #expect(channel.transactions.count == 2)
+        let selected = try #require(channel.selecting([first.id]))
+        let answer = QuickReview.assign(selected, to: groceries)
+        #expect(answer.count == 1 && answer.first?.id == first.id && answer.first?.categoryLocked == true)
+        #expect(QuickReview.channelGroups(answer + [second]).first?.transactions == [second])
+    }
+
+    @Test("Ответ для счёта и MCC разрешает спор даже с длинным старым ключом", arguments: [0, 1])
+    func resolveLegacyAlias(priority: Int) throws {
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        let old = CategoryRule(conditions: [.merchantKey("ombshop ozon"), .merchantSide(.expense)],
+                               categoryID: gifts, priority: priority, origin: .user)
+        let item = transaction("OMBSHOP OZON", account: otherBank, mcc: 5812)
+        let group = try #require(UncategorizedReview.groups([item], rules: [old]).first)
+        #expect(group.conflict?.reason == .mcc)
+        let answer = UncategorizedReview.assign(group, to: cafes, always: true, rules: [old])
+        let new = try #require(answer.rule)
+        #expect(new.id != old.id && new.conditions.contains(.merchantKey("ozon")))
+        for rules in [[old, new], [new, old]] {
+            let engine = RuleCategorizer(rules: rules + BuiltInRules.all)
+            for name in ["OMBSHOP OZON", "OZON"] {
+                let next = transaction(name, account: otherBank, mcc: 5812)
+                #expect(engine.suggest(for: next)?.ruleID == new.id)
+                #expect(engine.apply(to: answer.updated + [next]).last?.categoryID == cafes)
+            }
+            #expect(engine.suggest(for: transaction("OMBSHOP OZON", mcc: 5812)) == nil)
+        }
+    }
+
+    @Test("Разные неизвестные MCC требуют отдельных ответов, одинаковые совместимы")
+    func separateUnknownCodes() throws {
+        let first = transaction("LUNA", mcc: 9999)
+        for code in [9998, nil, 5812] as [Int?] {
+            let second = transaction("LUNA", mcc: code)
+            let groups = UncategorizedReview.groups([first, second])
+            #expect(groups.count == 2 && groups.allSatisfy { $0.conflict?.reason == .mcc })
+            let single = try #require(groups.first { $0.transactions == [first] })
+            let answer = UncategorizedReview.assign(single, to: cafes, always: true, rules: [])
+            let rule = try #require(answer.rule)
+            #expect(rule.confirmation?.contexts == [CategoryRule.Context(first)])
+            #expect(RuleCategorizer(rules: [rule]).suggest(for: second) == nil)
+        }
+        let same = transaction("LUNA", account: otherBank, mcc: 9999)
+        #expect(UncategorizedReview.groups([first, same]).count == 1)
+        let known = [5812, 5814, nil].map { transaction("LUNA", mcc: $0) }
+        #expect(UncategorizedReview.groups(known).count == 1)
+    }
+
     @Test("Подтверждённое правило узнаёт только проверенные варианты в обоих направлениях", arguments: [
         ("ЕВРООПТ 17 МИНСК", "Retail BLR MINSK EVROOPT 23"),
         ("ДОДО ПИЦЦА", "DODOPIZZA"), ("ЯНДЕКС ЕДА", "YANDEX.EDA"),
@@ -106,6 +192,36 @@ extension QuickReviewTests {
         }
         let unmarked = try #require(AlwaysRule.make(for: transaction("LUNA"), categoryID: cafes, existing: []))
         #expect(RuleCategorizer(rules: [unmarked]).suggest(for: source) == nil)
+    }
+
+    @Test("Для подсказок возврат с расходной категорией относится к покупкам даже без пометки")
+    func refundHint() throws {
+        let refund = transaction("LUNA", minor: 500) {
+            $0.categoryID = cafes
+            $0.categoryLocked = true
+        }
+        let target = transaction("LUNA", account: otherBank)
+        let items = [refund, target]
+        let group = try #require(UncategorizedReview.groups(items).first)
+        let options = [category("groceries"), category("cafes")]
+        let hints = QuickReview.suggestions(for: group, transactions: items, categories: options)
+        #expect(hints.first == cafes)
+        #expect(QuickReview.suggestions(for: group, transactions: [target], categories: options).first == groceries)
+    }
+
+    @Test("История старого правила допускает совместимый MCC, но не подтверждает неизвестный")
+    func legacyCodes() throws {
+        let old = CategoryRule(conditions: [.merchantKey("luna"), .merchantSide(.expense)], categoryID: cafes, origin: .user)
+        let engine = RuleCategorizer(rules: [old] + BuiltInRules.all)
+        let known = transaction("LUNA", mcc: 5812) { $0.categoryID = cafes }
+        let target = transaction("LUNA", account: otherBank)
+        #expect(engine.apply(to: [known, target]).last?.categoryEvidence?.ruleID == old.id)
+        let unknown = transaction("LUNA", mcc: 9999) { $0.categoryID = cafes }
+        let same = transaction("LUNA", account: otherBank, mcc: 9999)
+        #expect(engine.apply(to: [unknown, target, same]) == [unknown, target, same])
+        let explicit = try #require(AlwaysRule.make(for: same, categoryID: cafes, existing: [old]))
+        let resolved = RuleCategorizer(rules: [old, explicit])
+        #expect(resolved.apply(to: [unknown, same]).last?.categoryEvidence?.ruleID == explicit.id)
     }
 
     @Test("Разные категории не голосуют большинством. Выбор для одного счёта не меняет другой")

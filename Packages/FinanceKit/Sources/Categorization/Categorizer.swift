@@ -91,7 +91,7 @@ public struct RuleCategorizer: Categorizer {
         var cachedScopedKey: String?
         let scopedKey: () -> String = {
             if let cachedScopedKey { return cachedScopedKey }
-            let key = transaction.ruleMerchantKey
+            let key = RuleMerchantKey.scoped(for: transaction)
             cachedScopedKey = key
             return key
         }
@@ -111,12 +111,12 @@ public struct RuleCategorizer: Categorizer {
             let preferred = Self.preferred(candidates, for: transaction)
             guard let first = preferred.first else { return .none }
             rule = first
-            if RuleMerchantKey.isChannel(merchantKey()) { return .none }
+            if RuleMerchantKey.isChannel(merchantKey(), raw: transaction.merchantRaw) { return .none }
             if preferred.contains(where: { $0.categoryID != rule.categoryID }) {
                 return .choose(MerchantConflict(.categories, preferred.map(\.categoryID)))
             }
             for candidate in preferred where candidate.merchantKey != nil {
-                if let conflict = candidate.conflict(for: transaction, key: scopedKey()) {
+                if let conflict = candidate.conflict(for: transaction, key: scopedKey(), side: side, history: history) {
                     return .choose(conflict)
                 }
             }
@@ -156,10 +156,9 @@ public struct RuleCategorizer: Categorizer {
         let local = candidates.filter { $0.confirmed(for: item) }
         let applicable = local.isEmpty ? candidates : local
         return applicable.filter { candidate in
-            guard let scope = candidate.confirmation else { return true }
             return !applicable.contains { other in
-                guard let narrower = other.confirmation else { return false }
-                if narrower == scope { return other.priority > candidate.priority }
+                if other.confirmation == candidate.confirmation { return other.priority > candidate.priority }
+                guard let scope = candidate.confirmation, let narrower = other.confirmation else { return false }
                 return !local.isEmpty && narrower.contexts.isStrictSubset(of: scope.contexts)
             }
         }
@@ -193,8 +192,13 @@ private extension CategoryRule {
             case .merchantWord(let text):
                 length += text.count
                 precision += 1
-            case .merchantEquals(let text), .merchantKey(let text):
+            case .merchantEquals(let text):
                 length += text.count
+                precision += 2
+            case .merchantKey(let key):
+                // Длина варианта написания не сужает точное совпадение.
+                // Иначе прежний «ombshop ozon» скроет новый ответ для «ozon».
+                length += RuleMerchantKey.canonical(key.lowercased()).count
                 precision += 2
             case .mccRange(let range):
                 if range.lowerBound >= 0 { width = min(width, range.upperBound - range.lowerBound) }
@@ -209,7 +213,7 @@ private extension CategoryRule {
             }
         }
         // Разрешение конфликта увеличивает приоритет только внутри одинаково точных правил.
-        if origin == .user { return (1, unique.count, precision, confirmation == nil ? priority : 0, length, -width) }
+        if origin == .user { return (1, unique.count, precision, merchantKey == nil ? priority : 0, length, -width) }
         return (0, 0, priority, length, precision, -width)
     }
 }

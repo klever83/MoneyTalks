@@ -91,7 +91,8 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
 
     /// Переданный ключ соответствует сохранённым правилам без условия стороны.
     public func matches(_ transaction: FinanceTransaction, merchantKey: () -> String) -> Bool {
-        matches(transaction, merchantKey: merchantKey, scopedKey: { transaction.ruleMerchantKey }, side: transaction.merchantSide)
+        matches(transaction, merchantKey: merchantKey, scopedKey: { RuleMerchantKey.scoped(for: transaction) },
+                side: transaction.merchantSide)
     }
 
     private var usesMerchantSide: Bool {
@@ -115,7 +116,8 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
         }
         return !conditions.isEmpty && conditions.allSatisfy { condition in
             if case .merchantKey(let saved) = condition, confirmation != nil {
-                let key = usesMerchantSide ? scopedKey() : merchantKey()
+                let key = usesMerchantSide ? scopedKey()
+                    : RuleMerchantKey.preservingService(merchantKey(), raw: transaction.merchantRaw)
                 return !saved.isEmpty && RuleMerchantKey.canonical(key) == RuleMerchantKey.canonical(saved.lowercased())
             }
             return condition.matches(transaction, merchantKey: {
@@ -126,6 +128,8 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
 }
 
 extension CategoryRule.Condition {
+    /// Сопоставляет отдельный признак. Уточнение сервиса из исходного описания
+    /// учитывается также для старых правил по слову и подстроке.
     public func matches(_ transaction: FinanceTransaction) -> Bool {
         matches(transaction) { MerchantNormalizer.key(transaction.merchantRaw) }
     }
@@ -139,15 +143,17 @@ extension CategoryRule.Condition {
     ) -> Bool {
         switch self {
         case .merchantContains(let text):
-            transaction.merchantNormalized.localizedCaseInsensitiveContains(text)
-                || transaction.merchantRaw.localizedCaseInsensitiveContains(text)
+            (transaction.merchantNormalized.localizedCaseInsensitiveContains(text)
+                || transaction.merchantRaw.localizedCaseInsensitiveContains(text))
+                && !RuleMerchantKey.isBankService(of: text.lowercased(), raw: transaction.merchantRaw)
         case .merchantEquals(let text):
             transaction.merchantNormalized.caseInsensitiveCompare(text) == .orderedSame
         case .merchantWord(let word):
-            Self.containsWord(word, in: transaction.merchantNormalized)
-                || Self.containsWord(word, in: transaction.merchantRaw)
+            (Self.containsWord(word, in: transaction.merchantNormalized)
+                || Self.containsWord(word, in: transaction.merchantRaw))
+                && !RuleMerchantKey.isBankService(of: word.lowercased(), raw: transaction.merchantRaw)
         case .merchantKey(let key):
-            !key.isEmpty && merchantKey() == key.lowercased()
+            !key.isEmpty && RuleMerchantKey.preservingService(merchantKey(), raw: transaction.merchantRaw) == key.lowercased()
         case .merchantSide(let expected):
             !transaction.amount.isZero && side == expected
         case .mccRange(let range):

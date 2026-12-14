@@ -58,15 +58,17 @@ public enum AlwaysRule {
     /// Проверенный ключ для создания, группировки и подсказок. Платёжный канал,
     /// общее слово или обрезанное название не идентифицируют продавца.
     public static func merchantKey(for transaction: FinanceTransaction) -> String? {
-        let key = transaction.ruleMerchantKey
+        let key = RuleMerchantKey.scoped(for: transaction)
         guard RuleMerchantKey.canLearn(key, raw: transaction.merchantRaw) else { return nil }
         return RuleMerchantKey.canonical(key)
     }
 
     private static let bsbDescription = MerchantNormalizer.bsbDescription
 
-    /// Проверяем слова исходной строки БСБ: нормализатор может удалить название магазина после BLR.
+    /// Канал MOBILE BANK распознаём по исходной строке. У БСБ после BLR может
+    /// стоять настоящий магазин, поэтому там отдельно проверяем хвост описания.
     static func channelKey(for raw: String) -> String? {
+        if RuleMerchantKey.isMobileBank(raw) { return "mobile" }
         let key = MerchantNormalizer.key(raw)
         guard MerchantNormalizer.channelKeys.contains(key) else { return nil }
         if key == bsbKey {
@@ -85,14 +87,16 @@ public enum AlwaysRule {
     /// категория не закреплена вручную и отличается от категории правила.
     /// Прямой ответ из анкеты сохраняем, даже если он не был разовым закреплением.
     public static func affected(
-        by rule: CategoryRule, in transactions: [FinanceTransaction], existing: [CategoryRule] = []
+        by rule: CategoryRule, in transactions: [FinanceTransaction], existing: [CategoryRule] = [],
+        categoryKinds: [FinanceCategory.ID: FinanceCategory.Kind] = [:]
     ) -> [FinanceTransaction] {
-        let index = QuickReview.SuggestionIndex(transactions)
+        let index = QuickReview.SuggestionIndex(transactions, categoryKinds: categoryKinds)
         let engine = RuleCategorizer(rules: existing.filter { $0.id != rule.id } + [rule], history: index.history)
         return transactions.filter { transaction in
-            transaction.deletedAt == nil && !transaction.categoryLocked && transaction.categoryID != rule.categoryID
-                && transaction.categoryEvidence?.userConfirmed != true
-                && engine.suggest(for: transaction, side: index.sides.side(of: transaction))?.ruleID == rule.id
+            guard transaction.deletedAt == nil, !transaction.categoryLocked, transaction.categoryID != rule.categoryID,
+                  transaction.categoryEvidence?.userConfirmed != true else { return false }
+            let side = index.sides.historySide(of: transaction, categoryKinds: categoryKinds)
+            return engine.suggest(for: transaction, side: side)?.ruleID == rule.id
         }
     }
 }

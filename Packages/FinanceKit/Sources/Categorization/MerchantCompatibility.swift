@@ -38,7 +38,9 @@ extension CategoryRule {
     /// не расширяется на новые варианты написания. Неизвестная версия требует
     /// подтверждения. Исключение из классификации MCC действует только там,
     /// где его выбрали, либо при явном ограничении правила по коду.
-    func conflict(for transaction: FinanceTransaction, key: String) -> MerchantConflict? {
+    func conflict(
+        for transaction: FinanceTransaction, key: String, side: FinanceCategory.Kind, history: MerchantHistory
+    ) -> MerchantConflict? {
         guard RuleMerchantKey.canLearn(key, raw: transaction.merchantRaw) else {
             return MerchantConflict(.weakKey, [])
         }
@@ -50,7 +52,10 @@ extension CategoryRule {
         // Проверяем обе стороны переноса. Если в исходном банке «Подарки» выбраны
         // вопреки MCC кафе, банк без кода не должен перенимать это исключение.
         let sourceCodes = Set(confirmation?.contexts.compactMap(\.mcc) ?? [])
-        let codes = sourceCodes.union([transaction.mcc].compactMap { $0 })
+        // У старого правила нет снимка исходного счёта. Наблюдавшиеся коды
+        // могут выявить исключение, но не подтверждают неизвестный MCC.
+        var codes = confirmation == nil ? history.codes(for: RuleMerchantKey.canonical(key), side: side) : sourceCodes
+        if let mcc = transaction.mcc { codes.insert(mcc) }
         for code in codes.sorted() {
             if let byCode = BuiltInRules.category(forMCC: code) {
                 if byCode != categoryID {

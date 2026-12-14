@@ -35,13 +35,16 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
         let visible: Set<FinanceCategory.ID>?
         var kinds: [FinanceCategory.ID: FinanceCategory.Kind] = [:]
         if let categories {
-            let catalog = FinanceCategory.visible(try await categories.categories())
+            let catalog = try await categories.categories()
             for category in catalog { kinds[category.id] = category.kind }
-            let available = Set(kinds.keys)
+            let available = Set(FinanceCategory.visible(catalog).map(\.id))
             userRules = userRules.filter { available.contains($0.categoryID) }
             visible = available
         } else {
             visible = nil
+            if userRules.contains(where: { $0.merchantKey != nil }) {
+                kinds = try await repository.categoryKinds()
+            }
         }
         var history = MerchantHistory()
         if !completeHistory {
@@ -81,6 +84,17 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
     }
 }
 
+extension MerchantSides {
+    /// Для разобранной истории используем тот же признак, что при импорте.
+    /// Только при отсутствии назначения или каталога нужна сверка по выписке.
+    func historySide(
+        of item: FinanceTransaction, categoryKinds: [FinanceCategory.ID: FinanceCategory.Kind]
+    ) -> FinanceCategory.Kind? {
+        guard let id = item.categoryID, let kind = categoryKinds[id] else { return side(of: item) }
+        return MerchantHistory.side(of: item, categoryKind: kind)
+    }
+}
+
 public extension RuleCategorizer {
     /// Назначает совместимую категорию только ожидающим операциям. Для проверки
     /// использует исходный снимок, чтобы порядок новых строк не влиял на результат.
@@ -92,7 +106,8 @@ public extension RuleCategorizer {
         var engine = self
         if rules.contains(where: { $0.merchantKey != nil }) {
             for item in transactions where item.categoryID != nil {
-                guard let side = sides.side(of: item), let key = AlwaysRule.merchantKey(for: item) else { continue }
+                guard let side = sides.historySide(of: item, categoryKinds: categoryKinds),
+                      let key = AlwaysRule.merchantKey(for: item) else { continue }
                 engine.history.record(item, key: key, side: side)
             }
         }

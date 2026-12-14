@@ -332,6 +332,19 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
         }
     }
 
+    /// Для готового снимка операций достаточно двух полей каталога.
+    /// Скрытие категории не меняет сторону прежнего назначения.
+    public func categoryKinds() async throws -> [FinanceCategory.ID: FinanceCategory.Kind] {
+        try await database.writer.read { db in
+            let rows = try Row.fetchCursor(db, sql: "SELECT id, kind FROM categories WHERE deletedAt IS NULL")
+            var kinds: [FinanceCategory.ID: FinanceCategory.Kind] = [:]
+            while let row = try rows.next() {
+                kinds[FinanceCategory.ID(row["id"])] = FinanceCategory.Kind(rawValue: row["kind"]) ?? .expense
+            }
+            return kinds
+        }
+    }
+
     /// По одному образцу на описание, сторону, MCC и категорию. Для сопоставления
     /// нужен исходный текст, не редактируемое название. Ничего не дописываем в историю.
     public func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory {
@@ -347,14 +360,11 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
             var history = MerchantHistory()
             while let row = try rows.next() {
                 let item = try TransactionRecord(row: row).domain
-                let rawKey = item.ruleMerchantKey
+                let rawKey = RuleMerchantKey.scoped(for: item)
                 let key = RuleMerchantKey.canonical(rawKey)
                 guard keys.contains(key), RuleMerchantKey.canLearn(rawKey, raw: item.merchantRaw) else { continue }
-                // У неявного возврата в самом описании нет признака покупки.
-                // Назначенная расходная категория уже учитывает связь с покупкой.
-                let kind: String = row["categoryKind"]
-                let side = kind == FinanceCategory.Kind.expense.rawValue ? .expense : item.merchantSide
-                history.record(item, key: key, side: side)
+                let kind = FinanceCategory.Kind(rawValue: row["categoryKind"]) ?? .expense
+                history.record(item, key: key, side: MerchantHistory.side(of: item, categoryKind: kind))
             }
             return history
         }

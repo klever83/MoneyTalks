@@ -87,7 +87,7 @@ public enum UncategorizedReview {
                     conflicts[id] = conflict
                 } else if case .single = id {
                     let key = transaction.ruleMerchantKey
-                    if !key.isEmpty && !RuleMerchantKey.isChannel(key) {
+                    if !key.isEmpty && !RuleMerchantKey.isChannel(key, raw: transaction.merchantRaw) {
                         conflicts[id] = MerchantConflict(.weakKey, [])
                     }
                 }

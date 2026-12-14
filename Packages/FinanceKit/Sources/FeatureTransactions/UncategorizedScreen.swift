@@ -103,7 +103,7 @@ final class UncategorizedViewModel {
             // Для подсказок и возвратов нужны и уже разобранные покупки.
             for try await items in transactionRepository.observeTransactions(TransactionQuery()) {
                 let rules = try await ruleRepository.rules()
-                suggestionIndex = QuickReview.SuggestionIndex(items)
+                suggestionIndex = QuickReview.SuggestionIndex(items, categoryKinds: try await ruleRepository.categoryKinds())
                 groups = UncategorizedReview.groups(items, rules: rules, index: suggestionIndex)
                 channels = QuickReview.channelGroups(items)
                 progress = QuickReview.progress(items)

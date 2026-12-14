@@ -87,6 +87,9 @@ public enum CategoryError: Error, Equatable, Sendable {
 /// Правила категоризации пользователя. Встроенные правила живут в коде (`BuiltInRules`) и сюда не пишутся.
 public protocol CategoryRuleRepository: Sendable {
     func rules() async throws -> [CategoryRule]
+    /// Направления уже назначенных категорий, включая скрытые. Позволяют
+    /// распознать возвраты в готовом снимке без повторного чтения операций.
+    func categoryKinds() async throws -> [FinanceCategory.ID: FinanceCategory.Kind]
     /// Категории из ранее сохранённых операций только для проверяемых ключей.
     /// При импорте сами операции в аргументы категоризатора не входят.
     func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory
@@ -95,6 +98,9 @@ public protocol CategoryRuleRepository: Sendable {
 }
 
 public extension CategoryRuleRepository {
+    /// Без каталога остаются доступны только признаки самой операции и её выписки.
+    func categoryKinds() async throws -> [FinanceCategory.ID: FinanceCategory.Kind] { [:] }
+
     /// Хранилище одних правил без истории операций, например в превью.
     func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory { MerchantHistory() }
 }

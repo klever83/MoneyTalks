@@ -149,7 +149,7 @@ final class TransactionsViewModel {
             guard let side = MerchantSides(all).side(of: edited),
                   category == nil || category?.kind == side,
                   let rule = AlwaysRule.make(for: [edited], side: side, categoryID: categoryID, existing: rules) else { return nil }
-            let past = AlwaysRule.affected(by: rule, in: all, existing: rules)
+            let past = AlwaysRule.affected(by: rule, in: all, existing: rules, categoryKinds: categoryKinds)
             return AlwaysOffer(
                 rule: rule,
                 merchant: key.capitalized(with: Locale(identifier: "ru_BY")),
@@ -161,6 +161,11 @@ final class TransactionsViewModel {
             errorMessage = error.localizedDescription
             return nil
         }
+    }
+
+    /// В проверке прежних назначений участвуют и скрытые категории.
+    private var categoryKinds: [FinanceCategory.ID: FinanceCategory.Kind] {
+        Dictionary(uniqueKeysWithValues: categories.map { ($0.id, $0.kind) })
     }
 
     /// «Всегда так»: сохраняет правило и, если попросили, меняет категорию прошлых операций мерчанта.
@@ -175,7 +180,7 @@ final class TransactionsViewModel {
             let shown = Set(offer.past.map(\.id))
             let past = AlwaysRule.affected(
                 by: offer.rule, in: try await transactionRepository.transactions(TransactionQuery()),
-                existing: try await ruleRepository.rules()
+                existing: try await ruleRepository.rules(), categoryKinds: categoryKinds
             )
             let matching = past.filter { shown.contains($0.id) }
             let updated = matching.map { $0.applying(offer.rule.evidence(userConfirmed: true)) }
