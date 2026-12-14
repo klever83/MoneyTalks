@@ -26,7 +26,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mixed payments — select transactions"
+            "value": "Choose individual payments"
           }
         }
       }
@@ -36,7 +36,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The bank only provided the payment channel. Your answer applies to these transactions and will not create a rule for future payments."
+            "value": "Your bank only shows how you paid. Your choice applies to these transactions and won’t create a rule for future payments."
           }
         }
       }
@@ -46,7 +46,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Assign a category"
+            "value": "Choose a category"
           }
         }
       }
@@ -116,7 +116,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cafes & restaurants"
+            "value": "Cafés & restaurants"
           }
         },
         "ru": {
@@ -520,7 +520,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Transactions still uncategorized: %lld"
+            "value": "Uncategorized transactions: %lld"
           }
         }
       }
@@ -610,7 +610,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Add a card, an account or cash"
+            "value": "Add a card, a bank account, or cash"
           }
         }
       }
@@ -720,7 +720,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "System"
+            "value": "Match system"
           }
         }
       }
@@ -1450,7 +1450,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sort uncategorized"
+            "value": "Review uncategorized transactions"
           }
         }
       }
@@ -1500,7 +1500,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Payments from the banking app, ERIP and transfers: the statement doesn't say what they were for, so they are sorted one by one."
+            "value": "Your statement doesn’t show what banking app payments, ERIP payments, or transfers were for. Review them one at a time."
           }
         }
       }
@@ -1540,7 +1540,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Always for “%@”"
+            "value": "Always use this category for “%@”"
           }
         }
       }
@@ -1570,7 +1570,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ of spending sorted · uncategorized: %lld"
+            "value": "%@ of spending categorized · %lld uncategorized"
           }
         }
       }
@@ -1580,7 +1580,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "One by one"
+            "value": "One at a time"
           }
         }
       }
@@ -1590,7 +1590,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sort spending"
+            "value": "Review spending"
           }
         }
       }
@@ -1610,7 +1610,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Let's sort your spending"
+            "value": "Categorize your spending"
           }
         }
       }
@@ -1620,7 +1620,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Your bank doesn't say what these places are. Answer once for each, and MoneyTalks will sort them from then on. Everything stays on your phone."
+            "value": "Choose a category for each merchant. MoneyTalks will remember it for future transactions with that merchant. Your data stays on this device."
           }
         }
       }
@@ -1650,7 +1650,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ of spending sorted, up from %@."
+            "value": "You’ve categorized %@ of your spending, up from %@."
           }
         }
       }
@@ -1660,7 +1660,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ of spending sorted."
+            "value": "You’ve categorized %@ of your spending."
           }
         }
       }
@@ -1680,7 +1680,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "What is this place?"
+            "value": "What kind of place is this?"
           }
         }
       }
@@ -1710,7 +1710,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Your answer is remembered for future statements."
+            "value": "MoneyTalks will remember your choice for future statements."
           }
         }
       }
@@ -1730,7 +1730,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Won't count as income or spending"
+            "value": "Excluded from income and expenses"
           }
         }
       }
@@ -1760,7 +1760,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sort into categories"
+            "value": "Categorize transactions"
           }
         }
       }
@@ -1866,7 +1866,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Payments or one thing"
+            "value": "Purchases or other payments"
           }
         }
       }
@@ -2356,7 +2356,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "New transactions still pending"
+            "value": "Still pending"
           }
         }
       }
@@ -2376,7 +2376,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Import a statement or add a transaction to see your spending by category"
+            "value": "Import a statement or add a transaction to see expenses by category"
           }
         }
       }
@@ -2396,7 +2396,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Overview uses the official exchange rate set by the National Bank of Belarus for the date of each transaction."
+            "value": "Overview uses the official National Bank of Belarus exchange rate for each transaction date."
           }
         }
       }
