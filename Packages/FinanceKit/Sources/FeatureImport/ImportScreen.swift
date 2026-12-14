@@ -53,6 +53,7 @@ public struct ImportScreen: View {
         .errorAlert($model.errorMessage)
         .onChange(of: incomingFile, initial: true) { openIncomingFile() }
         .onChange(of: model.phase) { openIncomingFile() }
+        .onChange(of: isPickingFile) { openIncomingFile() }
         .task { await model.observeAccounts() }
         .task { await model.observeBatches() }
     }
@@ -60,9 +61,13 @@ public struct ImportScreen: View {
     /// Входящий файл открывается, когда экран свободен: во время чтения или сохранения он ждёт,
     /// иначе `open` сбросил бы экран посреди записи и результат прошлого импорта потерялся бы.
     private func openIncomingFile() {
-        guard let url = incomingFile, model.phase != .working else { return }
-        incomingFile = nil
-        Task { await model.open(url, source: .openIn) }
+        Task {
+            // До старта задачи сцена могла снова заблокироваться.
+            // Следующая выписка не должна подменять превью, выбор банка или результат предыдущей.
+            guard let url = incomingFile, !isPickingFile, model.phase == .idle else { return }
+            incomingFile = nil
+            await model.open(url, source: .openIn)
+        }
     }
 
     @ViewBuilder
@@ -111,7 +116,11 @@ public struct ImportScreen: View {
             } description: {
                 Text(message)
             } actions: {
-                Button("Выбрать другой файл") { isPickingFile = true }
+                if incomingFile != nil {
+                    Button("Импортировать ещё") { model.reset() }
+                } else {
+                    Button("Выбрать другой файл") { isPickingFile = true }
+                }
             }
         }
     }
@@ -274,9 +283,14 @@ struct ImportPreviewView: View {
                     Label("За этот период уже есть импорт. Выписки по счёту и по контракту могут содержать одни и те же платежи с разными датами и описаниями.",
                           systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
+                    let counts = model.postingCounts
                     ForEach(model.overlaps) { batch in
                         VStack(alignment: .leading) {
                             Text(model.accountName(for: batch))
+                            if let count = counts[batch.id] {
+                                Text("Совпадений по сумме и дню проведения: \(count). Проверьте их перед импортом.")
+                                    .fontWeight(.medium)
+                            }
                             if let period = batch.period {
                                 Text(period.start, format: .dateTime.day().month().year())
                                     + Text(" – ")
@@ -364,6 +378,7 @@ struct ImportPreviewView: View {
                 }
             }
         }
+        .task(id: model.postingQuery) { await model.observePostingMatches() }
     }
 }
 

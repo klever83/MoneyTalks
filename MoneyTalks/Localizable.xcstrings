@@ -51,6 +51,66 @@
         }
       }
     },
+    "Расходы и возвраты на всех счетах. Подходящих операций в истории: %lld.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expenses and refunds across all accounts. Matching past transactions: %lld."
+          }
+        }
+      }
+    },
+    "Поступления без возвратов на всех счетах. Подходящих операций в истории: %lld.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Incoming payments excluding refunds across all accounts. Matching past transactions: %lld."
+          }
+        }
+      }
+    },
+    "Возврат": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refund"
+          }
+        }
+      }
+    },
+    "расходы и возвраты": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "expenses and refunds"
+          }
+        }
+      }
+    },
+    "поступления без возвратов": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "incoming payments excluding refunds"
+          }
+        }
+      }
+    },
+    "Операции изменились. Откройте список заново.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transactions changed. Reopen the list."
+          }
+        }
+      }
+    },
     "category.cafes": {
       "localizations": {
         "en": {
@@ -2971,62 +3031,12 @@
         }
       }
     },
-    "Расходы и возвраты на всех счетах. Подходящих операций в истории: %lld.": {
+    "Совпадений по сумме и дню проведения: %lld. Проверьте их перед импортом.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Expenses and refunds across all accounts. Matching past transactions: %lld."
-          }
-        }
-      }
-    },
-    "Поступления без возвратов на всех счетах. Подходящих операций в истории: %lld.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Incoming payments excluding refunds across all accounts. Matching past transactions: %lld."
-          }
-        }
-      }
-    },
-    "Возврат": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Refund"
-          }
-        }
-      }
-    },
-    "расходы и возвраты": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "expenses and refunds"
-          }
-        }
-      }
-    },
-    "поступления без возвратов": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "incoming payments excluding refunds"
-          }
-        }
-      }
-    },
-    "Операции изменились. Откройте список заново.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Transactions changed. Reopen the list."
+            "value": "Matches by amount and posting date: %lld. Check them before importing."
           }
         }
       }

@@ -102,6 +102,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
     var id: UUID
     var accountID: UUID
     var bookedAt: Date
+    var postedAt: Date?
     var amountMinor: Int64
     var currencyCode: String
     var currencyDigits: Int
@@ -130,6 +131,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
         id = transaction.id.rawValue
         accountID = transaction.accountID.rawValue
         bookedAt = transaction.bookedAt
+        postedAt = transaction.postedAt
         amountMinor = transaction.amount.minorUnits
         currencyCode = transaction.amount.currency.code
         currencyDigits = transaction.amount.currency.minorUnitDigits
@@ -171,6 +173,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
             id: FinanceTransaction.ID(id),
             accountID: Account.ID(accountID),
             bookedAt: bookedAt,
+            postedAt: postedAt,
             amount: Money(minorUnits: amountMinor, currency: currency),
             originalAmount: original,
             merchantRaw: merchantRaw,

@@ -5,6 +5,8 @@ public struct TransactionQuery: Hashable, Sendable {
     public var interval: DateInterval?
     public var accountID: Account.ID?
     public var limit: Int?
+    /// nil — без ограничения, пустое множество — ни одной партии.
+    package var importBatchIDs: Set<UUID>?
 
     public init(interval: DateInterval? = nil, accountID: Account.ID? = nil, limit: Int? = nil) {
         self.interval = interval

@@ -221,6 +221,9 @@ public struct GRDBTransactionRepository: TransactionRepository {
         if let accountID = query.accountID {
             request = request.filter(Column("accountID") == accountID.rawValue)
         }
+        if let ids = query.importBatchIDs {
+            request = request.filter(ids.contains(Column("importBatchID")))
+        }
         if let interval = query.interval {
             request = request.filter(Column("bookedAt") >= interval.start && Column("bookedAt") < interval.end)
         }

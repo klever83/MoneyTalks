@@ -104,6 +104,9 @@ struct PriorbankParserTests {
         calendar.timeZone = try #require(TimeZone(identifier: "Europe/Minsk"))
         let p2p = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: rows[2].bookedAt)
         #expect(p2p == DateComponents(year: 2026, month: 10, day: 29, hour: 14, minute: 44, second: 45))
+        #expect(rows[2].postedAt == calendar.date(from: DateComponents(year: 2026, month: 10, day: 29)))
+        #expect(rows[3].bookedAt == calendar.date(from: DateComponents(year: 2026, month: 10, day: 29)))
+        #expect(rows[3].postedAt == calendar.date(from: DateComponents(year: 2026, month: 10, day: 30)))
     }
 
     @Test("Гашение долга и заблокированные суммы не импортируются, баланс сходится")
