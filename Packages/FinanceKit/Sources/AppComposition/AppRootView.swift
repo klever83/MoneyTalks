@@ -29,6 +29,8 @@ public struct AppRootView: View {
     }
 
     public var body: some View {
+        // Пока сцена закрыта, не меняем вкладку и не отдаём файл даже уже открытому импорту.
+        let fileToOpen = lock.protectedBinding($incomingFile)
         TabView(selection: $selectedTab) {
             Tab("Обзор", systemImage: "chart.pie", value: .overview) {
                 AnalyticsScreen(
@@ -55,7 +57,7 @@ public struct AppRootView: View {
                     transactions: dependencies.transactions,
                     imports: dependencies.imports,
                     categorizer: dependencies.categorizer,
-                    incomingFile: $incomingFile,
+                    incomingFile: fileToOpen,
                     onReviewCategories: {
                         selectedTab = .transactions
                         isQuickReviewPresented = true
@@ -74,7 +76,9 @@ public struct AppRootView: View {
         .onOpenURL { url in
             guard url.isFileURL else { return }
             incomingFile = url
-            selectedTab = .import
+        }
+        .onChange(of: fileToOpen.wrappedValue) { _, url in
+            if url != nil { selectedTab = .import }
         }
         .appLock(lock)
         .preferredColorScheme(appearance.colorScheme)

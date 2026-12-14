@@ -11,13 +11,15 @@ public enum DeviceAuthMethod: Sendable, Equatable {
     case passcode
     /// На устройстве нет даже код-пароля: блокировку включить нельзя.
     case unavailable
+    /// Нельзя проверить доступность прямо сейчас. Снятие защиты не разрешено.
+    case temporarilyUnavailable
 
     var title: LocalizedStringKey {
         switch self {
         case .faceID: "Face ID"
         case .touchID: "Touch ID"
         case .opticID: "Optic ID"
-        case .passcode, .unavailable: "Код-пароль"
+        case .passcode, .unavailable, .temporarilyUnavailable: "Код-пароль"
         }
     }
 }
@@ -36,7 +38,10 @@ public struct LocalDeviceAuthenticator: DeviceAuthenticator {
 
     public func method() -> DeviceAuthMethod {
         let context = LAContext()
-        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { return .unavailable }
+        var error: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+            return Self.unavailableMethod(for: error)
+        }
         // biometryType заполняется после canEvaluatePolicy.
         guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil) else { return .passcode }
         switch context.biometryType {
@@ -45,6 +50,13 @@ public struct LocalDeviceAuthenticator: DeviceAuthenticator {
         case .opticID: return .opticID
         default: return .passcode
         }
+    }
+
+    static func unavailableMethod(for error: NSError?) -> DeviceAuthMethod {
+        guard error?.domain == LAError.errorDomain, error?.code == LAError.passcodeNotSet.rawValue else {
+            return .temporarilyUnavailable
+        }
+        return .unavailable
     }
 
     public func authenticate(reason: String) async -> Bool {
@@ -69,6 +81,9 @@ public final class AppLock {
     public private(set) var isAuthenticating = false
     /// Приложение было в фоне: при возвращении Face ID запрашивается сам.
     private var returnsFromBackground = false
+    private var phase: ScenePhase = .inactive
+    /// Ответ на запрос, начатый до сворачивания, уже не подтверждает текущий сеанс.
+    private var session = 0
 
     private let authenticator: any DeviceAuthenticator
     private let defaults: UserDefaults
@@ -86,9 +101,16 @@ public final class AppLock {
 
     public var method: DeviceAuthMethod { authenticator.method() }
 
-    /// Скрывать содержимое: в переключателе приложений и пока приложение заперто.
-    public func shouldCover(_ phase: ScenePhase) -> Bool {
-        isEnabled && (isLocked || phase != .active)
+    var canInteract: Bool { phase == .active && !isLocked }
+    var shouldCover: Bool { isEnabled && !canInteract }
+
+    /// Событие извне ждёт активной сцены. Проверяем доступ при каждом чтении,
+    /// в том числе когда отложенная задача импорта уже создана.
+    package func protectedBinding<Value>(_ source: Binding<Value?>) -> Binding<Value?> {
+        Binding(
+            get: { self.canInteract ? source.wrappedValue : nil },
+            set: { if self.canInteract { source.wrappedValue = $0 } }
+        )
     }
 
     /// Смена состояния сцены. Запирается только уход в фон: окно Face ID и пункт управления
@@ -97,32 +119,41 @@ public final class AppLock {
     ///   пользователь отменил Face ID, сцена снова станет активной, и повторный запрос по этому
     ///   событию не давал бы закрыть окно.
     public func sceneDidChange(to phase: ScenePhase) -> Bool {
+        self.phase = phase
         switch phase {
         case .background:
+            session += 1
             if isEnabled { isLocked = true }
-            returnsFromBackground = true
+            returnsFromBackground = isEnabled
             return false
         case .active:
             defer { returnsFromBackground = false }
-            return returnsFromBackground && isLocked
+            return returnsFromBackground && isLocked && !isAuthenticating
         default:
             return false
         }
     }
 
     public func unlock() async {
-        guard isLocked, !isAuthenticating else { return }
+        guard phase == .active, isLocked, !isAuthenticating else { return }
         // Запрос уже идёт: отмена окна Face ID не должна вызвать ещё один автоматический.
         returnsFromBackground = false
         // Код-пароль с устройства убран: подтвердить владельца нечем, а само устройство открыто.
         // Иначе приложение заперлось бы навсегда вместе с переключателем в Настройках.
-        if authenticator.method() == .unavailable {
+        switch authenticator.method() {
+        case .unavailable:
             isLocked = false
             return
+        case .temporarilyUnavailable:
+            return
+        default:
+            break
         }
+        let currentSession = session
         isAuthenticating = true
         defer { isAuthenticating = false }
-        if await authenticator.authenticate(reason: String(localized: "Разблокировать MoneyTalks")) {
+        if await authenticator.authenticate(reason: String(localized: "Разблокировать MoneyTalks")),
+           currentSession == session {
             isLocked = false
         }
     }
@@ -131,14 +162,15 @@ public final class AppLock {
     /// - Returns: применилось ли изменение.
     @discardableResult
     public func setEnabled(_ enabled: Bool) async -> Bool {
-        guard enabled != isEnabled, !isAuthenticating else { return false }
+        guard canInteract, enabled != isEnabled, !isAuthenticating else { return false }
         if enabled, authenticator.method() == .unavailable { return false }
+        let currentSession = session
         isAuthenticating = true
         defer { isAuthenticating = false }
         let reason = enabled
             ? String(localized: "Включить блокировку MoneyTalks")
             : String(localized: "Выключить блокировку MoneyTalks")
-        guard await authenticator.authenticate(reason: reason) else { return false }
+        guard await authenticator.authenticate(reason: reason), currentSession == session else { return false }
         isEnabled = enabled
         defaults.set(enabled, forKey: SettingsKey.appLockEnabled)
         return true
@@ -184,26 +216,25 @@ public extension View {
 
 private struct AppLockModifier: ViewModifier {
     let lock: AppLock
+    #if !os(iOS)
     @Environment(\.scenePhase) private var scenePhase
+    #endif
 
     func body(content: Content) -> some View {
+        #if os(iOS)
+        content.background { AppLockWindow(lock: lock) }
+        #else
         content
+            .disabled(lock.shouldCover)
+            .accessibilityHidden(lock.shouldCover)
             .overlay {
-                if lock.shouldCover(scenePhase) {
-                    LockCover(lock: lock)
-                }
+                if lock.shouldCover { LockCover(lock: lock) }
             }
-            .onChange(of: scenePhase) { _, phase in
+            .onChange(of: scenePhase, initial: true) { _, phase in
                 if lock.sceneDidChange(to: phase) {
                     Task { await lock.unlock() }
                 }
             }
-            .task {
-                // Холодный запуск в уже активной сцене: onChange не сработает. Если сцена ещё
-                // неактивна, разблокировку запросит первый переход в `.active`.
-                if scenePhase == .active {
-                    await lock.unlock()
-                }
-            }
+        #endif
     }
 }

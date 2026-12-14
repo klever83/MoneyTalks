@@ -60,9 +60,12 @@ public struct ImportScreen: View {
     /// Входящий файл открывается, когда экран свободен: во время чтения или сохранения он ждёт,
     /// иначе `open` сбросил бы экран посреди записи и результат прошлого импорта потерялся бы.
     private func openIncomingFile() {
-        guard let url = incomingFile, model.phase != .working else { return }
-        incomingFile = nil
-        Task { await model.open(url, source: .openIn) }
+        Task {
+            // До старта задачи сцена могла снова заблокироваться.
+            guard let url = incomingFile, model.phase != .working else { return }
+            incomingFile = nil
+            await model.open(url, source: .openIn)
+        }
     }
 
     @ViewBuilder
