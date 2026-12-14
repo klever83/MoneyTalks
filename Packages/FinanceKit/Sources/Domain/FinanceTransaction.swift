@@ -2,6 +2,8 @@ import Foundation
 
 /// Снимок решения правила. Одно пользовательское правило со временем может сменить категорию.
 public struct CategoryEvidence: Hashable, Codable, Sendable {
+    /// Основание автоматического выбора. Вариант `user` означает, что
+    /// сработало пользовательское правило. Ручной выбор закрепляет категорию.
     public enum Reason: String, Codable, Sendable {
         case user, bankFee, merchant, mcc, keyword
     }
@@ -19,12 +21,17 @@ public struct CategoryEvidence: Hashable, Codable, Sendable {
     }
 }
 
-/// Операция по счёту.
+/// Операция, меняющая остаток одного счёта на величину ``amount``.
 ///
-/// Названо `FinanceTransaction`, а не `Transaction`, чтобы не конфликтовать с `SwiftUI.Transaction`.
+/// Сумма в валюте покупки служит для сверки. При переводе между своими
+/// счетами каждая сторона меняет остаток своего счёта. В доходах и расходах
+/// такие движения не участвуют, даже если вторая сторона пока неизвестна.
 public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
     public typealias ID = Identifier<FinanceTransaction>
 
+    /// Для обычной операции начальное значение определяется знаком суммы.
+    /// В аналитике возврат с категорией расхода уменьшает расходы, даже когда
+    /// положительное зачисление сохранилось с типом `income`.
     public enum Kind: String, Codable, Sendable, CaseIterable {
         case expense, income, transfer
     }
@@ -35,6 +42,7 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
 
     public var id: ID
     public var accountID: Account.ID
+    /// Момент операции для отбора по периоду и сортировки истории.
     public var bookedAt: Date
     /// Дата проведения по счёту, если она известна из выписки. Датой операции остаётся `bookedAt`.
     public var postedAt: Date?
@@ -42,9 +50,12 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
     public var amount: Money
     /// Сумма в валюте покупки, если она отличается от валюты счёта.
     public var originalAmount: Money?
+    /// Исходное описание для показа и сверки. Может содержать персональные
+    /// данные, поэтому в тестовых примерах и диагностике используйте замену.
     public var merchantRaw: String
     public var merchantNormalized: String
     public var mcc: Int?
+    /// При смене категории прежнее объяснение автоматического выбора теряет силу.
     public var categoryID: FinanceCategory.ID? {
         didSet { if categoryID != oldValue { categoryEvidence = nil } }
     }

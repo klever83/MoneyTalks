@@ -11,15 +11,20 @@ public struct IncomeExpense: Hashable, Sendable {
         expense = .zero(currency)
     }
 
+    /// Разность доходов и расходов за выбранный период. Начальный остаток
+    /// счёта и движения между своими счетами в этот показатель не входят.
     public var balance: Money {
         Money(minorUnits: income.minorUnits - expense.minorUnits, currency: income.currency)
     }
 }
 
-/// Сторона операции в аналитике (#36): по категории, а не по знаку суммы.
-/// Возврат покупки (плюс с категорией расходов) уменьшает расходы, а не попадает в доходы.
-/// Без категории решает знак: минус — расход, плюс — доход.
+/// Определяет вклад операции в доходы или расходы.
+///
+/// При покупке на 50 BYN и возврате на 15 BYN с той же категорией
+/// расходов итог составит 35 BYN расходов и ноль дохода. Если у возврата
+/// нет категории, положительная сумма войдёт в доходы.
 public enum AnalyticsSide {
+    /// Использует сторону категории, а при её отсутствии — знак суммы.
     public static func kind(amount: Money, categoryKind: FinanceCategory.Kind?) -> FinanceCategory.Kind {
         categoryKind ?? (amount.isNegative ? .expense : .income)
     }
@@ -74,6 +79,9 @@ public struct PeriodSummary: Hashable, Sendable {
         Array(Set(totals.map(\.amount.currency))).sorted { $0.code < $1.code }
     }
 
+    /// Складывает только готовые итоги в указанной валюте. Если таких строк
+    /// нет, возвращает нули. О пропущенных при пересчёте валютах сообщает
+    /// ``unconvertedCurrencies``, поэтому ноль сам по себе не доказывает полноту.
     public func incomeExpense(in currency: Currency) -> IncomeExpense {
         var result = IncomeExpense(currency: currency)
         for total in totals where total.amount.currency == currency {
@@ -155,7 +163,7 @@ public struct ExpenseSlice: Hashable, Sendable, Identifiable {
     public var categoryID: FinanceCategory.ID?
     public var isOther: Bool
     public var amount: Money
-    /// Доля от всех расходов периода, 0…1.
+    /// Доля в сумме положительных итогов расходных категорий, от 0 до 1.
     public var share: Double
 
     public var id: String {
@@ -163,8 +171,13 @@ public struct ExpenseSlice: Hashable, Sendable, Identifiable {
     }
 }
 
+/// Подготавливает данные диаграммы для одной валюты.
+///
+/// Если возвраты перекрыли покупки в одной категории, её отрицательный итог
+/// уменьшает общие расходы периода, но не входит в знаменатель долей диаграммы.
 public enum ExpenseBreakdown {
-    /// Расходы по категориям от больших к меньшим: первые `limit` отдельно, остальные одним «Остальное».
+    /// Показывает первые `limit` категорий отдельно, остальные объединяет в «Остальное».
+    /// - Precondition: Все суммы в одной валюте, значение `limit` неотрицательно.
     /// Категории, где возвраты перекрыли покупки (сумма ≤ 0), в диаграмму не попадают.
     public static func slices(_ totals: [CategoryTotal], limit: Int = 6) -> [ExpenseSlice] {
         let positive = totals
