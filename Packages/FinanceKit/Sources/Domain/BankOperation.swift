@@ -4,7 +4,9 @@ import Foundation
 package enum BankOperation {
     /// Отдельная строка комиссии Белинвестбанка содержит и название самой покупки.
     package static func isSeparateFee(_ transaction: FinanceTransaction) -> Bool {
-        transaction.amount.isNegative && transaction.merchantRaw.uppercased().hasPrefix("КОМИССИЯ:")
+        guard transaction.amount.isNegative else { return false }
+        let text = transaction.merchantRaw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return text.contains(/^(?:КОМИССИЯ(?:\s*:|\s+ЗА\b)|ОПЛАТА КОМИССИИ\b)/)
     }
 
     /// MCC выдачи наличных: в отделении банка и в банкомате.

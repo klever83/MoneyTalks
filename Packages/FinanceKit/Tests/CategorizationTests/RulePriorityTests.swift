@@ -14,14 +14,17 @@ extension BuiltInRulesTests {
         #expect(key("GREEN CAFE", minor: 500, mcc: 5812) == suggestion?.categoryID)
         #expect(key("GREEN CAFE") == nil)
         #expect(key("KAFE MILA") == nil)
+        #expect(key("FLASH BAR", mcc: 5812) == FinanceCategory.systemID(for: "cafes"))
+        #expect(key("SNAIL BAR", mcc: 5812) == FinanceCategory.systemID(for: "cafes"))
         #expect(key("NAIL BAR") == FinanceCategory.systemID(for: "beauty"))
         #expect(key("SHOP GREEN") == FinanceCategory.systemID(for: "groceries"))
     }
 
-    @Test("Комиссия отделена от покупок, включая распространение ручного решения")
-    func feeAndPurchase() throws {
+    @Test("Комиссия отделена от покупок, включая распространение ручного решения",
+          arguments: ["Комиссия: WILDBERRIES", "Комиссия за WILDBERRIES", "Оплата комиссии за WILDBERRIES"])
+    func feeAndPurchase(_ description: String) throws {
         let payment = transaction("WILDBERRIES")
-        let fee = transaction("Комиссия: WILDBERRIES")
+        let fee = transaction(description)
         let manual = FinanceCategory.ID()
         let rule = try #require(AlwaysRule.make(for: payment, categoryID: manual, existing: []))
         let custom = RuleCategorizer(rules: [rule] + BuiltInRules.all)

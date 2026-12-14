@@ -102,8 +102,8 @@ public enum BuiltInRules {
         ], ["OZON", "ОЗОН"]),
         ("beauty", [
             "ZOLOTOE YABLOKO", "GOLDAPPLE", "ЗОЛОТОЕ ЯБЛОКО", "PERFUMES", "COSMETICS", "KOSMETIKA", "КОСМЕТИКА",
-            "LETUAL", "ЛЭТУАЛЬ", "SALON KRASOTY", "САЛОН КРАСОТЫ", "BARBERSHOP", "NAIL BAR", "BROW BAR", "LASH BAR", "PARIKMAKHER", "ПАРИКМАХЕР",
-        ], ["MILA", "МИЛА"]),
+            "LETUAL", "ЛЭТУАЛЬ", "SALON KRASOTY", "САЛОН КРАСОТЫ", "BARBERSHOP", "PARIKMAKHER", "ПАРИКМАХЕР",
+        ], ["MILA", "МИЛА", "NAIL BAR", "BROW BAR", "LASH BAR"]),
         ("sport", [
             "PRIME GYM", "PRAYM DZHIM", "FITNES", "ФИТНЕС", "TOURISTSHOP", "DECATHLON",
         ], []),
