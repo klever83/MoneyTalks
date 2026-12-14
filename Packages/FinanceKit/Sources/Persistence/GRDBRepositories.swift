@@ -354,10 +354,16 @@ public struct GRDBImportRepository: ImportRepository {
             transaction.updatedAt = now
             return TransactionRecord(transaction)
         }
+        let categoryIDs = Set(transactionRecords.compactMap(\.categoryID))
         try await database.writer.write { db in
             if let snapshot {
                 guard let batch else { throw ImportCommitError.stalePreview }
                 try Self.validate(snapshot, batch: batch, accounts: accounts, transactions: transactions, in: db)
+            }
+            // Внешний ключ не защищает от мягкого удаления после показа превью.
+            if !categoryIDs.isEmpty {
+                let activeCount = try CategoryRecord.filter(keys: categoryIDs).filter(deletedAt == nil).fetchCount(db)
+                guard activeCount == categoryIDs.count else { throw ImportCommitError.categoryDeleted }
             }
             // Существующий счёт, которому выписка меняет остаток, обновляем точечно
             // после вставки партии: владелец остатка ссылается на неё внешним ключом.

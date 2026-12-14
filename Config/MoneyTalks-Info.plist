@@ -4,7 +4,7 @@
 <dict>
 	<!-- Остальное Info.plist генерирует Xcode (GENERATE_INFOPLIST_FILE); здесь только то,
 	     что нельзя задать ключами INFOPLIST_KEY_*. -->
-	<!-- Выписки в PDF и CSV можно открыть в MoneyTalks через «Поделиться» или «Открыть в»
+	<!-- Выписки в PDF можно открыть в MoneyTalks через «Поделиться» или «Открыть в»
 	     из приложения банка, Файлов или почты (#9). -->
 	<key>CFBundleDocumentTypes</key>
 	<array>
@@ -18,19 +18,6 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>com.adobe.pdf</string>
-			</array>
-		</dict>
-		<dict>
-			<key>CFBundleTypeName</key>
-			<string>Выписка CSV</string>
-			<key>CFBundleTypeRole</key>
-			<string>Viewer</string>
-			<key>LSHandlerRank</key>
-			<string>Alternate</string>
-			<key>LSItemContentTypes</key>
-			<array>
-				<string>public.comma-separated-values-text</string>
-				<string>public.plain-text</string>
 			</array>
 		</dict>
 	</array>

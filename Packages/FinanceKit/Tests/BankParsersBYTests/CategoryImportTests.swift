@@ -88,6 +88,7 @@ private struct ImportRun {
             accounts: GRDBAccountRepository(database: db),
             transactions: transactions,
             imports: GRDBImportRepository(database: db),
+            categories: categories,
             categorizer: categorizer
         )
     }
