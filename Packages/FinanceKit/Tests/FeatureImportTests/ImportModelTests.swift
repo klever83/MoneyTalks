@@ -214,6 +214,21 @@ final class ImportModelTests {
         #expect(try await transactions.transactions(TransactionQuery()).map(\.note) == ["Дополнение"])
     }
 
+    @Test("Счёт, ставший наличным, не выбирается автоматически по маске карты")
+    func cashDoesNotMatchCard() async throws {
+        let cash = Account(name: "Наличные", kind: .cash, currency: .byn, bankID: "test.bank", maskedNumber: "1234")
+        try await accounts.save(cash)
+        let model = makeModel()
+        let observing = Task { await model.observeAccounts() }
+        defer { observing.cancel() }
+        try await waitUntil { model.accounts.count == 1 }
+        await model.open(try file())
+        #expect(model.phase == .preview)
+        #expect(model.target == .new)
+        await model.confirm()
+        #expect(model.phase == .done(imported: 2))
+    }
+
     @Test("Откат: счёт удаляется вместе с импортом, только если в нём нет других операций")
     func rollback() async throws {
         let model = makeModel()

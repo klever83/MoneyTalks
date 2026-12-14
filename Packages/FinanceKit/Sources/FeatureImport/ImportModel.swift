@@ -273,7 +273,7 @@ final class ImportModel {
             let proposed = ImportPlanner.proposedAccount(for: statement, bank: parser.bank)
             proposedAccount = proposed
             initialAccountIDs = matchingAccountIDs
-            target = ImportPlanner.matchAccount(for: statement.accountHint, bank: parser.bank, among: accounts)
+            target = ImportPlanner.matchAccount(for: statement.accountHint, bank: parser.bank, among: targetAccounts)
                 .map { .existing($0.id) } ?? .new
             await replan()
         } catch {
@@ -289,6 +289,9 @@ final class ImportModel {
         let current = generation
         isPlanning = true
         defer { if current == generation { isPlanning = false } }
+        // Во время запросов к базе поток observeAccounts может принести новый счёт.
+        // В план передаём тот же список, который проверили до первого await.
+        let previewAccounts = accounts
         let account: Account
         let isNew: Bool
         switch target {
@@ -335,7 +338,7 @@ final class ImportModel {
                 account: account,
                 isNewAccount: isNew,
                 existingFingerprints: fingerprints,
-                existingAccounts: accounts,
+                existingAccounts: previewAccounts,
                 earliestTransactionDate: earliest,
                 deletedAccountIDs: deletedAccounts,
                 recentTransactions: recent,
