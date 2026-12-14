@@ -127,7 +127,7 @@ public struct ImportScreen: View {
                 Button("Импортировать") {
                     Task { await model.confirm() }
                 }
-                .disabled(model.overlapBlocksImport || model.isPlanning || (model.plan?.newTransactions.isEmpty ?? true))
+                .disabled(model.overlapBlocksImport || model.isPlanning || model.plan?.hasChanges != true)
             }
         case .choosingBank:
             ToolbarItem(placement: .cancellationAction) {

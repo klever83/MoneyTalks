@@ -68,12 +68,15 @@ public struct BSBBankParser: StatementParser {
         let boundaries = TableExtractor.columnBoundaries(for: Array(lines[headerStart...headerEnd]), minGap: 6)
         guard boundaries.count == Self.columnCount - 1 else { throw .missingColumn("Шапка таблицы") }
 
-        let tableLines = TableExtractor.tableLines(
+        let pages = TableExtractor.tablePages(
             in: layout,
             isHeader: { line in line.words.contains { $0.text == "карточки" } },
             isFooter: { $0.words.first?.text == "Обороты" }
         )
-        let table = TableExtractor.rows(tableLines, boundaries: boundaries) { cells in
+        // Между листами может продолжаться только место проведения операции.
+        let table = TableExtractor.rows(
+            in: pages, boundaries: boundaries, continuingColumn: 4, pageHeights: layout.pages.map { $0.size.height }
+        ) { cells in
             cells[0].wholeMatch(of: /\d{2}-\d{2}-\d{4}|\d{4}-\d{2}-\d{2}/) != nil
         }
 
@@ -82,32 +85,29 @@ public struct BSBBankParser: StatementParser {
         /// Сколько операций по каждой карте: у карт-счёта их может быть несколько, для счёта берём основную.
         var cards: [String: Int] = [:]
         var previousBalance: Decimal?
-        var lastBalance: Decimal?
         var overdraftRepayments = 0
         var skippedOperation = false
-        for (index, cells) in table.enumerated() {
+        for (index, row) in table.enumerated() {
+            let cells = row.cells
+            // Для знака следующей операции нужен остаток именно этой строки, даже если
+            // её пропустим. Нечитаемый остаток сбрасывает предыдущий в nil.
+            let rowBalance = Self.decimal(row.columns[8])
+            defer { previousBalance = rowBalance }
+
             guard let postedAt = Self.date(cells[0]),
                   let bookedAt = cells[1].isEmpty ? postedAt : Self.date(cells[1])
             else {
-                // Для знака следующей операции нужен остаток непосредственно перед ней.
                 skippedOperation = true
-                previousBalance = AmountParser.decimal(from: cells[8])
                 warnings.append(ParseWarning(
                     line: nil,
                     message: "Не удалось разобрать операцию №\(index + 1) из-за неверной даты \(cells[0]) | \(cells[1])"
                 ))
                 continue
             }
-            guard let amount = AmountParser.decimal(from: cells[7]),
-                  let balance = AmountParser.decimal(from: cells[8])
-            else {
+            guard let amount = Self.decimal(row.columns[7]), let balance = rowBalance else {
                 skippedOperation = true
                 warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
                 continue
-            }
-            defer {
-                previousBalance = balance
-                lastBalance = balance
             }
             if cells[2].wholeMatch(of: /\d{4}/) != nil { cards[cells[2], default: 0] += 1 }
             guard amount != 0 else { continue }
@@ -124,8 +124,12 @@ public struct BSBBankParser: StatementParser {
                 isCredit = Self.creditPrefixes.contains { title.lowercased().hasPrefix($0) }
             }
             var original: Money?
-            if cells[5].wholeMatch(of: /[A-Z]{3}/) != nil, cells[5] != currency.code,
-               let value = AmountParser.decimal(from: cells[6]) {
+            if cells[5].wholeMatch(of: /[A-Z]{3}/) != nil, cells[5] != currency.code {
+                guard let value = Self.originalAmount(row.columns[6]) else {
+                    skippedOperation = true
+                    warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать сумму в валюте операции №\(index + 1)"))
+                    continue
+                }
                 original = Money(isCredit ? value : -value, currency: Currency(code: cells[5]))
             }
             rows.append(ParsedRow(
@@ -162,7 +166,9 @@ public struct BSBBankParser: StatementParser {
         }
 
         let card = cards.max { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key }?.key
-        let closing = skippedOperation ? nil : lastBalance
+        // Если строка пропущена, остаток нельзя восстанавливать по неполным оборотам.
+        // Не отдаём и конечный остаток, иначе планировщик вычислит начальный из него.
+        let closing = skippedOperation ? nil : previousBalance
         let opening = closing.map { $0 - income + expense }
         return ParsedStatement(
             accountHint: AccountHint(maskedNumber: card, currency: currency),
@@ -172,6 +178,27 @@ public struct BSBBankParser: StatementParser {
             rows: rows,
             warnings: warnings
         )
+    }
+
+    /// В валюте покупки возможен перенос по пробелу между разрядами тысяч.
+    /// Требуем полную младшую группу из трёх цифр и явную дробную часть.
+    private static func originalAmount(_ parts: [String]) -> Decimal? {
+        if parts.count == 2, parts[0].wholeMatch(of: /\d{1,3}/) != nil,
+           parts[1].wholeMatch(of: /\d{3}[.,]\d{1,2}/) != nil {
+            return AmountParser.decimal(from: parts.joined())
+        }
+        return decimal(parts)
+    }
+
+    /// В одной строке допустимы пробелы между разрядами. На отдельной строке
+    /// принимаем только дробную часть после явного разделителя, иначе «34» и «0.01»
+    /// превратились бы в «340.01». Неоднозначную сумму пропускаем с предупреждением.
+    private static func decimal(_ parts: [String]) -> Decimal? {
+        guard let first = parts.first else { return nil }
+        if parts.count == 1 { return AmountParser.decimal(from: first) }
+        guard parts.count == 2, first.hasSuffix(".") || first.hasSuffix(","),
+              parts[1].wholeMatch(of: /\d{1,2}/) != nil else { return nil }
+        return AmountParser.decimal(from: first + parts[1])
     }
 
     /// `14-10-2026` или `2026-10-14`
