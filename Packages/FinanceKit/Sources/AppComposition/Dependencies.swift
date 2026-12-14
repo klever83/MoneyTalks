@@ -16,6 +16,8 @@ public struct Dependencies: Sendable {
     public let categoryRules: any CategoryRuleRepository
     public let categorizer: any TransactionCategorizer
     public let analytics: any AnalyticsRepository
+    /// Общий кэш курсов для остатков на счетах и аналитики.
+    let rateCache: GRDBExchangeRateRepository
     /// Загрузка недостающих курсов НБ РБ в кэш (#10).
     public let exchangeRates: ExchangeRateLoader
     /// Резервная копия базы в файл (#69).
@@ -31,7 +33,8 @@ public struct Dependencies: Sendable {
         categoryRules = rules
         categorizer = RuleBasedTransactionCategorizer(repository: rules, categories: categories)
         analytics = GRDBAnalyticsRepository(database: database)
-        exchangeRates = ExchangeRateLoader(repository: GRDBExchangeRateRepository(database: database))
+        rateCache = GRDBExchangeRateRepository(database: database)
+        exchangeRates = ExchangeRateLoader(repository: rateCache)
         backup = GRDBBackupService(database: database)
         parserRegistry = ParserRegistry(parsers: BankParsersBY.all)
     }

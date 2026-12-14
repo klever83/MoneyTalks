@@ -317,18 +317,37 @@ public struct TransactionsScreen: View {
 /// Переход на экран «Без категории».
 private struct UncategorizedRoute: Hashable {}
 
-private struct TransactionRow: View {
-    let transaction: FinanceTransaction
-    let category: FinanceCategory?
+/// Подпись и значок перевода определяет тип операции независимо от суммы и наличия пары.
+struct TransactionRow: View {
+    private let transaction: FinanceTransaction
+    private let color: Color
+    /// Видимый текст входит в общую подпись VoiceOver вместе с названием, суммой и статусом.
+    let subtitle: String
+    /// Декоративный символ дублирует подпись, поэтому VoiceOver его пропускает.
+    let systemImage: String
+
+    init(transaction: FinanceTransaction, category: FinanceCategory?) {
+        self.transaction = transaction
+        if transaction.kind == .transfer {
+            subtitle = String(localized: "Перевод")
+            systemImage = "arrow.left.arrow.right"
+            color = .secondary
+        } else {
+            subtitle = category?.displayName ?? String(localized: "Без категории")
+            systemImage = category?.systemImage ?? "questionmark.circle"
+            color = category?.color ?? .secondary
+        }
+    }
 
     var body: some View {
         HStack {
-            Image(systemName: category?.systemImage ?? "questionmark.circle")
-                .foregroundStyle(category?.color ?? .secondary)
+            Image(systemName: systemImage)
+                .foregroundStyle(color)
                 .frame(width: 28)
+                .accessibilityHidden(true)
             VStack(alignment: .leading) {
                 Text(transaction.merchantNormalized)
-                Text(category?.displayName ?? String(localized: "Без категории"))
+                Text(subtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -346,5 +365,6 @@ private struct TransactionRow: View {
                 }
             }
         }
+        .accessibilityElement(children: .combine)
     }
 }
