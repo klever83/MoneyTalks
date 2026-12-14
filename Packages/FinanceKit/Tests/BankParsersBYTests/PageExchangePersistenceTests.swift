@@ -1,0 +1,95 @@
+import BankParsersBY
+import Domain
+import Foundation
+import Persistence
+import StatementImport
+import Testing
+
+@Suite("БНБ • обновление формата на сохранённой истории")
+struct PageExchangePersistenceTests {
+    @Test("Смена курса, два холда и повторная выписка без валютной суммы", arguments: [0, 60], [false, true])
+    func previousHolds(offset: Int, reverse: Bool) async throws {
+        let database = try AppDatabase.inMemory()
+        let transactions = GRDBTransactionRepository(database: database)
+        let imports = GRDBImportRepository(database: database)
+        let bank = BankParsersBY.bnb
+        let date = Date(timeIntervalSince1970: 1_780_000_000)
+        let original = Money(minorUnits: -1000, currency: Currency(code: "EUR"))
+        let oldAmount = Money(minorUnits: -3510, currency: .byn)
+        let newAmount = Money(minorUnits: -3498, currency: .byn)
+        let credit = ParsedRow(bookedAt: date, amount: Money(minorUnits: 1234, currency: .byn), description: "EAST")
+        let first = ParsedRow(bookedAt: date, amount: oldAmount, originalAmount: original,
+                              description: "SHOP SOUTH", mcc: 5411, isPending: true)
+        var second = first
+        second.bookedAt.addTimeInterval(Double(offset))
+        second.mcc = 5912
+        let old = ParsedStatement(accountHint: AccountHint(currency: .byn), rows: [credit, first, second])
+        let account = ImportPlanner.proposedAccount(for: old, bank: bank, now: date)
+        var initial = ImportPlanner.plan(
+            statement: old, bank: bank, account: account, isNewAccount: true, existingFingerprints: [],
+            existingAccounts: [], earliestTransactionDate: nil, recentTransactions: [], walletName: "Наличные", now: date
+        )
+        initial.newTransactions[1].note = "Один"
+        initial.newTransactions[2].note = "Два"
+        func commit(_ plan: ImportPlan) async throws {
+            let batch = ImportBatch(
+                id: plan.batchID, accountID: account.id, bankName: bank.name, fileName: "sample.pdf",
+                transactionCount: plan.newTransactions.count, duplicateCount: plan.duplicates,
+                createdAccount: plan.isNewAccount
+            )
+            try await imports.commitImport(
+                batch: batch, accounts: plan.accountsToSave, transactions: plan.transactionsToSave,
+                links: plan.transferLinks, supersededHolds: plan.supersededHolds, snapshot: plan.snapshot
+            )
+        }
+        try await commit(initial)
+        var current = old
+        current.rows[0].previousPageDescription = credit.description
+        current.rows[0].previousPageBreaks = [1]
+        current.rows[0].description = "EAST SHOP"
+        current.rows[1].previousPageDescription = first.description
+        current.rows[1].previousPageBreaks = [1]
+        current.rows[1].description = "SOUTH"
+        current.rows[1].mcc = nil
+        for index in [1, 2] {
+            current.rows[index].isPending = false
+            current.rows[index].amount = newAmount
+        }
+        if reverse { current.rows.reverse() }
+        func replan(_ statement: ParsedStatement) async throws -> ImportPlan {
+            let history = try await transactions.transactions(TransactionQuery())
+            var accounts = GRDBAccountRepository(database: database).observeAccounts().makeAsyncIterator()
+            let account = try #require(try await accounts.next()?.first)
+            return ImportPlanner.plan(
+                statement: statement, bank: bank, account: account, isNewAccount: false,
+                existingFingerprints: try await transactions.fingerprints(accountID: account.id),
+                existingAccounts: [account], earliestTransactionDate: try await transactions.earliestBookedAt(accountID: account.id),
+                recentTransactions: [], accountTransactions: history, walletName: "Наличные"
+            )
+        }
+        let posted = try await replan(current)
+        #expect(posted.duplicates == 1)
+        #expect(posted.replacedHolds.count == 2)
+        #expect(posted.newTransactions.first { $0.merchantRaw == "SOUTH" }?.note == "Один")
+        #expect(posted.newTransactions.first { $0.merchantRaw == "SHOP SOUTH" }?.note == "Два")
+        try await commit(posted)
+        for index in current.rows.indices { current.rows[index].originalAmount = nil }
+        let repeated = try await replan(current)
+        #expect(repeated.duplicates == 3)
+        #expect(!repeated.hasChanges && repeated.statement.warnings.isEmpty)
+        let history = try await transactions.transactions(TransactionQuery())
+        #expect(history.count == 3 && history.allSatisfy { !$0.isPending })
+        #expect(history.reduce(0) { $0 + $1.amount.minorUnits } == 1234 - 2 * 3498)
+
+        try await imports.rollback(posted.batchID)
+        let restored = try await transactions.transactions(TransactionQuery())
+        #expect(Set(restored.filter(\.isPending).map(\.id)) == Set(posted.supersededHolds))
+        for index in current.rows.indices where current.rows[index].amount == newAmount {
+            current.rows[index].originalAmount = original
+        }
+        let retry = try await replan(current)
+        #expect(retry.replacedHolds.count == 2)
+        try await commit(retry)
+        #expect(try await replan(current).duplicates == 3)
+    }
+}

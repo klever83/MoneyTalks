@@ -160,12 +160,14 @@ public enum ImportDeduplicator {
                 boundaries[page, default: []].append(index)
             }
         }
-        var currentExchange = Set<Int>()
-        let exchanged = exchangeMatches(
-            for: previousRows, actual: rows, accountID: accountID, history: accountHistory ?? [],
-            previous: previous, current: current, existing: existing, direct: &currentExchange, result: &result
+        let exchange = PageExchange.resolve(
+            rows: rows, previousRows: previousRows, accountID: accountID, history: accountHistory ?? [],
+            previous: previous, current: current, existing: existing
         )
-        let ambiguousExchange = result.uncertain
+        let currentExchange = exchange.current
+        let exchanged = exchange.previous
+        let ambiguousExchange = exchange.uncertain
+        result.uncertain.formUnion(ambiguousExchange)
         if incomplete {
             // Без соседней строки прежний отпечаток может относиться и к списанию,
             // и к холду. Не записываем спорную строку до проверки полной выписки.
@@ -314,106 +316,6 @@ public enum ImportDeduplicator {
             )
         }
         return corrected
-    }
-
-    /// При проведении в другой валюте банк может уточнить курс. Сравниваем
-    /// обе версии по обычным правилам холдов. Подменяем только ключ для поиска,
-    /// в базу пойдёт окончательная сумма. Спорные совпадения откладываем.
-    private static func exchangeMatches(
-        for rows: [ParsedRow], actual: [ParsedRow], accountID: Account.ID, history: [FinanceTransaction],
-        previous: [String], current: [String], existing: Set<String>, direct: inout Set<Int>, result: inout Match
-    ) -> [Int: String] {
-        let indices = rows.indices.filter {
-            rows[$0].previousPageDescription != nil && rows[$0].originalAmount != nil
-        }
-        guard !indices.isEmpty else { return [:] }
-        let active = Set(history.compactMap { $0.deletedAt == nil ? $0.fingerprint : nil })
-        let possible = history.filter { item in
-            item.originalAmount != nil && item.deletedAt == nil && item.source == .imported
-                && item.fingerprint.map(existing.contains) == true
-        }
-        let byAmount = Dictionary(grouping: possible, by: \.originalAmount)
-        // Сначала распределяем холды, которым соответствуют обычные строки
-        // без переноса. Поиск по прежнему описанию не может занять их место.
-        let plain = actual.indices.compactMap { index -> FinanceTransaction? in
-            let row = actual[index]
-            guard row.previousPageDescription == nil, row.originalAmount != nil,
-                  !existing.contains(current[index]) else { return nil }
-            return FinanceTransaction(
-                accountID: accountID, bookedAt: row.bookedAt, amount: row.amount,
-                originalAmount: row.originalAmount, merchantRaw: row.description, mcc: row.mcc,
-                source: .imported, fingerprint: current[index], isPending: row.isPending
-            )
-        }
-        let currentKeys = Set(current)
-        let availableHistory = possible.filter { $0.fingerprint.map(currentKeys.contains) != true }
-        let forward = HoldMatcher.pairs(availableHistory.filter(\.isPending), plain.filter { !$0.isPending })
-        let reverse = HoldMatcher.pairs(plain.filter(\.isPending), availableHistory.filter { !$0.isPending })
-        let reservedIDs = Set(forward.map(\.hold.id)).union(reverse.map(\.posted.id))
-        let shown = Set(previous).union(currentKeys)
-        var matches: [Int: String] = [:]
-        for index in indices {
-            let row = rows[index]
-            let key = previous[index]
-            let opposite = row.isPending ? String(key.dropFirst()) : "p" + key
-            // Номер прежней операции надёжнее совпадения валютной суммы.
-            // Отдельный точный холд с актуальным названием оставляем повтору.
-            if existing.contains(opposite) { continue }
-            if existing.contains(key), !currentKeys.contains(key) { continue }
-            let deleted = existing.contains(current[index]) && !active.contains(current[index])
-            let candidates = byAmount[row.originalAmount] ?? []
-            let transaction = FinanceTransaction(
-                accountID: accountID, bookedAt: row.bookedAt, amount: row.amount,
-                originalAmount: row.originalAmount, merchantRaw: row.description, mcc: row.mcc,
-                source: .imported, fingerprint: key, isPending: row.isPending
-            )
-            // Не отдаём чужое точное проведение строке с тем же номиналом.
-            // Когда описание уже верно, сопоставление остаётся за HoldMatcher.
-            var fresh = transaction
-            fresh.merchantRaw = actual[index].description
-            fresh.fingerprint = current[index]
-            func available(_ item: FinanceTransaction) -> String? {
-                guard item.isPending != row.isPending, let fingerprint = item.fingerprint,
-                      !shown.contains(fingerprint) else { return nil }
-                let candidate = row.isPending ? "p" + fingerprint : String(fingerprint.dropFirst())
-                if currentKeys.contains(candidate), candidate != current[index] { return nil }
-                return candidate
-            }
-            // Ближайшая строка с прежним названием может оказаться другой
-            // покупкой. Сохраняем за ней пару лишь при наличии альтернативы.
-            let hasDirect = candidates.contains { item in
-                if item.isPending == row.isPending {
-                    return item.fingerprint.map(currentKeys.contains) == true
-                        && item.amount == fresh.amount && item.bookedAt == fresh.bookedAt
-                        && item.merchantRaw.lowercased().filter { !$0.isWhitespace }
-                            == fresh.merchantRaw.lowercased().filter { !$0.isWhitespace }
-                        && (item.mcc == nil || fresh.mcc == nil || item.mcc == fresh.mcc)
-                }
-                return available(item) != nil && HoldMatcher.matches(
-                    hold: row.isPending ? fresh : item, posted: row.isPending ? item : fresh
-                )
-            }
-            let keys = candidates.compactMap { item -> String? in
-                guard !hasDirect || !reservedIDs.contains(item.id),
-                      let candidate = available(item),
-                      HoldMatcher.matches(hold: row.isPending ? transaction : item,
-                                          posted: row.isPending ? item : transaction) else { return nil }
-                return candidate
-            }
-            // Удалённое проведение оставляет только отпечаток. Не принимаем
-            // его за новую покупку, когда ей подходит отдельный старый холд.
-            if keys.isEmpty && (deleted || hasDirect) {
-                direct.insert(index)
-                continue
-            }
-            if keys.count == 1 { matches[index] = keys[0] }
-            if keys.count > 1 { result.uncertain.insert(index) }
-        }
-        for group in Dictionary(grouping: matches.keys, by: { matches[$0] }).values where group.count > 1 {
-            result.uncertain.formUnion(group)
-            for index in group { matches[index] = nil }
-        }
-        return matches
     }
 
     /// Два одинаковых холда могли иметь номера 0 и 1. После проведения первого

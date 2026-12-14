@@ -1,0 +1,143 @@
+import Domain
+import Foundation
+
+/// Сверяет валютные операции на стыках листов после смены курса и описания.
+///
+/// Одинаковая сумма в валюте покупки может встретиться несколько раз. Сначала
+/// распределяем совместимые строки по всей группе, включая соседние покупки без
+/// переноса. Только после подтверждения стыка можно подставить прежний отпечаток
+/// для проверки холда. В базу по-прежнему записывается фактическая сумма выписки.
+struct PageExchange {
+    var current: Set<Int> = []
+    var previous: [Int: String] = [:]
+    var uncertain: Set<Int> = []
+
+    private struct Option {
+        var key: String
+        var legacy: Bool
+        var exact: Bool
+        var distance: TimeInterval
+    }
+
+    static func resolve(
+        rows: [ParsedRow], previousRows: [ParsedRow], accountID: Account.ID, history: [FinanceTransaction],
+        previous: [String], current: [String], existing: Set<String>
+    ) -> Self {
+        var result = Self()
+        let live = history.filter { $0.deletedAt == nil && $0.source == .imported && $0.accountID == accountID }
+        let saved = Dictionary(live.compactMap { item in item.fingerprint.map { ($0, item) } },
+                               uniquingKeysWith: { first, _ in first })
+        let keys = Set(current)
+        let shown = Set(previous).union(keys)
+        let recorded = Dictionary(grouping: saved.values.filter {
+            $0.originalAmount != nil && $0.fingerprint.map(keys.contains) == true
+        }, by: \.amount)
+        let boundaries = rows.indices.filter { index in
+            guard rows[index].previousPageDescription != nil else { return false }
+            let key = previous[index]
+            let opposite = rows[index].isPending ? String(key.dropFirst()) : "p" + key
+            // Точный прежний отпечаток проверяет обычный путь, в том числе
+            // когда его сумма расходится с суммой другой валютной покупки.
+            guard !existing.contains(opposite), !existing.contains(key) || keys.contains(key) else { return false }
+            // При повторе банк может опустить валютную сумму или поменять
+            // порядок одинаковых покупок. Сверяем всю группу сохранённых строк.
+            let row = rows[index]
+            if recorded[row.amount]?.contains(where: { item in
+                item.isPending == row.isPending && item.bookedAt == row.bookedAt
+                    && (item.mcc == nil || row.mcc == nil || item.mcc == row.mcc)
+                    && (row.originalAmount == nil || row.originalAmount == item.originalAmount)
+                    && item.merchantRaw.lowercased().filter { !$0.isWhitespace }
+                        == row.description.lowercased().filter { !$0.isWhitespace }
+            }) == true {
+                result.current.insert(index)
+            }
+            return row.originalAmount != nil || result.current.contains(index)
+        }
+        guard !boundaries.isEmpty else { return result }
+        let currencies = Set(boundaries.compactMap { rows[$0].originalAmount })
+        let targets = live.filter { item in
+            guard let amount = item.originalAmount, currencies.contains(amount),
+                  let key = item.fingerprint else { return false }
+            return existing.contains(key) && !shown.contains(key)
+        }
+        let byOriginal = Dictionary(grouping: targets, by: \.originalAmount)
+        let byAmount = Dictionary(grouping: targets, by: \.amount)
+        let boundary = Set(boundaries)
+        var options: [Int: [Option]] = [:]
+        for (index, row) in rows.enumerated() {
+            let atBreak = boundary.contains(index)
+            guard atBreak || (row.previousPageDescription == nil && !existing.contains(current[index])) else { continue }
+            let group = row.originalAmount == nil ? byAmount[row.amount] : byOriginal[row.originalAmount]
+            guard let group else { continue }
+            let fresh = FinanceTransaction(
+                accountID: accountID, bookedAt: row.bookedAt, amount: row.amount,
+                originalAmount: row.originalAmount, merchantRaw: row.description, mcc: row.mcc,
+                source: .imported, fingerprint: current[index], isPending: row.isPending
+            )
+            var old = fresh
+            old.merchantRaw = previousRows[index].description
+            old.bookedAt = previousRows[index].bookedAt
+            old.fingerprint = previous[index]
+            for item in group where item.isPending != row.isPending {
+                guard let fingerprint = item.fingerprint else { continue }
+                func matches(_ candidate: FinanceTransaction) -> Bool {
+                    HoldMatcher.matches(hold: row.isPending ? candidate : item, posted: row.isPending ? item : candidate)
+                }
+                let legacy = !matches(fresh)
+                guard !legacy || (atBreak && matches(old)) else { continue }
+                let key = row.isPending ? "p" + fingerprint : String(fingerprint.dropFirst())
+                let candidate = legacy ? old : fresh
+                options[index, default: []].append(Option(
+                    key: key, legacy: legacy, exact: key == candidate.fingerprint,
+                    distance: abs(item.bookedAt.timeIntervalSince(candidate.bookedAt))
+                ))
+            }
+        }
+        let assigned = assign(&options)
+        for index in boundaries {
+            if let choice = assigned[index] {
+                if choice.legacy {
+                    result.previous[index] = choice.key
+                    result.current.remove(index)
+                } else {
+                    result.current.insert(index)
+                }
+            } else if options[index]?.isEmpty == false {
+                result.uncertain.insert(index)
+            } else if existing.contains(current[index]), saved[current[index]] == nil {
+                // Удалённая вручную покупка оставила только отпечаток.
+                result.current.insert(index)
+            }
+        }
+        return result
+    }
+
+    /// Разбираем однозначные пары до тех пор, пока появляются новые. Один
+    /// холд не может достаться двум строкам. Расстояние помогает выбрать строку
+    /// для одного холда, но не один из нескольких прежних холдов для переноса
+    /// личной заметки. При неоднозначности сохраняем варианты для отсрочки.
+    private static func assign(_ options: inout [Int: [Option]]) -> [Int: Option] {
+        var result: [Int: Option] = [:]
+        while !options.isEmpty {
+            let singles = options.compactMapValues { $0.count == 1 ? $0.first : nil }
+            let groups = Dictionary(grouping: singles, by: { $0.value.key })
+            var used: Set<String> = []
+            for (key, group) in groups {
+                let exact = group.filter { $0.value.exact }
+                let choices = exact.isEmpty ? group : exact
+                let distance = choices.map(\.value.distance).min()
+                let nearest = choices.filter { $0.value.distance == distance }
+                guard nearest.count == 1, let winner = nearest.first else { continue }
+                result[winner.key] = winner.value
+                options[winner.key] = nil
+                used.insert(key)
+            }
+            guard !used.isEmpty else { break }
+            options = options.compactMapValues { choices in
+                let remaining = choices.filter { !used.contains($0.key) }
+                return remaining.isEmpty ? nil : remaining
+            }
+        }
+        return result
+    }
+}

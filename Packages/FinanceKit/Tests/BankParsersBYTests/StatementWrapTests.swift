@@ -366,6 +366,18 @@ struct StatementWrapTests {
                 #expect(posted.note == active[0].note)
             }
         }
+        if !delayed && !reverse {
+            var conflicting = incoming
+            let row = conflicting.rows[2]
+            conflicting.rows[2].mcc = 5411
+            active[0].mcc = 5411
+            conflicting.rows.append(ParsedRow(bookedAt: row.bookedAt, amount: old[2].amount,
+                                             originalAmount: euro, description: hold.merchantRaw, mcc: 5912))
+            let checked = plan(conflicting)
+            #expect(checked.duplicates == 2, "Уже импортированное зачисление не добавляется")
+            #expect(checked.replacedHolds.map(\.id) == [active[0].id], "MCC соседнего списания не подходит холду")
+            active[0].mcc = nil
+        }
         let result = plan(incoming)
         if reverse {
             #expect(result.transactionsToSave.isEmpty)
@@ -378,6 +390,9 @@ struct StatementWrapTests {
         }
         #expect(plan(incoming).transactionsToSave.isEmpty)
         if !reverse {
+            var noAmount = incoming
+            noAmount.rows[2].originalAmount = nil
+            #expect(plan(noAmount).transactionsToSave.isEmpty, "При повторном импорте банк не указал исходную сумму")
             var changedCase = incoming
             changedCase.rows[2].description = "south part-south"
             #expect(plan(changedCase).transactionsToSave.isEmpty)
@@ -756,7 +771,7 @@ struct StatementWrapTests {
         #expect(plan().transactionsToSave.isEmpty)
     }
 
-    @Test("Переоценка первой покупки не перехватывает точное проведение второго холда", arguments: [0, 1, 2], [0, 60])
+    @Test("Переоценка первой покупки не перехватывает точное проведение второго холда", arguments: [0, 1, 2, 3], [0, 60])
     func exactBeforeExchange(variant: Int, offset: Int) throws {
         let both = variant == 1
         var complete = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
@@ -780,12 +795,19 @@ struct StatementWrapTests {
             old[2].description = hold.merchantRaw
             old[3].amount = old[2].amount
         }
+        if variant == 3 {
+            old[2].description = hold.merchantRaw
+            old[2].mcc = 5411
+            old[3].mcc = 5912
+            complete.rows[2].mcc = nil
+            complete.rows[3].mcc = 5912
+        }
         old[3].isPending = true
         let history = ImportDeduplicator.fingerprints(for: old, accountID: account.id)
         var existing = Set(history)
         var active = [2, 3].map { index in
             FinanceTransaction(accountID: account.id, bookedAt: old[index].bookedAt, amount: old[index].amount,
-                               originalAmount: euro, merchantRaw: old[index].description, source: .imported,
+                               originalAmount: euro, merchantRaw: old[index].description, mcc: old[index].mcc, source: .imported,
                                fingerprint: history[index], isPending: true)
         }
         func plan() -> ImportPlan {
@@ -796,7 +818,7 @@ struct StatementWrapTests {
                 accountTransactions: active, walletName: "Наличные"
             )
         }
-        if variant == 2 { complete.rows[3].amount = complete.rows[2].amount }
+        if variant >= 2 { complete.rows[3].amount = complete.rows[2].amount }
         let posting = plan()
         #expect(posting.replacedHolds.map(\.id) == active.map(\.id))
         #expect(posting.newTransactions.map(\.amount) == [complete.rows[2].amount, complete.rows[3].amount])
