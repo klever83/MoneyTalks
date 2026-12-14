@@ -336,6 +336,12 @@ struct StatementWrapTests {
     @Test("БНБ сохраняет минусы над первой датой листа в одной или обеих колонках сумм",
           arguments: ["-", "−"], [false, true])
     func signAboveDate(_ minus: String, _ bothColumns: Bool) throws {
+        for headerless in [true, false] {
+            try checkSigns(minus, bothColumns, headerless)
+        }
+    }
+
+    private func checkSigns(_ minus: String, _ bothColumns: Bool, _ headerless: Bool) throws {
         var pdf = fixture(.bnb, .amountWrap)
         let i = try #require(pdf.pages[2].firstIndex { $0.x == 379 && $0.text == "- 0.01" })
         pdf.pages[2][i].text = "0.01"
@@ -348,6 +354,7 @@ struct StatementWrapTests {
             let currency = try #require(pdf.pages[2].firstIndex { $0.x == 339 && $0.text == "BYN" })
             pdf.pages[2][currency].text = "USD"
         }
+        if headerless { pdf.pages[2].removeAll { $0.y < 90 } }
         let statement = try parse(pdf, bank: .bnb)
         try checkRows(statement, bank: .bnb)
         if bothColumns {
@@ -463,6 +470,15 @@ struct StatementWrapTests {
         pdf.pages[0].removeAll { $0.text == "MARKET" }
         let statement = try parse(pdf, bank: .alfabank)
         #expect(statement.rows.first?.description == "MINSK Покупка товара / получение услуг SHOP TEST")
+        #expect(statement.warnings.isEmpty)
+    }
+
+    @Test("БНБ сохраняет хвост описания и без повторной шапки")
+    func headerlessContinuation() throws {
+        var pdf = fixture(.bnb, .pageWrap)
+        pdf.pages[2].removeAll { $0.y < 90 }
+        let statement = try parse(pdf, bank: .bnb)
+        #expect(statement.rows.map(\.description) == ["NORTH PART-NORTH", "EAST PART-EAST", "SOUTH PART-SOUTH"])
         #expect(statement.warnings.isEmpty)
     }
 

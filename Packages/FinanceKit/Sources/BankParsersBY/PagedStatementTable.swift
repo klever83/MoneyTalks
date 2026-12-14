@@ -20,6 +20,12 @@ struct PagedStatementTable {
         self.amountColumns = amountColumns
     }
 
+    /// Продолжение без шапки уже прошло проверку по прежним границам.
+    mutating func appendValidated(_ continuation: [[String]]) {
+        rows += continuation
+        pageEndingAtBottom = nil
+    }
+
     mutating func append(
         _ lines: [TextLine], pageIndex: Int, page: TextPage, boundaries: [CGFloat],
         isAnchor: ([String]) -> Bool
@@ -102,7 +108,7 @@ struct PagedStatementTable {
 
     /// До склейки строк ещё можно отличить перенос «12.3» / «4» от пробела внутри «12.3 4».
     /// Переносим только одну цифру из той же колонки, не пересекая дату новой операции.
-    private func joiningCents(
+    func joiningCents(
         _ lines: [TextLine], boundaries: [CGFloat], isAnchor: ([String]) -> Bool
     ) -> [TextLine] {
         guard !amountColumns.isEmpty else { return lines }

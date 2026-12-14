@@ -49,7 +49,10 @@ let package = Package(
             dependencies: ["Persistence", "Categorization", "Analytics", .product(name: "GRDB", package: "GRDB.swift")]
         ),
         .testTarget(name: "StatementImportTests", dependencies: ["StatementImport", "Domain", "Analytics"]),
-        .testTarget(name: "BankParsersBYTests", dependencies: ["BankParsersBY", "StatementImport", "Domain"]),
+        .testTarget(
+            name: "BankParsersBYTests",
+            dependencies: ["BankParsersBY", "StatementImport", "Domain", "FeatureImport", "Persistence", "Categorization"]
+        ),
         .testTarget(name: "CategorizationTests", dependencies: ["Categorization"]),
         .testTarget(name: "ExchangeRatesTests", dependencies: ["ExchangeRates"]),
         .testTarget(name: "AnalyticsTests", dependencies: ["Analytics"]),
