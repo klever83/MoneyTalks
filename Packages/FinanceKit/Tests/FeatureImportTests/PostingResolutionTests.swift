@@ -124,6 +124,41 @@ extension ImportModelTests {
         #expect(try await transactions.transactions(TransactionQuery()).count == 2)
     }
 
+    @Test("Более ранняя ручная операция при пересчёте отменяет подтверждение остатка")
+    func postingEarlierManualTransaction() async throws {
+        let batch = try await history([payment("Магазин")])
+        let model = try await comparison([payment("Покупка"), payment("Аптека", -150)], opening: 20_000)
+        let matches = try #require(model.postingMatches)
+        await model.setAllSinglePostings(true, reviewID: matches.id)
+        model.setOpeningBalanceFromStatement(true)
+        model.overlapAccepted = true
+        try #require(model.plan?.updatesOpeningBalance == true && !model.overlapBlocksImport)
+
+        // У ручной операции нет отпечатка, но меняется граница допустимой
+        // замены остатка. Обновление категорий не должно скрыть это изменение.
+        let earlier = FinanceTransaction(
+            accountID: batch.accountID, bookedAt: Self.day.addingTimeInterval(-86_400),
+            amount: Money(minorUnits: -100, currency: .byn), merchantRaw: "Ручной расход", source: .manual
+        )
+        try await transactions.save([earlier])
+        let observing = Task { await model.observePreviewCategories() }
+        defer { observing.cancel() }
+        var hidden = try #require(model.categories.all.first { $0.systemKey == "taxi" })
+        hidden.isHidden = true
+        try await GRDBCategoryRepository(database: database).save(hidden)
+        try await waitUntil {
+            model.phase != .preview || model.categories.all.contains { $0.id == hidden.id && $0.isHidden }
+        }
+        #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        #expect(model.plan == nil && !model.overlapAccepted)
+        await model.confirm()
+        let history = try await transactions.transactions(TransactionQuery(accountID: batch.accountID))
+        #expect(history.count == 2)
+        var saved = accounts.observeAccounts().makeAsyncIterator()
+        let persisted = try await saved.next()
+        #expect(persisted?.first?.openingBalance.minorUnits == 10_000)
+    }
+
     @Test("Частичное пересечение не создаёт кошелёк или пару перевода. Замена остатка требует явного выбора",
           arguments: [false, true])
     func postingSideEffects(replaceBalance: Bool) async throws {

@@ -536,6 +536,7 @@ final class ImportModel {
     private func invalidatePreview() {
         generation += 1
         isPlanning = false
+        acceptedOverlap = []
         plan = nil
         phase = .failed(Self.message(for: ImportCommitError.stalePreview))
     }
@@ -639,6 +640,14 @@ final class ImportModel {
                     }
                     edit.apply(to: &plan.newTransactions[index], categories: categories)
                 }
+            }
+            // У ручной операции нет отпечатка. Если она сдвинула начало истории,
+            // прежнее согласие на замену остатка или на пересечение больше не действует.
+            if let before = self.plan, before.account.id == plan.account.id,
+               before.snapshot.earliest != plan.snapshot.earliest,
+               !postingSelection.isEmpty || !acceptedOverlap.isEmpty || before.updatesOpeningBalance {
+                invalidatePreview()
+                return
             }
             // Не подменяем снимок истории при смене связи или обновлении справочника.
             if !postingSelection.isEmpty {
