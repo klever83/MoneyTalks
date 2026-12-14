@@ -132,8 +132,11 @@ public struct BelinvestbankParser: StatementParser {
             // При отсутствии кода авторизации отпечаток зависит от текста
             // места. Сопоставляем и отдельную комиссию той же операции.
             if let previous = table.previousCells[index] {
-                let old = type == "Покупка" ? previous.text
-                    : [type, previous.text].filter { !$0.isEmpty }.joined(separator: " ")
+                // Старая версия начинала каждый лист с даты и отбрасывала
+                // текст над ней. У новой операции описание оставалось прежним.
+                let oldPlace = previous.text.hasSuffix(" " + place) ? place : previous.text
+                let old = type == "Покупка" ? oldPlace
+                    : [type, oldPlace].filter { !$0.isEmpty }.joined(separator: " ")
                 for offset in first..<rows.count {
                     rows[offset].previousPageBreak = previous.boundary
                     rows[offset].previousPageDescription = offset == first ? old : "Комиссия: \(old)"

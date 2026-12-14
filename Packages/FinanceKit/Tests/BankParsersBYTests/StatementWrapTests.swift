@@ -253,7 +253,7 @@ struct StatementWrapTests {
         try #require(old.count == 3)
         #expect(old[1].bankReference == nil)
         old[1].description = "EAST"
-        old[2].description = "PART-EAST NORTH PART-NORTH"
+        #expect(old[2].description == "NORTH PART-NORTH")
         let account = Account.ID()
         let previous = Set(ImportDeduplicator.fingerprints(for: old, accountID: account))
         #expect(ImportDeduplicator.split(statement.rows, accountID: account, existing: previous).new.isEmpty)
