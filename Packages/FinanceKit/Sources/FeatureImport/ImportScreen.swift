@@ -46,7 +46,7 @@ public struct ImportScreen: View {
                     allowedContentTypes: [.pdf, .commaSeparatedText, .plainText]
                 ) { result in
                     if case let .success(url) = result {
-                        Task { await model.open(url) }
+                        Task { await model.open(url, source: .picker) }
                     }
                 }
         }
@@ -62,7 +62,7 @@ public struct ImportScreen: View {
     private func openIncomingFile() {
         guard let url = incomingFile, model.phase != .working else { return }
         incomingFile = nil
-        Task { await model.open(url) }
+        Task { await model.open(url, source: .openIn) }
     }
 
     @ViewBuilder
@@ -127,7 +127,7 @@ public struct ImportScreen: View {
                 Button("Импортировать") {
                     Task { await model.confirm() }
                 }
-                .disabled(model.isPlanning || model.plan?.hasChanges != true)
+                .disabled(model.overlapBlocksImport || model.isPlanning || model.plan?.hasChanges != true)
             }
         case .choosingBank:
             ToolbarItem(placement: .cancellationAction) {
@@ -266,6 +266,29 @@ struct ImportPreviewView: View {
                     Text("Между концом выписки и первой операцией счёта больше недели. Если за это время были операции, остаток сойдётся после импорта недостающего периода.")
                         .font(.footnote)
                         .foregroundStyle(.orange)
+                }
+            }
+
+            if !model.overlaps.isEmpty {
+                Section("Возможны дубли") {
+                    Label("За этот период уже есть импорт. Выписки по счёту и по контракту могут содержать одни и те же платежи с разными датами и описаниями.",
+                          systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                    ForEach(model.overlaps) { batch in
+                        VStack(alignment: .leading) {
+                            Text(model.accountName(for: batch))
+                            if let period = batch.period {
+                                Text(period.start, format: .dateTime.day().month().year())
+                                    + Text(" – ")
+                                    + Text(period.end, format: .dateTime.day().month().year())
+                            }
+                        }
+                        .font(.footnote)
+                    }
+                    Toggle("Я проверил счета и хочу продолжить импорт", isOn: Binding(
+                        get: { model.overlapAccepted },
+                        set: { model.overlapAccepted = $0 }
+                    ))
                 }
             }
 

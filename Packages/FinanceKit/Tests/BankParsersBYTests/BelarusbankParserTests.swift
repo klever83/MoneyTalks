@@ -22,19 +22,20 @@ struct BelarusbankParserTests {
 
     /// Разметка как у «Выписки по счету» из мобильного приложения, данные выдуманные.
     /// Ячейки выровнены по центру строки: дата сверху, время снизу, остальное посередине.
-    static func statement(rows: [Row], pageBreakAfter: Int? = nil, opening: String = "500.00", closing: String) -> PDFFixture {
+    static func statement(rows: [Row], pageBreakAfter: Int? = nil, opening: String = "500.00", closing: String,
+                          month: Int = 10) -> PDFFixture {
         var pdf = PDFFixture()
         pdf.pageSize = CGSize(width: 595, height: 842)
         pdf.fontSize = 6
         pdf.text("Выписка по счету", x: 12, y: 100)
-        pdf.text("за период 01.10.2026 - 31.10.2026", x: 12, y: 120)
+        pdf.text("за период 01.\(month).2026 - 31.\(month).2026", x: 12, y: 120)
         pdf.text("Регистрационный номер приложения: 0000001", x: 12, y: 140)
         pdf.text("ФИО владельца счета: Иван Тестов", x: 12, y: 160)
         pdf.text("IBAN: BY00AKBB30140000000000000000", x: 12, y: 180)
         pdf.text("Валюта счета: BYN", x: 12, y: 200)
         pdf.text("Остаток на начало периода: \(opening)", x: 12, y: 220)
         pdf.text("Остаток на конец периода: \(closing)", x: 12, y: 240)
-        pdf.text("Дата последней операции по счету: 30.10.2026", x: 12, y: 260)
+        pdf.text("Дата последней операции по счету: 30.\(month).2026", x: 12, y: 260)
 
         func header(_ y: CGFloat) -> CGFloat {
             pdf.text("Дата", x: 148, y: y)
