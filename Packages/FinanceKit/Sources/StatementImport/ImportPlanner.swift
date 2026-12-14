@@ -56,6 +56,9 @@ public struct ImportPlan: Sendable {
     /// Холды, которые удаляет импорт: откат партии их вернёт.
     public var supersededHolds: [FinanceTransaction.ID] { (replacedHolds + cancelledHolds).map(\.id) }
 
+    /// Выписка из одних дублей может снять старый холд.
+    public var hasChanges: Bool { !newTransactions.isEmpty || !cancelledHolds.isEmpty }
+
     public var accountsToSave: [Account] { (isNewAccount || updatesOpeningBalance ? [account] : []) + newWallets }
     /// Новые операции; уже сохранённые обновляются точечно через `transferLinks`.
     public var transactionsToSave: [FinanceTransaction] { newTransactions + walletTransactions }
@@ -176,24 +179,24 @@ public enum ImportPlanner {
         // Если строка могла пропасть, соседняя покупка на ту же сумму не доказывает
         // проведение холда. Не снимаем его ни по совпадению, ни по давности.
         let complete = statement.warnings.allSatisfy(\.isInformational)
-        var holds = HoldMatcher.resolve(
+        let holds = HoldMatcher.resolve(
             new: split.previousStatus.isEmpty ? imported : imported.map(split.forHoldMatching),
             existing: accountTransactions.filter { $0.accountID == account.id },
             statementFingerprints: split.fingerprints,
-            period: complete ? statement.period : nil,
+            period: statement.period,
+            incomplete: !complete,
             exactOnly: exactOnly
         )
         imported.removeAll { holds.alreadyPosted.contains($0.id) }
         var statement = statement
-        if !complete && !holds.replaced.isEmpty {
+        if !holds.deferred.isEmpty {
             // До полной выписки не списываем сумму второй раз и не удаляем старый холд.
             // Отложенные строки не получают отпечатка и доступны при повторном импорте.
-            imported.removeAll { holds.replaced[$0.id] != nil }
+            imported.removeAll { holds.deferred.contains($0.id) }
             statement.warnings.append(ParseWarning(
                 line: nil,
-                message: "Отложены операции, похожие на сохранённые холды (\(holds.replaced.count)). Импортируйте полную выписку без ошибок."
+                message: "Отложены операции, похожие на сохранённые холды (\(holds.deferred.count)). Импортируйте полную выписку без ошибок."
             ))
-            holds.replaced.removeAll()
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false
         }

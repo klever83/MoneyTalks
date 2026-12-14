@@ -157,12 +157,7 @@ final class TransactionsViewModel {
         do {
             try await ruleRepository.save(offer.rule)
             guard applyToPast, !offer.past.isEmpty else { return }
-            let updated = offer.past.map { transaction in
-                var transaction = transaction
-                transaction.categoryID = offer.rule.categoryID
-                return transaction
-            }
-            try await transactionRepository.save(updated)
+            try await transactionRepository.save(AlwaysRule.apply(offer.rule, to: offer.past))
         } catch {
             errorMessage = error.localizedDescription
         }

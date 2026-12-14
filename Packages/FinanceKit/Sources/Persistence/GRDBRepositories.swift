@@ -68,11 +68,11 @@ public struct GRDBAccountRepository: AccountRepository {
         try await database.writer.write { db in
             _ = try AccountRecord
                 .filter(key: id.rawValue)
+                .filter(deletedAt == nil)
                 .updateAll(db, deletedAt.set(to: now), Column("updatedAt").set(to: now))
             // Операции удалённого счёта не должны оставаться в ленте и в итогах.
-            _ = try TransactionRecord
-                .filter(Column("accountID") == id.rawValue && deletedAt == nil)
-                .updateAll(db, deletedAt.set(to: now), Column("updatedAt").set(to: now))
+            let transactions = TransactionRecord.filter(Column("accountID") == id.rawValue)
+            _ = try deleteTransactions(transactions, at: now, in: db)
         }
     }
 }
@@ -129,8 +129,8 @@ public struct GRDBTransactionRepository: TransactionRepository {
         }
     }
 
-    public func fillCategories(_ categories: [FinanceTransaction.ID: FinanceCategory.ID]) async throws -> Int {
-        guard !categories.isEmpty else { return 0 }
+    public func fillCategories(_ transactions: [FinanceTransaction]) async throws -> Int {
+        guard !transactions.isEmpty else { return 0 }
         let now = Date.now
         let stillPending = Column("categoryID") == nil
             && Column("categoryLocked") == false
@@ -138,11 +138,21 @@ public struct GRDBTransactionRepository: TransactionRepository {
             && deletedAt == nil
         return try await database.writer.write { db in
             var count = 0
-            for (id, categoryID) in categories {
+            let encoder = TransactionRecord.databaseJSONEncoder(for: "categoryEvidence")
+            for transaction in transactions {
+                guard let categoryID = transaction.categoryID else { continue }
+                let evidence = try transaction.categoryEvidence.map {
+                    String(decoding: try encoder.encode($0), as: UTF8.self)
+                }
                 count += try TransactionRecord
-                    .filter(key: id.rawValue)
+                    .filter(key: transaction.id.rawValue)
                     .filter(stillPending)
-                    .updateAll(db, Column("categoryID").set(to: categoryID.rawValue), Column("updatedAt").set(to: now))
+                    .updateAll(
+                        db,
+                        Column("categoryID").set(to: categoryID.rawValue),
+                        Column("categoryEvidence").set(to: evidence),
+                        Column("updatedAt").set(to: now)
+                    )
             }
             return count
         }
@@ -173,9 +183,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
     public func delete(_ id: FinanceTransaction.ID) async throws {
         let now = Date.now
         try await database.writer.write { db in
-            _ = try TransactionRecord
-                .filter(key: id.rawValue)
-                .updateAll(db, deletedAt.set(to: now), Column("updatedAt").set(to: now))
+            _ = try deleteTransactions(TransactionRecord.filter(key: id.rawValue), at: now, in: db)
         }
     }
 
@@ -410,6 +418,15 @@ public struct GRDBImportRepository: ImportRepository {
             walletIDs.contains($0.id) || (batch.createdAccount && $0.bankID == target?.bankID && $0.currency == target?.currency)
         }
         guard Set(related) == snapshot.relatedAccounts else { throw ImportCommitError.stalePreview }
+        if let accepted = snapshot.acceptedOverlap, let period = batch.period {
+            guard let currency = (snapshot.account ?? target)?.currency else { throw ImportCommitError.stalePreview }
+            let batches = try ImportBatchRecord
+                .filter(Column("rolledBackAt") == nil && Column("bankName") == batch.bankName)
+                .fetchAll(db).map(\.domain)
+            let current = ImportBatch.overlaps(in: batches, accounts: live, bankName: batch.bankName,
+                                               currency: currency, period: period)
+            guard Set(current.map(\.id)) == accepted else { throw ImportCommitError.stalePreview }
+        }
         for account in accounts where account.id != snapshot.account?.id {
             guard try !AccountRecord.exists(db, key: account.id.rawValue) else { throw ImportCommitError.stalePreview }
         }
@@ -465,52 +482,23 @@ public struct GRDBImportRepository: ImportRepository {
         let now = Date.now
         return try await database.writer.write { db -> [FinanceTransaction] in
             guard let batch = try ImportBatchRecord.fetchOne(db, key: batchID), batch.rolledBackAt == nil else { return [] }
-            var released: [FinanceTransaction] = []
             let batchTransactions = TransactionRecord.filter(Column("importBatchID") == batchID)
-            // Пары переводов, в которых участвуют операции партии.
-            let pairIDs = try batchTransactions
-                .filter(Column("transferPairID") != nil)
-                .select(Column("transferPairID"), as: UUID.self)
-                .fetchSet(db)
-            _ = try batchTransactions
-                .filter(deletedAt == nil)
-                .updateAll(db, deletedAt.set(to: now), Column("updatedAt").set(to: now))
+            let released = try deleteTransactions(batchTransactions, at: now, in: db)
             // Без отпечатка удалённая операция не считается дублем: выписку можно загрузить заново.
             // Холды партии, которые заменил более поздний импорт, к нему больше не привязаны:
             // его откат не должен вернуть холд откаченной выписки.
             _ = try batchTransactions
                 .updateAll(db, Column("fingerprint").set(to: nil), Column("supersededByBatchID").set(to: nil))
-            // Холды, которые заменила или сняла эта партия, возвращаются.
+            // Возвращаем заменённые или снятые холды только на действующие счета.
             _ = try TransactionRecord
                 .filter(Column("supersededByBatchID") == batchID)
+                .filter(sql: Self.liveAccountsFilter)
                 .updateAll(
                     db,
                     deletedAt.set(to: nil),
                     Column("supersededByBatchID").set(to: nil),
                     Column("updatedAt").set(to: now)
                 )
-            // Вторые стороны переводов из других выписок снова становятся расходом или доходом.
-            if !pairIDs.isEmpty {
-                let partners = try TransactionRecord
-                    .filter(pairIDs.contains(Column("transferPairID")))
-                    // Операции партии уже помечены удалёнными, остаются только чужие стороны.
-                    .filter(deletedAt == nil)
-                    .fetchAll(db)
-                for var partner in partners {
-                    partner.kind = (partner.amountMinor < 0
-                        ? FinanceTransaction.Kind.expense : FinanceTransaction.Kind.income).rawValue
-                    if try Bool.fetchOne(db, sql: """
-                        SELECT EXISTS(SELECT 1 FROM importPriorTransfers
-                          WHERE batchID = ? AND transactionID = ? AND pairID = ?)
-                        """, arguments: [batchID, partner.id, partner.transferPairID]) == true {
-                        partner.kind = FinanceTransaction.Kind.transfer.rawValue
-                    }
-                    partner.transferPairID = nil
-                    partner.updatedAt = now
-                    try partner.update(db)
-                    released.append(partner.domain)
-                }
-            }
             try db.execute(sql: "DELETE FROM importPriorTransfers WHERE batchID = ?", arguments: [batchID])
             // Сначала освобождаем место в уникальном индексе активных преемников.
             var rolledBack = batch

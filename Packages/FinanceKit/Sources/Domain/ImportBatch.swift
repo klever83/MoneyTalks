@@ -54,4 +54,23 @@ public struct ImportBatch: Identifiable, Hashable, Sendable {
         self.createdAccount = createdAccount
         self.rolledBackAt = rolledBackAt
     }
+
+    /// Единый критерий для предупреждения в превью и повторной проверки перед записью.
+    package static func overlaps(
+        in batches: [ImportBatch], accounts: [Account], bankName: String, currency: Currency, period: DateInterval
+    ) -> [ImportBatch] {
+        let candidates = Set(accounts.filter {
+            $0.currency == currency && $0.deletedAt == nil
+        }.map(\.id))
+        // По счёту банк может указывать только день, а по контракту — ещё и время.
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = ExchangeRateKey.minsk
+        return batches.filter { batch in
+            guard batch.bankName == bankName, batch.rolledBackAt == nil,
+                  batch.transactionCount > 0, candidates.contains(batch.accountID),
+                  let other = batch.period else { return false }
+            return calendar.startOfDay(for: period.start) <= other.end
+                && calendar.startOfDay(for: other.start) <= period.end
+        }
+    }
 }

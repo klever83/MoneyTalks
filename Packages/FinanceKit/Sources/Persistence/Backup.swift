@@ -40,6 +40,7 @@ extension AppDatabase {
             throw BackupError.newerVersion
         }
         try migrator.migrate(source)
+        try source.write { db in try repairBrokenTransferPairs(in: db) }
         try source.backup(to: writer)
         try source.close()
         // Backup API не проходит через отслеживание изменений: экраны узнают о новой базе отсюда.

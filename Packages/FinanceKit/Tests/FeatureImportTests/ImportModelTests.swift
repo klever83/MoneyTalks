@@ -13,11 +13,12 @@ struct FakeParser: StatementParser {
     var formats: Set<StatementFormat> = [.csv]
     var score = 1.0
     var rows: [ParsedRow]
+    var period: DateInterval? = nil
 
     func confidence(for document: StatementDocument) -> Double { score }
 
     func parse(_ document: StatementDocument) throws(ParseError) -> ParsedStatement {
-        ParsedStatement(accountHint: AccountHint(maskedNumber: "1234", currency: .byn), rows: rows)
+        ParsedStatement(accountHint: AccountHint(maskedNumber: "1234", currency: .byn), period: period, rows: rows)
     }
 }
 
@@ -374,6 +375,43 @@ final class ImportModelTests {
         await model.open(linkedFile, source: .openIn, inbox: inbox)
         #expect(manager.fileExists(atPath: linkedFile.path))
         #expect(manager.fileExists(atPath: original.path))
+    }
+
+    @Test("Отмена без новых строк меняет остаток, откатывается и допускает повторный импорт")
+    func cancelOnlyBatch() async throws {
+        let payment = Self.rows[0]
+        var pending = Self.rows[1]
+        pending.isPending = true
+        let first = makeModel(FakeParser(rows: [payment, pending]))
+        await first.open(try file("first.csv"))
+        let card = try #require(first.plan?.account.id)
+        await first.confirm()
+        func balance() async throws -> Int64? {
+            for try await values in accounts.observeBalances() { return values[card]?.minorUnits }
+            return nil
+        }
+        #expect(try await balance() == -1550)
+        let period = DateInterval(start: Self.day, duration: 40 * 86_400)
+        let model = makeModel(FakeParser(rows: [payment], period: period))
+        let observer = Task { await model.observeAccounts() }
+        defer { observer.cancel() }
+        try await waitUntil { model.accounts.count == 1 }
+        let url = try file("second.csv", "Следующая выписка")
+        for attempt in 0...1 {
+            await model.open(url)
+            let plan = try #require(model.plan)
+            #expect(plan.hasChanges && plan.newTransactions.isEmpty && plan.cancelledHolds.count == 1)
+            await model.confirm()
+            #expect(model.phase == .done(imported: 0))
+            #expect(try await balance() == -1250)
+            if attempt == 0 {
+                let imports = GRDBImportRepository(database: database)
+                try await imports.rollback(plan.batchID)
+                #expect(try await balance() == -1550)
+            }
+        }
+        await model.open(url)
+        #expect(model.plan?.hasChanges == false)
     }
 
     @Test("Ошибки: неподдерживаемый файл и выписка без операций")

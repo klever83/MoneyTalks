@@ -1,5 +1,24 @@
 import Foundation
 
+/// Снимок решения правила. Одно пользовательское правило со временем может сменить категорию.
+public struct CategoryEvidence: Hashable, Codable, Sendable {
+    public enum Reason: String, Codable, Sendable {
+        case user, bankFee, merchant, mcc, keyword
+    }
+
+    public let categoryID: FinanceCategory.ID
+    public let reason: Reason
+    public let ruleID: CategoryRule.ID?
+    public let rulesVersion: Int?
+
+    package init(categoryID: FinanceCategory.ID, reason: Reason, ruleID: CategoryRule.ID?, rulesVersion: Int?) {
+        self.categoryID = categoryID
+        self.reason = reason
+        self.ruleID = ruleID
+        self.rulesVersion = rulesVersion
+    }
+}
+
 /// Операция по счёту.
 ///
 /// Названо `FinanceTransaction`, а не `Transaction`, чтобы не конфликтовать с `SwiftUI.Transaction`.
@@ -24,10 +43,18 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
     public var merchantRaw: String
     public var merchantNormalized: String
     public var mcc: Int?
-    public var categoryID: FinanceCategory.ID?
+    public var categoryID: FinanceCategory.ID? {
+        didSet { if categoryID != oldValue { categoryEvidence = nil } }
+    }
     /// Категорию выбрал пользователь: правила её больше не трогают.
-    public var categoryLocked: Bool
-    public var kind: Kind
+    public var categoryLocked: Bool {
+        didSet { if categoryLocked { categoryEvidence = nil } }
+    }
+    public var kind: Kind {
+        didSet { if kind == .transfer { categoryEvidence = nil } }
+    }
+    /// Основание только для известного автоматического назначения.
+    public private(set) var categoryEvidence: CategoryEvidence?
     /// Общий идентификатор двух сторон перевода между своими счетами.
     public var transferPairID: UUID?
     /// Пользователь отменил отметку перевода («Это не перевод»): автоматические правила
@@ -88,6 +115,14 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.deletedAt = deletedAt
+    }
+
+    package func applying(_ evidence: CategoryEvidence) -> Self {
+        guard !categoryLocked, kind != .transfer else { return self }
+        var result = self
+        result.categoryID = evidence.categoryID
+        result.categoryEvidence = evidence
+        return result
     }
 }
 
