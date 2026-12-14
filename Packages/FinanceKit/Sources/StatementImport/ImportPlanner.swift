@@ -172,7 +172,9 @@ public enum ImportPlanner {
         let complete = statement.warnings.allSatisfy(\.isInformational)
         let holds = HoldMatcher.resolve(
             new: imported,
-            existing: complete ? accountTransactions.filter { $0.accountID == account.id } : [],
+            // Уже проведённые платежи нужны даже для неполной выписки:
+            // повтор более старого файла не должен вернуть их холды.
+            existing: accountTransactions.filter { $0.accountID == account.id && (complete || !$0.isPending) },
             statementFingerprints: Set(ImportDeduplicator.fingerprints(for: statement.rows, accountID: account.id)),
             period: statement.period
         )

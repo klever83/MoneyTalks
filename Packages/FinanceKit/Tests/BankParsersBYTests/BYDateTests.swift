@@ -45,7 +45,7 @@ struct BYDateTests {
 
     @Test("Альфа сохраняет восьмизначный номер в начале примечания", arguments: [
         "12345678 Перевод", "20261234 Перевод", "20261005 Перевод",
-        "20261234 Зачисление перевода TEST PAYOUT", "20261234 Прочее поступление",
+        "20261234 Зачисление перевода TEST PAYOUT", "20261234 Прочее поступление", "20261005 Прочее поступление",
     ])
     func alfaReference(_ reference: String) throws {
         var pdf = AlfabankParserTests.statement()

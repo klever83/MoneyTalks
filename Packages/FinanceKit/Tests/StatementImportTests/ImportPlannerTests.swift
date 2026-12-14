@@ -270,9 +270,9 @@ struct ImportPlannerTests {
         #expect(ImportDeduplicator.fingerprint(for: atm, accountID: card.id, occurrence: 0)
             == "p" + ImportDeduplicator.fingerprint(for: posted, accountID: card.id, occurrence: 0))
 
-        func plan(_ rows: [ParsedRow], saved: [FinanceTransaction] = []) -> ImportPlan {
+        func plan(_ rows: [ParsedRow], saved: [FinanceTransaction] = [], warnings: [ParseWarning] = []) -> ImportPlan {
             ImportPlanner.plan(
-                statement: ParsedStatement(accountHint: AccountHint(currency: .byn), rows: rows),
+                statement: ParsedStatement(accountHint: AccountHint(currency: .byn), rows: rows, warnings: warnings),
                 bank: bank, account: card, isNewAccount: false,
                 existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: [card],
                 earliestTransactionDate: saved.map(\.bookedAt).min(),
@@ -307,5 +307,7 @@ struct ImportPlannerTests {
         savedPosted.fingerprint = ImportDeduplicator.fingerprint(for: posted, accountID: card.id, occurrence: 0)
         let repeated = plan([atm], saved: [savedPosted])
         #expect(repeated.newTransactions.isEmpty && repeated.duplicates == 1)
+        let incomplete = plan([atm], saved: [savedPosted], warnings: [.init(line: 2, message: "Неверная дата")])
+        #expect(incomplete.newTransactions.isEmpty && incomplete.duplicates == 1)
     }
 }

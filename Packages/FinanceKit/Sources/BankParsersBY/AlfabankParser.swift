@@ -81,15 +81,14 @@ public struct AlfabankParser: StatementParser {
             // Карточная операция: «20261104 MINSK Покупка товара / …», дата совершения в начале.
             // В пределах 60 дней год может отличаться максимум на один. Иначе это просто номер.
             if let match = note.firstMatch(of: /^(\d{4})(\d{2})(\d{2})\s/),
-               !note[match.range.upperBound...].lowercased().contains(/^(?:перевод|зачисление|поступление|пополнение)\b/),
+               note.lowercased().contains(/\b(?:покупка товара|получение услуг|выдача наличных|снятие наличных|возврат покупки)\b/),
                let year = Int(match.1), abs(year - BYDate.calendar.component(.year, from: postedAt)) <= 1 {
                 if let date = BYDate.date(year: match.1, month: match.2, day: match.3) {
                     if abs(date.timeIntervalSince(postedAt)) < 60 * 86_400 {
                         bookedAt = date
                         note = String(note[match.range.upperBound...])
                     }
-                } else if note.lowercased().contains(/\b(?:покупка товара|получение услуг|выдача наличных)\b/) {
-                    // Без признаков операции по карте не считаем номер документа ошибочной датой.
+                } else {
                     warnings.append(ParseWarning(line: nil, message: "Неверная дата операции №\(index + 1): \(match.1)\(match.2)\(match.3)"))
                     continue
                 }
