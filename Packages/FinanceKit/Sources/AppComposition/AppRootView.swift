@@ -123,7 +123,11 @@ public struct AppRootView: View {
                 )
             }
             Tab("Счета", systemImage: "creditcard", value: .accounts) {
-                AccountsScreen(repository: dependencies.accounts)
+                AccountsScreen(
+                    repository: dependencies.accounts,
+                    observeRates: dependencies.rateCache.observeRates,
+                    loadRates: { [loader = dependencies.exchangeRates] keys in _ = await loader.load(keys) }
+                )
             }
             Tab("Настройки", systemImage: "gearshape", value: .settings) {
                 SettingsScreen(lock: lock, backup: dependencies.backup) {

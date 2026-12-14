@@ -1,26 +1,92 @@
-"""Сверка строк, извлечённых Swift при чистой сборке iOS, с каталогом приложения."""
+"""Проверка строк при чистой сборке iOS. Запускать из корня проекта с путём к DerivedData."""
+from collections import defaultdict
 import json
 from pathlib import Path
+import plistlib
+import re
 import sys
 
 
+# Один ключ встречается и в TabView, и в заголовке экрана. Если в одном из этих
+# мест появится обычный String, общий список ключей останется прежним.
+SCENARIOS = {
+    "AppRootView.swift": {"Обзор", "Операции", "Импорт", "Счета", "Настройки", "Восстановление"},
+    "AnalyticsScreen.swift": {
+        "Обзор", "Расходы", "Доходы", "Баланс", "Расходов нет",
+        "Импортируйте выписку или добавьте операцию — здесь появятся траты по категориям",
+    },
+    "TransactionsScreen.swift": {
+        "Операции", "Операций пока нет", "Импортируйте выписку или добавьте операцию вручную",
+        "Разобрать без категории",
+    },
+    "AddTransactionForm.swift": {"Новая операция", "Сумма", "Дата"},
+    "TransactionDetailView.swift": {"Операция", "Возврат", "Удалить операцию?"},
+    "QuickReviewView.swift": {
+        "Разбор трат", "Разложим траты по категориям", "Начать", "Что это за место?",
+        "Другая", "Не знаю",
+    },
+    "QuickReviewChannelCard.swift": {
+        "Один ответ", "Разные", "На свои счета", "Другим людям", "Оплата", "Пропустить", "Сохранить",
+    },
+    "QuickReviewSummary.swift": {
+        "Расходы за всё время", "По количеству %@ → %@", "По сумме %@ → %@",
+        "Осталось разобрать %lld · %@", "Готово",
+    },
+    "UncategorizedScreen.swift": {"Без категории", "Операций без категории нет"},
+    "ImportScreen.swift": {
+        "Импорт", "Выбрать файл выписки", "Поддерживаемые банки", "Предупреждения",
+        "Не получилось", "Импорт завершён", "Разложить по категориям",
+    },
+    "ImportModel.swift": {"Не удалось открыть PDF.", "Формат файла не поддерживается."},
+    "AccountsScreen.swift": {"Счета", "Нет счетов", "Добавьте карту, счёт или наличные", "Новый счёт"},
+    "SettingsScreen.swift": {"Настройки", "Основная валюта", "Тема", "Безопасность", "Категории"},
+    "Appearance.swift": {"Как в системе", "Светлая", "Тёмная"},
+    "DomainDisplay.swift": {"Карта", "Текущий счёт", "Вклад", "Наличные"},
+    "CategoryEditor.swift": {"Новая категория", "Категория", "Скрыть"},
+    "CategoriesScreen.swift": {"Категории", "Расходы", "Доходы"},
+    "BackupSection.swift": {"Сохранить резервную копию", "Восстановить из копии", "Повторить попытку"},
+    "AppLock.swift": {"Включить блокировку MoneyTalks", "Выключить блокировку MoneyTalks", "Разблокировать MoneyTalks"},
+    "ErrorAlert.swift": {"Что-то пошло не так"},
+}
+FACE_ID = "NSFaceIDUsageDescription"
+CYRILLIC = re.compile(r"[А-Яа-яЁё]")
+
+
 def extracted(directory):
-    keys = set()
-    paths = list(directory.rglob("*.stringsdata"))
-    for path in paths:
+    """Объединяет данные архитектур, сохраняя привязку ключа к исходному файлу."""
+    sources = defaultdict(set)
+    for path in directory.rglob("*.stringsdata"):
         data = json.loads(path.read_text(encoding="utf-8"))
-        keys.update(item["key"] for item in data["tables"].get("Localizable", []))
-    if not paths or (directory.name == "FinanceKit.build" and not keys):
-        sys.exit(f"Нет данных о локализации в {directory.name}. Проверьте SWIFT_EMIT_LOC_STRINGS.")
-    return keys
+        source = Path(data.get("source", path.with_suffix(".swift"))).name
+        sources[source].update(item["key"] for item in data["tables"].get("Localizable", []))
+    if not sources:
+        sys.exit(f"Нет данных о локализации в {directory}. Проверьте SWIFT_EMIT_LOC_STRINGS.")
+    return sources
+
+
+def missing_scenarios(sources):
+    for source, keys in SCENARIOS.items():
+        for key in sorted(keys - sources.get(source, set())):
+            yield f"{source} — Xcode не извлёк {key!r}. Проверьте локализацию и SWIFT_EMIT_LOC_STRINGS."
+
+
+def category_keys(source):
+    """DomainDisplay строит ключ из systemKey во время выполнения, Swift его не извлекает."""
+    keys = re.findall(r'^\s*(?:expense|income)\(\s*"([^"]+)"', source, re.MULTILINE)
+    if not keys:
+        sys.exit("Не найдены системные категории. Проверьте формат SystemCategories.swift.")
+    return {f"category.{key}" for key in keys}
 
 
 def translated(entry, allow_empty=False):
     """Каждый вариант, включая формы множественного числа, должен быть готов."""
     unit = entry.get("stringUnit")
     if unit is not None and not (
-        unit.get("state") == "translated" and (unit.get("value") or allow_empty)
+        unit.get("state") == "translated" and ((unit.get("value") or "").strip() or allow_empty)
     ):
+        return False
+    # При нескольких числах Xcode хранит формы каждого аргумента отдельно.
+    if not all(translated(item, allow_empty) for item in entry.get("substitutions", {}).values()):
         return False
     variants = entry.get("variations", {})
     if not variants:
@@ -31,19 +97,142 @@ def translated(entry, allow_empty=False):
     )
 
 
-if __name__ == "__main__":
-    build = Path(sys.argv[1]) / "Build/Intermediates.noindex"
-    keys = extracted(build / "MoneyTalks.build") | extracted(build / "FinanceKit.build")
-    catalog = json.loads(Path("MoneyTalks/Localizable.xcstrings").read_text(encoding="utf-8"))["strings"]
-    issues = 0
-    for key in sorted(keys):
-        if key not in catalog:
-            print(f"Отсутствует ключ {key!r}")
-            issues += 1
+FORMAT = re.compile(
+    r"%%|%(?:(\d+)\$)?[-+ 0#']*(\*|\d+)?(?:\.(\*|\d+))?"
+    r"(@|(?:hh|ll|[hljztqL])?[diuoxXfFeEgGaAcCsSpnDOU])"
+)
+
+
+def arguments(value):
+    """Сравниваем позиции и типы аргументов, включая ширину и точность через звёздочку."""
+    result = []
+    for match in FORMAT.finditer(value):
+        position, width, precision, kind = match.groups()
+        if not kind:
             continue
-        english = catalog[key].get("localizations", {}).get("en", {})
-        if not translated(english, allow_empty=not key):
-            print(f"Нет завершённого перевода на английский для {key!r}")
-            issues += 1
-    print(f"Проверено ключей — {len(keys)}, замечаний — {issues}")
-    sys.exit(1 if issues else 0)
+        for parameter in (width, precision):
+            if parameter == "*":
+                result.append((len(result) + 1, "d"))
+        result.append((int(position) if position else len(result) + 1, kind))
+    return sorted(result)
+
+
+def translated_forms(entry, expected, form=None):
+    """Обходим каждую форму каталога, включая подстановки Xcode с собственным типом."""
+    substitutions = entry.get("substitutions", {})
+    if "stringUnit" in entry:
+        value = entry["stringUnit"]["value"]
+        for name, child in substitutions.items():
+            specifier = child.get("formatSpecifier", "")
+            position = child.get("argNum")
+            placeholder = (str(position) + "$" if position else "") + specifier
+            value = value.replace(f"%#@{name}@", "%" + placeholder)
+        actual = arguments(value)
+        # В «One account» числовой аргумент может быть выражен словом.
+        implicit = (form in ("zero", "one", "two") and not actual and len(expected) == 1
+                    and expected[0][1].endswith(("d", "i", "u")))
+        yield value, actual == expected or implicit, bool(substitutions)
+    for axis, options in entry.get("variations", {}).items():
+        for name, child in options.items():
+            yield from translated_forms(child, expected, name if axis == "plural" else form)
+    for child in substitutions.values():
+        specifier = child.get("formatSpecifier")
+        child_args = arguments("%" + specifier) if specifier else expected
+        yield from translated_forms(child, child_args)
+
+
+def bundled(app, table, language):
+    """Читаем ресурсы главного bundle, в который обращаются SwiftUI и Bundle.main."""
+    folder = app / f"{language}.lproj"
+    values = {}
+    for suffix in ("strings", "stringsdict"):
+        path = folder / f"{table}.{suffix}"
+        if path.is_file():
+            values.update(plistlib.loads(path.read_bytes()))
+    if not values:
+        sys.exit(f"В MoneyTalks.app нет строк {language}.lproj/{table}.")
+    return values
+
+
+def check_table(table, keys, catalog, resources):
+    if catalog.get("sourceLanguage") != "ru":
+        yield f"{table} — исходный язык должен быть ru."
+    for key in sorted(keys):
+        if key not in catalog["strings"]:
+            yield f"{table} — отсутствует ключ {key!r}"
+            continue
+        locales = catalog["strings"][key].get("localizations", {})
+        symbolic = table == "InfoPlist" or key.startswith("category.")
+        for lang, values in resources.items():
+            label = f"{table} ({lang}) {key!r}"
+            # Для русского текста Xcode обычно не создаёт запись в ru.lproj.
+            # У системных идентификаторов сам ключ не годится для показа.
+            if lang == "ru" and lang not in locales and not symbolic:
+                if values.get(key, key) != key:
+                    yield f"{label} — в приложении остался другой русский текст."
+                continue
+            entry = locales.get(lang, {})
+            if not translated(entry, allow_empty=not key):
+                yield f"{label} — нет завершённого перевода."
+                continue
+            if key not in values:
+                yield f"{label} — нет в MoneyTalks.app."
+                continue
+            # Для простых строк сверяем и фактическую сборку. Формы в .stringsdict
+            # устроены иначе, поэтому их аргументы и язык проверяем в самом каталоге.
+            if not ("variations" in entry or "substitutions" in entry) and values[key] != entry["stringUnit"]["value"]:
+                yield f"{label} — перевод в MoneyTalks.app отличается от каталога."
+            for value, compatible, is_template in translated_forms(entry, arguments(key)):
+                if not compatible:
+                    yield f"{label} — изменились аргументы форматирования."
+                if lang == "en" and CYRILLIC.search(value):
+                    yield f"{label} — кириллица в английском переводе."
+                # У составного шаблона «%#@count@» слова находятся только
+                # в дочерних формах. Их проверяет следующий шаг обхода.
+                placeholder_only = is_template and not FORMAT.sub("", value).strip()
+                if (lang == "ru" and (symbolic or CYRILLIC.search(key))
+                        and not placeholder_only and not CYRILLIC.search(value)):
+                    yield f"{label} — нет русского текста."
+
+
+def bank_keys(source):
+    """Имена выбираются парсером динамически и не попадают в извлечение SwiftUI."""
+    return set(re.findall(r'BankInfo\(\s*id:\s*"by\.[^"]+",\s*name:\s*"([^"]+)"', source))
+
+
+def main(derived_data):
+    build = derived_data / "Build"
+    apps = list((build / "Products").glob("*-iphonesimulator/MoneyTalks.app"))
+    if len(apps) != 1:
+        sys.exit("Нужна одна сборка MoneyTalks.app для iOS Simulator в отдельном DerivedData.")
+    app = apps[0]
+    intermediate = build / "Intermediates.noindex"
+    package = extracted(intermediate / "FinanceKit.build" / app.parent.name)
+    target = extracted(intermediate / "MoneyTalks.build" / app.parent.name)
+    swift_keys = set().union(*package.values(), *target.values())
+    source = Path("Packages/FinanceKit/Sources/Persistence/SystemCategories.swift")
+    categories = category_keys(source.read_text(encoding="utf-8"))
+    banks = bank_keys(Path("Packages/FinanceKit/Sources/BankParsersBY/BankParsersBY.swift").read_text(encoding="utf-8"))
+    issues = list(missing_scenarios(package))
+    if not banks:
+        issues.append("Не удалось извлечь названия банков для проверки перевода.")
+    info = plistlib.loads((app / "Info.plist").read_bytes())
+    if info.get("CFBundleDevelopmentRegion") != "ru" or not info.get(FACE_ID):
+        issues.append("Проверьте исходный язык и описание запроса Face ID в Info.plist.")
+    for table, keys in (("Localizable", swift_keys | categories | banks), ("InfoPlist", {FACE_ID})):
+        catalog = json.loads(Path(f"MoneyTalks/{table}.xcstrings").read_text(encoding="utf-8"))
+        resources = {lang: bundled(app, table, lang) for lang in ("ru", "en")}
+        issues.extend(check_table(table, keys, catalog, resources))
+    for issue in issues:
+        print(issue)
+    print(f"Ключей Swift — {len(swift_keys)}, категорий — {len(categories)}, банков и кошельков — {len(banks)}, проверен Face ID. Замечаний — {len(issues)}.")
+    return 1 if issues else 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("Укажите путь к DerivedData после сборки с SWIFT_EMIT_LOC_STRINGS=YES.")
+    try:
+        sys.exit(main(Path(sys.argv[1])))
+    except (OSError, json.JSONDecodeError, plistlib.InvalidFileException) as error:
+        sys.exit(f"Не удалось прочитать данные локализации — {error}")

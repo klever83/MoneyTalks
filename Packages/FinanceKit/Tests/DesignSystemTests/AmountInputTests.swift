@@ -23,9 +23,26 @@ struct AmountInputTests {
         #expect(AmountInput.parse("--1", allowsNegative: true) == nil)
     }
 
-    @Test("Текст для поля")
-    func text() {
-        #expect(AmountInput.text(for: Decimal(string: "-12.5")!) == "12.5")
-        #expect(AmountInput.signedText(for: Decimal(string: "-12.5")!) == "-12.5")
+    @Test("Редактирование суммы сохраняет разделитель региона и знак остатка",
+          arguments: ["ru_BY", "en_US", "ru_US", "en_BY"])
+    func text(localeID: String) throws {
+        let locale = Locale(identifier: localeID)
+        let separator = try #require(locale.decimalSeparator)
+        let value = Decimal(123456) / 100
+        let amount = AmountInput.text(for: -value, locale: locale)
+        let balance = AmountInput.signedText(for: -value, locale: locale)
+        #expect(amount == "1234\(separator)56")
+        #expect(balance == "-1234\(separator)56")
+        #expect(AmountInput.parse(amount) == value)
+        #expect(AmountInput.parse(balance, allowsNegative: true) == -value)
+    }
+
+    @Test("Текст поля можно прочитать без потери копеек и при другом разделителе")
+    func roundTrip() {
+        let value = Decimal(Int64.max) / 100
+        for id in ["ru_BY", "en_US", "ar_EG"] {
+            let text = AmountInput.signedText(for: value, locale: Locale(identifier: id))
+            #expect(AmountInput.parse(text) == value)
+        }
     }
 }

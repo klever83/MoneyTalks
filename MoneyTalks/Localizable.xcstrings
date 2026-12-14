@@ -331,12 +331,119 @@
         }
       }
     },
+    "Приорбанк": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Priorbank"
+          }
+        }
+      }
+    },
+    "Беларусбанк": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Belarusbank"
+          }
+        }
+      }
+    },
+    "Альфа-Банк": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alfa-Bank"
+          }
+        }
+      }
+    },
+    "БНБ-Банк": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "BNB-Bank"
+          }
+        }
+      }
+    },
+    "БСБ Банк": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "BSB Bank"
+          }
+        }
+      }
+    },
+    "Белинвестбанк": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Belinvestbank"
+          }
+        }
+      }
+    },
+    "Оплати": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Oplati"
+          }
+        }
+      }
+    },
     "Пропустить": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
             "value": "Skip"
+          }
+        }
+      }
+    },
+    "Разные — выбрать операции": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose individual payments"
+          }
+        }
+      }
+    },
+    "Банк указал только канал платежа. Ответ изменит текущие операции. Для будущих платежей правило не создаётся.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your bank only shows how you paid. Your choice applies to these transactions and won’t create a rule for future payments."
+          }
+        }
+      }
+    },
+    "Назначить категорию": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a category"
           }
         }
       }
@@ -406,7 +513,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cafes & restaurants"
+            "value": "Cafés & restaurants"
           }
         },
         "ru": {
@@ -805,6 +912,16 @@
         }
       }
     },
+    "Без категории осталось операций: %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uncategorized transactions: %lld"
+          }
+        }
+      }
+    },
     "Без категории": {
       "localizations": {
         "en": {
@@ -890,7 +1007,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Add a card, an account or cash"
+            "value": "Add a card, a bank account, or cash"
           }
         }
       }
@@ -1000,7 +1117,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "System"
+            "value": "Match system"
           }
         }
       }
@@ -1730,7 +1847,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sort uncategorized"
+            "value": "Review uncategorized transactions"
           }
         }
       }
@@ -1780,7 +1897,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Payments from the banking app, ERIP and transfers: the statement doesn't say what they were for, so they are sorted one by one."
+            "value": "Your statement doesn’t show what banking app payments, ERIP payments, or transfers were for. Review them one at a time."
           }
         }
       }
@@ -1820,7 +1937,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Always for “%@”"
+            "value": "Always use this category for “%@”"
           }
         }
       }
@@ -1845,12 +1962,22 @@
         }
       }
     },
+    "Разобрано %@ трат · без категории: %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ of spending categorized · %lld uncategorized"
+          }
+        }
+      }
+    },
     "По одному": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "One by one"
+            "value": "One at a time"
           }
         }
       }
@@ -1860,7 +1987,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sort spending"
+            "value": "Review spending"
           }
         }
       }
@@ -1880,7 +2007,17 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Let's sort your spending"
+            "value": "Categorize your spending"
+          }
+        }
+      }
+    },
+    "Банк не пишет, что это за места. Ответь один раз про каждое, дальше MoneyTalks будет раскладывать их сам. Всё остаётся на телефоне.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a category for each merchant. MoneyTalks will remember it for future transactions with that merchant. Your data stays on this device."
           }
         }
       }
@@ -1905,6 +2042,26 @@
         }
       }
     },
+    "Разобрано %@ трат, было %@.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You’ve categorized %@ of your spending, up from %@."
+          }
+        }
+      }
+    },
+    "Разобрано %@ трат.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You’ve categorized %@ of your spending."
+          }
+        }
+      }
+    },
     "%lld из %lld": {
       "localizations": {
         "en": {
@@ -1920,7 +2077,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "What is this place?"
+            "value": "What kind of place is this?"
           }
         }
       }
@@ -1940,7 +2097,17 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Your answer is remembered for future statements."
+            "value": "MoneyTalks will remember your choice for future statements."
+          }
+        }
+      }
+    },
+    "Не попадут в доходы и расходы": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Excluded from income and expenses"
           }
         }
       }
@@ -1970,7 +2137,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sort into categories"
+            "value": "Categorize transactions"
           }
         }
       }
@@ -2027,6 +2194,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Переводы людям"
+          }
+        }
+      }
+    },
+    "Оплата или что-то одно": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Purchases or other payments"
           }
         }
       }
@@ -2516,7 +2693,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "New transactions still pending"
+            "value": "Still pending"
           }
         }
       }
@@ -2536,7 +2713,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Import a statement or add a transaction to see your spending by category"
+            "value": "Import a statement or add a transaction to see expenses by category"
           }
         }
       }
@@ -2556,7 +2733,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Overview uses the official exchange rate set by the National Bank of Belarus for the date of each transaction."
+            "value": "Overview uses the official National Bank of Belarus exchange rate for each transaction date."
           }
         }
       }
@@ -2567,6 +2744,36 @@
           "stringUnit": {
             "state": "translated",
             "value": "Overview shows separate totals for each currency."
+          }
+        }
+      }
+    },
+    "Остатки по счетам недоступны. Повторите загрузку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Account balances are unavailable. Try loading them again."
+          }
+        }
+      }
+    },
+    "Общий баланс": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Total balance"
+          }
+        }
+      }
+    },
+    "Для общего баланса не хватает курсов НБ РБ на сегодня (%@).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Today’s exchange rates from the National Bank of Belarus (%@) are needed to calculate the total balance."
           }
         }
       }
@@ -3251,12 +3458,292 @@
         }
       }
     },
-    "Я проверил счета и хочу продолжить импорт": {
+    "Возможных повторов к добавлению": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "I checked the accounts and want to continue importing"
+            "value": "Possible duplicates to add"
+          }
+        }
+      }
+    },
+    "Сравниваем только платежи с датой проведения. У старых операций она может отсутствовать.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only payments with a posting date can be compared. Older transactions may lack this date."
+          }
+        }
+      }
+    },
+    "В этой выписке": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In this statement"
+          }
+        }
+      }
+    },
+    "Вы проверили эти пары?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Have you checked these pairs?"
+          }
+        }
+      }
+    },
+    "Выбрать счёт «%@»": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select account “%@”"
+          }
+        }
+      }
+    },
+    "Да, это те же платежи": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Yes, these are the same payments"
+          }
+        }
+      }
+    },
+    "Если это тот же счёт, выберите его ниже, чтобы не учесть деньги дважды.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If this is the same account, select it below to avoid counting the money twice."
+          }
+        }
+      }
+    },
+    "Заменить начальный остаток": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Replace opening balance"
+          }
+        }
+      }
+    },
+    "Одинаковые суммы в один день бывают у разных покупок. Группы с несколькими вариантами останутся для ручного выбора.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Different purchases can have the same amount and posting date. You’ll still need to review groups with multiple possible matches individually."
+          }
+        }
+      }
+    },
+    "При повторной загрузке «%@» пропущенные платежи снова можно будет выбрать.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can review skipped payments again the next time you import “%@”."
+          }
+        }
+      }
+    },
+    "Проведено %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Posted %@"
+          }
+        }
+      }
+    },
+    "Пропустить все одиночные совпадения (%lld)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip all one-to-one matches (%lld)"
+          }
+        }
+      }
+    },
+    "Пропустить как повтор": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip as a duplicate"
+          }
+        }
+      }
+    },
+    "Пропустить как №%lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip as a duplicate of #%lld"
+          }
+        }
+      }
+    },
+    "Пропущено по вашему выбору": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skipped by you"
+          }
+        }
+      }
+    },
+    "Пропущено по вашему выбору: %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skipped by you: %lld"
+          }
+        }
+      }
+    },
+    "Пропущено повторов: %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Duplicates skipped: %lld"
+          }
+        }
+      }
+    },
+    "Решение": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Action"
+          }
+        }
+      }
+    },
+    "Сверяем платежи…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Comparing payments…"
+          }
+        }
+      }
+    },
+    "Снять все отметки": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear all selections"
+          }
+        }
+      }
+    },
+    "Сохраним только выбор. Операции и остаток на счёте не изменятся.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only your choices will be saved. Transactions and the account balance will stay the same."
+          }
+        }
+      }
+    },
+    "Сохранить выбор": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save choices"
+          }
+        }
+      }
+    },
+    "Сравните платежи. Пропущенные строки не изменят историю счёта и не добавятся при повторном импорте.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare the payments. Skipped entries won’t change the account history or be added when you import again."
+          }
+        }
+      }
+    },
+    "Сравнить платежи": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare payments"
+          }
+        }
+      }
+    },
+    "Уже на счёте": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Already in this account"
+          }
+        }
+      }
+    },
+    "Это другой счёт. Создать новый счёт «%@»": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This is a different account. Create a new account “%@”"
+          }
+        }
+      }
+    },
+    "Этот файл уже загружен на счёт «%@». Выберите его для повторного импорта.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This file was already imported into “%@”. Select that account to import it again."
+          }
+        }
+      }
+    },
+    "Я проверил платежи и подтверждаю итог для счёта «%@»": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I checked the payments and confirm the totals for “%@”"
+          }
+        }
+      }
+    },
+    "№%lld · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "#%lld · %@"
           }
         }
       }
