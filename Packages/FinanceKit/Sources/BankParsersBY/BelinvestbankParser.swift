@@ -140,7 +140,7 @@ public struct BelinvestbankParser: StatementParser {
                 let old = type == "Покупка" ? oldPlace
                     : [type, oldPlace].filter { !$0.isEmpty }.joined(separator: " ")
                 for offset in first..<rows.count {
-                    rows[offset].previousPageBreak = previous.boundary
+                    rows[offset].previousPageBreaks = previous.boundaries
                     rows[offset].previousPageDescription = offset == first ? old : "Комиссия: \(old)"
                 }
             }

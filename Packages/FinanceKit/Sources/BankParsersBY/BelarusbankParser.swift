@@ -134,7 +134,7 @@ public struct BelarusbankParser: StatementParser {
                 mcc: Int(cell(.mcc))
             ))
             if let previous = table.previousCells[index], let last = rows.indices.last {
-                rows[last].previousPageBreak = previous.boundary
+                rows[last].previousPageBreaks = previous.boundaries
                 rows[last].previousPageDescription = [previous.values[Column.name.rawValue], previous.text]
                     .filter { !$0.isEmpty }.joined(separator: " ")
             }

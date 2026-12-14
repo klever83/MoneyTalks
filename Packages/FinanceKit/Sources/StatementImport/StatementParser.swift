@@ -71,7 +71,7 @@ public struct ParsedRow: Hashable, Sendable {
     /// Только для чтения старых отпечатков при переносе между соседними страницами.
     /// При новом импорте сохраняется исключительно актуальное описание.
     package var previousPageDescription: String?
-    package var previousPageBreak: Int?
+    package var previousPageBreaks: [Int] = []
     package var previousPageDate: Date?
 
     public init(

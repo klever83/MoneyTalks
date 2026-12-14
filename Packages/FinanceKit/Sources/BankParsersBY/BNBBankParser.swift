@@ -140,7 +140,7 @@ public struct BNBBankParser: StatementParser {
                 isPending: isPending
             ))
             if let previous = table.previousCells[index], let last = rows.indices.last {
-                rows[last].previousPageBreak = previous.boundary
+                rows[last].previousPageBreaks = previous.boundaries
                 rows[last].previousPageDescription = description(of: previous.values)
             }
         }

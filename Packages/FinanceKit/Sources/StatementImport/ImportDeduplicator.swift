@@ -105,9 +105,12 @@ public enum ImportDeduplicator {
         var selected = rows
         var paired: Set<Int> = []
         var changedStatus: Set<Int> = []
-        let boundaries = Dictionary(grouping: rows.indices.filter {
-            rows[$0].previousPageDescription != nil && rows[$0].previousPageBreak != nil
-        }, by: { rows[$0].previousPageBreak })
+        var boundaries: [Int: [Int]] = [:]
+        for index in rows.indices where rows[index].previousPageDescription != nil {
+            for page in rows[index].previousPageBreaks {
+                boundaries[page, default: []].append(index)
+            }
+        }
         for indices in boundaries.values where indices.count >= 2 {
             // В соседней строке мог поменяться статус. Старый холд подтверждает
             // перенос, но проведённая покупка должна пройти обычную замену холда.

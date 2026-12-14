@@ -9,7 +9,7 @@ struct PagedStatementTable {
     private let amountColumns: [Int]
     private var pageEndingAtBottom: (index: Int, number: PrintedNumber?)?
     /// Для сверки со старым импортом восстанавливаем обе ячейки на границе листов.
-    private(set) var previousCells: [Int: (boundary: Int, text: String, values: [String])] = [:]
+    private(set) var previousCells: [Int: (boundaries: [Int], text: String, values: [String])] = [:]
     private(set) var rows: [[String]] = []
     private(set) var warnings: [ParseWarning] = []
 
@@ -59,8 +59,15 @@ struct PagedStatementTable {
                         oldNext[i] = (before.map { $0[i] } + [oldNext[i]]).filter { !$0.isEmpty }.joined(separator: " ")
                     }
                 }
-                previousCells[last] = (pageIndex, rows[last][column], rows[last])
-                previousCells[last + 1] = (pageIndex, oldNext[column], oldNext)
+                // Единственная операция на промежуточной странице участвует
+                // в двух парах. Её исходное описание взяли на первом стыке.
+                if var earlier = previousCells[last] {
+                    earlier.boundaries.append(pageIndex)
+                    previousCells[last] = earlier
+                } else {
+                    previousCells[last] = ([pageIndex], rows[last][column], rows[last])
+                }
+                previousCells[last + 1] = ([pageIndex], oldNext[column], oldNext)
             }
             // Перенос должен отдельно стоять у верхнего поля сразу после заполненного листа.
             // Смешанные колонки и фрагменты вплотную к новой строке оставляем на проверку.

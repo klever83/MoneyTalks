@@ -198,6 +198,36 @@ struct StatementWrapTests {
         #expect(ImportDeduplicator.split(rows, accountID: account, existing: [previous[1]]).new.count == 3)
     }
 
+    @Test("Единственная строка на промежуточной странице сохраняет обе пары старых отпечатков")
+    func twoPageBreaks() throws {
+        var pdf = fixture(.bnb, .pageWrap)
+        var old = try parse(pdf, bank: .bnb).rows
+        try #require(old.count == 3)
+        old[1].description = "EAST"
+        old[2].description = "PART-EAST SOUTH PART-SOUTH"
+        let account = Account.ID()
+        let previous = ImportDeduplicator.fingerprints(for: old, accountID: account)
+        pdf.pages.append(pdf.pages[2])
+        for page in 1...3 {
+            for i in pdf.pages[page].indices {
+                let text = pdf.pages[page][i].text
+                if text == "2/3" || text == "3/3" {
+                    pdf.pages[page][i].text = "\(page + 1)/4"
+                } else if page == 3 {
+                    pdf.pages[page][i].text = text.replacingOccurrences(of: "03.10.2026", with: "04.10.2026")
+                        .replacingOccurrences(of: "PART-EAST", with: "SHOP")
+                }
+            }
+        }
+        let rows = try parse(pdf, bank: .bnb).rows
+        try #require(rows.count == 4)
+        #expect(rows[2].previousPageBreaks == [2, 3])
+        let first = ImportDeduplicator.split(rows, accountID: account, existing: Set(previous))
+        try #require(first.new.count == 1 && first.duplicates.count == 3)
+        let saved = Set(previous + first.new.map(\.fingerprint))
+        #expect(ImportDeduplicator.split(rows, accountID: account, existing: saved).new.isEmpty)
+    }
+
     @Test("Старое и новое описания не занимают номер следующей одинаковой покупки")
     func previousVersionRepeated() throws {
         var rows = try parse(fixture(.alfabank, .pageWrap), bank: .alfabank).rows

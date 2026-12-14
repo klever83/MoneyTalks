@@ -96,7 +96,7 @@ public struct AlfabankParser: StatementParser {
             // могло распознаться с другой датой, поэтому разбираем обе версии независимо.
             if let previous = table.previousCells[index], let last = rows.indices.last,
                let prior = Self.cardDetails(previous.text, postedAt: postedAt) {
-                rows[last].previousPageBreak = previous.boundary
+                rows[last].previousPageBreaks = previous.boundaries
                 rows[last].previousPageDescription = prior.note
                 rows[last].previousPageDate = prior.date
             }
