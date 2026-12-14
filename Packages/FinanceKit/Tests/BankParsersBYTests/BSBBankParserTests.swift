@@ -224,6 +224,32 @@ struct BSBBankParserTests {
         #expect(statement.warnings.contains { $0.message.contains("операцию №3") })
     }
 
+    @Test("После пропуска суммы знак зависит только от соседнего остатка или описания", arguments: [
+        ("1100.00", "Покупка", "600.00", -50_000),
+        ("1100.00", "Перевод", "1600.00", 50_000),
+        ("?", "Покупка", "600.00", -50_000),
+    ])
+    func balanceAfterSkippedAmount(middleBalance: String, title: String, finalBalance: String, expected: Int) throws {
+        var pdf = Self.header(period: "2024-02-28 по 2024-03-01")
+        func operation(_ y: CGFloat, _ date: String, _ description: String, _ amount: String, _ balance: String) {
+            pdf.text(date, x: 64, y: y)
+            pdf.text(date, x: 172, y: y)
+            pdf.text(description, x: 387, y: y)
+            pdf.text("BYN", x: 726, y: y)
+            pdf.text(amount, x: 947, y: y)
+            pdf.text(balance, x: 1051, y: y)
+        }
+        operation(390, "28-02-2024", "Пополнение", "100.00", "100.00")
+        operation(440, "29-02-2024", "Пополнение", "1", middleBalance)
+        pdf.text("000.00", x: 947, y: 455)
+        operation(490, "01-03-2024", title, "500.00", finalBalance)
+
+        let statement = try Self.parse(pdf)
+        #expect(statement.rows.map(\.amount.minorUnits) == [10_000, Int64(expected)])
+        #expect(statement.warnings.contains { $0.message.contains("операцию №2") })
+        #expect(statement.openingBalance == nil && statement.closingBalance == nil)
+    }
+
     @Test("Сводка: карта, валюта, период; обороты сходятся без погашения овердрафта")
     func header() throws {
         let statement = try Self.parse(Self.statement())

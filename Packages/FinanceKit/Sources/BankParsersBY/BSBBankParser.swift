@@ -85,33 +85,29 @@ public struct BSBBankParser: StatementParser {
         /// Сколько операций по каждой карте: у карт-счёта их может быть несколько, для счёта берём основную.
         var cards: [String: Int] = [:]
         var previousBalance: Decimal?
-        var lastBalance: Decimal?
         var overdraftRepayments = 0
         var skippedOperation = false
         for (index, row) in table.enumerated() {
             let cells = row.cells
+            // Для знака следующей операции нужен остаток именно этой строки, даже если
+            // её пропустим. Нечитаемый остаток сбрасывает предыдущий в nil.
+            let rowBalance = Self.decimal(row.columns[8])
+            defer { previousBalance = rowBalance }
+
             guard let postedAt = Self.date(cells[0]),
                   let bookedAt = cells[1].isEmpty ? postedAt : Self.date(cells[1])
             else {
-                // Для знака следующей операции нужен остаток непосредственно перед ней.
                 skippedOperation = true
-                previousBalance = Self.decimal(row.columns[8])
                 warnings.append(ParseWarning(
                     line: nil,
                     message: "Не удалось разобрать операцию №\(index + 1) из-за неверной даты \(cells[0]) | \(cells[1])"
                 ))
                 continue
             }
-            guard let amount = Self.decimal(row.columns[7]),
-                  let balance = Self.decimal(row.columns[8])
-            else {
+            guard let amount = Self.decimal(row.columns[7]), let balance = rowBalance else {
                 skippedOperation = true
                 warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
                 continue
-            }
-            defer {
-                previousBalance = balance
-                lastBalance = balance
             }
             if cells[2].wholeMatch(of: /\d{4}/) != nil { cards[cells[2], default: 0] += 1 }
             guard amount != 0 else { continue }
@@ -172,7 +168,7 @@ public struct BSBBankParser: StatementParser {
         let card = cards.max { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key }?.key
         // Если строка пропущена, остаток нельзя восстанавливать по неполным оборотам.
         // Не отдаём и конечный остаток, иначе планировщик вычислит начальный из него.
-        let closing = skippedOperation ? nil : lastBalance
+        let closing = skippedOperation ? nil : previousBalance
         let opening = closing.map { $0 - income + expense }
         return ParsedStatement(
             accountHint: AccountHint(maskedNumber: card, currency: currency),
