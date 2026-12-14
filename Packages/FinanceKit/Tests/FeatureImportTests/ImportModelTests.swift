@@ -99,6 +99,73 @@ final class ImportModelTests {
         #expect(model.plan?.duplicates == 2)
     }
 
+    @Test("Удаление, смена валюты и изменение остатка после превью отменяют весь импорт",
+          arguments: ["delete", "currency", "balance", "restore"])
+    func changedTarget(change: String) async throws {
+        let model = makeModel()
+        let observing = Task { await model.observeAccounts() }
+        defer { observing.cancel() }
+        var card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "test.bank", maskedNumber: "1234")
+        try await accounts.save(card)
+        try await waitUntil { model.accounts.count == 1 }
+        await model.open(try file())
+        #expect(model.target == .existing(card.id))
+        switch change {
+        case "delete":
+            try await accounts.delete(card.id)
+        case "currency":
+            card.currency = .usd
+            card.openingBalance = .zero(.usd)
+            try await accounts.save(card)
+        case "restore":
+            let backup = folder.appendingPathComponent("empty.sqlite")
+            try await GRDBBackupService(database: AppDatabase.inMemory()).exportBackup(to: backup)
+            try await GRDBBackupService(database: database).restoreBackup(from: backup)
+        default:
+            card.openingBalance = Money(minorUnits: 777, currency: .byn)
+            try await accounts.save(card)
+        }
+        await model.confirm()
+        #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        #expect(model.plan == nil)
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+        let batches = GRDBImportRepository(database: database).observeBatches()
+        for try await items in batches {
+            #expect(items.isEmpty)
+            break
+        }
+        if change == "delete" {
+            #expect(try await accounts.deletedAccountIDs().contains(card.id))
+        }
+    }
+
+    @Test("Два превью одной выписки не создают дубли или вторую партию", arguments: [true, false])
+    func overlappingPreviews(existing: Bool) async throws {
+        let first = makeModel()
+        let second = makeModel()
+        let a = Task { await first.observeAccounts() }
+        let b = Task { await second.observeAccounts() }
+        defer { a.cancel(); b.cancel() }
+        if existing {
+            let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "test.bank", maskedNumber: "1234")
+            try await accounts.save(card)
+            try await waitUntil { first.accounts.count == 1 && second.accounts.count == 1 }
+        }
+        let url = try file()
+        await first.open(url)
+        await second.open(url)
+        await first.confirm()
+        #expect(first.phase == .done(imported: 2))
+        await second.confirm()
+        #expect(second.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        #expect(second.plan == nil)
+        #expect(try await transactions.transactions(TransactionQuery()).count == 2)
+        for try await items in GRDBImportRepository(database: database).observeBatches() {
+            #expect(items.count == 1)
+            break
+        }
+    }
+
     @Test("Откат: счёт удаляется вместе с импортом, только если в нём нет других операций")
     func rollback() async throws {
         let model = makeModel()

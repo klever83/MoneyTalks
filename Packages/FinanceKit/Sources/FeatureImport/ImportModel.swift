@@ -200,7 +200,7 @@ final class ImportModel {
     }
 
     func confirm() async {
-        guard let plan, !isPlanning else { return }
+        guard phase == .preview, let plan, !isPlanning else { return }
         phase = .working
         let rows = plan.statement.rows.map(\.bookedAt)
         let batch = ImportBatch(
@@ -222,9 +222,13 @@ final class ImportModel {
                 accounts: plan.accountsToSave,
                 transactions: plan.transactionsToSave,
                 links: plan.transferLinks,
-                supersededHolds: plan.supersededHolds
+                supersededHolds: plan.supersededHolds,
+                snapshot: plan.snapshot
             )
             phase = .done(imported: plan.newTransactions.count)
+        } catch ImportCommitError.stalePreview {
+            self.plan = nil
+            phase = .failed(Self.message(for: ImportCommitError.stalePreview))
         } catch {
             phase = .failed(Self.message(for: error))
         }
@@ -286,7 +290,11 @@ final class ImportModel {
             account = proposedAccount
             isNew = true
         case let .existing(id):
-            guard let existing = accounts.first(where: { $0.id == id }) else { return }
+            guard let existing = accounts.first(where: { $0.id == id }) else {
+                plan = nil
+                phase = .failed(Self.message(for: ImportCommitError.stalePreview))
+                return
+            }
             account = existing
             isNew = false
         }
@@ -375,7 +383,7 @@ final class ImportModel {
             String(localized: "Поддерживаются выписки в PDF и CSV.")
         case ImportFileError.unreadable:
             String(localized: "Не удалось прочитать файл.")
-        case ImportCommitError.transactionChanged:
+        case ImportCommitError.transactionChanged, ImportCommitError.stalePreview:
             String(localized: "Операции изменились, пока шёл импорт. Выберите файл ещё раз.")
         default:
             error.localizedDescription
