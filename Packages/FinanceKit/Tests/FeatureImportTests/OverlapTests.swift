@@ -102,4 +102,37 @@ extension ImportModelTests {
         await second.open(try file("new.csv", "Другие данные"))
         #expect(second.overlaps.isEmpty && !second.overlapBlocksImport)
     }
+
+    @Test("Вторая выписка не пройдёт без подтверждения, даже если наблюдатель ещё не получил первую")
+    func staleOverlap() async throws {
+        let bank = BankInfo(id: "test.bank", name: "Тестбанк", country: "BY", hasOverlappingFormats: true)
+        let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "test.bank", maskedNumber: "1234")
+        try await accounts.save(card)
+        let first = makeModel(FakeParser(bank: bank, rows: Self.rows))
+        let second = makeModel(FakeParser(bank: bank, rows: Self.rows))
+        let a = Task { await first.observeAccounts() }
+        let b = Task { await first.observeBatches() }
+        let c = Task { await second.observeAccounts() }
+        let d = Task { await second.observeBatches() }
+        defer { a.cancel(); b.cancel(); c.cancel(); d.cancel() }
+        await first.open(try file())
+        await second.open(try file("other.csv", "Иной формат"))
+        await second.setTarget(.new)
+        try await waitUntil { !first.overlapBlocksImport && !second.overlapBlocksImport }
+        #expect(first.target == .existing(card.id))
+        #expect(second.target == .new)
+        // Детерминированно задерживаем обновление списка во втором превью.
+        d.cancel()
+        await d.value
+        await first.confirm()
+        #expect(first.phase == .done(imported: 2))
+        #expect(second.overlaps.isEmpty && !second.overlapBlocksImport)
+        await second.confirm()
+        guard case .failed = second.phase else { Issue.record("Импорт должен быть остановлен"); return }
+        #expect(second.plan == nil)
+        #expect(try await transactions.transactions(TransactionQuery()).count == 2)
+        var live = accounts.observeAccounts().makeAsyncIterator()
+        let saved = try await live.next()
+        #expect(saved?.map(\.id) == [card.id])
+    }
 }

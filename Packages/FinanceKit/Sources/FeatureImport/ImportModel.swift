@@ -93,19 +93,8 @@ final class ImportModel {
         guard let period = plan.statement.period ?? dates.min().flatMap({ first in
             dates.max().map { DateInterval(start: first, end: $0) }
         }) else { return [] }
-        let candidates = Set(accounts.filter {
-            $0.currency == plan.account.currency && $0.deletedAt == nil
-        }.map(\.id))
-        // По счёту банк может указывать только день, а по контракту — ещё и время.
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = ExchangeRateKey.minsk
-        return batches.filter { batch in
-            guard batch.bankName == plan.bank.name, batch.rolledBackAt == nil,
-                  batch.transactionCount > 0, candidates.contains(batch.accountID),
-                  let other = batch.period else { return false }
-            return calendar.startOfDay(for: period.start) <= other.end
-                && calendar.startOfDay(for: other.start) <= period.end
-        }
+        return ImportBatch.overlaps(in: batches, accounts: accounts, bankName: plan.bank.name,
+                                    currency: plan.account.currency, period: period)
     }
 
     var overlapAccepted: Bool {
@@ -261,6 +250,10 @@ final class ImportModel {
             appliedOpeningBalanceMinor: plan.updatesOpeningBalance ? plan.account.openingBalance.minorUnits : nil,
             createdAccount: plan.isNewAccount
         )
+        var snapshot = plan.snapshot
+        if plan.bank.hasOverlappingFormats {
+            snapshot.acceptedOverlap = Set(overlaps.map(\.id))
+        }
         do {
             try await importRepository.commitImport(
                 batch: batch,
@@ -268,7 +261,7 @@ final class ImportModel {
                 transactions: plan.transactionsToSave,
                 links: plan.transferLinks,
                 supersededHolds: plan.supersededHolds,
-                snapshot: plan.snapshot
+                snapshot: snapshot
             )
             phase = .done(imported: plan.newTransactions.count)
         } catch ImportCommitError.stalePreview {

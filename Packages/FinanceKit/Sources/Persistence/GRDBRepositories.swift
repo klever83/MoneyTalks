@@ -404,6 +404,15 @@ public struct GRDBImportRepository: ImportRepository {
             walletIDs.contains($0.id) || (batch.createdAccount && $0.bankID == target?.bankID && $0.currency == target?.currency)
         }
         guard Set(related) == snapshot.relatedAccounts else { throw ImportCommitError.stalePreview }
+        if let accepted = snapshot.acceptedOverlap, let period = batch.period {
+            guard let currency = (snapshot.account ?? target)?.currency else { throw ImportCommitError.stalePreview }
+            let batches = try ImportBatchRecord
+                .filter(Column("rolledBackAt") == nil && Column("bankName") == batch.bankName)
+                .fetchAll(db).map(\.domain)
+            let current = ImportBatch.overlaps(in: batches, accounts: live, bankName: batch.bankName,
+                                               currency: currency, period: period)
+            guard Set(current.map(\.id)) == accepted else { throw ImportCommitError.stalePreview }
+        }
         for account in accounts where account.id != snapshot.account?.id {
             guard try !AccountRecord.exists(db, key: account.id.rawValue) else { throw ImportCommitError.stalePreview }
         }
