@@ -269,7 +269,7 @@ struct TransactionsViewModelTests {
 
         #expect(review.quickQueue().map(\.transactions.first?.id) == [big.id, small.id])
         #expect(review.channels.map(\.transactions.count) == [1])
-        #expect(review.progress?.categorizedShare == 0)
+        #expect(review.progress.byCurrency.first?.amountShare == 0)
 
         let first = try #require(review.quickQueue().first)
         review.snooze(first)

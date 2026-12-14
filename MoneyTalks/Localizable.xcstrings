@@ -1,12 +1,332 @@
 {
   "sourceLanguage": "ru",
   "strings": {
-    "Выбрано": {
+    "В обработке у банка · %lld": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Selected"
+            "value": "Pending transactions included · %lld"
+          }
+        }
+      }
+    },
+    "Вернёмся к этому магазину через 30 дней.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "We’ll ask about this store again in 30 days."
+          }
+        }
+      }
+    },
+    "Выбрано %lld из %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selected %lld of %lld"
+          }
+        }
+      }
+    },
+    "Выбрать ответ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose an answer"
+          }
+        }
+      }
+    },
+    "До пяти вопросов. Категории магазинов запомнятся для следующих выписок. Для платежей через банк отметь нужные операции. Всё остаётся на телефоне.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Up to five questions. Store categories will carry over to future statements. For bank payments, select the transactions you want to review. Everything stays on your phone."
+          }
+        }
+      }
+    },
+    "Другая": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Other"
+          }
+        }
+      }
+    },
+    "Другим людям": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To other people"
+          }
+        }
+      }
+    },
+    "Как разобрать платежи": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "How to review payments"
+          }
+        }
+      }
+    },
+    "На свои счета": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To my accounts"
+          }
+        }
+      }
+    },
+    "Один ответ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Same answer"
+          }
+        }
+      }
+    },
+    "Оплата": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Payment"
+          }
+        }
+      }
+    },
+    "Оставшиеся платежи можно разобрать в разделе «Без категории».": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can review the remaining payments under Uncategorized."
+          }
+        }
+      }
+    },
+    "Отметь нужные платежи. Ответы не повлияют на следующие выписки. Деньги другим людям считаем расходом.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select the payments to review. Your answers won’t affect future statements. Payments to other people count as expenses."
+          }
+        }
+      }
+    },
+    "Отметить все": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select all"
+          }
+        }
+      }
+    },
+    "Отметь платежи для разбора.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select payments to review."
+          }
+        }
+      }
+    },
+    "Переводы на свои счета · %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transfers to your own accounts · %lld"
+          }
+        }
+      }
+    },
+    "По количеству %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "By count %@"
+          }
+        }
+      }
+    },
+    "По количеству %@ → %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "By count %@ → %@"
+          }
+        }
+      }
+    },
+    "По сумме %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "By amount %@"
+          }
+        }
+      }
+    },
+    "По сумме %@ → %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "By amount %@ → %@"
+          }
+        }
+      }
+    },
+    "Повторить": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try again"
+          }
+        }
+      }
+    },
+    "Подтвердить переводы на свои счета?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm transfers to your own accounts?"
+          }
+        }
+      }
+    },
+    "Поступления и переводы между своими счетами исключены из обоих расчётов.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Credits and transfers between your own accounts are excluded from both calculations."
+          }
+        }
+      }
+    },
+    "Разные": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mixed"
+          }
+        }
+      }
+    },
+    "Расходы к разбору %lld · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expenses to review %lld · %@"
+          }
+        }
+      }
+    },
+    "Расходы за всё время": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All-time spending"
+          }
+        }
+      }
+    },
+    "С категорией %lld из %lld · %@ из %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Categorized %lld of %lld · %@ of %@"
+          }
+        }
+      }
+    },
+    "С категорией до и после разбора": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Categorized before and after review"
+          }
+        }
+      }
+    },
+    "Снять отметки": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deselect all"
+          }
+        }
+      }
+    },
+    "Снять отметку": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deselect"
+          }
+        }
+      }
+    },
+    "Состав расходов изменился. Показаны текущие доли.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The expenses have changed. Only current percentages are shown."
+          }
+        }
+      }
+    },
+    "Осталось разобрать %lld · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Still to review %lld · %@"
+          }
+        }
+      }
+    },
+    "Оставлено без категории вручную %lld · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manually left uncategorized %lld · %@"
           }
         }
       }
@@ -17,36 +337,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Skip"
-          }
-        }
-      }
-    },
-    "Разные — выбрать операции": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Mixed payments — select transactions"
-          }
-        }
-      }
-    },
-    "Банк указал только канал платежа. Ответ изменит текущие операции. Для будущих платежей правило не создаётся.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The bank only provided the payment channel. Your answer applies to these transactions and will not create a rule for future payments."
-          }
-        }
-      }
-    },
-    "Назначить категорию": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Assign a category"
           }
         }
       }
@@ -511,16 +801,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Balance"
-          }
-        }
-      }
-    },
-    "Без категории осталось операций: %lld": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Transactions still uncategorized: %lld"
           }
         }
       }
@@ -1565,16 +1845,6 @@
         }
       }
     },
-    "Разобрано %@ трат · без категории: %lld": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@ of spending sorted · uncategorized: %lld"
-          }
-        }
-      }
-    },
     "По одному": {
       "localizations": {
         "en": {
@@ -1615,16 +1885,6 @@
         }
       }
     },
-    "Банк не пишет, что это за места. Ответь один раз про каждое, дальше MoneyTalks будет раскладывать их сам. Всё остаётся на телефоне.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Your bank doesn't say what these places are. Answer once for each, and MoneyTalks will sort them from then on. Everything stays on your phone."
-          }
-        }
-      }
-    },
     "Начать": {
       "localizations": {
         "en": {
@@ -1641,26 +1901,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Done"
-          }
-        }
-      }
-    },
-    "Разобрано %@ трат, было %@.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@ of spending sorted, up from %@."
-          }
-        }
-      }
-    },
-    "Разобрано %@ трат.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@ of spending sorted."
           }
         }
       }
@@ -1685,16 +1925,6 @@
         }
       }
     },
-    "Другая категория…": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Another category…"
-          }
-        }
-      }
-    },
     "Не знаю": {
       "localizations": {
         "en": {
@@ -1711,26 +1941,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Your answer is remembered for future statements."
-          }
-        }
-      }
-    },
-    "Переводы на свои карты": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Transfers to my own cards"
-          }
-        }
-      }
-    },
-    "Не попадут в доходы и расходы": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Won't count as income or spending"
           }
         }
       }
@@ -1771,26 +1981,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "These are payments from your banking app: the statement doesn't say what they were for. Your answer applies to all of them, so if some are bill payments or purchases, choose “A mix”."
-          }
-        }
-      }
-    },
-    "Это переводы на свои карты?": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Are these transfers to your own cards?"
-          }
-        }
-      }
-    },
-    "Да, это переводы": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Yes, these are transfers"
           }
         }
       }
@@ -1837,36 +2027,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Переводы людям"
-          }
-        }
-      }
-    },
-    "Переводы другим людям": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Transfers to other people"
-          }
-        }
-      }
-    },
-    "Расход в категории «%@»": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Expense in “%@”"
-          }
-        }
-      }
-    },
-    "Оплата или что-то одно": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Payments or one thing"
           }
         }
       }

@@ -32,7 +32,7 @@ struct QuickReviewTests {
         FinanceCategory(id: FinanceCategory.systemID(for: key), name: key, systemImage: "tag", colorHex: "#888888", kind: kind)
     }
 
-    @Test("Очередь: только расходы, крупные по сумме первыми, без отложенных и не длиннее лимита")
+    @Test("Очередь: только расходы, частые первыми, без отложенных и не длиннее лимита")
     func queue() {
         let items = [
             transaction("FASTEN BLR, MINSK", minor: -300),
@@ -44,10 +44,10 @@ struct QuickReviewTests {
         let groups = UncategorizedReview.groups(items)
 
         #expect(QuickReview.queue(groups).map(\.title) == [
-            items[2].merchantNormalized, items[3].merchantNormalized, items[0].merchantNormalized,
+            items[0].merchantNormalized, items[2].merchantNormalized, items[3].merchantNormalized,
         ])
         let snoozed = QuickReview.queue(groups, snoozedUntil: ["orion kholl": now.addingTimeInterval(60)], now: now)
-        #expect(snoozed.map(\.title) == [items[3].merchantNormalized, items[0].merchantNormalized])
+        #expect(snoozed.map(\.title) == [items[0].merchantNormalized, items[3].merchantNormalized])
         let expired = QuickReview.queue(groups, snoozedUntil: ["orion kholl": now.addingTimeInterval(-60)], now: now)
         #expect(expired.count == 3)
         #expect(QuickReview.queue(groups, limit: 1).count == 1)
@@ -157,7 +157,7 @@ struct QuickReviewTests {
         #expect(ids == [cafes, taxi, FinanceCategory.systemID(for: "health")])
     }
 
-    @Test("Прогресс: доля расходов с категорией в основной валюте, без переводов и поступлений")
+    @Test("Прогресс: доля расходов с категорией в валюте счёта, без переводов и поступлений")
     func progress() throws {
         let items = [
             transaction("EVROOPT", minor: -3000) { $0.categoryID = FinanceCategory.systemID(for: "groceries") },
@@ -165,9 +165,9 @@ struct QuickReviewTests {
             transaction("ПЕРЕВОД", minor: -50_000) { $0.kind = .transfer },
             transaction("ЗАРПЛАТА", minor: 100_000),
         ]
-        let progress = try #require(QuickReview.progress(items))
-        #expect(progress.currency == .byn)
-        #expect(progress.categorizedShare == 0.75)
-        #expect(QuickReview.progress([]) == nil)
+        let progress = try #require(QuickReview.progress(items).byCurrency.first)
+        #expect(progress.id == .byn)
+        #expect(progress.amountShare == 0.75)
+        #expect(QuickReview.progress([]).byCurrency.isEmpty)
     }
 }
