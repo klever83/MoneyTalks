@@ -369,6 +369,17 @@ struct StatementWrapTests {
         #expect(statement.warnings.isEmpty, "\(statement.warnings)")
     }
 
+    @Test("Первая дата листа БНБ между цифрами копеек относится к той же операции")
+    func fractionAcrossFirstDate() throws {
+        var pdf = fixture(.bnb, .amountWrap)
+        let i = try #require(pdf.pages[2].firstIndex { $0.x == 379 && $0.text == "- 0.01" })
+        pdf.pages[2][i].text = "1"
+        pdf.text("- 0.0", x: 379, y: 110)
+        let statement = try parse(pdf, bank: .bnb)
+        try checkRows(statement, bank: .bnb)
+        #expect(statement.warnings.isEmpty)
+    }
+
     @Test("Верхняя строка с названием не отменяет знаки денежных колонок БНБ")
     func signWithMerchant() throws {
         var pdf = fixture(.bnb, .amountWrap)
@@ -544,6 +555,14 @@ struct StatementWrapTests {
         let statement = try parse(pdf, bank: .bnb)
         #expect(statement.rows.map(\.description) == ["NORTH PART-NORTH", "EAST", "SOUTH PART-SOUTH"])
         #expect(statement.warnings.count == 1)
+        var old = statement.rows
+        try #require(old.count == 3)
+        old[2].description = "Другое Безналичная оплата PART-EAST SOUTH PART-SOUTH"
+        let account = Account.ID()
+        let previous = ImportDeduplicator.fingerprints(for: old, accountID: account)
+        let result = ImportDeduplicator.split(statement.rows, accountID: account, existing: Set(previous))
+        #expect(result.new.isEmpty && result.duplicates.count == 3)
+        #expect(ImportDeduplicator.split(statement.rows, accountID: account, existing: [previous[2]]).new.count == 3)
     }
 
     @Test("Неоднозначная или повреждённая сумма пропускается с предупреждением",

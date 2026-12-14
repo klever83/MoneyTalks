@@ -9,7 +9,7 @@ struct PagedStatementTable {
     private let amountColumns: [Int]
     private var pageEndingAtBottom: (index: Int, number: PrintedNumber?)?
     /// Для сверки со старым импортом восстанавливаем обе ячейки на границе листов.
-    private(set) var previousCells: [Int: (boundary: Int, text: String)] = [:]
+    private(set) var previousCells: [Int: (boundary: Int, text: String, values: [String])] = [:]
     private(set) var rows: [[String]] = []
     private(set) var warnings: [ParseWarning] = []
 
@@ -48,6 +48,20 @@ struct PagedStatementTable {
             let column = descriptionColumn
             let fragment = TableExtractor.cells(of: line, boundaries: boundaries)
             let frame = line.frame
+            // Для повторного импорта важен и неоднозначный фрагмент. Раньше
+            // TableExtractor относил все ячейки перед датой к первой операции.
+            // Когда нет шапки БНБ, удалённый фрагмент не учитывался.
+            // Эти значения нужны только для сверки пары, а не для новых операций.
+            if let last = rows.indices.last, var oldNext = local.first {
+                if previousIncludedPrefix {
+                    let before = prefix.map { TableExtractor.cells(of: $0, boundaries: boundaries) }
+                    for i in oldNext.indices {
+                        oldNext[i] = (before.map { $0[i] } + [oldNext[i]]).filter { !$0.isEmpty }.joined(separator: " ")
+                    }
+                }
+                previousCells[last] = (pageIndex, rows[last][column], rows[last])
+                previousCells[last + 1] = (pageIndex, oldNext[column], oldNext)
+            }
             // Перенос должен отдельно стоять у верхнего поля сразу после заполненного листа.
             // Смешанные колонки и фрагменты вплотную к новой строке оставляем на проверку.
             var attached = false
@@ -56,11 +70,6 @@ struct PagedStatementTable {
                frame.minY < page.size.height * 0.2, onlyDescription(fragment),
                let last = rows.indices.last, !rows[last][column].isEmpty, rows[last][column] != "-",
                let next = local.first, !next[column].isEmpty, next[column] != "-" {
-                // Без шапки БНБ раньше отбрасывал дальний фрагмент. В остальных
-                // случаях он попадал в следующую строку. Сверяем пару в обоих случаях.
-                previousCells[last] = (pageIndex, rows[last][column])
-                let oldNext = previousIncludedPrefix ? fragment[column] + " " + next[column] : next[column]
-                previousCells[last + 1] = (pageIndex, oldNext)
                 if let first = body.first, first.frame.minY - frame.maxY >= frame.height {
                     rows[last][column] += " " + fragment[column]
                     attached = true
@@ -126,9 +135,14 @@ struct PagedStatementTable {
         var result = lines
         // Между двумя частями суммы Беларусбанк может печатать текст другой колонки.
         var fractionLine: [Int: Int] = [:]
+        var hasAnchor = false
         for (i, line) in lines.enumerated() {
             let cells = TableExtractor.cells(of: line, boundaries: boundaries)
-            if isAnchor(cells) { fractionLine.removeAll() }
+            if isAnchor(cells) {
+                // Фрагменты до первой даты уже отнесены к первой операции.
+                if hasAnchor { fractionLine.removeAll() }
+                hasAnchor = true
+            }
             for amount in amountColumns where !cells[amount].isEmpty {
                 let upper = fractionLine.removeValue(forKey: amount)
                 if cells[amount].contains(/[0-9][.,][0-9]$/) {

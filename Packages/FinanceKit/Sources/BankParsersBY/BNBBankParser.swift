@@ -120,12 +120,13 @@ public struct BNBBankParser: StatementParser {
             let isPending = cells[0].hasPrefix("В обработке")
             if isPending { pendingDates.append(bookedAt) }
 
-            let type = cells[2]
-            let details = cells[3] == "-" ? "" : cells[3]
-            // У покупки описание — название магазина, у остального (зачисления, списания, ЕРИП) важен и тип.
-            let description = type == "Безналичная оплата" && !details.isEmpty
-                ? details
-                : [type, details].filter { !$0.isEmpty }.joined(separator: " ")
+            func description(of values: [String]) -> String {
+                let type = values[2]
+                let details = values[3] == "-" ? "" : values[3]
+                // У покупок оставляем название магазина, у остальных операций важен и тип.
+                if type == "Безналичная оплата" && !details.isEmpty { return details }
+                return [type, details].filter { !$0.isEmpty }.joined(separator: " ")
+            }
             var original: Money?
             if let operation = Self.money(cells[4]), operation.currency != accountCurrency {
                 original = operation
@@ -134,14 +135,13 @@ public struct BNBBankParser: StatementParser {
                 bookedAt: bookedAt,
                 amount: amount,
                 originalAmount: original,
-                description: description,
+                description: description(of: cells),
                 mcc: Int(cells[8]),
                 isPending: isPending
             ))
             if let previous = table.previousCells[index], let last = rows.indices.last {
                 rows[last].previousPageBreak = previous.boundary
-                rows[last].previousPageDescription = type == "Безналичная оплата"
-                    ? previous.text : [type, previous.text].filter { !$0.isEmpty }.joined(separator: " ")
+                rows[last].previousPageDescription = description(of: previous.values)
             }
         }
 
