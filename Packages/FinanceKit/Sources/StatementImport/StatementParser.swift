@@ -91,7 +91,11 @@ public struct ParseWarning: Hashable, Sendable {
     public var line: Int?
     public var message: String
 
-    public init(line: Int?, message: String) {
+    /// Только явно информационное сообщение разрешает судить об отсутствии старого холда.
+    public var isInformational: Bool
+
+    public init(line: Int?, message: String, isInformational: Bool = false) {
+        self.isInformational = isInformational
         self.line = line
         self.message = message
     }

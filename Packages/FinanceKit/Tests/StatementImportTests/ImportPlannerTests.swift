@@ -39,7 +39,8 @@ struct ImportPlannerTests {
                                      merchantRaw: "CAFE", source: .imported, isPending: true)
         func plan(_ holds: [FinanceTransaction], incomplete: Bool = false) -> ImportPlan {
             var input = statement
-            if incomplete { input.warnings = [ParseWarning(line: 2, message: "Не удалось разобрать операцию")] }
+            input.warnings = [ParseWarning(line: nil, message: "Холд загружен", isInformational: true)]
+            if incomplete { input.warnings.append(ParseWarning(line: 2, message: "Не удалось разобрать операцию")) }
             return ImportPlanner.plan(
                 statement: input, bank: bank, account: account, isNewAccount: false,
                 existingFingerprints: [ImportDeduplicator.fingerprint(for: payment, accountID: account.id, occurrence: 0)],

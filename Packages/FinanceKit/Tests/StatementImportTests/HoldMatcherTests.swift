@@ -69,6 +69,9 @@ struct HoldMatcherTests {
         #expect(HoldMatcher.resolve(new: [hold], existing: [pharmacy], statementFingerprints: [], period: nil).alreadyPosted.isEmpty)
         let shop = transaction(-500, "SHOP 24", pending: true)
         #expect(!HoldMatcher.matches(hold: shop, posted: transaction(-500, "SHOP 99")))
+        let same = transaction(-500, "SHOP24", fingerprint: "h:purchase")
+        let spaced = transaction(-500, "SHOP 24", pending: true, fingerprint: "ph:purchase")
+        #expect(HoldMatcher.matches(hold: spaced, posted: same))
         #expect(HoldMatcher.matches(hold: shop, posted: transaction(-500, " shop  24 ")))
         var other = transaction(-500, "CAFE")
         hold.mcc = 5812
