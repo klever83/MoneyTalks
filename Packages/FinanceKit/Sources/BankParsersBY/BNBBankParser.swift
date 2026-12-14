@@ -79,9 +79,9 @@ public struct BNBBankParser: StatementParser {
                 table += TableExtractor.rows(Array(body), boundaries: boundaries) { cells in
                     cells[1].firstMatch(of: /^\d{2}\.\d{2}\.\d{4}/) != nil
                 }
-            } else {
+            } else if let start {
                 let continuation = Self.continuation(
-                    in: body, above: lines[..<body.startIndex].last, boundaries: lastBoundaries, currency: accountCurrency
+                    in: body, above: Self.linesAbove(start, in: lines), boundaries: lastBoundaries, currency: accountCurrency
                 )
                 table += continuation.rows
                 if continuation.incomplete {
@@ -174,28 +174,33 @@ public struct BNBBankParser: StatementParser {
             && text.matches(of: /(?:^| )[+-]?\d+[.,]\d{2}(?= |$)/).count >= 2
     }
 
+    /// От первой даты идём вверх по соседним строкам. Большой просвет или номер
+    /// страницы отделяет служебный текст от многострочной операции.
+    private static func linesAbove(_ start: Int, in lines: ArraySlice<TextLine>) -> ArraySlice<TextLine> {
+        let height = lines[start].frame.height
+        var top = start
+        while top > lines.startIndex {
+            let previous = lines[top - 1]
+            guard lines[top].frame.minY - previous.frame.maxY <= height,
+                  previous.text.wholeMatch(of: /\d+\/\d+/) == nil else { break }
+            top -= 1
+        }
+        return lines[top..<start]
+    }
+
     /// На странице без шапки ищем признаки операции независимо от координат: при сдвиге
     /// колонок нужно предупредить о пропуске, даже если итоговый остаток сошёлся.
     private static func continuation(
-        in lines: ArraySlice<TextLine>, above: TextLine?, boundaries: [CGFloat]?, currency: Currency
+        in lines: ArraySlice<TextLine>, above: ArraySlice<TextLine>, boundaries: [CGFloat]?, currency: Currency
     ) -> (rows: [[String]], incomplete: Bool) {
-        guard let first = lines.first else { return ([], false) }
         guard let boundaries else { return ([], true) }
+        // Знаки и начало описания могут занимать разные строки. Цифры с отдельной
+        // строки склеивать опасно: «1» и «0.01» дадут «10.01».
+        let amounts = above.flatMap { TableExtractor.cells(of: $0, boundaries: boundaries)[4...5] }
+        let hasAmount = amounts.contains { $0.contains(/[\d+−\p{Pd}]/) }
+        let skipFirst = hasAmount && !amounts.allSatisfy { ["", "-", "−", "+"].contains($0) }
         var body = Array(lines)
-        var skipFirst = false
-        // Над датой могут стоять знаки обеих сумм и начало описания. Цифры
-        // с отдельной строки склеивать опасно: «1» и «0.01» дадут «10.01».
-        if let above, above.text.wholeMatch(of: /\d+\/\d+/) == nil {
-            let amounts = TableExtractor.cells(of: above, boundaries: boundaries)[4...5]
-            if amounts.contains(where: { $0.contains(/[\d+−\p{Pd}]/) }) {
-                let adjacent = first.frame.minY - above.frame.maxY <= first.frame.height
-                if adjacent && amounts.allSatisfy({ ["", "-", "−", "+"].contains($0) }) {
-                    body.insert(above, at: 0)
-                } else {
-                    skipFirst = true
-                }
-            }
-        }
+        if hasAmount && !skipFirst { body.insert(contentsOf: above, at: 0) }
         let candidates = TableExtractor.rows(body, boundaries: boundaries) { cells in
             looksLikeOperation(cells.filter { !$0.isEmpty }.joined(separator: " "))
         }
