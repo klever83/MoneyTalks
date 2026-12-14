@@ -8,6 +8,9 @@ struct PagedStatementTable {
     private let centerColumn: Int?
     private let amountColumns: [Int]
     private var pageEndingAtBottom: (index: Int, number: PrintedNumber?)?
+    /// В прежней версии хвост последней строки листа попадал в начало следующей.
+    /// Для сверки со старым импортом восстанавливаем строго эти две ячейки.
+    private(set) var previousCells: [Int: (boundary: Int, text: String)] = [:]
     private(set) var rows: [[String]] = []
     private(set) var warnings: [ParseWarning] = []
 
@@ -41,6 +44,8 @@ struct PagedStatementTable {
                onlyDescription(fragment),
                let last = rows.indices.last, !rows[last][column].isEmpty, rows[last][column] != "-",
                let next = local.first, !next[column].isEmpty, next[column] != "-" {
+                previousCells[last] = (pageIndex, rows[last][column])
+                previousCells[last + 1] = (pageIndex, fragment[column] + " " + next[column])
                 rows[last][column] += " " + fragment[column]
             } else {
                 warnings.append(ParseWarning(

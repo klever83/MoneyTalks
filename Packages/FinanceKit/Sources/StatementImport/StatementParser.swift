@@ -68,6 +68,12 @@ public struct ParsedRow: Hashable, Sendable {
     /// Банк ещё не провёл операцию (холд): сумма при проведении может измениться.
     public var isPending: Bool
 
+    /// Только для чтения старых отпечатков при переносе между соседними страницами.
+    /// При новом импорте сохраняется исключительно актуальное описание.
+    package var previousPageDescription: String?
+    package var previousPageBreak: Int?
+    package var previousPageDate: Date?
+
     public init(
         bookedAt: Date,
         amount: Money,

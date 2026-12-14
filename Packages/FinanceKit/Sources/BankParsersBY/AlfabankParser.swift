@@ -97,6 +97,17 @@ public struct AlfabankParser: StatementParser {
                 original = operation
             }
             rows.append(ParsedRow(bookedAt: bookedAt, amount: amount, originalAmount: original, description: note))
+            if let previous = table.previousCells[index], let last = rows.indices.last {
+                rows[last].previousPageBreak = previous.boundary
+                let original = cells[1]
+                if previous.text.hasSuffix(" " + original) {
+                    // Префикс перед датой в прежнем описании мешал распознаванию даты карты.
+                    rows[last].previousPageDescription = previous.text
+                    rows[last].previousPageDate = postedAt
+                } else if previous.text.count <= original.count {
+                    rows[last].previousPageDescription = String(note.dropLast(original.count - previous.text.count))
+                }
+            }
         }
 
         if layout.uncertainWords > 0 {

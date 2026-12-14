@@ -156,6 +156,24 @@ struct StatementWrapTests {
         return try parser.parse(document)
     }
 
+    @Test("При переносе сверяем старые отпечатки только парой",
+          arguments: [Bank.alfabank, .bnb, .belarusbank])
+    func previousVersion(_ bank: Bank) throws {
+        let statement = try parse(fixture(bank, .pageWrap), bank: bank)
+        var old = statement.rows
+        try #require(old.count == 3)
+        old[1].description = bank == .belarusbank ? "Возврат EAST" : "EAST"
+        old[2].description = bank == .belarusbank ? "Оплата PART-EAST SOUTH PART-SOUTH" : "PART-EAST SOUTH PART-SOUTH"
+        let account = Account.ID()
+        let previous = ImportDeduplicator.fingerprints(for: old, accountID: account)
+        let updated = ImportDeduplicator.split(statement.rows, accountID: account, existing: Set(previous))
+        #expect(updated.new.isEmpty && updated.duplicates.count == 3)
+        let one = ImportDeduplicator.split(statement.rows, accountID: account, existing: [previous[1]])
+        #expect(one.new.count == 3)
+        let current = ImportDeduplicator.fingerprints(for: statement.rows, accountID: account)
+        #expect(ImportDeduplicator.split(statement.rows, accountID: account, existing: Set(current)).new.isEmpty)
+    }
+
     @Test("Суммы и принадлежность каждого фрагмента описания", arguments: Bank.allCases, Variant.allCases)
     func rows(_ bank: Bank, _ variant: Variant) throws {
         let statement = try parse(fixture(bank, variant), bank: bank)

@@ -50,13 +50,46 @@ public enum ImportDeduplicator {
     ) -> (new: [(row: ParsedRow, fingerprint: String)], duplicates: [ParsedRow]) {
         var new: [(row: ParsedRow, fingerprint: String)] = []
         var duplicates: [ParsedRow] = []
-        for (row, fingerprint) in zip(rows, fingerprints(for: rows, accountID: accountID)) {
-            if existing.contains(fingerprint) {
+        let current = fingerprints(for: rows, accountID: accountID)
+        let legacy = legacyDuplicates(rows, accountID: accountID, current: current, existing: existing)
+        for (index, row) in rows.enumerated() {
+            let fingerprint = current[index]
+            if existing.contains(fingerprint) || legacy.contains(index) {
                 duplicates.append(row)
             } else {
                 new.append((row, fingerprint))
             }
         }
         return (new, duplicates)
+    }
+
+    /// До исправления переноса последняя строка места могла попасть в начало
+    /// следующей операции. Принимаем только целые пары старых отпечатков.
+    /// Одно совпадение не доказывает, что вторая покупка уже была в базе.
+    private static func legacyDuplicates(
+        _ rows: [ParsedRow], accountID: Account.ID, current: [String], existing: Set<String>
+    ) -> Set<Int> {
+        guard !existing.isEmpty, rows.contains(where: { $0.previousPageDescription != nil }) else { return [] }
+        let previous = fingerprints(for: rows.map { row in
+            var old = row
+            old.description = row.previousPageDescription ?? row.description
+            old.bookedAt = row.previousPageDate ?? row.bookedAt
+            return old
+        }, accountID: accountID)
+        var used = Set(current).intersection(existing)
+        var matches: Set<Int> = []
+        for i in rows.indices.dropFirst() {
+            let j = i - 1
+            guard let page = rows[i].previousPageBreak, page == rows[j].previousPageBreak,
+                  rows[i].previousPageDescription != nil, rows[j].previousPageDescription != nil,
+                  !existing.contains(current[j]), !existing.contains(current[i]),
+                  existing.contains(previous[j]), existing.contains(previous[i]),
+                  !used.contains(previous[j]), !used.contains(previous[i]) else { continue }
+            used.insert(previous[j])
+            used.insert(previous[i])
+            matches.insert(j)
+            matches.insert(i)
+        }
+        return matches
     }
 }

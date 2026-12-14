@@ -108,6 +108,11 @@ public struct BNBBankParser: StatementParser {
                 mcc: Int(cells[8]),
                 isPending: isPending
             ))
+            if let previous = table.previousCells[index], let last = rows.indices.last {
+                rows[last].previousPageBreak = previous.boundary
+                rows[last].previousPageDescription = type == "Безналичная оплата"
+                    ? previous.text : [type, previous.text].filter { !$0.isEmpty }.joined(separator: " ")
+            }
         }
 
         if let earliest = pendingDates.min() {

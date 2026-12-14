@@ -133,6 +133,11 @@ public struct BelarusbankParser: StatementParser {
                 description: description,
                 mcc: Int(cell(.mcc))
             ))
+            if let previous = table.previousCells[index], let last = rows.indices.last {
+                rows[last].previousPageBreak = previous.boundary
+                rows[last].previousPageDescription = [cell(.name), previous.text]
+                    .filter { !$0.isEmpty }.joined(separator: " ")
+            }
         }
 
         if layout.uncertainWords > 0 {
