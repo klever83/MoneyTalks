@@ -82,7 +82,8 @@ extension QuickReview {
         let key: String
         var count = 0
         var counts: [Currency: Int] = [:]
-        var totals: [Currency: Int64] = [:]
+        /// Приоритет должен различать магазины даже при суммах за пределами Money.
+        var totals: [Currency: Int128] = [:]
 
         init(group: UncategorizedReview.Group, key: String) {
             self.group = group
@@ -90,10 +91,10 @@ extension QuickReview {
             for item in group.transactions where QuickReview.isExpense(item) {
                 count += 1
                 counts[item.amount.currency, default: 0] += 1
-                totals[item.amount.currency, default: 0] -= item.amount.minorUnits
+                totals[item.amount.currency, default: 0] -= Int128(item.amount.minorUnits)
             }
         }
 
-        func amount(in currency: Currency) -> Int64 { totals[currency, default: 0] }
+        func amount(in currency: Currency) -> Int128 { totals[currency, default: 0] }
     }
 }

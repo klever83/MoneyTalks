@@ -12,7 +12,8 @@ final class UncategorizedViewModel {
     private(set) var groups: [UncategorizedReview.Group] = []
     /// Расходы без категории через приложение банка (MOBILE BANK): для отдельного вопроса в анкете.
     private(set) var channels: [QuickReview.ChannelGroup] = []
-    /// Все расходы с разбивкой по валютам. Общий список «Без категории» содержит и поступления.
+    /// Расходы по валютам и отдельное число возвратов без категории.
+    /// Общий список «Без категории» содержит и другие поступления.
     private(set) var progress = QuickReview.progress([])
     /// Операции уже прочитаны из базы: до этого очередь анкеты пустая не потому, что всё разложено.
     private(set) var isLoaded = false
@@ -113,9 +114,9 @@ final class UncategorizedViewModel {
         return await save(updated, replacing: selected.transactions)
     }
 
-    /// Сколько и на какую сумму уйдёт из расходов по отмеченным переводам на свои счета.
+    /// Число отмеченных переводов на свои счета и их точная сумма по каждой валюте.
     func transfersSummary(_ channel: QuickReview.ChannelGroup) -> String {
-        let sum = channel.totals.map { $0.negated.reviewAmount }.joined(separator: ", ")
+        let sum = channel.currencyTotals.map { $0.negated.reviewAmount }.joined(separator: ", ")
         return String(localized: "Операций: \(channel.transactions.count), на сумму \(sum). Они не попадут в расходы. Отметку можно снять в карточке операции: «Это не перевод».")
     }
 
@@ -187,7 +188,7 @@ final class UncategorizedViewModel {
         suggestionIndex = QuickReview.SuggestionIndex(items)
         groups = UncategorizedReview.groups(items)
         channels = QuickReview.channelGroups(items)
-        progress = QuickReview.progress(items)
+        progress = QuickReview.Progress(items, sides: suggestionIndex.sides)
     }
 
     /// Сохраняет ответ по группе и обновляет итог до перехода к следующей карточке.
@@ -293,8 +294,12 @@ private struct UncategorizedGroupRow: View {
             }
             Spacer()
             VStack(alignment: .trailing) {
-                ForEach(group.totals, id: \.currency) { total in
-                    MoneyText(total)
+                ForEach(group.currencyTotals, id: \.currency) { total in
+                    if let money = total.money {
+                        MoneyText(money)
+                    } else {
+                        Text(total.reviewAmount).monospacedDigit()
+                    }
                 }
             }
         }

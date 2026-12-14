@@ -53,10 +53,10 @@ extension TransactionsViewModelTests {
         #expect(session.current == nil && session.ownTransfers == 1)
         let before = try #require(review.progress.baseline(from: session.start)[.byn])
         let after = try #require(review.progress.byCurrency.first)
-        #expect(before.count == 5 && before.amount == Money(minorUnits: 2_500, currency: .byn))
+        #expect(before.count == 5 && before.amount.money == Money(minorUnits: 2_500, currency: .byn))
         #expect(before.countShare == 0.2 && before.amountShare == 0.16)
         #expect(after.countShare == 0.8 && after.amountShare == 0.92)
-        #expect(after.remainingCount == 1 && after.remainingAmount == Money(minorUnits: 200, currency: .byn))
+        #expect(after.remainingCount == 1 && after.remainingAmount.money == Money(minorUnits: 200, currency: .byn))
         #expect(review.count == 2) // В полном списке доступен и неразобранный аванс.
         #expect(review.channels.first?.transactions.map(\.id) == [skipped.id])
 
@@ -80,6 +80,26 @@ extension TransactionsViewModelTests {
         let undecided = rows.filter { $0.id == laterChannel.id || $0.id == skipped.id }
         #expect(undecided.count == 2 && undecided.allSatisfy { $0.kind == .expense && $0.categoryID == nil })
         #expect(try await rules.rules().count == 1)
+    }
+
+    @Test("Карточка и подтверждение перевода показывают все разряды только отмеченных сумм")
+    func largeChannelAmounts() async throws {
+        let account = try await cardAccount()
+        let review = UncategorizedViewModel(transactions: transactions, rules: rules)
+        let payments = (0..<3).map { _ in imported("MOBILE BANK", account: account, minor: -(1 << 62)) }
+        var dollars = imported("MOBILE BANK", account: account, minor: -500)
+        dollars.amount.currency = .usd
+        review.receive(payments + [dollars])
+        let channel = try #require(review.channels.first)
+        #expect(channel.currencyTotals.map(\.currency) == [.byn, .usd])
+        let total = try #require(channel.currencyTotals.first)
+        #expect(total.reviewAmount.filter(\.isNumber) == "13835058055282163712")
+        #expect(channel.currencyTotals.last?.money == dollars.amount)
+        let marked = try #require(channel.selecting(Set(payments.prefix(2).map(\.id))))
+        let message = review.transfersSummary(marked)
+        #expect(message.filter(\.isNumber).contains("9223372036854775808"))
+        #expect(message.contains("BYN") && !message.contains("USD"))
+        #expect(review.progress.byCurrency.first?.amount.minorUnits == -total.minorUnits)
     }
 
     @Test("Ошибка записи оставляет карточку, частичный ответ не записывается, повтор проходит")
@@ -152,6 +172,36 @@ extension TransactionsViewModelTests {
         #expect(visible.allSatisfy { $0.kind == .expense && !$0.isHidden })
     }
 
+    @Test("«Не знаю» по возврату оставляет отдельный счётчик при полностью разобранных расходах")
+    func skippedRefundSummary() async throws {
+        let account = try await cardAccount()
+        let defaults = try #require(UserDefaults(suiteName: "QuickReviewTests-\(UUID())"))
+        let review = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
+        let batch = UUID()
+        var purchase = imported("LUNA 1", account: account, minor: -700, categoryID: groceries)
+        purchase.importBatchID = batch
+        var refund = imported("LUNA 1", account: account, minor: 500)
+        refund.bookedAt = purchase.bookedAt.addingTimeInterval(3600)
+        refund.importBatchID = batch
+        try await transactions.save([purchase, refund, imported("Зарплата", account: account, minor: 50_000)])
+        let session = try #require(await review.startSession())
+        #expect(session.questions.map(\.id) == ["merchant-luna"])
+        session.skip()
+        #expect(session.current == nil && review.progress.needsReview)
+        #expect(review.progress.pendingRefundCount == 1)
+        let expenses = try #require(review.progress.byCurrency.first)
+        #expect(expenses.count == 1 && expenses.countShare == 1 && expenses.amountShare == 1)
+        #expect(expenses.needsReviewCount == 0)
+        #expect(review.progress.baseline(from: session.start)[.byn] == expenses)
+
+        let again = try #require(await review.startSession())
+        #expect(again.current == nil && again.start.pendingRefundCount == 1)
+        let group = try #require(review.groups.first { $0.id == .merchant("luna") })
+        #expect(await review.assign(group, to: groceries, always: false))
+        #expect(review.progress.pendingRefundCount == 0 && !review.progress.needsReview)
+        #expect(review.progress.byCurrency == [expenses] && review.count == 1)
+    }
+
     @Test("Пропуск каналов освобождает места для магазинов и не скрывает остаток")
     func shortReviewDeferral() async throws {
         let account = try await cardAccount()
@@ -174,7 +224,7 @@ extension TransactionsViewModelTests {
         let third = try #require(await restarted.startSession())
         #expect(third.questions.count == 2)
         #expect(third.questions.allSatisfy { if case .channel = $0 { true } else { false } })
-        #expect(restarted.progress.byCurrency.first?.remainingAmount == Money(minorUnits: 7_000, currency: .byn))
+        #expect(restarted.progress.byCurrency.first?.remainingAmount.money == Money(minorUnits: 7_000, currency: .byn))
         #expect(try await rules.rules().isEmpty)
     }
 }

@@ -89,15 +89,96 @@ extension QuickReviewTests {
         let first = try #require(rows.first)
         #expect(first.count == 3 && first.categorizedCount == 1)
         #expect(first.countShare == 1.0 / 3 && first.amountShare == 0.75)
-        #expect(first.remainingCount == 2 && first.remainingAmount == Money(minorUnits: 100, currency: .byn))
+        #expect(first.remainingCount == 2 && first.remainingAmount.money == Money(minorUnits: 100, currency: .byn))
         #expect(first.holdCount == 1 && first.manuallyClearedCount == 1)
-        #expect(first.needsReviewCount == 1 && first.needsReviewAmount == hold.amount.absolute)
-        #expect(first.manuallyClearedAmount == cleared.amount.absolute)
+        #expect(first.needsReviewCount == 1 && first.needsReviewAmount.money == hold.amount.absolute)
+        #expect(first.manuallyClearedAmount.money == cleared.amount.absolute)
         let second = try #require(rows.last)
         #expect(second.count == 1 && second.amountShare == 0)
-        #expect(second.remainingAmount == Money(minorUnits: 1_000, currency: .usd))
+        #expect(second.remainingAmount.money == Money(minorUnits: 1_000, currency: .usd))
         #expect(QuickReview.progress(ignored).byCurrency.isEmpty)
         #expect(QuickReview.channelGroups(all).first?.transactions == [hold])
+    }
+
+    @Test("Возвраты без покупки видны отдельно, спорные зачисления и ручное снятие категории исключены")
+    func onlyUncategorizedRefunds() {
+        let refund = transaction("Возврат покупки LUNA", minor: 500)
+        let income = transaction("LUNA", minor: 500)
+        let cleared = transaction("Возврат LUNA", minor: 500) { $0.categoryLocked = true }
+        let assigned = transaction("Возврат LUNA", minor: 500) { $0.categoryID = self.cafes }
+        let deleted = transaction("Возврат LUNA", minor: 500) { $0.deletedAt = self.now }
+        let transfer = transaction("Возврат LUNA", minor: 500) { $0.kind = .transfer }
+        let empty = transaction("Возврат LUNA", minor: 0)
+        let paired = transaction("Возврат LUNA", minor: 500) { $0.transferPairID = UUID() }
+        let ignored = [income, cleared, assigned, deleted, transfer, paired, empty]
+        let summary = QuickReview.progress(ignored + [refund])
+        #expect(summary.pendingRefundCount == 1 && summary.needsReview)
+        #expect(summary.byCurrency.isEmpty)
+        #expect(!QuickReview.progress(ignored).needsReview)
+
+        // Одно списание и два одинаково подходящих зачисления без пометки банка.
+        let batch = UUID()
+        let purchase = transaction("LUNA", minor: -500) {
+            $0.importBatchID = batch
+            $0.categoryID = self.groceries
+        }
+        let credits = (0..<2).map { _ in
+            transaction("LUNA", minor: 500) {
+                $0.importBatchID = batch
+                $0.bookedAt = self.now.addingTimeInterval(3600)
+            }
+        }
+        let ambiguous = QuickReview.progress([purchase] + credits)
+        #expect(ambiguous.pendingRefundCount == 0)
+        #expect(ambiguous.byCurrency == QuickReview.progress([purchase]).byCurrency)
+    }
+
+    @Test("Два расхода по 2⁶² копеек сохраняют долю и точный остаток")
+    func largeReviewAmounts() throws {
+        let half: Int64 = 1 << 62
+        let first = transaction("Alpha", minor: -half) { $0.categoryID = self.groceries }
+        let other = transaction("Bravo", minor: -half)
+        let progress = QuickReview.progress([first, other])
+        let row = try #require(progress.byCurrency.first)
+        #expect(row.count == 2 && row.countShare == 0.5 && row.amountShare == 0.5)
+        #expect(row.amount.minorUnits == Int128(1) << 63)
+        #expect(row.amount.money == nil)
+        #expect(row.amount.decimalValue == Decimal(UInt64(1) << 63) / 100)
+        #expect(row.needsReviewAmount.minorUnits == Int128(half))
+        #expect(progress.baseline(from: progress)[.byn] == row)
+    }
+
+    @Test("Минимальное списание, ручное решение и остаток в одну копейку")
+    func extremeReviewRemainder() throws {
+        let paid = transaction("Alpha", minor: .min) { $0.categoryID = self.groceries }
+        let cent = transaction("Bravo", minor: -1)
+        let row = try #require(QuickReview.progress([paid, cent]).byCurrency.first)
+        #expect(row.amount.minorUnits == (Int128(1) << 63) + 1)
+        #expect(row.categorizedAmount.minorUnits == Int128(1) << 63)
+        #expect(row.needsReviewAmount.minorUnits == 1)
+        #expect(row.amountShare < 1 && row.amountShare > 0.999)
+        let cleared = transaction("Delta", minor: .min) { $0.categoryLocked = true }
+        let all = try #require(QuickReview.progress([paid, cleared, cent]).byCurrency.first)
+        #expect(all.amount.minorUnits == (Int128(1) << 64) + 1)
+        #expect(all.manuallyClearedAmount.minorUnits == Int128(1) << 63)
+        #expect(all.remainingAmount == row.amount)
+        #expect(all.needsReviewAmount.minorUnits == 1)
+    }
+
+    @Test("Приоритет и итог магазина сохраняют разницу в одну копейку за границей Int64")
+    func largeShopPriority() throws {
+        let frequent = ["Alpha", "Bravo", "Charlie"].flatMap { name in
+            (0..<3).map { _ in transaction(name) }
+        }
+        let shops = frequent + [
+            transaction("Delta", minor: .min), transaction("Delta", minor: -1),
+            transaction("Echo", minor: .min), transaction("Echo", minor: -2)
+        ]
+        let queue = QuickReview.queue(UncategorizedReview.groups(shops), limit: 3)
+        #expect(queue.map(\.merchantKey) == ["alpha", "bravo", "echo"])
+        let largest = try #require(queue.last)
+        #expect(largest.currencyTotals.first?.minorUnits == Int128(Int64.min) - 2)
+        #expect(largest.totals.isEmpty)
     }
 
     @Test("Одна база до и после при смене лидирующей валюты, удалении и новом импорте")

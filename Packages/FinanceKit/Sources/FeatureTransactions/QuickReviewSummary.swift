@@ -3,6 +3,7 @@ import Domain
 import SwiftUI
 
 /// В итог попадают все расходы, в том числе пропуски и платежи вне пяти вопросов.
+/// Неразобранные возвраты показываем отдельно даже при полном охвате расходов.
 struct QuickReviewSummary: View {
     @Environment(\.dismiss) private var dismiss
     let session: QuickReviewSession
@@ -16,6 +17,10 @@ struct QuickReviewSummary: View {
                 if session.ownTransfers > 0 {
                     Text("Переводы на свои счета · \(session.ownTransfers)")
                 }
+                if progress.pendingRefundCount > 0 {
+                    Text("Возвраты без категории · \(progress.pendingRefundCount)")
+                        .font(.headline)
+                }
                 if progress.byCurrency.isEmpty {
                     Text("Расходов нет")
                 }
@@ -25,8 +30,8 @@ struct QuickReviewSummary: View {
                 Text("Поступления и переводы между своими счетами исключены из обоих расчётов.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                if progress.byCurrency.contains(where: { $0.needsReviewCount > 0 }) {
-                    Text("Оставшиеся платежи можно разобрать в разделе «Без категории».")
+                if progress.needsReview {
+                    Text("Оставшиеся операции можно разобрать в разделе «Без категории».")
                         .font(.footnote)
                 }
             }
@@ -66,7 +71,7 @@ struct QuickReviewSummary: View {
                     .foregroundStyle(.secondary)
             }
             Divider()
-            Text("Осталось разобрать \(row.needsReviewCount) · \(row.needsReviewAmount.reviewAmount)")
+            Text("Расходы к разбору \(row.needsReviewCount) · \(row.needsReviewAmount.reviewAmount)")
                 .font(.headline)
             if row.manuallyClearedCount > 0 {
                 Text("Оставлено без категории вручную \(row.manuallyClearedCount) · \(row.manuallyClearedAmount.reviewAmount)")

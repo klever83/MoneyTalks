@@ -19,13 +19,16 @@ public enum QuickReview {
         public let title: String
         /// Операции, новые сверху.
         public let transactions: [FinanceTransaction]
-        public let totals: [Money]
+        /// Полная разбивка по валютам, включая суммы вне диапазона одной операции.
+        public let currencyTotals: [ReviewTotal]
+        /// Все итоги в Money или пустой массив, если хотя бы один не помещается.
+        public var totals: [Money] { currencyTotals.moneyTotals }
 
         /// Ограничивает ответ отмеченными строками. Пустой выбор нельзя сохранить.
         public func selecting(_ ids: Set<FinanceTransaction.ID>) -> Self? {
             let items = transactions.filter { ids.contains($0.id) }
             guard !items.isEmpty else { return nil }
-            return Self(id: id, title: title, transactions: items, totals: QuickReview.totals(of: items))
+            return Self(id: id, title: title, transactions: items, currencyTotals: QuickReview.totals(of: items))
         }
     }
 
@@ -45,7 +48,10 @@ public enum QuickReview {
         }
         return byKey
             .map { key, items in
-                ChannelGroup(id: key, title: items.first?.merchantNormalized ?? key, transactions: items, totals: totals(of: items))
+                ChannelGroup(
+                    id: key, title: items.first?.merchantNormalized ?? key,
+                    transactions: items, currencyTotals: totals(of: items)
+                )
             }
             .sorted { lhs, rhs in
                 if lhs.transactions.count != rhs.transactions.count { return lhs.transactions.count > rhs.transactions.count }
@@ -61,14 +67,13 @@ public enum QuickReview {
         case ownTransfer
         case expense(FinanceCategory.ID)
 
-        /// Меняет только переданную операцию. По ответу о канале правило не создаётся.
+        /// Меняет только переданную операцию. При проведении холда ответ
+        /// сохраняется для этой же операции. Правило по каналу не создаётся.
         package func applying(to transaction: FinanceTransaction) -> FinanceTransaction {
             var result = transaction
             switch self {
             case .ownTransfer:
-                result.kind = .transfer
-                result.categoryID = nil
-                result.transferDeclined = false
+                result.confirmOwnTransfer()
             case .expense(let categoryID):
                 result.categoryID = categoryID
                 result.categoryLocked = true
@@ -78,6 +83,7 @@ public enum QuickReview {
     }
 
     /// Отмеченные переводы на свои счета уходят из доходов и расходов.
+    /// Для холда выбор перейдёт только на сопоставленную проведённую операцию.
     public static func markAsTransfers(_ group: ChannelGroup) -> [FinanceTransaction] {
         group.transactions.map(ChannelAnswer.ownTransfer.applying)
     }
@@ -87,6 +93,7 @@ public enum QuickReview {
     /// с закреплением, чтобы операция вернулась в «Без категории» и её снова разложили правила.
     /// `nil`, если это не перевод или у перевода есть вторая сторона на другом своём счёте:
     /// такую пару отменяют вместе, а не по одной операции.
+    /// Отказ на холде блокирует автоматическую отметку и при его проведении.
     public static func undoTransfer(_ transaction: FinanceTransaction) -> FinanceTransaction? {
         guard transaction.kind == .transfer, transaction.transferPairID == nil else { return nil }
         var transaction = transaction
@@ -196,11 +203,7 @@ public enum QuickReview {
         suggestions(for: group, index: SuggestionIndex(transactions), categories: categories, limit: limit)
     }
 
-    private static func totals(of transactions: [FinanceTransaction]) -> [Money] {
-        Dictionary(grouping: transactions, by: \.amount.currency)
-            .map { currency, items in
-                Money(minorUnits: items.reduce(0) { $0 + $1.amount.minorUnits }, currency: currency)
-            }
-            .sorted { $0.currency.code < $1.currency.code }
+    private static func totals(of transactions: [FinanceTransaction]) -> [ReviewTotal] {
+        ReviewTotal.grouped(transactions).sorted { $0.currency.code < $1.currency.code }
     }
 }

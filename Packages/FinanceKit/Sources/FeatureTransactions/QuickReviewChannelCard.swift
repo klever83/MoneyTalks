@@ -36,7 +36,7 @@ struct QuickReviewChannelCard: View {
         VStack(spacing: 12) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    ReviewHeader(title: channel.title, count: channel.transactions.count, totals: channel.totals)
+                    ReviewHeader(title: channel.title, count: channel.transactions.count, totals: channel.currencyTotals)
                     Text("Отметь нужные платежи. Ответы не повлияют на следующие выписки. Деньги другим людям считаем расходом.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -81,7 +81,7 @@ struct QuickReviewChannelCard: View {
             if let marked {
                 Text("Выбрано \(marked.transactions.count) из \(channel.transactions.count)")
                     .font(.subheadline.bold())
-                Text(marked.totals.map(\.reviewAmount).joined(separator: " · "))
+                Text(marked.currencyTotals.map(\.reviewAmount).joined(separator: " · "))
                     .font(.subheadline.monospacedDigit())
             } else {
                 Text("Отметь платежи для разбора.")

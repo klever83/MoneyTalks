@@ -111,12 +111,12 @@
         }
       }
     },
-    "Оставшиеся платежи можно разобрать в разделе «Без категории».": {
+    "Оставшиеся операции можно разобрать в разделе «Без категории».": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "You can review the remaining payments under Uncategorized."
+            "value": "You can review the remaining transactions under Uncategorized."
           }
         }
       }
@@ -311,12 +311,12 @@
         }
       }
     },
-    "Осталось разобрать %lld · %@": {
+    "Возвраты без категории · %lld": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Still to review %lld · %@"
+            "value": "Uncategorized refunds · %lld"
           }
         }
       }

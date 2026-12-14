@@ -59,8 +59,8 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
     public private(set) var categoryEvidence: CategoryEvidence?
     /// Общий идентификатор двух сторон перевода между своими счетами.
     public var transferPairID: UUID?
-    /// Пользователь отменил отметку перевода («Это не перевод»): автоматические правила
-    /// (`OwnTransfers`, `TransferMatcher`) больше не делают операцию переводом.
+    /// Явный отказ от перевода сохраняется при проведении холда. Автоматический
+    /// поиск пар, своих переводов и снятий наличных учитывает это решение.
     public var transferDeclined: Bool
     public var note: String
     public var source: Source
@@ -119,6 +119,14 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.deletedAt = deletedAt
+    }
+
+    /// Явное решение «На свои счета» действует только для этой операции.
+    /// При проведении холда сохраняем тот же выбор без создания пары или правила.
+    package mutating func confirmOwnTransfer() {
+        kind = .transfer
+        categoryID = nil
+        transferDeclined = false
     }
 
     package func applying(_ evidence: CategoryEvidence) -> Self {

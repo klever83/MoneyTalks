@@ -87,7 +87,7 @@ struct QuickReviewView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     ReviewHeader(
                         title: group.merchantKey?.capitalized ?? group.title,
-                        count: group.transactions.count, totals: group.totals
+                        count: group.transactions.count, totals: group.currencyTotals
                     )
                     ForEach(group.transactions.prefix(2)) { item in
                         Text(item.merchantRaw)
@@ -140,7 +140,7 @@ struct QuickReviewView: View {
 struct ReviewHeader: View {
     let title: String
     let count: Int
-    let totals: [Money]
+    let totals: [ReviewTotal]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -154,11 +154,19 @@ struct ReviewHeader: View {
     }
 }
 
+/// Код ISO однозначен и в локалях, где несколько валют обозначаются одним символом.
+private func formattedReviewAmount(_ value: Decimal, in currency: Currency) -> String {
+    value.formatted(.number.precision(.fractionLength(currency.minorUnitDigits))) + " " + currency.code
+}
+
 extension Money {
-    /// Код ISO однозначен и в локалях, где несколько валют обозначаются одним символом.
-    var reviewAmount: String {
-        decimalValue.formatted(.number.precision(.fractionLength(currency.minorUnitDigits))) + " " + currency.code
-    }
+    /// Сумма отдельной операции в карточке канала.
+    var reviewAmount: String { formattedReviewAmount(decimalValue, in: currency) }
+}
+
+extension ReviewTotal {
+    /// Сумма группы или остатка со всеми разрядами независимо от диапазона Money.
+    var reviewAmount: String { formattedReviewAmount(decimalValue, in: currency) }
 }
 
 /// Видимые категории расходов для кнопок «Другая» и «Оплата».

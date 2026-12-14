@@ -24,6 +24,21 @@ public enum HoldMatcher {
         public var alreadyPosted: Set<FinanceTransaction.ID> = []
         /// Возможные проведения в неполном документе, включая неоднозначные пары.
         package var deferred: Set<FinanceTransaction.ID> = []
+
+        /// Переносит решения только на проведение, найденное при сопоставлении.
+        /// Автоматические правила не делают холд переводом. Перевод без пары у холда
+        /// означает явный выбор пользователя. Отказ от него тоже сохраняется.
+        func applyDecisions(to posted: inout FinanceTransaction) {
+            guard let hold = replaced[posted.id] else { return }
+            posted.note = hold.note
+            posted.transferDeclined = hold.transferDeclined
+            if hold.kind == .transfer, hold.transferPairID == nil, !hold.transferDeclined {
+                posted.confirmOwnTransfer()
+            } else if hold.categoryLocked {
+                posted.categoryID = hold.categoryID
+                posted.categoryLocked = true
+            }
+        }
     }
 
     /// Проведённая операция подходит холду: тот же знак, та же сумма в валюте счёта или в валюте
