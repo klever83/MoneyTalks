@@ -171,6 +171,10 @@ public enum ImportDeduplicator {
                 }
             }
         }
+        // Удалённая строка защищает от дублей, но не должна подменять
+        // описание при поиске действующего холда.
+        let active = accountHistory.map { Set($0.compactMap { $0.deletedAt == nil ? $0.fingerprint : nil }) }
+        let currentKeys = Set(current)
         for indices in boundaries.values where indices.count >= 2 {
             // В соседней строке мог поменяться статус. Старый холд подтверждает
             // перенос, но проведённая покупка должна пройти обычную замену холда.
@@ -180,7 +184,13 @@ public enum ImportDeduplicator {
                 return existing.contains(key) || existing.contains(alternate)
             }) else { continue }
             for index in indices {
-                if existing.contains(previous[index]) {
+                let key = previous[index]
+                // Если сначала провели соседнюю покупку, она могла занять
+                // прежний ключ этой строки. Не забираем у неё точный дубль,
+                // пока по старому ключу ещё есть отдельный действующий холд.
+                let pending = !rows[index].isPending && key != current[index]
+                    && currentKeys.contains(key) && active?.contains("p" + key) == true
+                if existing.contains(key) && !pending {
                     selected[index] = previousRows[index]
                     paired.insert(index)
                 } else {
@@ -217,9 +227,6 @@ public enum ImportDeduplicator {
         result.uncertain.subtract(paired)
         result.uncertain.subtract(changedStatus)
         guard !changedStatus.isEmpty else { return corrected }
-        // Удалённая строка защищает от дублей, но не должна подменять
-        // описание при поиске действующего холда.
-        let active = accountHistory.map { Set($0.compactMap { $0.deletedAt == nil ? $0.fingerprint : nil }) }
         var comparison = selected
         if let active {
             reservePendingRepeats(

@@ -487,11 +487,19 @@ struct StatementWrapTests {
     @Test("Оба действующих холда заменяются даже при смене номера повтора",
           arguments: [false, true], [false, true])
     func repeatedDeferredPurchaseTwoHolds(offset: Bool, legacyName: Bool) throws {
+        for distinctMCC in [false, true] {
+            try checkTwoHolds(offset: offset, legacyName: legacyName, distinctMCC: distinctMCC)
+        }
+    }
+
+    private func checkTwoHolds(offset: Bool, legacyName: Bool, distinctMCC: Bool) throws {
         var complete = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
         let (account, _, _) = try previousHold(in: complete)
+        if distinctMCC { complete.rows[2].mcc = 5411 }
         let source = complete.rows[2]
         let extra = ParsedRow(bookedAt: source.bookedAt, amount: source.amount,
-                              description: legacyName ? "PART-EAST SOUTH PART-SOUTH" : source.description)
+                              description: legacyName ? "PART-EAST SOUTH PART-SOUTH" : source.description,
+                              mcc: distinctMCC ? 5912 : nil)
         complete.rows.append(extra)
         var old = complete.rows
         old[1].description = "EAST"
@@ -503,7 +511,7 @@ struct StatementWrapTests {
         var previous = Set(history)
         let holds = [2, 3].map { index in
             FinanceTransaction(accountID: account.id, bookedAt: old[index].bookedAt, amount: old[index].amount,
-                               merchantRaw: old[index].description, source: .imported,
+                               merchantRaw: old[index].description, mcc: old[index].mcc, source: .imported,
                                fingerprint: history[index], isPending: true)
         }
         func plan(_ active: [FinanceTransaction]) -> ImportPlan {
@@ -520,7 +528,8 @@ struct StatementWrapTests {
             complete.rows[waiting].isPending = true
             let partial = plan(holds)
             #expect(partial.replacedHolds.map(\.id) == [holds[3 - waiting].id])
-            #expect(partial.newTransactions.count == 1)
+            #expect(partial.newTransactions.map(\.merchantRaw) == [complete.rows[5 - waiting].description])
+            #expect(partial.newTransactions.map(\.mcc) == [complete.rows[5 - waiting].mcc])
             let initial = previous
             previous.formUnion(partial.transactionsToSave.compactMap(\.fingerprint))
             let active = [holds[waiting - 2]] + partial.newTransactions
@@ -529,7 +538,8 @@ struct StatementWrapTests {
             complete.rows[waiting].isPending = false
             let finalPosting = plan(active)
             #expect(finalPosting.replacedHolds.map(\.id) == [holds[waiting - 2].id])
-            #expect(finalPosting.newTransactions.count == 1)
+            #expect(finalPosting.newTransactions.map(\.merchantRaw) == [complete.rows[waiting].description])
+            #expect(finalPosting.newTransactions.map(\.mcc) == [complete.rows[waiting].mcc])
             previous.formUnion(finalPosting.transactionsToSave.compactMap(\.fingerprint))
             #expect(plan(partial.newTransactions + finalPosting.newTransactions).transactionsToSave.isEmpty)
             previous = initial
