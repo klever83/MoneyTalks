@@ -169,6 +169,14 @@ struct BSBBankParserTests {
         #expect(rows.map(\.description) == ["Оплата NORTH PART-NORTH", "Возврат EAST PART-EAST", "Оплата TOP SOUTH PART-SOUTH"])
     }
 
+    @Test("Продолжение предыдущего места и центрированная ячейка на одном листе")
+    func continuationBeforeCenteredPlace() throws {
+        var pdf = Self.twoPages(secondPageY: 425, wrapAmount: false, wrapPlace: true)
+        pdf.text("TOP", x: 531, y: 410)
+        let rows = try Self.parse(pdf).rows
+        #expect(rows.map(\.description) == ["Оплата NORTH PART-NORTH", "Возврат EAST PART-EAST", "Оплата TOP SOUTH PART-SOUTH"])
+    }
+
     @Test("Разряды валютной суммы на двух строках сохраняются, неоднозначное снятие пропускается",
           arguments: ["000.00", "00.00"])
     func foreignCash(tail: String) throws {

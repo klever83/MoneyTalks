@@ -122,7 +122,9 @@ public enum TableExtractor {
                     // Если предыдущая запись дошла до нижнего поля листа, перенос
                     // возможен даже при одинаковом межстрочном интервале.
                     let previous = pageIndex - 1
-                    let atBottom = pageHeights.indices.contains(previous)
+                    // Нижнее поле обосновывает перенос первой строки. После неё
+                    // снова проверяем выравнивание относительно нового платежа.
+                    let atBottom = start == page.startIndex && pageHeights.indices.contains(previous)
                         && (pages[previous].last?.frame.maxY ?? 0) >= pageHeights[previous] * 0.85
                     if !atBottom, first + 1 < (anchors.dropFirst().first ?? page.endIndex) {
                         let top = page[first].frame.midY - page[start].frame.midY
