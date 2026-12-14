@@ -191,6 +191,14 @@ struct BNBBankParserTests {
     @Test("При повторной шапке минусы на разных строках над названием сохраняются в обеих суммах",
           arguments: ["-", "−"], ["BYN", "USD"])
     func signsAboveShopWithHeader(sign: String, currency: String) throws {
+        for shopFirst in [false, true] {
+            for cityWithShop in [false, true] {
+                try checkSignsWithHeader(sign: sign, currency: currency, shopFirst: shopFirst, cityWithShop: cityWithShop)
+            }
+        }
+    }
+
+    private func checkSignsWithHeader(sign: String, currency: String, shopFirst: Bool, cityWithShop: Bool) throws {
         var pdf = Self.continuation(netZero: false)
         pdf.pages[2] += Self.statement().pages[2].filter { $0.y < 90 }
         for i in pdf.pages[2].indices where pdf.pages[2][i].text == "- 0.01" {
@@ -198,9 +206,14 @@ struct BNBBankParserTests {
         }
         let code = try #require(pdf.pages[2].firstIndex { $0.x == 339 && $0.text == "BYN" })
         pdf.pages[2][code].text = currency
-        pdf.text(sign, x: 325, y: 90)
-        pdf.text(sign, x: 379, y: 100)
-        pdf.text("SHOP", x: 263, y: 110)
+        let shopY: CGFloat = shopFirst ? 90 : 110
+        if cityWithShop {
+            let city = try #require(pdf.pages[2].firstIndex { $0.text == "BLR" })
+            pdf.pages[2][city].y = shopY
+        }
+        pdf.text(sign, x: 325, y: shopFirst ? 100 : 90)
+        pdf.text(sign, x: 379, y: shopFirst ? 110 : 100)
+        pdf.text("SHOP", x: 263, y: shopY)
         let statement = try Self.parse(pdf)
         #expect(statement.rows.map(\.amount.minorUnits) == [-1, 1_234, -1])
         #expect(statement.rows.last?.originalAmount == (currency == "USD" ? Money(minorUnits: -1, currency: .usd) : nil))

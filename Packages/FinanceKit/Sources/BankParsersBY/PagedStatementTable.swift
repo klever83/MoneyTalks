@@ -161,22 +161,32 @@ struct PagedStatementTable {
         cells: (Int) -> [String], isAnchor: ([String]) -> Bool
     ) -> Int {
         guard first > 0, first < lines.endIndex else { return first }
-        // У БНБ знаки двух сумм и название могут занимать разные строки.
-        // Включаем название между знаком и датой, оставляя текст выше знаков для проверки переноса.
         var start = first
         if !amountColumns.isEmpty {
+            // До первой даты БНБ в одной строке могут оказаться продавец и страна,
+            // а знаки денежных колонок — выше или ниже неё. Ни одна из этих строк
+            // не должна помешать поиску знака в другой колонке.
             let amounts = cells(first)
-            for i in (0..<first).reversed() {
+            let lowerBound = centerColumn == nil ? 0 : first - 1
+            for i in lowerBound..<first {
                 let upper = cells(i)
                 if amountColumns.contains(where: { ["-", "−", "+"].contains(upper[$0]) && !amounts[$0].isEmpty }) {
                     start = i
-                } else if !onlyDescription(upper) {
                     break
                 }
-                // Для центрированных ячеек отдельно проверяем симметрию вокруг даты.
-                if centerColumn != nil { break }
             }
-            if start < first { return start }
+            if start < first {
+                // Если предыдущая таблица закончилась раньше нижнего поля,
+                // соседние строки над знаком тоже принадлежат первой операции.
+                if centerColumn == nil, pageEndingAtBottom?.index != pageIndex - 1 {
+                    while start > 0 {
+                        let above = lines[start - 1].frame
+                        guard lines[start].frame.minY - above.maxY <= above.height else { break }
+                        start -= 1
+                    }
+                }
+                return start
+            }
         }
         guard let centerColumn else { return first }
         guard pageIndex > 0 else { return 0 }
