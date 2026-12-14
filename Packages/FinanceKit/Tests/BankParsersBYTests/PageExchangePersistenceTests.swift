@@ -9,18 +9,31 @@ import Testing
 struct PageExchangePersistenceTests {
     @Test("Смена курса, два холда и повторная выписка без валютной суммы", arguments: [0, 60], [false, true])
     func previousHolds(offset: Int, reverse: Bool) async throws {
-        for unchangedSecond in [false, true] {
-            try await checkHolds(offset: offset, reverse: reverse, unchangedSecond: unchangedSecond)
+        // Для покупки в BYN курс не меняется. Для валютной проверяем
+        // переоценку ни одной, одной из двух и обеих покупок.
+        let euro = Currency(code: "EUR")
+        let cases: [(Currency?, Bool, Bool)] = [
+            (nil, false, false), (euro, false, false), (euro, true, false),
+            (euro, false, true), (euro, true, true),
+        ]
+        for missing in [0, 1, 2] {
+            for (currency, first, second) in cases {
+                try await checkHolds(offset: offset, reverse: reverse, currency: currency,
+                                     changedFirst: first, changedSecond: second, missing: missing)
+            }
         }
     }
 
-    private func checkHolds(offset: Int, reverse: Bool, unchangedSecond: Bool) async throws {
+    private func checkHolds(
+        offset: Int, reverse: Bool, currency: Currency?, changedFirst: Bool, changedSecond: Bool, missing: Int
+    ) async throws {
+        let scenario = "Валюта \(currency?.code ?? "BYN"), курс 1 \(changedFirst), курс 2 \(changedSecond), без MCC \(missing)"
         let database = try AppDatabase.inMemory()
         let transactions = GRDBTransactionRepository(database: database)
         let imports = GRDBImportRepository(database: database)
         let bank = BankParsersBY.bnb
         let date = Date(timeIntervalSince1970: 1_780_000_000)
-        let original = Money(minorUnits: -1000, currency: Currency(code: "EUR"))
+        let original = currency.map { Money(minorUnits: -1000, currency: $0) }
         let oldAmount = Money(minorUnits: -3510, currency: .byn)
         let newAmount = Money(minorUnits: -3498, currency: .byn)
         let credit = ParsedRow(bookedAt: date, amount: Money(minorUnits: 1234, currency: .byn), description: "EAST")
@@ -56,18 +69,13 @@ struct PageExchangePersistenceTests {
         current.rows[1].previousPageDescription = first.description
         current.rows[1].previousPageBreaks = [1]
         current.rows[1].description = "SOUTH"
-        current.rows[1].mcc = nil
-        for index in [1, 2] {
-            current.rows[index].isPending = false
-            current.rows[index].amount = newAmount
-        }
-        if unchangedSecond {
-            // Отпечаток второй покупки без MCC похож на первый холд.
-            // Первый определяется по коду, значит второй получает оставшийся.
-            current.rows[1].mcc = 5411
-            current.rows[2].mcc = nil
-            current.rows[2].amount = oldAmount
-        }
+        current.rows[1].isPending = false
+        current.rows[2].isPending = false
+        if changedFirst { current.rows[1].amount = newAmount }
+        if changedSecond { current.rows[2].amount = newAmount }
+        // У одного проведения банк может не указать MCC. У второго он
+        // различает исходные холды, даже при обратном порядке строк.
+        if missing > 0 { current.rows[missing].mcc = nil }
         if reverse { current.rows.reverse() }
         func replan(_ statement: ParsedStatement) async throws -> ImportPlan {
             let history = try await transactions.transactions(TransactionQuery())
@@ -82,7 +90,7 @@ struct PageExchangePersistenceTests {
         }
         let posted = try await replan(current)
         #expect(posted.duplicates == 1)
-        #expect(posted.replacedHolds.count == 2)
+        #expect(posted.replacedHolds.count == 2, "\(scenario)")
         #expect(posted.newTransactions.first { $0.merchantRaw == "SOUTH" }?.note == "Один")
         #expect(posted.newTransactions.first { $0.merchantRaw == "SHOP SOUTH" }?.note == "Два")
         try await commit(posted)
@@ -92,10 +100,10 @@ struct PageExchangePersistenceTests {
         #expect(!repeated.hasChanges && repeated.statement.warnings.isEmpty)
         let history = try await transactions.transactions(TransactionQuery())
         #expect(history.count == 3 && history.allSatisfy { !$0.isPending })
-        let expected = credit.amount.minorUnits + newAmount.minorUnits
-            + (unchangedSecond ? oldAmount : newAmount).minorUnits
+        let expected = credit.amount.minorUnits + (changedFirst ? newAmount : oldAmount).minorUnits
+            + (changedSecond ? newAmount : oldAmount).minorUnits
         let actual = history.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
-        #expect(actual == expected)
+        #expect(actual == expected, "\(scenario)")
 
         try await imports.rollback(posted.batchID)
         let restored = try await transactions.transactions(TransactionQuery())

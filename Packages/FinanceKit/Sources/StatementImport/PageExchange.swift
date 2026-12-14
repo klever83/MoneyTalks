@@ -1,7 +1,7 @@
 import Domain
 import Foundation
 
-/// Сверяет валютные операции на стыках листов после смены курса и описания.
+/// Сверяет холды на стыках листов после изменения курса, порядка или описания.
 ///
 /// Одинаковая сумма в валюте покупки может встретиться несколько раз. Сначала
 /// распределяем совместимые строки по всей группе, включая соседние покупки без
@@ -60,16 +60,35 @@ struct PageExchange {
         let recorded = Dictionary(grouping: saved.values.filter {
             $0.originalAmount != nil && $0.fingerprint.map(keys.contains) == true
         }, by: \.amount)
+        // Перестановка меняет номера всей серии одинаковых покупок. Если
+        // признак сохранился только у одной строки, проверяем и её соседей.
+        func alternate(_ index: Int) -> String {
+            rows[index].isPending ? String(previous[index].dropFirst()) : "p" + previous[index]
+        }
+        func groupKey(_ index: Int) -> String {
+            ImportDeduplicator.fingerprint(for: previousRows[index], accountID: accountID, occurrence: 0)
+        }
+        var reordered: Set<String> = []
+        for (index, row) in rows.enumerated() {
+            guard let item = saved[alternate(index)] else { continue }
+            let wrongCode = item.mcc != nil && row.mcc != nil && row.mcc != item.mcc
+            let wrongAmount = item.originalAmount != nil && row.originalAmount != nil
+                && row.originalAmount != item.originalAmount
+            if wrongCode || wrongAmount { reordered.insert(groupKey(index)) }
+        }
         let boundaries = rows.indices.filter { index in
             guard rows[index].previousPageDescription != nil else { return false }
             let key = previous[index]
-            let opposite = rows[index].isPending ? String(key.dropFirst()) : "p" + key
-            // Точный прежний отпечаток проверяет обычный путь, в том числе
-            // когда его сумма расходится с суммой другой валютной покупки.
-            guard !existing.contains(opposite), !existing.contains(key) || keys.contains(key) else { return false }
+            let opposite = alternate(index)
+            let row = rows[index]
+            // Устойчивые номера сверяются обычным путём. Удалённый холд
+            // не даёт разрешения выбрать вместо него другой.
+            if existing.contains(opposite) {
+                guard saved[opposite] != nil, reordered.contains(groupKey(index)) else { return false }
+            }
+            guard !existing.contains(key) || keys.contains(key) else { return false }
             // При повторе банк может опустить валютную сумму или поменять
             // порядок одинаковых покупок. Сверяем всю группу сохранённых строк.
-            let row = rows[index]
             if recorded[row.amount]?.contains(where: { item in
                 item.isPending == row.isPending && item.bookedAt == row.bookedAt
                     && (item.mcc == nil || row.mcc == nil || item.mcc == row.mcc)
@@ -79,14 +98,14 @@ struct PageExchange {
             }) == true {
                 result.current.insert(index)
             }
-            return row.originalAmount != nil || result.current.contains(index)
+            return row.originalAmount != nil || result.current.contains(index) || saved[opposite] != nil
         }
         guard !boundaries.isEmpty else { return result }
-        let currencies = Set(boundaries.compactMap { rows[$0].originalAmount })
+        let originals = Set(boundaries.compactMap { rows[$0].originalAmount })
+        let amounts = Set(boundaries.map { rows[$0].amount })
         let targets = live.filter { item in
-            guard let amount = item.originalAmount, currencies.contains(amount),
-                  let key = item.fingerprint else { return false }
-            return existing.contains(key) && !shown.contains(key)
+            guard let key = item.fingerprint, existing.contains(key), !shown.contains(key) else { return false }
+            return amounts.contains(item.amount) || item.originalAmount.map(originals.contains) == true
         }
         let byOriginal = Dictionary(grouping: targets, by: \.originalAmount)
         let byAmount = Dictionary(grouping: targets, by: \.amount)
@@ -95,8 +114,11 @@ struct PageExchange {
         for (index, row) in rows.enumerated() {
             let atBreak = boundary.contains(index)
             guard atBreak || (row.previousPageDescription == nil && !existing.contains(current[index])) else { continue }
-            let group = row.originalAmount == nil ? byAmount[row.amount] : byOriginal[row.originalAmount]
-            guard let group else { continue }
+            var group = byAmount[row.amount] ?? []
+            if let amount = row.originalAmount {
+                group += (byOriginal[amount] ?? []).filter { $0.amount != row.amount }
+            }
+            guard !group.isEmpty else { continue }
             let fresh = FinanceTransaction(
                 accountID: accountID, bookedAt: row.bookedAt, amount: row.amount,
                 originalAmount: row.originalAmount, merchantRaw: row.description, mcc: row.mcc,
@@ -113,6 +135,11 @@ struct PageExchange {
                 }
                 let legacy = !matches(fresh)
                 guard !legacy || (atBreak && matches(old)) else { continue }
+                // Без подтверждения исходной валютной суммы меняется только
+                // номер повтора. Соседний платёж с другой датой не подходит.
+                if legacy, row.originalAmount == nil || item.originalAmount == nil {
+                    guard item.bookedAt == old.bookedAt else { continue }
+                }
                 let key = row.isPending ? "p" + fingerprint : String(fingerprint.dropFirst())
                 let candidate = legacy ? old : fresh
                 options[index, default: []].append(Option(
