@@ -433,6 +433,57 @@ struct StatementWrapTests {
         #expect(plan(complete).transactionsToSave.isEmpty)
     }
 
+    @Test("Независимые стыки, повтор и действующий холд не влияют друг на друга",
+          arguments: [false, true], [false, true])
+    func repeatedDeferredPurchaseAcrossPages(existingRepeat: Bool, reverse: Bool) throws {
+        var complete = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+        let (account, _, _) = try previousHold(in: complete)
+        var legacy: [ParsedRow] = []
+        var rows: [ParsedRow] = []
+        for pending in [false, true] {
+            var group = complete.rows
+            let epoch = pending ? 86400.0 : 0
+            for i in group.indices {
+                group[i].bookedAt.addTimeInterval(epoch)
+                if i > 0 { group[i].previousPageBreaks = [pending ? 4 : 2] }
+            }
+            var old = group
+            old[1].description = "EAST"
+            old[2].description = "PART-EAST SOUTH PART-SOUTH"
+            old[2].isPending = pending
+            let purchase = group[2]
+            let extra = ParsedRow(bookedAt: purchase.bookedAt, amount: purchase.amount,
+                                  description: pending && !existingRepeat ? old[2].description : purchase.description)
+            if pending && existingRepeat { old.append(extra) }
+            legacy += old
+            group.append(extra)
+            rows = reverse ? group + rows : rows + group
+        }
+        let history = ImportDeduplicator.fingerprints(for: legacy, accountID: account.id)
+        var existing = Set(history)
+        let found = legacy.firstIndex { $0.isPending }
+        let position = try #require(found)
+        let row = legacy[position]
+        let hold = FinanceTransaction(accountID: account.id, bookedAt: row.bookedAt, amount: row.amount,
+                                      merchantRaw: row.description, source: .imported, fingerprint: history[position], isPending: true)
+        var active = [hold]
+        complete.rows = rows
+        func plan() -> ImportPlan {
+            ImportPlanner.plan(
+                statement: complete, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
+                existingFingerprints: existing, existingAccounts: [account],
+                earliestTransactionDate: legacy[0].bookedAt, recentTransactions: [],
+                accountTransactions: active, walletName: "Наличные"
+            )
+        }
+        let first = plan()
+        #expect(first.supersededHolds == [hold.id])
+        #expect(first.newTransactions.count == (existingRepeat ? 2 : 3))
+        existing.formUnion(first.transactionsToSave.compactMap(\.fingerprint))
+        active = first.newTransactions
+        #expect(plan().transactionsToSave.isEmpty)
+    }
+
     @Test("Соседний холд с другим отпечатком не заменяет и не откладывает покупку на стыке страниц",
           arguments: [false, true])
     func previousVersionExactOnly(incomplete: Bool) throws {

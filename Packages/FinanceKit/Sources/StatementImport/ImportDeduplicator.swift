@@ -81,7 +81,9 @@ public enum ImportDeduplicator {
             accountHistory: accountHistory, result: &result
         )
         if !result.uncertain.isEmpty {
-            includeRepeats(of: &result.uncertain, in: rows, accountID: accountID)
+            for group in repeatGroups(containing: result.uncertain, in: rows, accountID: accountID) {
+                result.uncertain.formUnion(group)
+            }
         }
         for (index, fingerprint) in matched.enumerated() {
             if existing.contains(fingerprint) {
@@ -106,9 +108,10 @@ public enum ImportDeduplicator {
     /// После восстановления соседней строки у одинаковых покупок может
     /// сдвинуться номер повтора. Откладываем всю связанную группу, учитывая
     /// оба описания. Каждый ключ и каждую строку обходим не более одного раза.
-    private static func includeRepeats(
-        of uncertain: inout Set<Int>, in rows: [ParsedRow], accountID: Account.ID
-    ) {
+    private static func repeatGroups(
+        containing seeds: Set<Int>, in rows: [ParsedRow], accountID: Account.ID
+    ) -> [[Int]] {
+        guard !seeds.isEmpty else { return [] }
         var groups: [String: [Int]] = [:]
         let keys = rows.enumerated().map { index, row in
             let current = fingerprint(for: row, accountID: accountID, occurrence: 0)
@@ -118,16 +121,22 @@ public enum ImportDeduplicator {
             if previous != current { groups[previous, default: []].append(index) }
             return (current, previous)
         }
-        var pending = Array(uncertain)
-        while let index = pending.popLast() {
-            let (current, previous) = keys[index]
-            for key in [current, previous] {
-                guard let group = groups.removeValue(forKey: key) else { continue }
-                for other in group where uncertain.insert(other).inserted {
-                    pending.append(other)
+        var components: [[Int]] = []
+        var visited = Set<Int>()
+        for seed in seeds where visited.insert(seed).inserted {
+            var pending = [seed]
+            var component: [Int] = []
+            while let index = pending.popLast() {
+                component.append(index)
+                let (current, previous) = keys[index]
+                for key in [current, previous] {
+                    guard let group = groups.removeValue(forKey: key) else { continue }
+                    for other in group where visited.insert(other).inserted { pending.append(other) }
                 }
             }
+            components.append(component)
         }
+        return components
     }
 
     /// В прежнем импорте хвост первой покупки попадал к следующей. Требуем обе
@@ -188,10 +197,17 @@ public enum ImportDeduplicator {
             var preferred = selected
             for index in mixed { preferred[index] = rows[index] }
             let candidate = fingerprints(for: preferred, accountID: accountID)
-            if paired.allSatisfy({ existing.contains(candidate[$0]) }),
-               existing.intersection(candidate).count > existing.intersection(corrected).count {
-                selected = preferred
-                corrected = candidate
+            // Независимые покупки на разных стыках могли быть сохранены
+            // разными версиями приложения. Не сравниваем всю выписку одним числом.
+            for group in repeatGroups(containing: Set(mixed), in: rows, accountID: accountID) {
+                let before = group.filter { existing.contains(corrected[$0]) }.count
+                let after = group.filter { existing.contains(candidate[$0]) }.count
+                guard after > before,
+                      group.allSatisfy({ !paired.contains($0) || existing.contains(candidate[$0]) }) else { continue }
+                for index in group {
+                    selected[index] = preferred[index]
+                    corrected[index] = candidate[index]
+                }
             }
         }
         // Не теряем точные совпадения. Полностью актуальная история
@@ -205,13 +221,26 @@ public enum ImportDeduplicator {
         // описание при поиске действующего холда.
         let active = accountHistory.map { Set($0.compactMap { $0.deletedAt == nil ? $0.fingerprint : nil }) }
         var comparison = selected
-        for index in changedStatus {
-            let key = corrected[index]
-            let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
-            guard !existing.contains(key), !existing.contains(alternate) else { continue }
+        // Повтор мог быть записан раньше проведения холда и уже занять
+        // номер 0. Для проведения используем незанятый номер того же ключа.
+        var free: [String: [Int]] = [:]
+        for index in selected.indices.reversed()
+            where !changedStatus.contains(index) && !existing.contains(corrected[index]) {
+            let base = fingerprint(for: selected[index], accountID: accountID, occurrence: 0)
+            free[base, default: []].append(index)
+        }
+        for index in changedStatus.sorted() {
             let old = previous[index]
             let other = rows[index].isPending ? String(old.dropFirst()) : "p" + old
             guard active?.contains(other) != false else { continue }
+            if existing.contains(corrected[index]) {
+                let base = fingerprint(for: selected[index], accountID: accountID, occurrence: 0)
+                guard let available = free[base]?.popLast() else { continue }
+                corrected.swapAt(index, available)
+            }
+            let key = corrected[index]
+            let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
+            guard !existing.contains(alternate) else { continue }
             comparison[index] = previousRows[index]
         }
         // Перенумеровываем и соседние одинаковые покупки. Иначе при подмене
