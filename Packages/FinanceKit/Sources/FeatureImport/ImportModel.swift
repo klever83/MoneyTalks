@@ -89,12 +89,65 @@ final class ImportModel {
     /// пересечении и оставляем пользователю выбор, не объединяя разные счета.
     var overlaps: [ImportBatch] {
         guard let plan, plan.bank.hasOverlappingFormats, plan.hasChanges else { return [] }
-        let dates = plan.statement.rows.map(\.bookedAt)
-        guard let period = plan.statement.period ?? dates.min().flatMap({ first in
-            dates.max().map { DateInterval(start: first, end: $0) }
-        }) else { return [] }
+        guard let period = Self.period(for: plan.statement) else { return [] }
         return ImportBatch.overlaps(in: batches, accounts: accounts, bankName: plan.bank.name,
                                     currency: plan.account.currency, period: period)
+    }
+
+    /// В отсутствие шапки обе даты нужны и в превью, и в сохранённой партии.
+    /// Иначе одна покупка, проведённая позднее, даст непересекающиеся периоды.
+    private static func period(for statement: ParsedStatement) -> DateInterval? {
+        if let period = statement.period { return period }
+        guard let date = statement.rows.first?.bookedAt else { return nil }
+        var first = date
+        var last = date
+        for row in statement.rows {
+            first = min(first, row.bookedAt, row.postedAt ?? row.bookedAt)
+            last = max(last, row.bookedAt, row.postedAt ?? row.bookedAt)
+        }
+        return DateInterval(start: first, end: last)
+    }
+
+    struct PostingQuery: Equatable {
+        let generation: Int
+        let accounts: [UUID: Account.ID]
+    }
+
+    var postingQuery: PostingQuery? {
+        guard phase == .preview, !isPlanning else { return nil }
+        let matching = overlaps
+        guard !matching.isEmpty else { return nil }
+        return PostingQuery(generation: generation, accounts: Dictionary(uniqueKeysWithValues:
+            matching.map { ($0.id, $0.accountID) }
+        ))
+    }
+
+    private var postingResult: (query: PostingQuery, counts: [UUID: Int])?
+
+    var postingCounts: [UUID: Int] {
+        guard let postingResult, postingResult.query == postingQuery else { return [:] }
+        return postingResult.counts
+    }
+
+    /// Результат живёт только в текущем превью. При изменении счёта или
+    /// откате партии прежние совпадения не должны остаться на экране.
+    func observePostingMatches() async {
+        guard let key = postingQuery, let incoming = plan?.newTransactions else { return }
+        var query = TransactionQuery()
+        query.importBatchIDs = Set(key.accounts.keys)
+        do {
+            for try await saved in transactionRepository.observeTransactions(query) {
+                guard !Task.isCancelled, key == postingQuery else { return }
+                let counts = await Task.detached(priority: .userInitiated) {
+                    PostingMatches.counts(incoming: incoming, saved: saved, accounts: key.accounts)
+                }.value
+                guard !Task.isCancelled, key == postingQuery else { return }
+                postingResult = (key, counts)
+            }
+        } catch {
+            // Подсказка необязательна. Предупреждение и проверка при записи остаются.
+            if !Task.isCancelled, key == postingQuery { postingResult = nil }
+        }
     }
 
     var overlapAccepted: Bool {
@@ -248,14 +301,13 @@ final class ImportModel {
     func confirm() async {
         guard phase == .preview, let plan, !isPlanning, !overlapBlocksImport else { return }
         phase = .working
-        let rows = plan.statement.rows.map(\.bookedAt)
         let batch = ImportBatch(
             id: plan.batchID,
             accountID: plan.account.id,
             bankName: plan.bank.name,
             fileName: fileName,
             fileHash: fileHash,
-            period: plan.statement.period ?? rows.min().flatMap { first in rows.max().map { DateInterval(start: first, end: $0) } },
+            period: Self.period(for: plan.statement),
             transactionCount: plan.newTransactions.count,
             duplicateCount: plan.duplicates,
             previousOpeningBalanceMinor: plan.previousOpeningBalance?.minorUnits,
@@ -285,6 +337,7 @@ final class ImportModel {
     }
 
     func reset() {
+        postingResult = nil
         acceptedOverlap = []
         phase = .idle
         document = nil

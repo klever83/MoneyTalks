@@ -157,6 +157,7 @@ public enum ImportPlanner {
                 id: FinanceTransaction.ID(UUID(v5: "\(account.id.rawValue.uuidString)|\(fingerprint)", namespace: namespace)),
                 accountID: account.id,
                 bookedAt: row.bookedAt,
+                postedAt: row.postedAt,
                 amount: row.amount,
                 originalAmount: row.originalAmount,
                 merchantRaw: row.description,
