@@ -74,7 +74,9 @@ public struct BSBBankParser: StatementParser {
             isFooter: { $0.words.first?.text == "Обороты" }
         )
         // Между листами может продолжаться только место проведения операции.
-        let table = TableExtractor.rows(in: pages, boundaries: boundaries, continuingColumn: 4) { cells in
+        let table = TableExtractor.rows(
+            in: pages, boundaries: boundaries, continuingColumn: 4, pageHeights: layout.pages.map { $0.size.height }
+        ) { cells in
             cells[0].wholeMatch(of: /\d{2}-\d{2}-\d{4}/) != nil
         }
 
@@ -85,12 +87,14 @@ public struct BSBBankParser: StatementParser {
         var previousBalance: Decimal?
         var lastBalance: Decimal?
         var overdraftRepayments = 0
+        var skippedOperation = false
         for (index, row) in table.enumerated() {
             let cells = row.cells
             guard let bookedAt = Self.date(cells[1]) ?? Self.date(cells[0]),
                   let amount = Self.decimal(row.columns[7]),
                   let balance = Self.decimal(row.columns[8])
             else {
+                skippedOperation = true
                 warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
                 continue
             }
@@ -115,6 +119,7 @@ public struct BSBBankParser: StatementParser {
             var original: Money?
             if cells[5].wholeMatch(of: /[A-Z]{3}/) != nil, cells[5] != currency.code {
                 guard let value = Self.originalAmount(row.columns[6]) else {
+                    skippedOperation = true
                     warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать сумму в валюте операции №\(index + 1)"))
                     continue
                 }
@@ -154,7 +159,9 @@ public struct BSBBankParser: StatementParser {
         }
 
         let card = cards.max { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key }?.key
-        let closing = lastBalance
+        // Если строка пропущена, остаток нельзя восстанавливать по неполным оборотам.
+        // Не отдаём и конечный остаток, иначе планировщик вычислит начальный из него.
+        let closing = skippedOperation ? nil : lastBalance
         let opening = closing.map { $0 - income + expense }
         return ParsedStatement(
             accountHint: AccountHint(maskedNumber: card, currency: currency),

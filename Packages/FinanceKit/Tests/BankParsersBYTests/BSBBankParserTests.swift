@@ -146,6 +146,7 @@ struct BSBBankParserTests {
     @Test("Продолжение места операции после повторной шапки относится к предыдущей странице")
     func pageWrap() throws {
         try checkPageBoundary(Self.twoPages(secondPageY: 390, wrapAmount: false, wrapPlace: true))
+        try checkPageBoundary(Self.twoPages(secondPageY: 395, wrapAmount: false, wrapPlace: true))
     }
 
     private func checkPageBoundary(_ pdf: PDFFixture) throws {
@@ -188,6 +189,7 @@ struct BSBBankParserTests {
             #expect(cash?.amount == Money(minorUnits: -300_000, currency: .byn))
         } else {
             #expect(cash == nil)
+            #expect(statement.openingBalance == nil && statement.closingBalance == nil)
             #expect(statement.warnings.contains { $0.message.contains("в валюте операции") })
         }
     }

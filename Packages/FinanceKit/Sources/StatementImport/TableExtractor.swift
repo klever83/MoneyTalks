@@ -100,6 +100,7 @@ public enum TableExtractor {
         in pages: [[TextLine]],
         boundaries: [CGFloat],
         continuingColumn: Int? = nil,
+        pageHeights: [CGFloat] = [],
         isAnchor: ([String]) -> Bool
     ) -> [Row] {
         var table: [Row] = []
@@ -118,7 +119,12 @@ public enum TableExtractor {
                 while start < first {
                     // Если вокруг даты в этой колонке есть симметричные строки,
                     // это единая центрированная ячейка первой операции нового листа.
-                    if first + 1 < (anchors.dropFirst().first ?? page.endIndex) {
+                    // Если предыдущая запись дошла до нижнего поля листа, перенос
+                    // возможен даже при одинаковом межстрочном интервале.
+                    let previous = pageIndex - 1
+                    let atBottom = pageHeights.indices.contains(previous)
+                        && (pages[previous].last?.frame.maxY ?? 0) >= pageHeights[previous] * 0.85
+                    if !atBottom, first + 1 < (anchors.dropFirst().first ?? page.endIndex) {
                         let top = page[first].frame.midY - page[start].frame.midY
                         let bottom = page[first + 1].frame.midY - page[first].frame.midY
                         if !cells[first + 1][column].isEmpty && abs(top - bottom) <= 1 { break }
