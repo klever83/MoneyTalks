@@ -67,8 +67,11 @@ public struct BNBBankParser: StatementParser {
         var lastBoundaries: [CGFloat]?
         for (index, page) in layout.pages.enumerated() {
             let header = Self.header(in: page.lines)
-            // Номер листа бывает и над таблицей. Он не обозначает конец данных.
-            let body = page.lines[(header?.upperBound ?? 0)...].filter { $0.text.wholeMatch(of: /\d+\/\d+/) == nil }
+            // Номер над таблицей не обрезает данные. После первой операции
+            // номер отделяет нижний колонтитул, который не должен менять описание.
+            let lines = page.lines[(header?.upperBound ?? 0)...]
+            let start = header == nil ? lines.firstIndex { Self.looksLikeOperation($0.text) } : lines.startIndex
+            let body = lines[(start ?? lines.endIndex)...].prefix { $0.text.wholeMatch(of: /\d+\/\d+/) == nil }
             if let header {
                 let boundaries = TableExtractor.columnBoundaries(for: Array(page.lines[header]), minGap: 4)
                 guard boundaries.count == Self.columnCount - 1 else { throw .missingColumn("Шапка таблицы") }
@@ -77,7 +80,7 @@ public struct BNBBankParser: StatementParser {
                     cells[1].firstMatch(of: /^\d{2}\.\d{2}\.\d{4}/) != nil
                 }
             } else {
-                let continuation = Self.continuation(in: body[...], boundaries: lastBoundaries, currency: accountCurrency)
+                let continuation = Self.continuation(in: body, boundaries: lastBoundaries, currency: accountCurrency)
                 table += continuation.rows
                 if continuation.incomplete {
                     warnings.append(ParseWarning(
@@ -161,22 +164,22 @@ public struct BNBBankParser: StatementParser {
         )
     }
 
+    private static func looksLikeOperation(_ text: String) -> Bool {
+        // Две даты либо статус и дата. Если одна дата потеряна, ищем как минимум
+        // две суммы, чтобы не принять дату справки и одиночную сумму за операцию.
+        if text.contains(/^(?:В обработке|\d{2}\.\d{2}\.\d{4}(?: [\d:]+)?) \d{2}\.\d{2}\.\d{4}/) { return true }
+        return text.contains(/\d{2}\.\d{2}\.\d{4}/)
+            && text.matches(of: /(?:^| )[+-]?\d+[.,]\d{2}(?= |$)/).count >= 2
+    }
+
     /// На странице без шапки ищем признаки операции независимо от координат: при сдвиге
     /// колонок нужно предупредить о пропуске, даже если итоговый остаток сошёлся.
     private static func continuation(
         in lines: ArraySlice<TextLine>, boundaries: [CGFloat]?, currency: Currency
     ) -> (rows: [[String]], incomplete: Bool) {
-        func looksLikeOperation(_ text: String) -> Bool {
-            // Две даты либо статус и дата. Если одна дата потеряна, ищем как минимум
-            // две суммы, чтобы не принять дату справки и одиночную сумму за операцию.
-            if text.contains(/^(?:В обработке|\d{2}\.\d{2}\.\d{4}(?: [\d:]+)?) \d{2}\.\d{2}\.\d{4}/) { return true }
-            return text.contains(/\d{2}\.\d{2}\.\d{4}/)
-                && text.matches(of: /(?:^| )[+-]?\d+[.,]\d{2}(?= |$)/).count >= 2
-        }
-
-        guard let start = lines.firstIndex(where: { looksLikeOperation($0.text) }) else { return ([], false) }
+        guard !lines.isEmpty else { return ([], false) }
         guard let boundaries else { return ([], true) }
-        let candidates = TableExtractor.rows(Array(lines[start...]), boundaries: boundaries) { cells in
+        let candidates = TableExtractor.rows(Array(lines), boundaries: boundaries) { cells in
             looksLikeOperation(cells.filter { !$0.isEmpty }.joined(separator: " "))
         }
         // Импортируем только строки, совпадающие с разметкой последней шапки.

@@ -181,6 +181,19 @@ struct BNBBankParserTests {
         #expect(statement.warnings.isEmpty)
     }
 
+    @Test("Служебный текст после нижнего номера страницы не меняет отпечаток покупки")
+    func bottomFooter() throws {
+        var pdf = Self.continuation(netZero: true)
+        let expected = try Self.parse(pdf)
+        for i in pdf.pages[1].indices where pdf.pages[1][i].text == "2/3" { pdf.pages[1][i].y = 800 }
+        let last = pdf.pages.removeLast()
+        pdf.text("bnb.by", x: 263, y: 824)
+        pdf.pages.append(last)
+        let actual = try Self.parse(pdf)
+        #expect(actual.rows == expected.rows)
+        #expect(actual.warnings == expected.warnings)
+    }
+
     @Test("При сдвиге колонок нулевой итог не скрывает пропуск страницы", arguments: [45, -18])
     func uncertainContinuation(shift: Int) throws {
         var pdf = Self.continuation(netZero: true)
