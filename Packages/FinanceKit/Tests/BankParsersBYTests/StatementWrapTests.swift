@@ -171,6 +171,8 @@ struct StatementWrapTests {
         let one = ImportDeduplicator.split(statement.rows, accountID: account, existing: [previous[1]])
         #expect(one.new.count == 3)
         let current = ImportDeduplicator.fingerprints(for: statement.rows, accountID: account)
+        let unrelated = ImportDeduplicator.split(statement.rows, accountID: account, existing: [previous[1], current[2]])
+        #expect(unrelated.new.count == 2)
         #expect(ImportDeduplicator.split(statement.rows, accountID: account, existing: Set(current)).new.isEmpty)
     }
 
@@ -641,12 +643,55 @@ struct StatementWrapTests {
         #expect(plan(first.transactionsToSave).transactionsToSave.isEmpty)
     }
 
-    @Test("Перестановка проведённых соседей с разными MCC не отменяет замену холда")
-    func reorderedPostedNeighbors() throws {
+    @Test("После пересчёта курса повторная покупка не занимает место первого холда")
+    func revaluedAfterRepeat() throws {
+        var complete = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+        let (account, _, hold) = try previousHold(in: complete)
+        var first = complete.rows[2]
+        first.amount = Money(minorUnits: -3498, currency: .byn)
+        first.mcc = 5411
+        first.originalAmount = Money(minorUnits: -401, currency: .usd)
+        var extra = ParsedRow(bookedAt: first.bookedAt, amount: first.amount,
+                              description: first.description, mcc: 5912)
+        extra.originalAmount = Money(minorUnits: -402, currency: .usd)
+        complete.rows[2] = first
+        complete.rows.append(extra)
+        var old = complete.rows
+        old[1].description = "EAST"
+        old[2].description = hold.merchantRaw
+        old[2].isPending = true
+        old[2].amount = Money(minorUnits: -3510, currency: .byn)
+        let history = ImportDeduplicator.fingerprints(for: old, accountID: account.id)
+        var existing = Set(history)
+        var active = [2, 3].map { index in
+            FinanceTransaction(accountID: account.id, bookedAt: old[index].bookedAt, amount: old[index].amount,
+                               originalAmount: old[index].originalAmount, merchantRaw: old[index].description,
+                               mcc: old[index].mcc, source: .imported, fingerprint: history[index], isPending: old[index].isPending)
+        }
+        func plan() -> ImportPlan {
+            ImportPlanner.plan(
+                statement: complete, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
+                existingFingerprints: existing, existingAccounts: [account],
+                earliestTransactionDate: old[0].bookedAt, recentTransactions: [],
+                accountTransactions: active, walletName: "Наличные"
+            )
+        }
+        let posting = plan()
+        #expect(posting.replacedHolds.map(\.id) == [active[0].id])
+        #expect(posting.newTransactions.map(\.mcc) == [5411])
+        existing.formUnion(posting.transactionsToSave.compactMap(\.fingerprint))
+        active.removeFirst()
+        active += posting.newTransactions
+        #expect(plan().transactionsToSave.isEmpty)
+    }
+
+    @Test("Перестановка проведённых соседей с разными MCC не отменяет замену холда", arguments: [false, true])
+    func reorderedPostedNeighbors(exchange: Bool) throws {
         var complete = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
         let (account, _, hold) = try previousHold(in: complete)
         complete.rows[2].mcc = 5411
         let purchase = complete.rows[2]
+        if exchange { complete.rows[2].originalAmount = Money(minorUnits: -1000, currency: .usd) }
         for mcc in [5912, 5812] {
             complete.rows.append(ParsedRow(bookedAt: purchase.bookedAt, amount: purchase.amount,
                                             description: hold.merchantRaw, mcc: mcc))
@@ -655,11 +700,12 @@ struct StatementWrapTests {
         old[1].description = "EAST"
         old[2].description = hold.merchantRaw
         old[2].isPending = true
+        if exchange { old[2].amount = Money(minorUnits: -3510, currency: .byn) }
         let history = ImportDeduplicator.fingerprints(for: old, accountID: account.id)
         var existing = Set(history)
         var active = [2, 3, 4].map { index in
             FinanceTransaction(accountID: account.id, bookedAt: old[index].bookedAt, amount: old[index].amount,
-                               merchantRaw: old[index].description, mcc: old[index].mcc,
+                               originalAmount: old[index].originalAmount, merchantRaw: old[index].description, mcc: old[index].mcc,
                                source: .imported, fingerprint: history[index], isPending: old[index].isPending)
         }
         complete.rows.swapAt(3, 4)
@@ -677,6 +723,44 @@ struct StatementWrapTests {
         existing.formUnion(posting.transactionsToSave.compactMap(\.fingerprint))
         active.removeFirst()
         active += posting.newTransactions
+        #expect(plan().transactionsToSave.isEmpty)
+    }
+
+    @Test("Переоценка первой покупки не перехватывает точное проведение второго холда")
+    func exactBeforeExchange() throws {
+        var complete = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+        let (account, _, hold) = try previousHold(in: complete)
+        let euro = Money(minorUnits: -1000, currency: Currency(code: "EUR"))
+        complete.rows[2].originalAmount = euro
+        complete.rows[2].amount = Money(minorUnits: -3498, currency: .byn)
+        complete.rows.append(ParsedRow(bookedAt: complete.rows[2].bookedAt,
+                                        amount: Money(minorUnits: -3510, currency: .byn), originalAmount: euro,
+                                        description: hold.merchantRaw))
+        var old = complete.rows
+        old[1].description = "EAST"
+        old[2].isPending = true
+        old[2].amount = old[3].amount
+        old[3].isPending = true
+        let history = ImportDeduplicator.fingerprints(for: old, accountID: account.id)
+        var existing = Set(history)
+        var active = [2, 3].map { index in
+            FinanceTransaction(accountID: account.id, bookedAt: old[index].bookedAt, amount: old[index].amount,
+                               originalAmount: euro, merchantRaw: old[index].description, source: .imported,
+                               fingerprint: history[index], isPending: true)
+        }
+        func plan() -> ImportPlan {
+            ImportPlanner.plan(
+                statement: complete, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
+                existingFingerprints: existing, existingAccounts: [account],
+                earliestTransactionDate: old[0].bookedAt, recentTransactions: [],
+                accountTransactions: active, walletName: "Наличные"
+            )
+        }
+        let posting = plan()
+        #expect(posting.replacedHolds.map(\.id) == active.map(\.id))
+        #expect(posting.newTransactions.map(\.amount) == [complete.rows[2].amount, complete.rows[3].amount])
+        existing.formUnion(posting.transactionsToSave.compactMap(\.fingerprint))
+        active = posting.newTransactions
         #expect(plan().transactionsToSave.isEmpty)
     }
 

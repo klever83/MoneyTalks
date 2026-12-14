@@ -160,9 +160,10 @@ public enum ImportDeduplicator {
                 boundaries[page, default: []].append(index)
             }
         }
+        var currentExchange = Set<Int>()
         let exchanged = exchangeMatches(
-            for: previousRows, accountID: accountID, history: accountHistory ?? [],
-            previous: previous, current: current, existing: existing, result: &result
+            for: previousRows, actual: rows, accountID: accountID, history: accountHistory ?? [],
+            previous: previous, current: current, existing: existing, direct: &currentExchange, result: &result
         )
         let ambiguousExchange = result.uncertain
         if incomplete {
@@ -212,15 +213,22 @@ public enum ImportDeduplicator {
                 let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
                 // После замены валютного холда сохраняется новая сумма.
                 // При повторной загрузке её подтверждает текущий отпечаток.
+                if currentExchange.contains(index) || exchanged[index] != nil { return true }
+                if let original = saved?[key], !compatible(rows[index], original),
+                   !hasSeparateHold(at: index, key: key) {
+                    // После проведения обеих покупок старый ключ может
+                    // принадлежать соседней строке, а обе уже есть в истории.
+                    return currentIndex[key] != nil && existing.contains(current[index])
+                }
                 return existing.contains(key) || existing.contains(alternate)
-                    || exchanged[index] != nil || existing.contains(current[index])
             }) else { continue }
             for index in indices {
                 let key = previous[index]
                 // Если сначала провели соседнюю покупку, она могла занять
                 // прежний ключ этой строки. Не забираем у неё точный дубль,
                 // пока по старому ключу ещё есть отдельный действующий холд.
-                if existing.contains(key) && !hasSeparateHold(at: index, key: key) {
+                if currentExchange.contains(index) { continue }
+                if exchanged[index] == nil && existing.contains(key) && !hasSeparateHold(at: index, key: key) {
                     selected[index] = previousRows[index]
                     paired.insert(index)
                 } else if exchanged[index] != nil
@@ -312,12 +320,11 @@ public enum ImportDeduplicator {
     /// обе версии по обычным правилам холдов. Подменяем только ключ для поиска,
     /// в базу пойдёт окончательная сумма. Спорные совпадения откладываем.
     private static func exchangeMatches(
-        for rows: [ParsedRow], accountID: Account.ID, history: [FinanceTransaction],
-        previous: [String], current: [String], existing: Set<String>, result: inout Match
+        for rows: [ParsedRow], actual: [ParsedRow], accountID: Account.ID, history: [FinanceTransaction],
+        previous: [String], current: [String], existing: Set<String>, direct: inout Set<Int>, result: inout Match
     ) -> [Int: String] {
         let indices = rows.indices.filter {
             rows[$0].previousPageDescription != nil && rows[$0].originalAmount != nil
-                && !existing.contains(previous[$0]) && !existing.contains(current[$0])
         }
         guard !indices.isEmpty else { return [:] }
         let possible = history.filter { item in
@@ -325,24 +332,51 @@ public enum ImportDeduplicator {
                 && item.fingerprint.map(existing.contains) == true
         }
         let byAmount = Dictionary(grouping: possible, by: \.originalAmount)
-        let shown = Set(previous).union(current)
+        let currentKeys = Set(current)
+        let shown = Set(previous).union(currentKeys)
         var matches: [Int: String] = [:]
         for index in indices {
             let row = rows[index]
             let key = previous[index]
             let opposite = row.isPending ? String(key.dropFirst()) : "p" + key
-            guard !existing.contains(opposite), let candidates = byAmount[row.originalAmount] else { continue }
+            guard let candidates = byAmount[row.originalAmount] else { continue }
             let transaction = FinanceTransaction(
                 accountID: accountID, bookedAt: row.bookedAt, amount: row.amount,
                 originalAmount: row.originalAmount, merchantRaw: row.description, mcc: row.mcc,
                 source: .imported, fingerprint: key, isPending: row.isPending
             )
-            let keys = candidates.compactMap { item -> String? in
+            // Не отдаём чужое точное проведение строке с тем же номиналом.
+            // Когда описание уже верно, сопоставление остаётся за HoldMatcher.
+            var fresh = transaction
+            fresh.merchantRaw = actual[index].description
+            fresh.fingerprint = current[index]
+            func available(_ item: FinanceTransaction) -> String? {
                 guard item.isPending != row.isPending, let fingerprint = item.fingerprint,
-                      !shown.contains(fingerprint),
+                      !shown.contains(fingerprint) else { return nil }
+                let candidate = row.isPending ? "p" + fingerprint : String(fingerprint.dropFirst())
+                if currentKeys.contains(candidate), candidate != current[index] { return nil }
+                return candidate
+            }
+            if candidates.contains(where: { item in
+                if item.isPending == row.isPending {
+                    return item.fingerprint.map(currentKeys.contains) == true
+                        && item.amount == fresh.amount && item.bookedAt == fresh.bookedAt
+                        && item.merchantRaw == fresh.merchantRaw && item.mcc == fresh.mcc
+                }
+                return available(item) != nil && HoldMatcher.matches(
+                    hold: row.isPending ? fresh : item, posted: row.isPending ? item : fresh
+                )
+            }) {
+                direct.insert(index)
+                continue
+            }
+            guard !existing.contains(opposite),
+                  !existing.contains(key) || currentKeys.contains(key) else { continue }
+            let keys = candidates.compactMap { item -> String? in
+                guard let candidate = available(item),
                       HoldMatcher.matches(hold: row.isPending ? transaction : item,
                                           posted: row.isPending ? item : transaction) else { return nil }
-                return row.isPending ? "p" + fingerprint : String(fingerprint.dropFirst())
+                return candidate
             }
             if keys.count == 1 { matches[index] = keys[0] }
             if keys.count > 1 { result.uncertain.insert(index) }
