@@ -115,6 +115,7 @@ extension ImportModelTests {
         let c = Task { await second.observeAccounts() }
         let d = Task { await second.observeBatches() }
         defer { a.cancel(); b.cancel(); c.cancel(); d.cancel() }
+        try await waitUntil { first.accounts.count == 1 && second.accounts.count == 1 }
         await first.open(try file())
         await second.open(try file("other.csv", "Иной формат"))
         await second.setTarget(.new)

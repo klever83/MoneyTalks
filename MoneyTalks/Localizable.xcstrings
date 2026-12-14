@@ -1781,6 +1781,1096 @@
         }
       }
     },
+    " · ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": " · "
+          }
+        }
+      }
+    },
+    " – ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": " – "
+          }
+        }
+      }
+    },
+    " → ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": " → "
+          }
+        }
+      }
+    },
+    "%@ · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · %@"
+          }
+        }
+      }
+    },
+    "%@ → %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ → %@"
+          }
+        }
+      }
+    },
+    "0": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "0"
+          }
+        }
+      }
+    },
+    "Face ID": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Face ID"
+          }
+        }
+      }
+    },
+    "MCC": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCC"
+          }
+        }
+      }
+    },
+    "MoneyTalks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoneyTalks"
+          }
+        }
+      }
+    },
+    "OK": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OK"
+          }
+        }
+      }
+    },
+    "Optic ID": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Optic ID"
+          }
+        }
+      }
+    },
+    "Touch ID": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Touch ID"
+          }
+        }
+      }
+    },
+    "Безопасность": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Security"
+          }
+        }
+      }
+    },
+    "Блокировка: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "App lock: %@"
+          }
+        }
+      }
+    },
+    "В валюте покупки": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "In the original currency"
+          }
+        }
+      }
+    },
+    "В выписке": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On the statement"
+          }
+        }
+      }
+    },
+    "В обработке": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending"
+          }
+        }
+      }
+    },
+    "В этом месяце расходов нет": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No expenses this month"
+          }
+        }
+      }
+    },
+    "Верхний уровень": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Top level"
+          }
+        }
+      }
+    },
+    "Включить блокировку MoneyTalks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable app lock for MoneyTalks"
+          }
+        }
+      }
+    },
+    "Восстановить из копии": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restore from backup"
+          }
+        }
+      }
+    },
+    "Все счета, операции и настройки категорий на этом устройстве заменятся данными из копии.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The data in this backup will replace all accounts, transactions and category settings on this device."
+          }
+        }
+      }
+    },
+    "Всегда относить «%@» к «%@»?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Always categorize “%@” as “%@”?"
+          }
+        }
+      }
+    },
+    "Всегда так": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Always use this category"
+          }
+        }
+      }
+    },
+    "Всегда, и для прошлых (%lld)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Always, including past transactions (%lld)"
+          }
+        }
+      }
+    },
+    "Всегда, только для новых": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New transactions only"
+          }
+        }
+      }
+    },
+    "Всего": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Total"
+          }
+        }
+      }
+    },
+    "Входит в": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Parent category"
+          }
+        }
+      }
+    },
+    "Выгрузите выписку в приложении или интернет-банке в PDF и выберите файл. Или нажмите «Поделиться» в приложении банка и откройте файл в MoneyTalks.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export a PDF statement from your bank’s app or website and select the file. You can also tap Share in your bank’s app and open the file in MoneyTalks."
+          }
+        }
+      }
+    },
+    "Выключить блокировку MoneyTalks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disable app lock for MoneyTalks"
+          }
+        }
+      }
+    },
+    "Выписка начинается раньше операций счёта: начальный остаток счёта возьмётся из неё.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This statement starts before the first transaction on this account. MoneyTalks will use the statement’s opening balance for the account."
+          }
+        }
+      }
+    },
+    "Давно в обработке": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending for 30+ days"
+          }
+        }
+      }
+    },
+    "Данные": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data"
+          }
+        }
+      }
+    },
+    "Данные восстановлены из копии.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data restored from backup."
+          }
+        }
+      }
+    },
+    "Данные хранятся только на этом устройстве. Сохраняйте копию в Файлы или iCloud Drive, чтобы не потерять историю при смене телефона. Настройки приложения в копию не входят.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your data is stored only on this device. Save a backup to Files or iCloud Drive to keep your history when you switch phones. The backup doesn’t include app settings."
+          }
+        }
+      }
+    },
+    "Заменить": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Replace"
+          }
+        }
+      }
+    },
+    "Заменить данные копией?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Replace your data with this backup?"
+          }
+        }
+      }
+    },
+    "Из них в обработке": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New transactions still pending"
+          }
+        }
+      }
+    },
+    "Иконка": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Icon"
+          }
+        }
+      }
+    },
+    "Импортируйте выписку или добавьте операцию — здесь появятся траты по категориям": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import a statement or add a transaction to see your spending by category"
+          }
+        }
+      }
+    },
+    "История импорта": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import history"
+          }
+        }
+      }
+    },
+    "Итоги в Обзоре пересчитываются по официальному курсу НБ РБ на день операции.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Overview uses the official exchange rate set by the National Bank of Belarus for the date of each transaction."
+          }
+        }
+      }
+    },
+    "Итоги в Обзоре показываются отдельно по каждой валюте.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Overview shows separate totals for each currency."
+          }
+        }
+      }
+    },
+    "Итого": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Total"
+          }
+        }
+      }
+    },
+    "Категория доходов": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Income category"
+          }
+        }
+      }
+    },
+    "Категория расходов": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expense category"
+          }
+        }
+      }
+    },
+    "Код-пароль": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Passcode"
+          }
+        }
+      }
+    },
+    "Копия сделана более новой версией MoneyTalks. Обновите приложение и повторите.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This backup was created with a newer version of MoneyTalks. Update the app and try again."
+          }
+        }
+      }
+    },
+    "Между концом выписки и первой операцией счёта больше недели. Если за это время были операции, остаток сойдётся после импорта недостающего периода.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "There’s a gap of more than a week between the end of this statement and the first transaction on this account. If there was any activity during that time, import a statement for the missing period to correct the balance."
+          }
+        }
+      }
+    },
+    "Месяц": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Month"
+          }
+        }
+      }
+    },
+    "Не удалось восстановить копию: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t restore the backup: %@"
+          }
+        }
+      }
+    },
+    "Не удалось сохранить копию: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t save the backup: %@"
+          }
+        }
+      }
+    },
+    "Нет курса %@: операции в этой валюте не учтены. Курс загрузится при подключении к сети.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The exchange rate for %@ is unavailable. Transactions in this currency are excluded. MoneyTalks will download the rate when you’re online."
+          }
+        }
+      }
+    },
+    "Нет курсов %@: операции в этих валютах не учтены. Курсы загрузятся при подключении к сети.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exchange rates for %@ are unavailable. Transactions in these currencies are excluded. MoneyTalks will download the rates when you’re online."
+          }
+        }
+      }
+    },
+    "Новая категория": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New category"
+          }
+        }
+      }
+    },
+    "Обзор": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Overview"
+          }
+        }
+      }
+    },
+    "Операции из «%@» (%lld) будут удалены. Переводы с операциями других выписок снимутся.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transactions imported from “%@” (%lld) will be deleted. Linked transactions from other statements will no longer be marked as transfers."
+          }
+        }
+      }
+    },
+    "Операции этих мерчантов получают категорию автоматически. Смахните, чтобы удалить правило: удаление применится при сохранении.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoneyTalks automatically assigns this category to transactions from these merchants. Swipe to delete a rule. The change takes effect when you save."
+          }
+        }
+      }
+    },
+    "Операции этой категории останутся без категории.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transactions in this category will become uncategorized."
+          }
+        }
+      }
+    },
+    "Операция": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transaction"
+          }
+        }
+      }
+    },
+    "Операция в обработке больше месяца: скорее всего, банк её отменил или провёл с другой суммой. Если проведённая версия уже есть в списке, удалите эту, иначе остаток будет неверным.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This transaction has been pending for over a month. Your bank probably canceled it or posted it for a different amount. If the posted transaction is already listed, delete this pending entry to keep your balance accurate."
+          }
+        }
+      }
+    },
+    "Операция в обработке у банка. Когда она проведётся, следующая выписка заменит её проведённой.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your bank is still processing this transaction. Once it posts, the next statement you import will replace this pending entry with the posted transaction."
+          }
+        }
+      }
+    },
+    "Операция удалена": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transaction deleted"
+          }
+        }
+      }
+    },
+    "Остальное": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All other categories"
+          }
+        }
+      }
+    },
+    "Остаток считается по операциям. Если он разошёлся с банком, введите остаток из приложения банка: операции не изменятся.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MoneyTalks calculates your balance from your transactions. If it differs from your bank’s balance, enter the balance shown in your bank’s app. Your transactions won’t change."
+          }
+        }
+      }
+    },
+    "Отменены банком из обработки": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending transactions canceled by the bank"
+          }
+        }
+      }
+    },
+    "Отменить": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Undo"
+          }
+        }
+      }
+    },
+    "Отменить и удалить счёт «%@»": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Undo import and delete the account “%@”"
+          }
+        }
+      }
+    },
+    "Отменить импорт": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Undo import"
+          }
+        }
+      }
+    },
+    "Отменить импорт?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Undo import?"
+          }
+        }
+      }
+    },
+    "Перевод между счетами": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transfer between accounts"
+          }
+        }
+      }
+    },
+    "По категориям": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "By category"
+          }
+        }
+      }
+    },
+    "Подкатегории бывают только у категорий верхнего уровня того же типа.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can only add a subcategory to a top-level category of the same type."
+          }
+        }
+      }
+    },
+    "Подкатегории тоже удалятся. Их операции останутся без категории.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subcategories will also be deleted. Their transactions will become uncategorized."
+          }
+        }
+      }
+    },
+    "Показать": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show"
+          }
+        }
+      }
+    },
+    "Предыдущий месяц": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previous month"
+          }
+        }
+      }
+    },
+    "При возвращении в приложение после сворачивания понадобится %@. В переключателе приложений суммы скрыты.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ is required when you return to the app. Amounts are hidden in the App Switcher."
+          }
+        }
+      }
+    },
+    "Проведены операции в обработке": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending transactions now posted"
+          }
+        }
+      }
+    },
+    "Разблокировать": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlock"
+          }
+        }
+      }
+    },
+    "Разблокировать MoneyTalks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlock MoneyTalks"
+          }
+        }
+      }
+    },
+    "Расходов нет": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No expenses"
+          }
+        }
+      }
+    },
+    "Расходы по категориям": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expenses by category"
+          }
+        }
+      }
+    },
+    "Расходы по месяцам": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Monthly expenses"
+          }
+        }
+      }
+    },
+    "Резервная копия сохранена.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Backup saved."
+          }
+        }
+      }
+    },
+    "Системную категорию нельзя удалить, её можно скрыть.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can hide a built-in category, but you can’t delete it."
+          }
+        }
+      }
+    },
+    "Сколько сейчас на счёте. Можно оставить пустым и задать позже.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter the balance on this account. You can leave this blank and enter it later."
+          }
+        }
+      }
+    },
+    "Скрыта": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hidden"
+          }
+        }
+      }
+    },
+    "Скрытая категория не предлагается при выборе и в автокатегоризации, но остаётся у старых операций.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hidden categories can’t be selected or assigned automatically. Existing transactions keep their categories."
+          }
+        }
+      }
+    },
+    "Скрыть": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide"
+          }
+        }
+      }
+    },
+    "Следующий месяц": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Next month"
+          }
+        }
+      }
+    },
+    "Смахните, чтобы отменить импорт: его операции удалятся, и выписку можно будет загрузить заново.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Swipe to undo an import. This deletes the imported transactions so you can import the statement again."
+          }
+        }
+      }
+    },
+    "Сохранить резервную копию": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save backup"
+          }
+        }
+      }
+    },
+    "Текущий остаток": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current balance"
+          }
+        }
+      }
+    },
+    "Только эту операцию": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Just this transaction"
+          }
+        }
+      }
+    },
+    "Удалить категорию?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete category?"
+          }
+        }
+      }
+    },
+    "Удалить операцию": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete transaction"
+          }
+        }
+      }
+    },
+    "Удалить операцию?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete transaction?"
+          }
+        }
+      }
+    },
+    "Цвет": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Color"
+          }
+        }
+      }
+    },
+    "Что-то пошло не так": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Something went wrong"
+          }
+        }
+      }
+    },
+    "Чтобы включить блокировку, задайте код-пароль в настройках устройства.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To enable app lock, set a passcode in your device settings."
+          }
+        }
+      }
+    },
+    "Этот файл не резервная копия MoneyTalks.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This file isn’t a MoneyTalks backup."
+          }
+        }
+      }
+    },
+    "Этот файл уже импортирован %@. Повторные операции отсеются как дубли.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This file was already imported on %@. Duplicate transactions will be skipped."
+          }
+        }
+      }
+    },
+    "доход": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "income"
+          }
+        }
+      }
+    },
+    "на %@ больше, чем месяцем раньше": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ more than the previous month"
+          }
+        }
+      }
+    },
+    "на %@ меньше, чем месяцем раньше": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ less than the previous month"
+          }
+        }
+      }
+    },
+    "операций: %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "transactions: %lld"
+          }
+        }
+      }
+    },
+    "расход": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "expense"
+          }
+        }
+      }
+    },
+    "счёт": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "account"
+          }
+        }
+      }
+    },
+    "≈ Курса НБ РБ на часть дней ещё нет: пересчёт по ближайшему известному курсу.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "≈ The National Bank of Belarus hasn’t published exchange rates for some dates yet. MoneyTalks uses the rate for the closest available date."
+          }
+        }
+      }
+    },
     "Возможны дубли": {
       "localizations": {
         "en": {
