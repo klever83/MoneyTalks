@@ -83,7 +83,8 @@ extension AppDatabase {
         // GRDB при сравнении схем пропускает имена со своим префиксом.
         // В наших миграциях допустима только служебная таблица истории.
         let extras = try Int.fetchOne(db, sql: """
-            SELECT COUNT(*) FROM sqlite_master WHERE lower(name) GLOB 'grdb_*'
+            SELECT COUNT(*) FROM sqlite_master
+            WHERE (lower(name) GLOB 'grdb_*' OR lower(name) GLOB 'pragma_*')
                 AND NOT (type = 'table' AND name = 'grdb_migrations')
             """)
         guard extras == 0 else { throw BackupError.notBackup }
@@ -110,9 +111,23 @@ extension AppDatabase {
             let cursor = try T.fetchCursor(db)
             while try cursor.next() != nil {}
         }
-        try decode(AccountRecord.self)
+        // Проверяем пределы до первого форматирования сумм. Поддерживаем и
+        // валюты с нулём, тремя и четырьмя знаками в исходной сумме покупки.
+        let accounts = try AccountRecord.fetchCursor(db)
+        while let account = try accounts.next() {
+            guard (0...4).contains(account.currencyDigits), account.openingBalanceMinor != Int64.min else {
+                throw BackupError.notBackup
+            }
+        }
         try decode(CategoryRecord.self)
-        try decode(TransactionRecord.self)
+        let transactions = try TransactionRecord.fetchCursor(db)
+        while let payment = try transactions.next() {
+            guard (0...4).contains(payment.currencyDigits),
+                  (0...4).contains(payment.originalCurrencyDigits ?? 2),
+                  payment.amountMinor != Int64.min, payment.originalAmountMinor != Int64.min else {
+                throw BackupError.notBackup
+            }
+        }
         try decode(CategoryRuleRecord.self)
         try decode(ImportBatchRecord.self)
         struct Rate: Decodable, FetchableRecord, TableRecord {
