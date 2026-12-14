@@ -13,7 +13,7 @@ public struct ImportBatch: Identifiable, Hashable, Sendable {
     public var importedAt: Date
     /// Новые операции выписки (без вторых сторон снятия наличных).
     public var transactionCount: Int
-    /// Строки, отброшенные как уже импортированные.
+    /// Точные повторы и строки, которые пользователь признал уже учтёнными.
     public var duplicateCount: Int
     /// Начальный остаток счёта в минимальных единицах его валюты до импорта, если импорт
     /// его заменил (более ранняя выписка): откат возвращает прежний.
@@ -72,5 +72,26 @@ public struct ImportBatch: Identifiable, Hashable, Sendable {
             return calendar.startOfDay(for: period.start) <= other.end
                 && calendar.startOfDay(for: other.start) <= period.end
         }
+    }
+}
+
+/// Признаки возможного повтора между форматами. Равенство ключей позволяет
+/// предложить пару, но исключать её можно только по решению пользователя.
+package struct PostingKey: Hashable, Sendable {
+    package let amount: Money
+    package let day: Date
+
+    private static let calendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = ExchangeRateKey.minsk
+        return calendar
+    }()
+
+    /// У старых импортов нет даты проведения. Дата покупки вместо неё ненадёжна.
+    package init?(_ row: FinanceTransaction) {
+        guard let date = row.postedAt, row.deletedAt == nil, !row.isPending,
+              row.source == .imported, !row.amount.isZero else { return nil }
+        amount = row.amount
+        day = Self.calendar.startOfDay(for: date)
     }
 }

@@ -171,7 +171,7 @@ extension ImportModelTests {
         }
         let technical = NSError(domain: "SQL", code: 1, userInfo: [NSLocalizedDescriptionKey: "PRIVATE/test.csv"])
         let actions: [ImportModel.Action] = [
-            .readFile, .pickFile, .parse, .preview, .commit, .history, .accounts, .categories,
+            .readFile, .pickFile, .parse, .preview, .comparePostings, .commit, .history, .accounts, .categories,
             .rollback, .restoreCategories, .deleteAccount,
         ]
         for bundle in [ru, en] {
@@ -182,6 +182,10 @@ extension ImportModelTests {
                 #expect(message.contains(/[А-Яа-яЁё]/) == (bundle == ru))
             }
         }
+        #expect(ImportModel.message(for: technical, during: .comparePostings, bundle: ru)
+            == "Не удалось сверить платежи. Выберите файл ещё раз.")
+        #expect(ImportModel.message(for: technical, during: .comparePostings, bundle: en)
+            == "Could not compare payments. Select the file again.")
         let full = CocoaError(.fileWriteOutOfSpace)
         #expect(ImportModel.message(for: full, during: .commit, bundle: en).contains("enough space"))
         #expect(ImportModel.message(for: full, during: .commit, bundle: ru).contains("Не хватает места"))

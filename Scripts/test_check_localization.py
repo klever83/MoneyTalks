@@ -38,10 +38,15 @@ class LocalizationTests(unittest.TestCase):
                 self.assertEqual(len(errors), 1)
                 self.assertIn(source, errors[0])
 
-    def test_import_needs_extracted_error_and_warning(self):
+    def test_import_and_accounts_need_extracted_messages(self):
         for source, key in (
             ("ImportModel.swift", "Не удалось разобрать выписку: строка %lld, %@ «%@»."),
             ("ParseWarning.swift", "Не удалось разобрать операцию №%lld: %@"),
+            ("ImportModel.swift", "Не удалось сверить платежи. Выберите файл ещё раз."),
+            ("ImportScreen.swift", "Я проверил платежи и подтверждаю итог для счёта «%@»"),
+            ("PostingReviewSections.swift", "Пропустить как №%lld"),
+            ("AccountsScreen.swift", "Не удалось загрузить курсы валют."),
+            ("AccountsScreen.swift", "Остатки по счетам недоступны. Повторите загрузку."),
         ):
             with self.subTest(source=source):
                 sources = {**SCENARIOS, source: SCENARIOS[source] - {key}}

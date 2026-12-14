@@ -24,7 +24,32 @@ public struct GRDBExchangeRateRepository: ExchangeRateRepository {
         }
     }
 
-    /// Все известные курсы валют.
+    /// В кэше хранится положительное десятичное число с точкой или целое число.
+    /// Проверяем всю строку из копии, поскольку Decimal может разобрать только префикс.
+    private static func cachedRate(_ text: String) -> Decimal? {
+        guard text.wholeMatch(of: /[0-9]+(?:\.[0-9]+)?/) != nil,
+              let rate = Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")),
+              rate > 0 else { return nil }
+        return rate
+    }
+
+    /// Наблюдает за корректными курсами по точной дате. Повреждённая запись
+    /// считается пропуском, поэтому загрузчик сможет заменить её курсом на этот день.
+    package func observeRates(_ keys: Set<ExchangeRateKey>) -> AsyncThrowingStream<[ExchangeRateKey: Decimal], any Error> {
+        database.stream(ValueObservation.tracking { db in
+            var rates: [ExchangeRateKey: Decimal] = [:]
+            for key in keys {
+                let text = try String.fetchOne(
+                    db, sql: "SELECT bynRate FROM exchangeRates WHERE currencyCode = ? AND day = ?",
+                    arguments: [key.currency.code, key.day]
+                )
+                if let text { rates[key] = Self.cachedRate(text) }
+            }
+            return rates
+        })
+    }
+
+    /// Все даты с корректными курсами для пересчёта истории операций.
     static func rates(_ db: Database, currencies: Set<String>) throws -> [ExchangeRateKey: Decimal] {
         guard !currencies.isEmpty else { return [:] }
         let placeholders = Array(repeating: "?", count: currencies.count).joined(separator: ", ")
@@ -37,7 +62,7 @@ public struct GRDBExchangeRateRepository: ExchangeRateRepository {
         for row in rows {
             let code: String = row["currencyCode"]
             let text: String = row["bynRate"]
-            guard let rate = Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")) else { continue }
+            guard let rate = cachedRate(text) else { continue }
             result[ExchangeRateKey(currency: Currency(code: code), day: row["day"])] = rate
         }
         return result
