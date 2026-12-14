@@ -205,6 +205,27 @@ struct TransferDeletionTests {
         #expect(linked == 0)
     }
 
+    @Test("Восстановление копии со старой парой исправляет её до перезапуска")
+    func repairOnRestore() async throws {
+        let pair = UUID()
+        var removed = side(card, -500, pair: pair, fingerprint: "h:removed")
+        removed.deletedAt = .now
+        let credit = side(other, 500, pair: pair, fingerprint: "h:credit")
+        try await transactions.save([removed, credit])
+
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("legacy-\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let source = try DatabaseQueue(path: url.path)
+        try queue.backup(to: source)
+        try source.close()
+
+        let target = try AppDatabase.inMemory()
+        try await GRDBBackupService(database: target).restoreBackup(from: url)
+        let restored = try await GRDBTransactionRepository(database: target).transactions(TransactionQuery())
+        #expect(restored.map(\.id) == [credit.id])
+        #expect(restored.first?.kind == .income && restored.first?.transferPairID == nil)
+    }
+
     @Test("Открытие базы исправляет старые связи один раз, не затрагивая новую пару с тем же ID")
     func repairLegacyPairs() async throws {
         let broken = UUID(), reused = UUID()
