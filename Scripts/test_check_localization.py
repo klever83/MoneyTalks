@@ -38,7 +38,7 @@ class LocalizationTests(unittest.TestCase):
                 self.assertEqual(len(errors), 1)
                 self.assertIn(source, errors[0])
 
-    def test_import_and_accounts_need_extracted_messages(self):
+    def test_import_accounts_and_backup_need_extracted_messages(self):
         for source, key in (
             ("ImportModel.swift", "Не удалось разобрать выписку: строка %lld, %@ «%@»."),
             ("ParseWarning.swift", "Не удалось разобрать операцию №%lld: %@"),
@@ -47,6 +47,10 @@ class LocalizationTests(unittest.TestCase):
             ("PostingReviewSections.swift", "Пропустить как №%lld"),
             ("AccountsScreen.swift", "Не удалось загрузить курсы валют."),
             ("AccountsScreen.swift", "Остатки по счетам недоступны. Повторите загрузку."),
+            ("AccountsScreen.swift", "Данные счёта изменились. Проверьте их перед сохранением."),
+            ("AccountsScreen.swift", "Оставить мои правки"),
+            ("AccountsScreen.swift", "Не удалось удалить счёт. Проверьте актуальные данные и повторите попытку."),
+            ("BackupSection.swift", "Не удалось сохранить копию. Проверьте свободное место и повторите попытку."),
         ):
             with self.subTest(source=source):
                 sources = {**SCENARIOS, source: SCENARIOS[source] - {key}}

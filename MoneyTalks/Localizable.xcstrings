@@ -3088,6 +3088,56 @@
         }
       }
     },
+    "Список счетов недоступен. Повторите загрузку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accounts are unavailable. Try loading them again."
+          }
+        }
+      }
+    },
+    "Данные счёта изменились. Проверьте их перед сохранением.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The account details have changed. Review them before saving."
+          }
+        }
+      }
+    },
+    "Не удалось удалить счёт. Проверьте актуальные данные и повторите попытку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t delete the account. Check the latest details and try again."
+          }
+        }
+      }
+    },
+    "Счёт удалён или его валюта изменилась. Закройте форму и проверьте список счетов.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The account was deleted or its currency changed. Close this form and check your accounts."
+          }
+        }
+      }
+    },
+    "Оставить мои правки": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep my changes"
+          }
+        }
+      }
+    },
     "Остатки по счетам недоступны. Повторите загрузку.": {
       "localizations": {
         "en": {
