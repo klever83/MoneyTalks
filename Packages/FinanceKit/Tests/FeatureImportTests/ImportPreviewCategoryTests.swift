@@ -119,14 +119,16 @@ extension ImportModelTests {
         #expect(saved.categoryID == cafes && saved.categoryLocked)
     }
 
+    enum CategoryRecovery: CaseIterable { case direct, restartObservation, leaveAndReturn }
+
     @Test("Удаление категории до обновления превью отменяет всю запись и позволяет повторить импорт",
-          arguments: [false, true])
-    func deletedCategoryBeforeConfirm(restartObservation: Bool) async throws {
+          arguments: CategoryRecovery.allCases)
+    func deletedCategoryBeforeConfirm(_ recovery: CategoryRecovery) async throws {
         let repository = GRDBCategoryRepository(database: database)
         let custom = FinanceCategory(name: "Быт", systemImage: "house", colorHex: "#003344", kind: .expense)
         try await repository.save(custom)
         let gate = PausedCategorizer()
-        let model = makeModel(categorizer: restartObservation ? gate : nil)
+        let model = makeModel(categorizer: recovery == .direct ? nil : gate)
         await model.open(try file())
         let plan = try #require(model.plan)
         try #require(plan.newTransactions.count == 2)
@@ -139,7 +141,9 @@ extension ImportModelTests {
         // Наблюдатель ещё не доставил изменение, подтверждаем старый план.
         try await repository.delete(custom.id)
         #expect(model.plan?.newTransactions.first?.categoryID == custom.id)
-        if restartObservation {
+        if recovery == .direct {
+            await model.confirm()
+        } else {
             gate.pause = true
             let confirming = Task { await model.confirm() }
             try await waitUntil { gate.waiting.count == 1 }
@@ -151,11 +155,27 @@ extension ImportModelTests {
             gate.resume()
             await confirming.value
             #expect(model.isPlanning && model.errorMessage == nil)
-            gate.resume()
-            try await waitUntil { !model.isPlanning }
-            #expect(gate.cancellations == [true, false])
-        } else {
-            await model.confirm()
+            if recovery == .leaveAndReturn {
+                // Уходим с вкладки, пока наблюдатель ещё пересчитывает отклонённый план.
+                observing.cancel()
+                gate.resume()
+                await observing.value
+                #expect(gate.cancellations == [true, true])
+                try #require(model.phase == .preview && model.plan?.batchID == plan.batchID)
+                #expect(!model.isPlanning && !model.canConfirm && model.errorMessage == nil)
+                #expect(model.plan?.newTransactions.last?.categoryID == travel)
+
+                // До первого обновления после возврата нельзя повторять отклонённую запись.
+                await model.confirm()
+                #expect(model.errorMessage == nil)
+                let returned = Task { await model.observePreviewCategories() }
+                defer { returned.cancel() }
+                try await waitUntil { model.errorMessage != nil }
+            } else {
+                gate.resume()
+                try await waitUntil { !model.isPlanning }
+                #expect(gate.cancellations == [true, false])
+            }
         }
 
         #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
@@ -167,7 +187,8 @@ extension ImportModelTests {
             #expect(batches.isEmpty)
             break
         }
-        try #require(model.phase == .preview)
+        try #require(model.phase == .preview && model.plan?.batchID == plan.batchID)
+        #expect(model.canConfirm)
         #expect(model.errorMessage == String(localized: "Одну из категорий удалили. Проверьте операции и повторите импорт."))
         #expect(!model.categories.all.contains { $0.id == custom.id })
         let refreshed = try #require(model.plan?.newTransactions)
