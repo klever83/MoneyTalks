@@ -21,20 +21,72 @@ struct PageExchangePersistenceTests {
                 // Порядок в промежуточной выписке может отличаться от итоговой.
                 for (waiting, reorder) in [(0, false), (1, false), (2, false), (1, true), (2, true)] {
                     for (inverted, delayed) in [(false, 0), (true, 0), (false, 1), (true, 2)] {
-                        try await checkHolds(offset: offset, reverse: reverse, currency: currency,
-                                             changedFirst: first, changedSecond: second, missing: missing,
-                                             waiting: waiting, reorder: reorder, inverted: inverted, delayed: delayed)
+                        for legacy in [true, false] {
+                            try await checkHolds(offset: offset, reverse: reverse, currency: currency,
+                                                 changedFirst: first, changedSecond: second, missing: missing,
+                                                 waiting: waiting, reorder: reorder, inverted: inverted,
+                                                 delayed: delayed, legacy: legacy)
+                        }
                     }
                 }
             }
         }
     }
 
+    @Test("После частичного проведения банк дополнил либо убрал MCC", arguments: [1, 2], [false, true])
+    func alternateCodes(waiting: Int, legacy: Bool) async throws {
+        for inverted in [true, false] {
+            for reverse in [true, false] {
+                for missing in [0, 1, 2] {
+                    try await checkHolds(offset: 0, reverse: reverse, currency: nil,
+                                         changedFirst: false, changedSecond: false, missing: missing,
+                                         waiting: waiting, reorder: true, inverted: inverted,
+                                         delayed: 0, legacy: legacy, changeCode: true)
+                }
+            }
+        }
+    }
+
+    @Test("Повтор проведённых покупок не снимает отдельный холд следующего дня")
+    func exactBeforeFutureHold() {
+        let bank = BankParsersBY.bnb
+        let date = Date(timeIntervalSince1970: 1_780_000_000)
+        let amount = Money(minorUnits: -1200, currency: .byn)
+        let earlier = ParsedRow(bookedAt: date.addingTimeInterval(-3600), amount: amount, description: "SHOP", mcc: 5411)
+        let last = ParsedRow(bookedAt: date, amount: amount, description: "SHOP", mcc: 5411)
+        let neighbor = ParsedRow(bookedAt: date, amount: Money(5, currency: .byn), description: "TEST STORE")
+        let future = ParsedRow(bookedAt: date.addingTimeInterval(43200), amount: amount, description: "SHOP",
+                               mcc: 5411, isPending: true)
+        var file = ParsedStatement(accountHint: AccountHint(currency: .byn), rows: [earlier, last, neighbor])
+        let account = ImportPlanner.proposedAccount(for: file, bank: bank, now: date)
+        var history = file
+        history.rows.append(future)
+        let old = ImportPlanner.plan(
+            statement: history, bank: bank, account: account, isNewAccount: true, existingFingerprints: [],
+            existingAccounts: [], earliestTransactionDate: nil, recentTransactions: [], walletName: "Наличные"
+        ).newTransactions
+        file.rows[1].previousPageDescription = "SHOP"
+        file.rows[1].previousPageBreaks = [1]
+        file.rows[1].description = "SHOP TEST"
+        file.rows[2].previousPageDescription = "TEST STORE"
+        file.rows[2].previousPageBreaks = [1]
+        file.rows[2].description = "STORE"
+        let replay = ImportPlanner.plan(
+            statement: file, bank: bank, account: account, isNewAccount: false,
+            existingFingerprints: Set(old.compactMap(\.fingerprint)), existingAccounts: [account],
+            earliestTransactionDate: earlier.bookedAt, recentTransactions: [], accountTransactions: old,
+            walletName: "Наличные"
+        )
+        #expect(replay.duplicates == file.rows.count)
+        #expect(!replay.hasChanges)
+        #expect(replay.supersededHolds.isEmpty)
+    }
+
     private func checkHolds(
         offset: Int, reverse: Bool, currency: Currency?, changedFirst: Bool, changedSecond: Bool,
-        missing: Int, waiting: Int, reorder: Bool, inverted: Bool, delayed: Int
+        missing: Int, waiting: Int, reorder: Bool, inverted: Bool, delayed: Int, legacy: Bool, changeCode: Bool = false
     ) async throws {
-        let scenario = "\(offset) \(reverse) \(currency?.code ?? "BYN") \(changedFirst) \(changedSecond) MCC \(missing) ожидание \(waiting) перестановка \(reorder) история \(inverted) сдвиг \(delayed)"
+        let scenario = "\(offset) \(reverse) \(currency?.code ?? "BYN") \(changedFirst) \(changedSecond) MCC \(missing) ожидание \(waiting) перестановка \(reorder) история \(inverted) сдвиг \(delayed) прежний \(legacy)"
         let database = try AppDatabase.inMemory()
         let transactions = GRDBTransactionRepository(database: database)
         let imports = GRDBImportRepository(database: database)
@@ -49,6 +101,7 @@ struct PageExchangePersistenceTests {
         var second = first
         second.bookedAt.addTimeInterval(Double(offset))
         second.mcc = 5912
+        if !legacy { second.description = "SOUTH" }
         let old = ParsedStatement(accountHint: AccountHint(currency: .byn), rows: [credit, first, second])
         let account = ImportPlanner.proposedAccount(for: old, bank: bank, now: date)
         var imported = old
@@ -111,6 +164,12 @@ struct PageExchangePersistenceTests {
             partial.rows[position].amount = oldAmount
             partial.rows[position].bookedAt = old.rows[waiting].bookedAt
             partial.rows[position].isPending = true
+            if changeCode {
+                // На обоих этапах хотя бы один MCC различает покупки.
+                partial.rows[position].mcc = old.rows[waiting].mcc
+                let posted = reverse ? waiting - 1 : 3 - waiting
+                partial.rows[posted].mcc = partial.rows[posted].mcc == nil ? old.rows[3 - waiting].mcc : nil
+            }
             if reorder { partial.rows.reverse() }
             let half = try await replan(partial)
             let note = waiting == 1 ? "Два" : "Один"
@@ -137,8 +196,12 @@ struct PageExchangePersistenceTests {
                 "Проверка \(scenario) новые \(repeated.newTransactions.map(\.merchantRaw))")
         let history = try await transactions.transactions(TransactionQuery())
         #expect(history.count == 3 && history.allSatisfy { !$0.isPending })
-        #expect(history.first { $0.merchantRaw == "SOUTH" }?.note == "Один", "\(scenario)")
-        #expect(history.first { $0.merchantRaw == "SHOP SOUTH" }?.note == "Два", "\(scenario)")
+        let firstResult = history.first { $0.note == "Один" }
+        let secondResult = history.first { $0.note == "Два" }
+        let firstNil = (missing == 1) != (changeCode && waiting == 2)
+        let secondNil = (missing == 2) != (changeCode && waiting == 1)
+        #expect(firstResult?.merchantRaw == "SOUTH" && firstResult?.mcc == (firstNil ? nil : 5411), "\(scenario)")
+        #expect(secondResult?.merchantRaw == second.description && secondResult?.mcc == (secondNil ? nil : 5912), "\(scenario)")
         let expected = credit.amount.minorUnits + (changedFirst ? newAmount : oldAmount).minorUnits
             + (changedSecond ? newAmount : oldAmount).minorUnits
         let actual = history.reduce(Int64.zero) { $0 + $1.amount.minorUnits }

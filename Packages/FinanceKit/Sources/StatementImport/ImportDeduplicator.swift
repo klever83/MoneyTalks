@@ -139,6 +139,59 @@ public enum ImportDeduplicator {
         return components
     }
 
+    /// После исправления переноса две разные покупки могут получить одно
+    /// описание. Если банк поменял их местами, уже проведённая покупка
+    /// сохраняет номер, подтверждённый MCC и валютной суммой. Переставляем
+    /// только имеющиеся номера внутри одной группы, не меняя сами операции.
+    private static func alignRepeats(
+        _ rows: [ParsedRow], keys: [String], accountID: Account.ID, history: PageExchange.History
+    ) -> [String] {
+        let live = history.saved
+        guard !live.isEmpty else { return keys }
+        let groups = Dictionary(grouping: rows.indices) {
+            fingerprint(for: rows[$0], accountID: accountID, occurrence: 0)
+        }
+        var result = keys
+        for indices in groups.values where indices.count > 1 {
+            guard indices.contains(where: { rows[$0].previousPageDescription != nil }) else { continue }
+            var available = Set(indices)
+            var remaining = Set(indices)
+            for slot in indices {
+                guard let item = live[keys[slot]] else { continue }
+                // MCC в проведении может появиться позже. Если холд и
+                // его замена в этой партии однозначны, для сверки можно
+                // взять код холда. Само проведение и его MCC не меняются.
+                var code = item.mcc
+                if code == nil, !item.isPending, let batch = item.importBatchID,
+                   let holds = history.archived[batch], holds.count == 1, let hold = holds.first,
+                   indices.filter({ live[keys[$0]]?.importBatchID == batch }).count == 1,
+                   indices.contains(where: { index in
+                       let old = previousRow(rows[index])
+                       var candidate = item
+                       candidate.merchantRaw = old.description
+                       candidate.bookedAt = old.bookedAt
+                       return HoldMatcher.matches(hold: hold, posted: candidate)
+                   }) {
+                    code = hold.mcc
+                }
+                var matches = remaining.filter { index in
+                    let row = rows[index]
+                    return (row.mcc == nil || code == nil || row.mcc == code) && row.amount == item.amount &&
+                        (row.originalAmount == nil || item.originalAmount == nil || row.originalAmount == item.originalAmount)
+                }
+                if matches.count > 1 { matches = matches.filter { rows[$0].mcc == code } }
+                guard matches.count == 1, let winner = matches.first else { continue }
+                result[winner] = keys[slot]
+                remaining.remove(winner)
+                available.remove(slot)
+            }
+            for (index, slot) in zip(remaining.sorted(), available.sorted()) {
+                result[index] = keys[slot]
+            }
+        }
+        return result
+    }
+
     /// В прежнем импорте хвост первой покупки попадал к следующей. Требуем обе
     /// старые строки на конкретной границе страниц. Считаем повторы после выбора
     /// описаний, иначе следующая идентичная покупка займёт чужой порядковый номер.
@@ -146,9 +199,15 @@ public enum ImportDeduplicator {
         _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, incomplete: Bool,
         accountHistory: [FinanceTransaction]?, result: inout Match
     ) -> [String] {
-        let current = fingerprints(for: rows, accountID: accountID)
+        let initial = fingerprints(for: rows, accountID: accountID)
         guard !existing.isEmpty, rows.contains(where: { $0.previousPageDescription != nil }),
-              !current.allSatisfy(existing.contains) else { return current }
+              !initial.allSatisfy(existing.contains) else { return initial }
+        let history = PageExchange.History(accountHistory ?? [], accountID: accountID, existing: existing)
+        func ordered(_ items: [ParsedRow], keys: [String]? = nil) -> [String] {
+            let keys = keys ?? fingerprints(for: items, accountID: accountID)
+            return alignRepeats(items, keys: keys, accountID: accountID, history: history)
+        }
+        let current = ordered(rows, keys: initial)
         let previousRows = rows.map(previousRow)
         var previous = fingerprints(for: previousRows, accountID: accountID)
         var selected = rows
@@ -162,7 +221,7 @@ public enum ImportDeduplicator {
             }
         }
         let exchange = PageExchange.resolve(
-            rows: rows, previousRows: previousRows, accountID: accountID, history: accountHistory ?? [],
+            rows: rows, previousRows: previousRows, accountID: accountID, history: history,
             previous: previous, current: current, existing: existing
         )
         // Номер ожидающей операции мог поменяться ещё до текущей
@@ -187,11 +246,7 @@ public enum ImportDeduplicator {
         }
         // Удалённая строка защищает от дублей, но не должна подменять
         // описание при поиске действующего холда.
-        let saved = accountHistory.map { transactions in
-            transactions.reduce(into: [String: FinanceTransaction]()) { result, item in
-                if item.deletedAt == nil, let key = item.fingerprint { result[key] = item }
-            }
-        }
+        let saved = accountHistory == nil ? nil : history.saved
         let currentIndex = Dictionary(zip(current, rows.indices), uniquingKeysWith: { first, _ in first })
         // Отпечаток не включает MCC и сумму в исходной валюте. Эти поля
         // различают покупку, проведённую до обновления, и соседний холд.
@@ -249,14 +304,14 @@ public enum ImportDeduplicator {
             }
         }
         guard !paired.isEmpty || !changedStatus.isEmpty else { return current }
-        var corrected = fingerprints(for: selected, accountID: accountID)
+        var corrected = ordered(selected)
         // После замены холда одна строка пары уже записана с новым описанием,
         // соседняя — со старым. Проверяем всю серию повторов в обоих вариантах.
         let mixed = paired.filter { existing.contains(current[$0]) && current[$0] != previous[$0] }
         if !mixed.isEmpty {
             var preferred = selected
             for index in mixed { preferred[index] = rows[index] }
-            let candidate = fingerprints(for: preferred, accountID: accountID)
+            let candidate = ordered(preferred)
             // Независимые покупки на разных стыках могли быть сохранены
             // разными версиями приложения. Не сравниваем всю выписку одним числом.
             for group in repeatGroups(containing: Set(mixed), in: rows, accountID: accountID) {
@@ -311,7 +366,8 @@ public enum ImportDeduplicator {
             let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
             // Если второй холд всё ещё есть в выписке, HoldMatcher не будет
             // проводить его. Для первой покупки свободный номер не нужен.
-            if existing.contains(key) || (active?.contains(alternate) == true && !shown.contains(alternate)) {
+            let resolved = exchange.repeatKeys[index]?[index] != nil
+            if existing.contains(key) || (!resolved && active?.contains(alternate) == true && !shown.contains(alternate)) {
                 // Текущий номер мог занять и второй холд. Сопоставляем старый
                 // только при наличии отдельной строки для каждого из двух.
                 let base = fingerprint(for: selected[index], accountID: accountID, occurrence: 0)
