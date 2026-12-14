@@ -12,6 +12,14 @@ public struct TransactionQuery: Hashable, Sendable {
     /// импортом холды с deletedAt. Обычная история по-прежнему их не видит.
     package var includeSupersededHolds = false
 
+    /// Подтверждение в другом файле не исключает платёж из сверки.
+    /// Занятые в текущей выписке платежи определяет план по её отпечаткам.
+    package static func postings(in batchIDs: Set<UUID>) -> Self {
+        var query = Self()
+        query.importBatchIDs = batchIDs
+        return query
+    }
+
     public init(interval: DateInterval? = nil, accountID: Account.ID? = nil, limit: Int? = nil) {
         self.interval = interval
         self.accountID = accountID
@@ -36,6 +44,36 @@ public enum TransactionReviewError: Error {
     case changed
 }
 
+/// Отпечатки счёта в одном снимке базы. Только подтверждённая пользователем
+/// связь указывает на пересечение форматов. Обычный точный дубль этого не доказывает.
+public struct ImportFingerprints: Equatable, Sendable {
+    /// Несколько выписок могут по-разному описывать один исходный платёж.
+    /// Сохраняем ID партии для обнаружения отката и повторного подтверждения.
+    public struct Confirmation: Equatable, Sendable {
+        public let transactionID: FinanceTransaction.ID
+        public let originalFingerprint: String?
+        public let batchID: UUID
+
+        public init(transactionID: FinanceTransaction.ID, originalFingerprint: String?, batchID: UUID) {
+            self.transactionID = transactionID
+            self.originalFingerprint = originalFingerprint
+            self.batchID = batchID
+        }
+    }
+
+    /// Собственные отпечатки операций, в том числе удалённых пользователем.
+    public let exact: Set<String>
+    /// Дополнительный отпечаток → платёж, с которым пользователь сверил строку.
+    public let confirmed: [String: Confirmation]
+
+    public init(exact: Set<String> = [], confirmed: [String: Confirmation] = [:]) {
+        self.exact = exact
+        self.confirmed = confirmed
+    }
+
+    package var all: Set<String> { exact.union(confirmed.keys) }
+}
+
 public protocol TransactionRepository: Sendable {
     func observeTransactions(_ query: TransactionQuery) -> AsyncThrowingStream<[FinanceTransaction], any Error>
     func transactions(_ query: TransactionQuery) async throws -> [FinanceTransaction]
@@ -52,6 +90,8 @@ public protocol TransactionRepository: Sendable {
     /// Отпечатки операций счёта для дедупликации при импорте, включая удалённые:
     /// удалённая пользователем операция не возвращается при импорте пересекающейся выписки.
     func fingerprints(accountID: Account.ID) async throws -> Set<String>
+    /// Разделяет отпечатки операций и решения о повторах для планирования импорта.
+    func importFingerprints(accountID: Account.ID) async throws -> ImportFingerprints
     /// Дата самой ранней неудалённой операции счёта, `nil`, если операций нет.
     func earliestBookedAt(accountID: Account.ID) async throws -> Date?
     /// Ставит категории только тем операциям, которые всё ещё её ждут: без категории, не закреплённым,
@@ -66,6 +106,11 @@ public protocol TransactionRepository: Sendable {
 }
 
 public extension TransactionRepository {
+    /// У хранилищ без истории сверок все сохранённые отпечатки принадлежат операциям.
+    func importFingerprints(accountID: Account.ID) async throws -> ImportFingerprints {
+        ImportFingerprints(exact: try await fingerprints(accountID: accountID))
+    }
+
     func saveReview(_ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction], rule: CategoryRule?) async throws {
         try await saveReview(transactions, replacing: originals, rule: rule, checking: [])
     }
@@ -121,21 +166,35 @@ public struct TransferLink: Hashable, Sendable {
 public struct ImportSnapshot: Sendable {
     /// Счёт до пересчёта начального остатка. Для нового счёта значение равно `nil`.
     public let account: Account?
-    /// Отпечатки всего счёта, включая удалённые операции и строки вне периода выписки.
+    /// Собственные отпечатки всего счёта, включая удалённые строки и даты вне выписки.
+    /// Другие подтверждённые описания того же платежа проверяются отдельно.
     public let fingerprints: Set<String>
+    /// При изменении связи состав отпечатков может остаться прежним.
+    package let confirmedPostings: [String: ImportFingerprints.Confirmation]
+    /// Исходные операции, уже зачтённые по подтверждённому отпечатку в этой загрузке.
+    package let usedPostingIDs: Set<FinanceTransaction.ID>
     /// Первая дата среди действующих операций. Удалённые строки не ограничивают период.
     public let earliest: Date?
     public let relatedAccounts: Set<Account>
     public let supersededHolds: [FinanceTransaction]
     /// nil — форматы банка не пересекаются. Пустое множество — пересечений в превью не было.
     package var acceptedOverlap: Set<UUID>?
+    /// Исходные операции всех показанных партий. Сверяем и невыбранные строки:
+    /// новая покупка той же суммы может превратить однозначную пару в спорную.
+    package var reviewedPostings: Set<FinanceTransaction>?
+    /// ID сохранённого платежа → пропущенная строка второй выписки, до построения связей.
+    package var excludedPostings: [FinanceTransaction.ID: FinanceTransaction] = [:]
 
     public init(
         account: Account?, fingerprints: Set<String>, earliest: Date?,
-        relatedAccounts: Set<Account>, supersededHolds: [FinanceTransaction]
+        relatedAccounts: Set<Account>, supersededHolds: [FinanceTransaction],
+        confirmedPostings: [String: ImportFingerprints.Confirmation] = [:],
+        usedPostingIDs: Set<FinanceTransaction.ID> = []
     ) {
         self.account = account
         self.fingerprints = fingerprints
+        self.confirmedPostings = confirmedPostings
+        self.usedPostingIDs = usedPostingIDs
         self.earliest = earliest
         self.relatedAccounts = relatedAccounts
         self.supersededHolds = supersededHolds
@@ -157,6 +216,8 @@ public protocol ImportRepository: Sendable {
     /// не трогается). Если такая операция за это время удалена, уже связана или пользователь
     /// закрепил её категорию, бросает
     /// `ImportCommitError.transactionChanged`, и не сохраняется ничего.
+    /// Подтверждённые в снимке повторы сохраняются как дополнительные отпечатки,
+    /// без второй операции. Откат любой из двух партий освобождает такую пару.
     /// Холды из `supersededHolds` (проведённые или отменённые банком) удаляются; если какой-то
     /// из них уже удалён или проведён, тоже `ImportCommitError.transactionChanged`.
     func commitImport(
@@ -176,7 +237,8 @@ public protocol ImportRepository: Sendable {
     /// удалённых пользователем вручную до отката: после повторной загрузки они вернутся.
     /// Операции других выписок, связанные с ней переводом, снова становятся расходом или доходом.
     /// Если импорт заменил начальный остаток счёта и остаток с тех пор не менялся, возвращается прежний.
-    /// Холды, которые удалил импорт, возвращаются.
+    /// Холды, которые удалил импорт, возвращаются. Решения о повторах,
+    /// связанные с платежами партии или принятые при её импорте, снимаются.
     /// - Returns: операции других выписок, с которых снят перевод. Категорию при связи они потеряли,
     ///   и её стоит проставить заново по правилам.
     @discardableResult

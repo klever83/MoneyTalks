@@ -103,8 +103,12 @@ public struct ImportScreen: View {
                 Label("Импорт завершён", systemImage: "checkmark.circle")
             } description: {
                 Text("Добавлено операций: \(imported)")
+                if let plan = model.plan, !plan.excludedPostings.isEmpty {
+                    Text("Пропущено по вашему выбору: \(plan.excludedPostings.count)")
+                    Text(plan.account.name)
+                }
             } actions: {
-                if let onReviewCategories {
+                if model.plan?.onlyPostingDecisions != true, let onReviewCategories {
                     Button("Разложить по категориям") {
                         model.reset()
                         onReviewCategories()
@@ -136,8 +140,14 @@ public struct ImportScreen: View {
                 Button("Отмена") { model.reset() }
             }
             ToolbarItem(placement: .confirmationAction) {
-                Button("Импортировать") {
+                Button {
                     Task { await model.confirm() }
+                } label: {
+                    if model.plan?.onlyPostingDecisions == true {
+                        Text("Сохранить выбор")
+                    } else {
+                        Text("Импортировать")
+                    }
                 }
                 .disabled(model.overlapBlocksImport || model.isPlanning || model.plan?.hasChanges != true)
             }
@@ -196,7 +206,7 @@ private struct SupportedBanksView: View {
             }
             Section("Поддерживаемые банки") {
                 ForEach(banks, id: \.id) { bank in
-                    Text(bank.name)
+                    Text(bank.displayName)
                 }
             }
         }
@@ -215,7 +225,11 @@ private struct SupportedBanksView: View {
                 }
             }
         } message: { batch in
-            Text("Операции из «\(batch.fileName)» (\(batch.transactionCount)) будут удалены. Переводы с операциями других выписок снимутся.")
+            if batch.transactionCount == 0, batch.duplicateCount > 0 {
+                Text("При повторной загрузке «\(batch.fileName)» пропущенные платежи снова можно будет выбрать.")
+            } else {
+                Text("Операции из «\(batch.fileName)» (\(batch.transactionCount)) будут удалены. Переводы с операциями других выписок снимутся.")
+            }
         }
     }
 }
@@ -236,6 +250,10 @@ private struct BatchRow: View {
             Text(batch.importedAt, format: .dateTime.day().month().year().hour().minute())
                 + Text(" · ")
                 + Text("операций: \(batch.transactionCount)")
+            if batch.duplicateCount > 0 {
+                Text("Пропущено повторов: \(batch.duplicateCount)")
+                    .foregroundStyle(.secondary)
+            }
         }
         .font(.subheadline)
     }
@@ -250,7 +268,7 @@ struct ImportPreviewView: View {
     var body: some View {
         List {
             Section {
-                LabeledContent("Банк", value: plan.bank.name)
+                LabeledContent("Банк", value: plan.bank.displayName)
                 LabeledContent("Файл", value: fileName)
                 if let period = plan.statement.period {
                     LabeledContent("Период") {
@@ -273,7 +291,7 @@ struct ImportPreviewView: View {
                     .font(.footnote)
                     .foregroundStyle(.orange)
                 }
-                if plan.updatesOpeningBalance {
+                if plan.hasChanges && plan.updatesOpeningBalance {
                     Text("Выписка начинается раньше операций счёта: начальный остаток счёта возьмётся из неё.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -282,34 +300,6 @@ struct ImportPreviewView: View {
                     Text("Между концом выписки и первой операцией счёта больше недели. Если за это время были операции, остаток сойдётся после импорта недостающего периода.")
                         .font(.footnote)
                         .foregroundStyle(.orange)
-                }
-            }
-
-            if !model.overlaps.isEmpty {
-                Section("Возможны дубли") {
-                    Label("За этот период уже есть импорт. Выписки по счёту и по контракту могут содержать одни и те же платежи с разными датами и описаниями.",
-                          systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
-                    let counts = model.postingCounts
-                    ForEach(model.overlaps) { batch in
-                        VStack(alignment: .leading) {
-                            Text(model.accountName(for: batch))
-                            if let count = counts[batch.id] {
-                                Text("Совпадений по сумме и дню проведения: \(count). Проверьте их перед импортом.")
-                                    .fontWeight(.medium)
-                            }
-                            if let period = batch.period {
-                                Text(period.start, format: .dateTime.day().month().year())
-                                    + Text(" – ")
-                                    + Text(period.end, format: .dateTime.day().month().year())
-                            }
-                        }
-                        .font(.footnote)
-                    }
-                    Toggle("Я проверил счета и хочу продолжить импорт", isOn: Binding(
-                        get: { model.overlapAccepted },
-                        set: { model.overlapAccepted = $0 }
-                    ))
                 }
             }
 
@@ -329,8 +319,40 @@ struct ImportPreviewView: View {
                 .labelsHidden()
             }
 
+            if let previous = model.previousFileAccount, model.target != .existing(previous.id) {
+                Section {
+                    Text("Этот файл уже загружен на счёт «\(previous.name)». Выберите его для повторного импорта.")
+                    Button("Выбрать счёт «\(previous.name)»") {
+                        Task { await model.setTarget(.existing(previous.id)) }
+                    }
+                }
+            } else if !model.overlaps.isEmpty {
+                PostingReviewSections(model: model, plan: plan)
+            }
+
             Section("Итог") {
                 LabeledContent("Новых операций", value: plan.newTransactions.count, format: .number)
+                if !plan.excludedPostings.isEmpty {
+                    LabeledContent("Пропущено по вашему выбору", value: plan.excludedPostings.count, format: .number)
+                    if plan.onlyPostingDecisions {
+                        Text("Сохраним только выбор. Операции и остаток на счёте не изменятся.")
+                            .font(.footnote)
+                    }
+                }
+                if let review = model.postingMatches, review.possibleCount > model.postingSelection.count {
+                    LabeledContent("Возможных повторов к добавлению",
+                                   value: review.possibleCount - model.postingSelection.count, format: .number)
+                        .foregroundStyle(.orange)
+                }
+                if let proposed = plan.proposedOpeningBalance, let original = plan.snapshot.account {
+                    Toggle(isOn: Binding(
+                        get: { plan.updatesOpeningBalance },
+                        set: { model.setOpeningBalanceFromStatement($0) }
+                    )) {
+                        Text("Заменить начальный остаток")
+                        Text(original.openingBalance.formatted()) + Text(" → ") + Text(proposed.formatted())
+                    }
+                }
                 if plan.newHoldCount > 0 {
                     LabeledContent("Из них в обработке", value: plan.newHoldCount, format: .number)
                 }
@@ -350,6 +372,22 @@ struct ImportPreviewView: View {
                 let cash = plan.links.filter { $0.kind == .cash && !$0.isExcluded }.count
                 if cash > 0 {
                     LabeledContent("Снятие наличных", value: cash, format: .number)
+                }
+            }
+
+            if !model.overlaps.isEmpty, model.previousFileAccount == nil || model.previousFileAccount?.id == plan.account.id {
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { model.overlapAccepted },
+                        set: { model.overlapAccepted = $0 }
+                    )) {
+                        if plan.isNewAccount {
+                            Text("Это другой счёт. Создать новый счёт «\(plan.account.name)»")
+                        } else {
+                            Text("Я проверил платежи и подтверждаю итог для счёта «\(plan.account.name)»")
+                        }
+                    }
+                    .disabled(model.isPlanning || (model.postingQuery != nil && model.postingMatches == nil))
                 }
             }
 
@@ -379,9 +417,11 @@ struct ImportPreviewView: View {
                 }
             }
 
-            Section("Операции") {
-                ForEach(plan.newTransactions) { transaction in
-                    PreviewRow(model: model, transaction: transaction)
+            if !plan.newTransactions.isEmpty {
+                Section("Операции") {
+                    ForEach(plan.newTransactions) { transaction in
+                        PreviewRow(model: model, transaction: transaction)
+                    }
                 }
             }
         }

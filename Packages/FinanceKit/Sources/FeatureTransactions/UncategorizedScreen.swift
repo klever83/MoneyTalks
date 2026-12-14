@@ -15,6 +15,11 @@ final class UncategorizedViewModel {
     private(set) var progress: QuickReview.Progress?
     /// Операции уже прочитаны из базы: до этого очередь анкеты пустая не потому, что всё разложено.
     private(set) var isLoaded = false
+    /// Последний полный снимок подписки. Для доли трат нужны и уже разобранные покупки.
+    @ObservationIgnored private var observed: [FinanceTransaction] = []
+    private typealias Answer = (original: FinanceTransaction, saved: FinanceTransaction)
+    /// Подтверждённые базой ответы, для которых подписка пока возвращает исходные строки.
+    @ObservationIgnored private var confirmed: [FinanceTransaction.ID: Answer] = [:]
     /// Подсказки по тому же мерчанту из других банков: собираются один раз на изменение операций,
     /// а не на каждой карточке анкеты.
     @ObservationIgnored private var suggestionIndex = QuickReview.SuggestionIndex([])
@@ -59,6 +64,7 @@ final class UncategorizedViewModel {
         defaults.set(stored, forKey: Self.snoozeKey)
     }
 
+    /// После успешной записи исключает выбранные платежи из расходов и очереди вопросов.
     @discardableResult
     func markAsTransfers(_ channel: QuickReview.ChannelGroup) async -> Bool {
         await save(QuickReview.markAsTransfers(channel), replacing: channel.transactions)
@@ -70,17 +76,23 @@ final class UncategorizedViewModel {
         return String(localized: "Операций: \(channel.transactions.count), на сумму \(sum). Они не попадут в расходы. Отметку можно снять в карточке операции: «Это не перевод».")
     }
 
+    /// Закрепляет категорию только за выбранными платежами и сразу обновляет итог.
     @discardableResult
     func assign(_ channel: QuickReview.ChannelGroup, to categoryID: FinanceCategory.ID) async -> Bool {
         await save(QuickReview.assign(channel, to: categoryID), replacing: channel.transactions)
     }
 
+    /// Возвращает успех только после записи и обновления итога. При ошибке карточка остаётся для повтора.
     private func save(
         _ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction],
         rule: CategoryRule? = nil, checking dependencies: [FinanceTransaction] = []
     ) async -> Bool {
         do {
             try await transactionRepository.saveReview(transactions, replacing: originals, rule: rule, checking: dependencies)
+            for (original, saved) in zip(originals, transactions) {
+                confirmed[original.id] = (original, saved)
+            }
+            refresh(afterSave: true)
             return true
         } catch TransactionReviewError.changed {
             errorMessage = String(localized: "Операции изменились. Откройте список заново.")
@@ -97,19 +109,44 @@ final class UncategorizedViewModel {
 
     func observe() async {
         do {
-            // Для подсказок и возвратов нужны и уже разобранные покупки.
             for try await items in transactionRepository.observeTransactions(TransactionQuery()) {
-                suggestionIndex = QuickReview.SuggestionIndex(items)
-                groups = UncategorizedReview.groups(items)
-                channels = QuickReview.channelGroups(items)
-                progress = QuickReview.progress(items)
-                isLoaded = true
+                receive(items)
             }
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
+    /// Принимает полный снимок из подписки, включая операции с категорией.
+    func receive(_ items: [FinanceTransaction]) {
+        observed = items
+        refresh()
+        isLoaded = true
+    }
+
+    /// Применяет ответ только к точной копии исходной строки. Следующая правка, отмена
+    /// перевода или удаление из базы имеют приоритет над уже показанным ответом.
+    private func refresh(afterSave: Bool = false) {
+        var items = observed
+        if !confirmed.isEmpty {
+            var pending: [FinanceTransaction.ID: Answer] = [:]
+            for index in items.indices {
+                let item = items[index]
+                guard let answer = confirmed[item.id], item == answer.original else { continue }
+                items[index] = answer.saved
+                pending[item.id] = answer
+            }
+            confirmed = pending
+        }
+        // Если подписка опередила возврат из saveReview, итог уже пересчитан.
+        if afterSave && confirmed.isEmpty { return }
+        suggestionIndex = QuickReview.SuggestionIndex(items)
+        groups = UncategorizedReview.groups(items)
+        channels = QuickReview.channelGroups(items)
+        progress = QuickReview.progress(items)
+    }
+
+    /// Сохраняет ответ по группе и обновляет итог до перехода к следующей карточке.
     @discardableResult
     func assign(_ group: UncategorizedReview.Group, to categoryID: FinanceCategory.ID, always: Bool) async -> Bool {
         do {
