@@ -2871,6 +2871,36 @@
         }
       }
     },
+    "Возможны дубли": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Possible duplicates"
+          }
+        }
+      }
+    },
+    "За этот период уже есть импорт. Выписки по счёту и по контракту могут содержать одни и те же платежи с разными датами и описаниями.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This period overlaps a previous import. Account and contract statements may list the same payments with different dates and descriptions."
+          }
+        }
+      }
+    },
+    "Я проверил счета и хочу продолжить импорт": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I checked the accounts and want to continue importing"
+          }
+        }
+      }
+    },
     "Не удалось открыть базу данных. Повторите попытку или выберите резервную копию. Перед заменой приложение проверит файл.": {
       "localizations": {
         "en": {
