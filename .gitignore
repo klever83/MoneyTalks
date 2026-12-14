@@ -14,14 +14,10 @@ build/
 # Реальные выписки не коммитим. Файлы выписок игнорируются везде (белый список),
 # кроме обезличенных фикстур в Tests/**/Fixtures.
 statements-private/
-*.csv
-*.CSV
-*.xlsx
-*.XLSX
-*.xls
-*.XLS
-*.pdf
-*.PDF
+*.[cC][sS][vV]
+*.[xX][lL][sS][xX]
+*.[xX][lL][sS]
+*.[pP][dD][fF]
 !Packages/FinanceKit/Tests/**/Fixtures/**
 # Векторные картинки в asset catalog Xcode хранит как .pdf.
-!**/*.xcassets/**
+!**/*.xcassets/**/*.[pP][dD][fF]
