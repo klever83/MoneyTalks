@@ -487,17 +487,19 @@ struct StatementWrapTests {
     @Test("Оба действующих холда заменяются даже при смене номера повтора",
           arguments: [false, true], [false, true])
     func repeatedDeferredPurchaseTwoHolds(offset: Bool, legacyName: Bool) throws {
-        for distinctMCC in [false, true] {
-            try checkTwoHolds(offset: offset, legacyName: legacyName, distinctMCC: distinctMCC)
-        }
+        try checkTwoHolds(offset: offset, legacyName: legacyName, distinctMCC: false)
+        try checkTwoHolds(offset: offset, legacyName: legacyName, distinctMCC: true)
+        try checkTwoHolds(offset: offset, legacyName: legacyName, distinctMCC: false, foreign: true)
     }
 
-    private func checkTwoHolds(offset: Bool, legacyName: Bool, distinctMCC: Bool) throws {
+    private func checkTwoHolds(offset: Bool, legacyName: Bool, distinctMCC: Bool, foreign: Bool = false) throws {
         var complete = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
         let (account, _, _) = try previousHold(in: complete)
         if distinctMCC { complete.rows[2].mcc = 5411 }
+        if foreign { complete.rows[2].originalAmount = Money(minorUnits: -401, currency: .usd) }
         let source = complete.rows[2]
         let extra = ParsedRow(bookedAt: source.bookedAt, amount: source.amount,
+                              originalAmount: foreign ? Money(minorUnits: -402, currency: .usd) : nil,
                               description: legacyName ? "PART-EAST SOUTH PART-SOUTH" : source.description,
                               mcc: distinctMCC ? 5912 : nil)
         complete.rows.append(extra)
@@ -511,7 +513,8 @@ struct StatementWrapTests {
         var previous = Set(history)
         let holds = [2, 3].map { index in
             FinanceTransaction(accountID: account.id, bookedAt: old[index].bookedAt, amount: old[index].amount,
-                               merchantRaw: old[index].description, mcc: old[index].mcc, source: .imported,
+                               originalAmount: old[index].originalAmount, merchantRaw: old[index].description,
+                               mcc: old[index].mcc, source: .imported,
                                fingerprint: history[index], isPending: true)
         }
         func plan(_ active: [FinanceTransaction]) -> ImportPlan {
@@ -542,6 +545,36 @@ struct StatementWrapTests {
             #expect(finalPosting.newTransactions.map(\.mcc) == [complete.rows[waiting].mcc])
             previous.formUnion(finalPosting.transactionsToSave.compactMap(\.fingerprint))
             #expect(plan(partial.newTransactions + finalPosting.newTransactions).transactionsToSave.isEmpty)
+            previous = initial
+        }
+        // Обновление приложения могло произойти уже после проведения
+        // одной из двух покупок. Обе исходные строки тогда из старой версии.
+        for waiting in [2, 3] {
+            let posted = 5 - waiting
+            var mixed = old
+            mixed[posted].isPending = false
+            let history = ImportDeduplicator.fingerprints(for: mixed, accountID: account.id)
+            let initial = previous
+            previous = Set(history)
+            let active = [2, 3].map { index in
+                var item = holds[index - 2]
+                item.isPending = mixed[index].isPending
+                item.fingerprint = history[index]
+                return item
+            }
+            let date = complete.rows[posted].bookedAt
+            complete.rows[posted].bookedAt = mixed[posted].bookedAt
+            let posting = plan(active)
+            #expect(posting.replacedHolds.map(\.id) == [active[waiting - 2].id])
+            #expect(posting.newTransactions.count == 1)
+            if distinctMCC || foreign {
+                #expect(posting.newTransactions.map(\.merchantRaw) == [complete.rows[waiting].description])
+                #expect(posting.newTransactions.map(\.mcc) == [complete.rows[waiting].mcc])
+                #expect(posting.newTransactions.map(\.originalAmount) == [complete.rows[waiting].originalAmount])
+            }
+            previous.formUnion(posting.transactionsToSave.compactMap(\.fingerprint))
+            #expect(plan([active[posted - 2]] + posting.newTransactions).transactionsToSave.isEmpty)
+            complete.rows[posted].bookedAt = date
             previous = initial
         }
         let first = plan(holds)

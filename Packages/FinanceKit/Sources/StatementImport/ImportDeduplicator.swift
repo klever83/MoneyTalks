@@ -173,8 +173,25 @@ public enum ImportDeduplicator {
         }
         // Удалённая строка защищает от дублей, но не должна подменять
         // описание при поиске действующего холда.
-        let active = accountHistory.map { Set($0.compactMap { $0.deletedAt == nil ? $0.fingerprint : nil }) }
-        let currentKeys = Set(current)
+        let saved = accountHistory.map { transactions in
+            transactions.reduce(into: [String: FinanceTransaction]()) { result, item in
+                if item.deletedAt == nil, let key = item.fingerprint { result[key] = item }
+            }
+        }
+        let currentIndex = Dictionary(zip(current, rows.indices), uniquingKeysWith: { first, _ in first })
+        // Отпечаток не включает MCC и сумму в исходной валюте. Эти поля
+        // различают покупку, проведённую до обновления, и соседний холд.
+        func compatible(_ row: ParsedRow, _ item: FinanceTransaction) -> Bool {
+            if let a = row.mcc, let b = item.mcc, a != b { return false }
+            if let a = row.originalAmount, let b = item.originalAmount { return a == b }
+            return row.amount == item.amount
+        }
+        func hasSeparateHold(at index: Int, key: String) -> Bool {
+            guard !rows[index].isPending, let other = currentIndex[key], other != index,
+                  let hold = saved?["p" + key], hold.isPending, compatible(rows[index], hold) else { return false }
+            if let posted = saved?[key], !compatible(rows[other], posted) { return false }
+            return true
+        }
         for indices in boundaries.values where indices.count >= 2 {
             // В соседней строке мог поменяться статус. Старый холд подтверждает
             // перенос, но проведённая покупка должна пройти обычную замену холда.
@@ -188,9 +205,7 @@ public enum ImportDeduplicator {
                 // Если сначала провели соседнюю покупку, она могла занять
                 // прежний ключ этой строки. Не забираем у неё точный дубль,
                 // пока по старому ключу ещё есть отдельный действующий холд.
-                let pending = !rows[index].isPending && key != current[index]
-                    && currentKeys.contains(key) && active?.contains("p" + key) == true
-                if existing.contains(key) && !pending {
+                if existing.contains(key) && !hasSeparateHold(at: index, key: key) {
                     selected[index] = previousRows[index]
                     paired.insert(index)
                 } else {
@@ -227,6 +242,7 @@ public enum ImportDeduplicator {
         result.uncertain.subtract(paired)
         result.uncertain.subtract(changedStatus)
         guard !changedStatus.isEmpty else { return corrected }
+        let active = saved.map { Set($0.keys) }
         var comparison = selected
         if let active {
             reservePendingRepeats(
