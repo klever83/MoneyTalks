@@ -128,9 +128,16 @@ public struct TransferLink: Hashable, Sendable {
 }
 
 /// Состояние, по которому построено превью. Проверяется в транзакции до первой записи.
+///
+/// Снимок описывает исходные данные, а не результат планирования. При ошибке
+/// `ImportCommitError.stalePreview` заново прочитайте историю и постройте план.
+/// Подмена снимка при сохранении старого плана скрыла бы изменения пользователя.
 public struct ImportSnapshot: Sendable {
+    /// Счёт до пересчёта начального остатка. Для нового счёта значение равно `nil`.
     public let account: Account?
+    /// Отпечатки всего счёта, включая удалённые операции и строки вне периода выписки.
     public let fingerprints: Set<String>
+    /// Первая дата среди действующих операций. Удалённые строки не ограничивают период.
     public let earliest: Date?
     public let relatedAccounts: Set<Account>
     public let supersededHolds: [FinanceTransaction]
