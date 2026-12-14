@@ -62,6 +62,7 @@ extension AppDatabase {
                 try validateContents(db, migrator: migrator)
                 try validateRecords(db)
             }
+            try source.write { db in try repairBrokenTransferPairs(in: db) }
             return source
         } catch let error as BackupError {
             throw error

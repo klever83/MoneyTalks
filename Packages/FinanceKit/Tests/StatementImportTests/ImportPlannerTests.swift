@@ -29,6 +29,55 @@ struct ImportPlannerTests {
         )
     }
 
+    @Test("Неполная выписка не добавляет третье списание между двумя одинаковыми холдами")
+    func ambiguousIncomplete() throws {
+        let account = Account(name: "Карта", kind: .card, currency: .byn)
+        let payment = row(-500, "SHOP", hours: 11)
+        let holds = [10.0, 12.0].map { hour in
+            FinanceTransaction(accountID: account.id, bookedAt: start.addingTimeInterval(hour * 3_600),
+                               amount: payment.amount, merchantRaw: "SHOP", source: .imported, isPending: true)
+        }
+        let input = ParsedStatement(accountHint: AccountHint(currency: .byn),
+                                    rows: [payment, row(-700, "CAFE", hours: 13)],
+                                    warnings: [.init(line: 3, message: "Неверная дата")])
+        let plan = ImportPlanner.plan(
+            statement: input, bank: bank, account: account, isNewAccount: false,
+            existingFingerprints: [], existingAccounts: [account], earliestTransactionDate: start,
+            recentTransactions: [], accountTransactions: holds, walletName: "Наличные"
+        )
+        #expect(plan.newTransactions.map(\.merchantRaw) == ["CAFE"])
+        #expect(plan.duplicates == 0 && plan.supersededHolds.isEmpty)
+        #expect(plan.snapshot.supersededHolds.isEmpty)
+        #expect(plan.statement.warnings.last?.message.contains("Отложены") == true)
+    }
+
+    @Test("При одних дублях можно подтвердить отмену старого холда, пустой повтор не сохраняется")
+    func onlyCancelledHold() {
+        let account = Account(name: "Карта", kind: .card, currency: .byn)
+        let payment = row(-250, "SHOP", hours: 24)
+        let statement = ParsedStatement(accountHint: AccountHint(currency: .byn),
+            period: DateInterval(start: start, duration: 40 * 86_400), rows: [payment])
+        let old = FinanceTransaction(accountID: account.id, bookedAt: start, amount: payment.amount,
+                                     merchantRaw: "CAFE", source: .imported, isPending: true)
+        func plan(_ holds: [FinanceTransaction], incomplete: Bool = false) -> ImportPlan {
+            var input = statement
+            input.warnings = [ParseWarning(line: nil, message: "Холд загружен", isInformational: true)]
+            if incomplete { input.warnings.append(ParseWarning(line: 2, message: "Не удалось разобрать операцию")) }
+            return ImportPlanner.plan(
+                statement: input, bank: bank, account: account, isNewAccount: false,
+                existingFingerprints: [ImportDeduplicator.fingerprint(for: payment, accountID: account.id, occurrence: 0)],
+                existingAccounts: [account], earliestTransactionDate: start,
+                recentTransactions: [], accountTransactions: holds, walletName: "Наличные"
+            )
+        }
+        let result = plan([old])
+        #expect(result.newTransactions.isEmpty && result.hasChanges)
+        #expect(result.supersededHolds == [old.id])
+        #expect(!plan([]).hasChanges)
+        let incomplete = plan([old], incomplete: true)
+        #expect(incomplete.cancelledHolds.isEmpty && !incomplete.hasChanges)
+    }
+
     @Test("Счёт находится по банку, валюте и последним цифрам")
     func matchesAccount() {
         let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "by.test", maskedNumber: "•• 4321")
