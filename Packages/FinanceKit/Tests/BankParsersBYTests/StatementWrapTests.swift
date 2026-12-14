@@ -338,13 +338,19 @@ struct StatementWrapTests {
     func signAboveDate(_ minus: String, _ bothColumns: Bool) throws {
         for headerless in [true, false] {
             try checkSigns(minus, bothColumns, headerless)
+            if !headerless { try checkSigns(minus, bothColumns, headerless, amountBelow: true) }
         }
     }
 
-    private func checkSigns(_ minus: String, _ bothColumns: Bool, _ headerless: Bool) throws {
+    private func checkSigns(_ minus: String, _ bothColumns: Bool, _ headerless: Bool, amountBelow: Bool = false) throws {
         var pdf = fixture(.bnb, .amountWrap)
         let i = try #require(pdf.pages[2].firstIndex { $0.x == 379 && $0.text == "- 0.01" })
         pdf.pages[2][i].text = "0.01"
+        if amountBelow {
+            pdf.pages[2][i].y = 130
+            let code = try #require(pdf.pages[2].firstIndex { $0.x == 384 && $0.text == "BYN" })
+            pdf.pages[2][code].y = 140
+        }
         pdf.text(minus, x: 379, y: 110)
         if bothColumns {
             let amount = try #require(pdf.pages[2].firstIndex { $0.x == 325 && $0.text == "-0.01" })

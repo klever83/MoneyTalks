@@ -162,30 +162,29 @@ struct PagedStatementTable {
     ) -> Int {
         guard first > 0, first < lines.endIndex else { return first }
         var start = first
-        if !amountColumns.isEmpty {
-            // До первой даты БНБ в одной строке могут оказаться продавец и страна,
-            // а знаки денежных колонок — выше или ниже неё. Ни одна из этих строк
-            // не должна помешать поиску знака в другой колонке.
-            let amounts = cells(first)
-            let lowerBound = centerColumn == nil ? 0 : first - 1
-            for i in lowerBound..<first {
-                let upper = cells(i)
-                if amountColumns.contains(where: { ["-", "−", "+"].contains(upper[$0]) && !amounts[$0].isEmpty }) {
-                    start = i
-                    break
+        if centerColumn == nil, !amountColumns.isEmpty {
+            // БНБ. При наличии шапки все фрагменты денежных колонок перед датой
+            // относятся к первой операции. Сама сумма может оказаться под датой.
+            start = (0..<first).first { index in
+                let upper = cells(index)
+                return amountColumns.contains { !upper[$0].isEmpty }
+            } ?? first
+            // Если предыдущая таблица закончилась раньше нижнего поля,
+            // соседние строки над знаком или датой тоже относятся к новой покупке.
+            if pageEndingAtBottom?.index != pageIndex - 1 {
+                while start > 0 {
+                    let above = lines[start - 1].frame
+                    guard lines[start].frame.minY - above.maxY <= above.height else { break }
+                    start -= 1
                 }
             }
-            if start < first {
-                // Если предыдущая таблица закончилась раньше нижнего поля,
-                // соседние строки над знаком тоже принадлежат первой операции.
-                if centerColumn == nil, pageEndingAtBottom?.index != pageIndex - 1 {
-                    while start > 0 {
-                        let above = lines[start - 1].frame
-                        guard lines[start].frame.minY - above.maxY <= above.height else { break }
-                        start -= 1
-                    }
-                }
-                return start
+            return start
+        }
+        if !amountColumns.isEmpty {
+            let upper = cells(first - 1)
+            let amounts = cells(first)
+            if amountColumns.contains(where: { ["-", "−", "+"].contains(upper[$0]) && !amounts[$0].isEmpty }) {
+                return first - 1
             }
         }
         guard let centerColumn else { return first }

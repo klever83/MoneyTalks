@@ -237,9 +237,10 @@ struct BNBBankParserTests {
         #expect(!statement.warnings.contains { $0.message.contains("Импорт неполный") })
     }
 
-    @Test("Название над первой датой сохраняется и при обычной записи сумм")
-    func placeAboveDate() throws {
+    @Test("Название над первой датой сохраняется и при обычной записи сумм", arguments: [false, true])
+    func placeAboveDate(header: Bool) throws {
         var pdf = Self.continuation(netZero: false)
+        if header { pdf.pages[2] += Self.statement().pages[2].filter { $0.y < 90 } }
         pdf.text("SHOP", x: 263, y: 110)
         let statement = try Self.parse(pdf)
         #expect(statement.rows.last?.description == "SHOP SOUTH PART-SOUTH")
