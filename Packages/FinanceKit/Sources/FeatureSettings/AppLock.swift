@@ -106,10 +106,13 @@ public final class AppLock {
 
     /// Событие извне ждёт активной сцены. Проверяем доступ при каждом чтении,
     /// в том числе когда отложенная задача импорта уже создана.
-    package func protectedBinding<Value>(_ source: Binding<Value?>) -> Binding<Value?> {
+    package func nextFile(in queue: Binding<[URL]>) -> Binding<URL?> {
         Binding(
-            get: { self.canInteract ? source.wrappedValue : nil },
-            set: { if self.canInteract { source.wrappedValue = $0 } }
+            get: { self.canInteract ? queue.wrappedValue.first : nil },
+            set: { value in
+                guard self.canInteract, value == nil, !queue.wrappedValue.isEmpty else { return }
+                queue.wrappedValue.removeFirst()
+            }
         )
     }
 

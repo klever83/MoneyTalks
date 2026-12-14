@@ -53,6 +53,7 @@ public struct ImportScreen: View {
         .errorAlert($model.errorMessage)
         .onChange(of: incomingFile, initial: true) { openIncomingFile() }
         .onChange(of: model.phase) { openIncomingFile() }
+        .onChange(of: isPickingFile) { openIncomingFile() }
         .task { await model.observeAccounts() }
         .task { await model.observeBatches() }
     }
@@ -62,7 +63,8 @@ public struct ImportScreen: View {
     private func openIncomingFile() {
         Task {
             // До старта задачи сцена могла снова заблокироваться.
-            guard let url = incomingFile, model.phase != .working else { return }
+            // Следующая выписка не должна подменять превью, выбор банка или результат предыдущей.
+            guard let url = incomingFile, !isPickingFile, model.phase == .idle else { return }
             incomingFile = nil
             await model.open(url, source: .openIn)
         }
@@ -114,7 +116,11 @@ public struct ImportScreen: View {
             } description: {
                 Text(message)
             } actions: {
-                Button("Выбрать другой файл") { isPickingFile = true }
+                if incomingFile != nil {
+                    Button("Импортировать ещё") { model.reset() }
+                } else {
+                    Button("Выбрать другой файл") { isPickingFile = true }
+                }
             }
         }
     }

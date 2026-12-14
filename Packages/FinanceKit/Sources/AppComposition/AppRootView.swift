@@ -16,7 +16,7 @@ public struct AppRootView: View {
     @State private var lock = AppLock()
     @State private var selectedTab = RootTab.overview
     /// Выписка, открытая в MoneyTalks через «Поделиться» или «Открыть в»: её подхватывает вкладка импорта.
-    @State private var incomingFile: URL?
+    @State private var incomingFiles: [URL] = []
     /// Анкета разбора трат, открытая с экрана импорта.
     @State private var isQuickReviewPresented = false
 
@@ -30,7 +30,7 @@ public struct AppRootView: View {
 
     public var body: some View {
         // Пока сцена закрыта, не меняем вкладку и не отдаём файл даже уже открытому импорту.
-        let fileToOpen = lock.protectedBinding($incomingFile)
+        let fileToOpen = lock.nextFile(in: $incomingFiles)
         TabView(selection: $selectedTab) {
             Tab("Обзор", systemImage: "chart.pie", value: .overview) {
                 AnalyticsScreen(
@@ -75,7 +75,7 @@ public struct AppRootView: View {
         }
         .onOpenURL { url in
             guard url.isFileURL else { return }
-            incomingFile = url
+            if !incomingFiles.contains(url) { incomingFiles.append(url) }
         }
         .onChange(of: fileToOpen.wrappedValue) { _, url in
             if url != nil { selectedTab = .import }

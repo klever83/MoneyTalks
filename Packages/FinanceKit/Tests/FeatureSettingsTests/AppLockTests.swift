@@ -188,8 +188,8 @@ struct AppLockTests {
         let lock = AppLock(authenticator: auth, defaults: defaults)
         #expect(!lock.sceneDidChange(to: .background))
         let url = URL(fileURLWithPath: "/test.csv")
-        var pending: URL? = url
-        let file = lock.protectedBinding(Binding(get: { pending }, set: { pending = $0 }))
+        var pending = [url]
+        let file = lock.nextFile(in: Binding(get: { pending }, set: { pending = $0 }))
         await lock.unlock()
         #expect(auth.requests == 0 && file.wrappedValue == nil)
         #expect(lock.sceneDidChange(to: .active))
@@ -204,11 +204,39 @@ struct AppLockTests {
         auth.beforeReply = nil
         #expect(!lock.isLocked && lock.shouldCover && file.wrappedValue == nil)
         file.wrappedValue = nil
-        #expect(pending == url)
+        #expect(pending == [url])
         #expect(!lock.sceneDidChange(to: .active))
         #expect(file.wrappedValue == url && !lock.shouldCover && auth.requests == 1)
         file.wrappedValue = nil
-        #expect(pending == nil)
+        #expect(pending.isEmpty)
+    }
+
+    @Test("Две выписки, полученные до разблокировки, обрабатываются по очереди")
+    func queuedFiles() async {
+        defaults.set(true, forKey: SettingsKey.appLockEnabled)
+        let lock = AppLock(authenticator: FakeAuthenticator(results: [false, true, true]), defaults: defaults)
+        let first = URL(fileURLWithPath: "/one.pdf")
+        let second = URL(fileURLWithPath: "/two.pdf")
+        var pending = [first]
+        let file = lock.nextFile(in: Binding(get: { pending }, set: { pending = $0 }))
+        #expect(lock.sceneDidChange(to: .active))
+        await lock.unlock()
+        pending.append(second)
+        #expect(file.wrappedValue == nil)
+        file.wrappedValue = nil
+        #expect(pending == [first, second])
+        await lock.unlock()
+        #expect(file.wrappedValue == first)
+        file.wrappedValue = nil
+        #expect(file.wrappedValue == second)
+        _ = lock.sceneDidChange(to: .background)
+        file.wrappedValue = nil
+        #expect(pending == [second])
+        #expect(lock.sceneDidChange(to: .active))
+        await lock.unlock()
+        #expect(file.wrappedValue == second)
+        file.wrappedValue = nil
+        #expect(pending.isEmpty && file.wrappedValue == nil)
     }
 
     @Test("Старое подтверждение после повторного сворачивания не снимает защиту")
