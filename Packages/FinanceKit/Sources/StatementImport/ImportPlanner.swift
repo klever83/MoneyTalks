@@ -145,7 +145,7 @@ public enum ImportPlanner {
                 of: &account, from: statement, earliestTransactionDate: earliestTransactionDate
             )
         }
-        let split = ImportDeduplicator.split(statement.rows, accountID: account.id, existing: existingFingerprints)
+        let split = ImportDeduplicator.resolve(statement.rows, accountID: account.id, existing: existingFingerprints)
         var imported = split.new.map { row, fingerprint in
             FinanceTransaction(
                 // Постоянный идентификатор: превью можно пересчитать, а снятые связи останутся теми же.
@@ -170,7 +170,7 @@ public enum ImportPlanner {
         let holds = HoldMatcher.resolve(
             new: imported,
             existing: accountTransactions.filter { $0.accountID == account.id },
-            statementFingerprints: Set(ImportDeduplicator.fingerprints(for: statement.rows, accountID: account.id)),
+            statementFingerprints: split.fingerprints,
             period: statement.period
         )
         imported.removeAll { holds.alreadyPosted.contains($0.id) }

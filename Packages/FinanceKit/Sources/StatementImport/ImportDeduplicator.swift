@@ -48,48 +48,60 @@ public enum ImportDeduplicator {
         accountID: Account.ID,
         existing: Set<String>
     ) -> (new: [(row: ParsedRow, fingerprint: String)], duplicates: [ParsedRow]) {
+        let result = resolve(rows, accountID: accountID, existing: existing)
+        return (result.new, result.duplicates)
+    }
+
+    /// Отпечатки, по которым нашли дубли, нужны также для сверки сохранённых холдов.
+    static func resolve(
+        _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>
+    ) -> (new: [(row: ParsedRow, fingerprint: String)], duplicates: [ParsedRow], fingerprints: Set<String>) {
         var new: [(row: ParsedRow, fingerprint: String)] = []
         var duplicates: [ParsedRow] = []
-        let current = fingerprints(for: rows, accountID: accountID)
-        let legacy = legacyDuplicates(rows, accountID: accountID, current: current, existing: existing)
-        for (index, row) in rows.enumerated() {
-            let fingerprint = current[index]
-            if existing.contains(fingerprint) || legacy.contains(index) {
+        let matched = matchingFingerprints(rows, accountID: accountID, existing: existing)
+        for (row, fingerprint) in zip(rows, matched) {
+            if existing.contains(fingerprint) {
                 duplicates.append(row)
             } else {
                 new.append((row, fingerprint))
             }
         }
-        return (new, duplicates)
+        return (new, duplicates, Set(matched))
     }
 
-    /// До исправления переноса последняя строка места могла попасть в начало
-    /// следующей операции. Принимаем только целые пары старых отпечатков.
-    /// Одно совпадение не доказывает, что вторая покупка уже была в базе.
-    private static func legacyDuplicates(
-        _ rows: [ParsedRow], accountID: Account.ID, current: [String], existing: Set<String>
-    ) -> Set<Int> {
-        guard !existing.isEmpty, rows.contains(where: { $0.previousPageDescription != nil }) else { return [] }
-        let previous = fingerprints(for: rows.map { row in
+    /// В прежнем импорте хвост первой покупки попадал к следующей. Требуем обе
+    /// старые строки на конкретной границе страниц. Считаем повторы после выбора
+    /// описаний, иначе следующая идентичная покупка займёт чужой порядковый номер.
+    private static func matchingFingerprints(
+        _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>
+    ) -> [String] {
+        let current = fingerprints(for: rows, accountID: accountID)
+        guard !existing.isEmpty, rows.contains(where: { $0.previousPageDescription != nil }),
+              !current.allSatisfy(existing.contains) else { return current }
+        let previousRows = rows.map { row in
             var old = row
             old.description = row.previousPageDescription ?? row.description
             old.bookedAt = row.previousPageDate ?? row.bookedAt
             return old
-        }, accountID: accountID)
-        var used = Set(current).intersection(existing)
-        var matches: Set<Int> = []
+        }
+        let previous = fingerprints(for: previousRows, accountID: accountID)
+        var selected = rows
+        var paired: Set<Int> = []
         for i in rows.indices.dropFirst() {
             let j = i - 1
             guard let page = rows[i].previousPageBreak, page == rows[j].previousPageBreak,
                   rows[i].previousPageDescription != nil, rows[j].previousPageDescription != nil,
-                  !existing.contains(current[j]), !existing.contains(current[i]),
-                  existing.contains(previous[j]), existing.contains(previous[i]),
-                  !used.contains(previous[j]), !used.contains(previous[i]) else { continue }
-            used.insert(previous[j])
-            used.insert(previous[i])
-            matches.insert(j)
-            matches.insert(i)
+                  !existing.contains(current[j]) || !existing.contains(current[i]),
+                  existing.contains(previous[j]), existing.contains(previous[i]) else { continue }
+            selected[j] = previousRows[j]
+            selected[i] = previousRows[i]
+            paired.insert(j)
+            paired.insert(i)
         }
-        return matches
+        guard !paired.isEmpty else { return current }
+        let corrected = fingerprints(for: selected, accountID: accountID)
+        // В смешанной истории повтор мог сдвинуться. Не принимаем неполную пару.
+        guard paired.allSatisfy({ existing.contains(corrected[$0]) }) else { return current }
+        return corrected
     }
 }

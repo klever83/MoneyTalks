@@ -174,6 +174,50 @@ struct StatementWrapTests {
         #expect(ImportDeduplicator.split(statement.rows, accountID: account, existing: Set(current)).new.isEmpty)
     }
 
+    @Test("Старое и новое описания не занимают номер следующей одинаковой покупки")
+    func previousVersionRepeated() throws {
+        var rows = try parse(fixture(.alfabank, .pageWrap), bank: .alfabank).rows
+        try #require(rows.count == 3)
+        let repeated = ParsedRow(bookedAt: rows[2].bookedAt, amount: rows[2].amount, description: rows[2].description)
+        rows.append(repeated)
+        var old = rows
+        old[1].description = "EAST"
+        old[2].description = "PART-EAST SOUTH PART-SOUTH"
+        let account = Account.ID()
+        let previous = Set(ImportDeduplicator.fingerprints(for: old, accountID: account))
+        let same = ImportDeduplicator.split(rows, accountID: account, existing: previous)
+        #expect(same.new.isEmpty && same.duplicates.count == 4)
+        let more = ImportDeduplicator.split(rows + [repeated], accountID: account, existing: previous)
+        #expect(more.new.count == 1 && more.duplicates.count == 4)
+        let saved = previous.union(more.new.map(\.fingerprint))
+        #expect(ImportDeduplicator.split(rows + [repeated], accountID: account, existing: saved).new.isEmpty)
+    }
+
+    @Test("Холд со старым отпечатком остаётся в выписке и не заменяется соседней покупкой")
+    func previousVersionHold() throws {
+        var statement = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+        try #require(statement.rows.count == 3)
+        statement.rows[2].isPending = true
+        var old = statement.rows
+        old[1].description = "EAST"
+        old[2].description = "PART-EAST SOUTH PART-SOUTH"
+        let bank = try #require(BankParsersBY.banks.first { $0.id == "by.bnb" })
+        let account = ImportPlanner.proposedAccount(for: statement, bank: bank)
+        let previous = ImportDeduplicator.fingerprints(for: old, accountID: account.id)
+        let hold = FinanceTransaction(accountID: account.id, bookedAt: old[2].bookedAt, amount: old[2].amount,
+                                      merchantRaw: old[2].description, source: .imported, fingerprint: previous[2], isPending: true)
+        statement.rows.append(ParsedRow(bookedAt: old[2].bookedAt.addingTimeInterval(86_400),
+                                        amount: old[2].amount, description: "Новая покупка"))
+        let plan = ImportPlanner.plan(
+            statement: statement, bank: bank, account: account, isNewAccount: false,
+            existingFingerprints: Set(previous), existingAccounts: [account], earliestTransactionDate: old[0].bookedAt,
+            recentTransactions: [], accountTransactions: [hold], walletName: "Наличные"
+        )
+        #expect(plan.duplicates == 3)
+        #expect(plan.newTransactions.map(\.merchantRaw) == ["Новая покупка"])
+        #expect(plan.supersededHolds.isEmpty)
+    }
+
     @Test("Суммы и принадлежность каждого фрагмента описания", arguments: Bank.allCases, Variant.allCases)
     func rows(_ bank: Bank, _ variant: Variant) throws {
         let statement = try parse(fixture(bank, variant), bank: bank)
@@ -181,9 +225,10 @@ struct StatementWrapTests {
         #expect(statement.warnings.isEmpty, "\(statement.warnings)")
     }
 
-    private func checkRows(_ statement: ParsedStatement, bank: Bank, big: Bool = false, hasTail: Bool = true) throws {
+    private func checkRows(_ statement: ParsedStatement, bank: Bank, big: Bool = false, hasTail: Bool = true,
+                           south: String = "SOUTH") throws {
         let east = hasTail ? "EAST PART-EAST" : "EAST"
-        var notes = ["NORTH PART-NORTH", east, "SOUTH PART-SOUTH"]
+        var notes = ["NORTH PART-NORTH", east, "\(south) PART-SOUTH"]
         if bank == .belinvestbank { notes.reverse() }
         if bank == .belarusbank {
             notes = ["Оплата NORTH PART-NORTH", "Возврат \(east)", "Оплата SOUTH PART-SOUTH"]
@@ -272,7 +317,7 @@ struct StatementWrapTests {
     }
 
     @Test("Альфа не присоединяет спорный фрагмент к новой операции и сохраняет её дату",
-          arguments: ["SOUTH", "20261001 SOUTH"])
+          arguments: ["SOUTH", "20261001 Покупка товара SOUTH"])
     func ambiguousCenteredNote(_ note: String) throws {
         var pdf = fixture(.alfabank, .pageWrap)
         let fragment = try #require(pdf.pages[1].firstIndex { $0.text == "PART-EAST" })
@@ -280,12 +325,20 @@ struct StatementWrapTests {
         let next = try #require(pdf.pages[1].firstIndex { $0.text == "SOUTH" })
         pdf.pages[1][next].text = note
         let statement = try parse(pdf, bank: .alfabank)
-        try checkRows(statement, bank: .alfabank, hasTail: false)
+        try checkRows(statement, bank: .alfabank, hasTail: false,
+                      south: note == "SOUTH" ? note : "Покупка товара SOUTH")
         let last = try #require(statement.rows.last)
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try #require(TimeZone(identifier: "Europe/Minsk"))
         let date = calendar.dateComponents([.year, .month, .day], from: last.bookedAt)
         #expect(date == DateComponents(year: 2026, month: 10, day: note == "SOUTH" ? 3 : 1))
+        var old = statement.rows
+        try #require(old.count == 3)
+        old[2].description = "PART-EAST " + note + " PART-SOUTH"
+        old[2].bookedAt = try #require(calendar.date(from: DateComponents(year: 2026, month: 10, day: 3)))
+        let account = Account.ID()
+        let previous = Set(ImportDeduplicator.fingerprints(for: old, accountID: account))
+        #expect(ImportDeduplicator.split(statement.rows, accountID: account, existing: previous).new.isEmpty)
         #expect(statement.warnings.contains { $0.message.contains("Страница 2") })
     }
 

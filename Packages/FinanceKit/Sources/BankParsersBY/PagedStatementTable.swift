@@ -37,17 +37,22 @@ struct PagedStatementTable {
             let frame = lines[0].frame
             // Перенос должен отдельно стоять у верхнего поля сразу после заполненного листа.
             // Смешанные колонки и фрагменты вплотную к новой строке оставляем на проверку.
+            var attached = false
             if start == 1, let previous = pageEndingAtBottom, previous.index == pageIndex - 1,
                page.uncertainWords == 0, PrintedNumber.consecutive(previous.number, PrintedNumber(page)),
-               frame.minY < page.size.height * 0.2,
-               start == lines.endIndex || lines[start].frame.minY - frame.maxY >= frame.height,
-               onlyDescription(fragment),
+               frame.minY < page.size.height * 0.2, onlyDescription(fragment),
                let last = rows.indices.last, !rows[last][column].isEmpty, rows[last][column] != "-",
                let next = local.first, !next[column].isEmpty, next[column] != "-" {
+                // Старая версия относила даже спорный фрагмент к следующей строке.
+                // Это нужно только для сверки с историей, а не для показа или категоризации.
                 previousCells[last] = (pageIndex, rows[last][column])
                 previousCells[last + 1] = (pageIndex, fragment[column] + " " + next[column])
-                rows[last][column] += " " + fragment[column]
-            } else {
+                if start == lines.endIndex || lines[start].frame.minY - frame.maxY >= frame.height {
+                    rows[last][column] += " " + fragment[column]
+                    attached = true
+                }
+            }
+            if !attached {
                 warnings.append(ParseWarning(
                     line: nil,
                     message: "Страница \(pageIndex + 1): неясно, к какой операции относится фрагмент перед первой датой. Проверьте описания."
