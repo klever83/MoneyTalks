@@ -97,6 +97,48 @@ final class ImportModel {
                                     currency: plan.account.currency, period: period)
     }
 
+    struct PostingQuery: Equatable {
+        let generation: Int
+        let accounts: [UUID: Account.ID]
+    }
+
+    var postingQuery: PostingQuery? {
+        guard phase == .preview, !isPlanning else { return nil }
+        let matching = overlaps
+        guard !matching.isEmpty else { return nil }
+        return PostingQuery(generation: generation, accounts: Dictionary(uniqueKeysWithValues:
+            matching.map { ($0.id, $0.accountID) }
+        ))
+    }
+
+    private var postingResult: (query: PostingQuery, counts: [UUID: Int])?
+
+    var postingCounts: [UUID: Int] {
+        guard let postingResult, postingResult.query == postingQuery else { return [:] }
+        return postingResult.counts
+    }
+
+    /// Результат живёт только в текущем превью. При изменении счёта или
+    /// откате партии прежние совпадения не должны остаться на экране.
+    func observePostingMatches() async {
+        guard let key = postingQuery, let incoming = plan?.newTransactions else { return }
+        var query = TransactionQuery()
+        query.importBatchIDs = Set(key.accounts.keys)
+        do {
+            for try await saved in transactionRepository.observeTransactions(query) {
+                guard !Task.isCancelled, key == postingQuery else { return }
+                let counts = await Task.detached(priority: .userInitiated) {
+                    PostingMatches.counts(incoming: incoming, saved: saved, accounts: key.accounts)
+                }.value
+                guard !Task.isCancelled, key == postingQuery else { return }
+                postingResult = (key, counts)
+            }
+        } catch {
+            // Подсказка необязательна. Предупреждение и проверка при записи остаются.
+            if !Task.isCancelled, key == postingQuery { postingResult = nil }
+        }
+    }
+
     var overlapAccepted: Bool {
         get { !acceptedOverlap.isEmpty && acceptedOverlap == Set(overlaps.map(\.id)) }
         set { acceptedOverlap = newValue ? Set(overlaps.map(\.id)) : [] }
@@ -285,6 +327,7 @@ final class ImportModel {
     }
 
     func reset() {
+        postingResult = nil
         acceptedOverlap = []
         phase = .idle
         document = nil

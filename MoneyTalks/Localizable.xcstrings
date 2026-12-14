@@ -2970,6 +2970,16 @@
           }
         }
       }
+    },
+    "Совпадений по сумме и дню проведения: %lld. Проверьте их перед импортом.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Matches by amount and posting date: %lld. Check them before importing."
+          }
+        }
+      }
     }
   },
   "version": "1.0"

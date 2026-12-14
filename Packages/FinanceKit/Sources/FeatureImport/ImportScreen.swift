@@ -274,9 +274,14 @@ struct ImportPreviewView: View {
                     Label("За этот период уже есть импорт. Выписки по счёту и по контракту могут содержать одни и те же платежи с разными датами и описаниями.",
                           systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
+                    let counts = model.postingCounts
                     ForEach(model.overlaps) { batch in
                         VStack(alignment: .leading) {
                             Text(model.accountName(for: batch))
+                            if let count = counts[batch.id] {
+                                Text("Совпадений по сумме и дню проведения: \(count). Проверьте их перед импортом.")
+                                    .fontWeight(.medium)
+                            }
                             if let period = batch.period {
                                 Text(period.start, format: .dateTime.day().month().year())
                                     + Text(" – ")
@@ -364,6 +369,7 @@ struct ImportPreviewView: View {
                 }
             }
         }
+        .task(id: model.postingQuery) { await model.observePostingMatches() }
     }
 }
 
