@@ -80,7 +80,9 @@ public struct BNBBankParser: StatementParser {
                     cells[1].firstMatch(of: /^\d{2}\.\d{2}\.\d{4}/) != nil
                 }
             } else {
-                let continuation = Self.continuation(in: body, boundaries: lastBoundaries, currency: accountCurrency)
+                let continuation = Self.continuation(
+                    in: body, above: lines[..<body.startIndex].last, boundaries: lastBoundaries, currency: accountCurrency
+                )
                 table += continuation.rows
                 if continuation.incomplete {
                     warnings.append(ParseWarning(
@@ -175,15 +177,30 @@ public struct BNBBankParser: StatementParser {
     /// На странице без шапки ищем признаки операции независимо от координат: при сдвиге
     /// колонок нужно предупредить о пропуске, даже если итоговый остаток сошёлся.
     private static func continuation(
-        in lines: ArraySlice<TextLine>, boundaries: [CGFloat]?, currency: Currency
+        in lines: ArraySlice<TextLine>, above: TextLine?, boundaries: [CGFloat]?, currency: Currency
     ) -> (rows: [[String]], incomplete: Bool) {
-        guard !lines.isEmpty else { return ([], false) }
+        guard let first = lines.first else { return ([], false) }
         guard let boundaries else { return ([], true) }
-        let candidates = TableExtractor.rows(Array(lines), boundaries: boundaries) { cells in
+        var body = Array(lines)
+        var skipFirst = false
+        // Над датой могут стоять знаки обеих сумм и начало описания. Цифры
+        // с отдельной строки склеивать опасно: «1» и «0.01» дадут «10.01».
+        if let above, above.text.wholeMatch(of: /\d+\/\d+/) == nil {
+            let amounts = TableExtractor.cells(of: above, boundaries: boundaries)[4...5]
+            if amounts.contains(where: { $0.contains(/[\d+−\p{Pd}]/) }) {
+                let adjacent = first.frame.minY - above.frame.maxY <= first.frame.height
+                if adjacent && amounts.allSatisfy({ ["", "-", "−", "+"].contains($0) }) {
+                    body.insert(above, at: 0)
+                } else {
+                    skipFirst = true
+                }
+            }
+        }
+        let candidates = TableExtractor.rows(body, boundaries: boundaries) { cells in
             looksLikeOperation(cells.filter { !$0.isEmpty }.joined(separator: " "))
         }
         // Импортируем только строки, совпадающие с разметкой последней шапки.
-        let rows = candidates.filter { cells in
+        let rows = candidates.dropFirst(skipFirst ? 1 : 0).filter { cells in
             // При сдвиге страницы сумма может попасть в соседнюю колонку, а на её
             // место — остаток. Проверяем три денежных поля независимо друг от друга.
             guard let operation = money(cells[4]), let account = money(cells[5]),
@@ -212,7 +229,7 @@ public struct BNBBankParser: StatementParser {
     /// `- 11.45 BYN`, `100.00 BYN`, `- 1 250.00 USD`
     private static func money(_ text: String) -> Money? {
         let compact = text.filter { !$0.isWhitespace }
-        guard let match = compact.wholeMatch(of: /([+-]?\d+(?:\.\d+)?)([A-Z]{3})/),
+        guard let match = compact.wholeMatch(of: /([+−-]?\d+(?:\.\d+)?)([A-Z]{3})/),
               let value = AmountParser.decimal(from: String(match.1))
         else { return nil }
         return Money(value, currency: Currency(code: String(match.2)))

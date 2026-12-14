@@ -172,6 +172,31 @@ struct BNBBankParserTests {
         #expect(statement.warnings.isEmpty)
     }
 
+    @Test("Знаки над первой датой продолжения не теряются рядом с описанием", arguments: ["-", "−"], [false, true])
+    func signsAboveDate(sign: String, withShop: Bool) throws {
+        var pdf = Self.continuation(netZero: false)
+        for i in pdf.pages[2].indices where pdf.pages[2][i].text == "- 0.01" {
+            pdf.pages[2][i].text = "0.01"
+        }
+        pdf.text(sign, x: 325, y: 110)
+        pdf.text(sign, x: 379, y: 110)
+        if withShop { pdf.text("SHOP", x: 263, y: 110) }
+        let statement = try Self.parse(pdf)
+        #expect(statement.rows.map(\.amount.minorUnits) == [-1, 1_234, -1])
+        #expect(statement.rows.last?.description == (withShop ? "SHOP SOUTH PART-SOUTH" : "SOUTH PART-SOUTH"))
+        #expect(statement.warnings.isEmpty)
+    }
+
+    @Test("Неоднозначный фрагмент суммы над датой не меняет сумму и не мешает следующей операции")
+    func ambiguousAmountAboveDate() throws {
+        var pdf = Self.continuation(netZero: true)
+        pdf.text("1", x: 325, y: 110)
+        pdf.text("1", x: 379, y: 110)
+        let statement = try Self.parse(pdf)
+        #expect(statement.rows.map(\.amount.minorUnits) == [-1, -1])
+        #expect(statement.warnings.contains { $0.message.contains("странице 3") })
+    }
+
     @Test("Номер страницы над продолжением таблицы не обрезает операции")
     func pageNumberAboveRows() throws {
         var pdf = Self.continuation(netZero: true)
