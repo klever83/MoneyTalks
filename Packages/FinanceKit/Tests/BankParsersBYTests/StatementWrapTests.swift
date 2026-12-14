@@ -514,6 +514,26 @@ struct StatementWrapTests {
                 accountTransactions: active, walletName: "Наличные"
             )
         }
+        for waiting in [3, 2] {
+            let postedDate = complete.rows[waiting].bookedAt
+            complete.rows[waiting].bookedAt = old[waiting].bookedAt
+            complete.rows[waiting].isPending = true
+            let partial = plan(holds)
+            #expect(partial.replacedHolds.map(\.id) == [holds[3 - waiting].id])
+            #expect(partial.newTransactions.count == 1)
+            let initial = previous
+            previous.formUnion(partial.transactionsToSave.compactMap(\.fingerprint))
+            let active = [holds[waiting - 2]] + partial.newTransactions
+            #expect(plan(active).transactionsToSave.isEmpty)
+            complete.rows[waiting].bookedAt = postedDate
+            complete.rows[waiting].isPending = false
+            let finalPosting = plan(active)
+            #expect(finalPosting.replacedHolds.map(\.id) == [holds[waiting - 2].id])
+            #expect(finalPosting.newTransactions.count == 1)
+            previous.formUnion(finalPosting.transactionsToSave.compactMap(\.fingerprint))
+            #expect(plan(partial.newTransactions + finalPosting.newTransactions).transactionsToSave.isEmpty)
+            previous = initial
+        }
         let first = plan(holds)
         #expect(first.replacedHolds.map(\.id) == holds.map(\.id))
         #expect(first.newTransactions.map(\.merchantRaw) == [source.description, extra.description])

@@ -221,6 +221,12 @@ public enum ImportDeduplicator {
         // описание при поиске действующего холда.
         let active = accountHistory.map { Set($0.compactMap { $0.deletedAt == nil ? $0.fingerprint : nil }) }
         var comparison = selected
+        if let active {
+            reservePendingRepeats(
+                rows: selected, previous: previousRows, changed: changedStatus, accountID: accountID,
+                existing: existing, active: active, corrected: &corrected
+            )
+        }
         // Повтор мог быть записан раньше проведения холда и уже занять
         // номер 0. Для проведения используем незанятый номер того же ключа.
         var free: [String: [Int]] = [:]
@@ -229,13 +235,16 @@ public enum ImportDeduplicator {
             let base = fingerprint(for: selected[index], accountID: accountID, occurrence: 0)
             free[base, default: []].append(index)
         }
+        let shown = Set(corrected)
         for index in changedStatus.sorted() {
             let old = previous[index]
             let other = rows[index].isPending ? String(old.dropFirst()) : "p" + old
             guard active?.contains(other) != false else { continue }
             let key = corrected[index]
             let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
-            if existing.contains(key) || active?.contains(alternate) == true {
+            // Если второй холд всё ещё есть в выписке, HoldMatcher не будет
+            // проводить его. Для первой покупки свободный номер не нужен.
+            if existing.contains(key) || (active?.contains(alternate) == true && !shown.contains(alternate)) {
                 // Текущий номер мог занять и второй холд. Сопоставляем старый
                 // только при наличии отдельной строки для каждого из двух.
                 let base = fingerprint(for: selected[index], accountID: accountID, occurrence: 0)
@@ -255,5 +264,38 @@ public enum ImportDeduplicator {
             )
         }
         return corrected
+    }
+
+    /// Два одинаковых холда могли иметь номера 0 и 1. После проведения первого
+    /// второй снова получает номер 0. Возвращаем его прежний номер только если
+    /// в истории есть вся группа, а оставшиеся холды ещё действуют.
+    private static func reservePendingRepeats(
+        rows: [ParsedRow], previous: [ParsedRow], changed: Set<Int>, accountID: Account.ID,
+        existing: Set<String>, active: Set<String>, corrected: inout [String]
+    ) {
+        guard rows.contains(where: \.isPending) else { return }
+        var original = rows
+        var groups: [String: [Int]] = [:]
+        for index in changed where !rows[index].isPending {
+            original[index] = previous[index]
+            original[index].isPending = true
+            groups[fingerprint(for: original[index], accountID: accountID, occurrence: 0)] = []
+        }
+        guard !groups.isEmpty else { return }
+        for index in original.indices where original[index].isPending {
+            let base = fingerprint(for: original[index], accountID: accountID, occurrence: 0)
+            groups[base]?.append(index)
+        }
+        for indices in groups.values where indices.count > 1 {
+            let keys = indices.enumerated().map {
+                fingerprint(for: original[$0.element], accountID: accountID, occurrence: $0.offset)
+            }
+            let pending = zip(indices, keys).filter { rows[$0.0].isPending }
+            guard keys.allSatisfy(existing.contains),
+                  pending.allSatisfy({ active.contains($0.1) }) else { continue }
+            for (index, key) in pending {
+                corrected[index] = key
+            }
+        }
     }
 }
