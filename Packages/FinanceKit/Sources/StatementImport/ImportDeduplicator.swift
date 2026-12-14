@@ -163,16 +163,20 @@ public enum ImportDeduplicator {
                 // взять код холда. Само проведение и его MCC не меняются.
                 var code = item.mcc
                 if code == nil, !item.isPending, let batch = item.importBatchID,
-                   let holds = history.archived[batch], holds.count == 1, let hold = holds.first,
-                   indices.filter({ live[keys[$0]]?.importBatchID == batch }).count == 1,
-                   indices.contains(where: { index in
-                       let old = previousRow(rows[index])
-                       var candidate = item
-                       candidate.merchantRaw = old.description
-                       candidate.bookedAt = old.bookedAt
-                       return HoldMatcher.matches(hold: hold, posted: candidate)
-                   }) {
-                    code = hold.mcc
+                   let holds = history.archived[batch],
+                   indices.filter({ live[keys[$0]]?.importBatchID == batch }).count == 1 {
+                    // В одной партии могут быть и другие проведения.
+                    // Они не меняют число подходящих холдов этой покупки.
+                    let candidates = holds.filter { hold in
+                        indices.contains { index in
+                            let old = previousRow(rows[index])
+                            var candidate = item
+                            candidate.merchantRaw = old.description
+                            candidate.bookedAt = old.bookedAt
+                            return HoldMatcher.matches(hold: hold, posted: candidate)
+                        }
+                    }
+                    if candidates.count == 1 { code = candidates.first?.mcc }
                 }
                 var matches = remaining.filter { index in
                     let row = rows[index]
@@ -248,6 +252,18 @@ public enum ImportDeduplicator {
         // описание при поиске действующего холда.
         let saved = accountHistory == nil ? nil : history.saved
         let currentIndex = Dictionary(zip(current, rows.indices), uniquingKeysWith: { first, _ in first })
+        // Новая выписка может быть полной, хотя прежний парсер пропустил
+        // соседнюю строку с разбитой суммой. Одного старого описания мало
+        // для подтверждения дубля. В плане откладываем спорную строку,
+        // пока проверка всей границы не подтвердит её соответствие.
+        if accountHistory != nil {
+            for index in rows.indices where rows[index].previousPageDescription != nil {
+                if existing.contains(previous[index]), currentIndex[previous[index]] == nil,
+                   !existing.contains(current[index]) {
+                    result.uncertain.insert(index)
+                }
+            }
+        }
         // Отпечаток не включает MCC и сумму в исходной валюте. Эти поля
         // различают покупку, проведённую до обновления, и соседний холд.
         func compatible(_ row: ParsedRow, _ item: FinanceTransaction) -> Bool {

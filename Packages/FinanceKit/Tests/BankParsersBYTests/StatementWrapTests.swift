@@ -872,6 +872,42 @@ struct StatementWrapTests {
         #expect(ImportDeduplicator.split(statement.rows, accountID: account, existing: previous).new.isEmpty)
     }
 
+    @Test("Белинвестбанк не дублирует прежнее зачисление, когда старый импорт пропустил соседа",
+          arguments: [false, true])
+    func previousSkippedNeighbor(_ noReference: Bool) throws {
+        var pdf = fixture(.belinvestbank, .pageWrap)
+        for i in pdf.pages.indices {
+            pdf.pages[i].removeAll { $0.text == "111111" || (noReference && $0.text == "111112") }
+        }
+        let amount = try #require(pdf.pages[1].firstIndex { $0.x == 390 && $0.y == 76 })
+        pdf.pages[1][amount].text = "-0.01/"
+        pdf.text("0.00 BYN", x: 390, y: 90)
+        let file = try parse(pdf, bank: .belinvestbank)
+        try #require(file.rows.count == 3)
+        #expect(file.rows[1].description == "EAST PART-EAST" && file.rows[1].bankReference == nil)
+        let bank = BankParsersBY.belinvestbank
+        let account = ImportPlanner.proposedAccount(for: file, bank: bank, now: .now)
+        // Прежний парсер не принимал перенос после косой черты.
+        var old = file
+        old.rows.removeLast()
+        old.rows[1].description = "EAST"
+        func plan(_ statement: ParsedStatement, _ saved: [FinanceTransaction]) -> ImportPlan {
+            ImportPlanner.plan(
+                statement: statement, bank: bank, account: account, isNewAccount: saved.isEmpty,
+                existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: saved.isEmpty ? [] : [account],
+                earliestTransactionDate: saved.map(\.bookedAt).min(), recentTransactions: [],
+                accountTransactions: saved, walletName: "Наличные"
+            )
+        }
+        let history = plan(old, []).newTransactions
+        let updated = plan(file, history)
+        #expect(updated.newTransactions.map(\.merchantRaw) == ["NORTH PART-NORTH"])
+        #expect(updated.duplicates == 2 || updated.statement.warnings.contains { $0.message.contains("Отложены") })
+        #expect(!updated.updatesOpeningBalance || updated.duplicates == 2)
+        let replay = plan(file, history + updated.transactionsToSave)
+        #expect(replay.transactionsToSave.isEmpty && replay.duplicates == file.rows.count)
+    }
+
     @Test("Белинвестбанк восстанавливает прежнее описание между двумя переносами")
     func belinvestTwoPageBreaks() throws {
         var pdf = fixture(.belinvestbank, .pageWrap)

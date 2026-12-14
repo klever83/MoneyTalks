@@ -47,6 +47,16 @@ struct PageExchangePersistenceTests {
         }
     }
 
+    @Test("Чужой холд, проведённый той же партией, не мешает восстановить MCC", arguments: [1, 2], [false, true])
+    func unrelatedHold(waiting: Int, reverse: Bool) async throws {
+        for missing in [0, 1, 2] {
+            try await checkHolds(offset: 0, reverse: reverse, currency: nil,
+                                 changedFirst: false, changedSecond: false, missing: missing,
+                                 waiting: waiting, reorder: true, inverted: true,
+                                 delayed: 0, legacy: false, changeCode: true, extra: true)
+        }
+    }
+
     @Test("Повтор проведённых покупок не снимает отдельный холд следующего дня")
     func exactBeforeFutureHold() {
         let bank = BankParsersBY.bnb
@@ -84,7 +94,7 @@ struct PageExchangePersistenceTests {
 
     private func checkHolds(
         offset: Int, reverse: Bool, currency: Currency?, changedFirst: Bool, changedSecond: Bool,
-        missing: Int, waiting: Int, reorder: Bool, inverted: Bool, delayed: Int, legacy: Bool, changeCode: Bool = false
+        missing: Int, waiting: Int, reorder: Bool, inverted: Bool, delayed: Int, legacy: Bool, changeCode: Bool = false, extra: Bool = false
     ) async throws {
         let scenario = "\(offset) \(reverse) \(currency?.code ?? "BYN") \(changedFirst) \(changedSecond) MCC \(missing) ожидание \(waiting) перестановка \(reorder) история \(inverted) сдвиг \(delayed) прежний \(legacy)"
         let database = try AppDatabase.inMemory()
@@ -106,6 +116,9 @@ struct PageExchangePersistenceTests {
         let account = ImportPlanner.proposedAccount(for: old, bank: bank, now: date)
         var imported = old
         if inverted { imported.rows = [second, credit, first] }
+        var separate = ParsedRow(bookedAt: date, amount: Money(-1, currency: .byn),
+                                 description: "OTHER", mcc: 5812, isPending: true)
+        if extra { imported.rows.append(separate) }
         var initial = ImportPlanner.plan(
             statement: imported, bank: bank, account: account, isNewAccount: true, existingFingerprints: [],
             existingAccounts: [], earliestTransactionDate: nil, recentTransactions: [], walletName: "Наличные", now: date
@@ -171,16 +184,20 @@ struct PageExchangePersistenceTests {
                 partial.rows[posted].mcc = partial.rows[posted].mcc == nil ? old.rows[3 - waiting].mcc : nil
             }
             if reorder { partial.rows.reverse() }
+            if extra {
+                separate.isPending = false
+                partial.rows.append(separate)
+            }
             let half = try await replan(partial)
             let note = waiting == 1 ? "Два" : "Один"
-            guard half.duplicates == 2, half.replacedHolds.count == 1,
-                  half.newTransactions.map(\.note) == [note] else {
+            guard half.duplicates == 2, half.replacedHolds.count == (extra ? 2 : 1),
+                  half.newTransactions.map(\.note) == (extra ? [note, ""] : [note]) else {
                 Issue.record("Частично \(scenario) дубли \(half.duplicates), замены \(half.replacedHolds.count), заметки \(half.newTransactions.map(\.note))")
                 return
             }
             try await commit(half)
             let again = try await replan(partial)
-            #expect(again.duplicates == 3 && !again.hasChanges, "Повтор \(scenario)")
+            #expect(again.duplicates == partial.rows.count && !again.hasChanges, "Повтор \(scenario)")
         }
         let posted = try await replan(current)
         let count = waiting == 0 ? 2 : 1
@@ -195,7 +212,7 @@ struct PageExchangePersistenceTests {
         #expect(repeated.duplicates == 3 && !repeated.hasChanges && repeated.statement.warnings.isEmpty,
                 "Проверка \(scenario) новые \(repeated.newTransactions.map(\.merchantRaw))")
         let history = try await transactions.transactions(TransactionQuery())
-        #expect(history.count == 3 && history.allSatisfy { !$0.isPending })
+        #expect(history.count == (extra ? 4 : 3) && history.allSatisfy { !$0.isPending })
         let firstResult = history.first { $0.note == "Один" }
         let secondResult = history.first { $0.note == "Два" }
         let firstNil = (missing == 1) != (changeCode && waiting == 2)
@@ -205,7 +222,7 @@ struct PageExchangePersistenceTests {
         let expected = credit.amount.minorUnits + (changedFirst ? newAmount : oldAmount).minorUnits
             + (changedSecond ? newAmount : oldAmount).minorUnits
         let actual = history.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
-        #expect(actual == expected, "\(scenario)")
+        #expect(actual == expected + (extra ? separate.amount.minorUnits : 0), "\(scenario)")
 
         try await imports.rollback(posted.batchID)
         let restored = try await transactions.transactions(TransactionQuery())
