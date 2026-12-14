@@ -44,6 +44,32 @@ public enum TransferMatcher {
     /// Разница во времени меньше этой считается одинаковой при проверке неоднозначности.
     static let tieTolerance: TimeInterval = 60
 
+    /// Текстовые признаки зависят только от одной операции. Вычисляем их
+    /// один раз, даже если на ту же сумму есть сотни встречных операций.
+    private struct Candidate {
+        let id: FinanceTransaction.ID
+        let accountID: Account.ID
+        let bookedAt: Date
+        let amount: Money
+        let originalAmount: Money?
+        let own: Bool
+        let wallet: Bool
+        let currencyPurchase: Bool
+        let documents: Set<String>
+
+        init(_ value: FinanceTransaction) {
+            id = value.id
+            accountID = value.accountID
+            bookedAt = value.bookedAt
+            amount = value.amount
+            originalAmount = value.originalAmount
+            own = OwnTransfers.matches(value)
+            wallet = mentionsWallet(value)
+            currencyPurchase = isCurrencyPurchase(value)
+            documents = references(value.merchantRaw)
+        }
+    }
+
     /// Пары переводов среди операций. Порядок операций не важен.
     public static func pairs(in transactions: [FinanceTransaction], window: TimeInterval = defaultWindow) -> [Pair] {
         let candidates = transactions.filter { transaction in
@@ -57,8 +83,10 @@ public enum TransferMatcher {
                 && !transaction.amount.isZero
                 && looksLikeTransfer(transaction)
         }
-        let outgoing = candidates.filter(\.amount.isNegative)
-        let incoming = candidates.filter { !$0.amount.isNegative }
+        let debits = candidates.filter(\.amount.isNegative)
+        guard !debits.isEmpty, debits.count != candidates.count else { return [] }
+        let outgoing = debits.map(Candidate.init)
+        let incoming = candidates.filter { !$0.amount.isNegative }.map(Candidate.init)
 
         struct Edge {
             var outgoing: Int
@@ -92,28 +120,37 @@ public enum TransferMatcher {
         edges.removeAll { edge in
             let out = outgoing[edge.outgoing], into = incoming[edge.incoming]
             guard out.amount.currency == into.amount.currency, out.accountID != into.accountID,
-                  OwnTransfers.matches(out) != OwnTransfers.matches(into) else { return false }
+                  out.own != into.own else { return false }
             // У кошелька Оплати и на карте разные названия операции, обе стороны указывают кошелёк.
-            return !(mentionsWallet(out) && mentionsWallet(into))
+            return !(out.wallet && into.wallet)
         }
         edges.sort { $0.distance < $1.distance }
 
+        // Конкурент должен иметь общую сторону и другой встречный счёт.
+        // Если счёт один, для этого направления индекс не требуется.
+        let byOutgoing = incoming.contains { $0.accountID != incoming[0].accountID }
+            ? Dictionary(grouping: edges.indices, by: { edges[$0].outgoing }) : [:]
+        let byIncoming = outgoing.contains { $0.accountID != outgoing[0].accountID }
+            ? Dictionary(grouping: edges.indices, by: { edges[$0].incoming }) : [:]
         var usedOutgoing = Set<Int>()
         var usedIncoming = Set<Int>()
         var result: [Pair] = []
         for edge in edges where !usedOutgoing.contains(edge.outgoing) && !usedIncoming.contains(edge.incoming) {
             // Та же операция с другой стороны так же близко, но на другом счёте: не угадываем.
-            let ambiguous = edges.contains { other in
-                guard abs(other.distance - edge.distance) < tieTolerance else { return false }
-                if other.outgoing == edge.outgoing, other.incoming != edge.incoming, !usedIncoming.contains(other.incoming) {
-                    return incoming[other.incoming].accountID != incoming[edge.incoming].accountID
-                }
-                if other.incoming == edge.incoming, other.outgoing != edge.outgoing, !usedOutgoing.contains(other.outgoing) {
-                    return outgoing[other.outgoing].accountID != outgoing[edge.outgoing].accountID
-                }
-                return false
-            }
-            guard !ambiguous else { continue }
+            let otherDeposit = byOutgoing[edge.outgoing]?.contains { index in
+                let other = edges[index]
+                return abs(other.distance - edge.distance) < tieTolerance
+                    && !usedIncoming.contains(other.incoming)
+                    && incoming[other.incoming].accountID != incoming[edge.incoming].accountID
+            } ?? false
+            guard !otherDeposit else { continue }
+            let otherDebit = byIncoming[edge.incoming]?.contains { index in
+                let other = edges[index]
+                return abs(other.distance - edge.distance) < tieTolerance
+                    && !usedOutgoing.contains(other.outgoing)
+                    && outgoing[other.outgoing].accountID != outgoing[edge.outgoing].accountID
+            } ?? false
+            guard !otherDebit else { continue }
             usedOutgoing.insert(edge.outgoing)
             usedIncoming.insert(edge.incoming)
             result.append(Pair(outgoing: outgoing[edge.outgoing].id, incoming: incoming[edge.incoming].id))
@@ -142,8 +179,8 @@ public enum TransferMatcher {
     // MARK: - Правила
 
     private static func matches(
-        _ out: FinanceTransaction,
-        _ into: FinanceTransaction,
+        _ out: Candidate,
+        _ into: Candidate,
         distance: TimeInterval,
         window: TimeInterval
     ) -> Bool {
@@ -152,13 +189,13 @@ public enum TransferMatcher {
             // с зарплатой того же дня, и это не пара (у Приорбанка «Поступление на контракт
             // клиента» с тем же номером договора — зарплата или проценты).
             return distance <= sameAccountWindow
-                && !isCurrencyPurchase(out)
+                && !out.currencyPurchase
                 && into.amount == out.amount.absolute
-                && !references(out.merchantRaw).isDisjoint(with: references(into.merchantRaw))
+                && !out.documents.isDisjoint(with: into.documents)
         }
         guard distance <= window else { return false }
         if out.amount.currency == into.amount.currency {
-            return !isCurrencyPurchase(out) && into.amount == out.amount.absolute
+            return !out.currencyPurchase && into.amount == out.amount.absolute
         }
         // «Поступление на контракт» может быть процентами или зарплатой.
         // Для обеих очередностей импорта нужна сопоставимая сумма, без противоречий.
