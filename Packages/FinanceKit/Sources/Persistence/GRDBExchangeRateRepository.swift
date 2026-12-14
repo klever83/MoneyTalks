@@ -24,6 +24,24 @@ public struct GRDBExchangeRateRepository: ExchangeRateRepository {
         }
     }
 
+    /// Наблюдает за запрошенными курсами по точной дате. Для текущего остатка
+    /// более ранний курс из истории операций не заменяет сегодняшний.
+    package func observeRates(_ keys: Set<ExchangeRateKey>) -> AsyncThrowingStream<[ExchangeRateKey: Decimal], any Error> {
+        database.stream(ValueObservation.tracking { db in
+            var rates: [ExchangeRateKey: Decimal] = [:]
+            for key in keys {
+                let text = try String.fetchOne(
+                    db, sql: "SELECT bynRate FROM exchangeRates WHERE currencyCode = ? AND day = ?",
+                    arguments: [key.currency.code, key.day]
+                )
+                if let text, let rate = Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")), rate > 0 {
+                    rates[key] = rate
+                }
+            }
+            return rates
+        })
+    }
+
     /// Все известные курсы валют.
     static func rates(_ db: Database, currencies: Set<String>) throws -> [ExchangeRateKey: Decimal] {
         guard !currencies.isEmpty else { return [:] }

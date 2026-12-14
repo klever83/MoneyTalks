@@ -16,31 +16,43 @@ final class AccountsViewModel {
         self.repository = repository
     }
 
-    /// Итоги по валютам в порядке первого появления валюты в списке счетов.
+    /// Показываем итог только после того, как оба потока доставили один и тот же набор счетов.
     var totals: [Money] {
-        Self.totals(accounts.compactMap { balances[$0.id] })
+        guard accounts.count == balances.count else { return [] }
+        let known = accounts.compactMap { balance(of: $0) }
+        guard known.count == accounts.count else { return [] }
+        return Self.totals(known)
     }
 
+    /// Остаток в валюте счёта, если он уже получен.
     func balance(of account: Account) -> Money? {
-        balances[account.id]
+        guard let balance = balances[account.id], balance.currency == account.currency else { return nil }
+        return balance
     }
 
+    /// Наблюдает за списком действующих счетов.
     func observe() async {
         do {
             for try await accounts in repository.observeAccounts() {
+                guard !Task.isCancelled else { return }
                 self.accounts = accounts
             }
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = error.localizedDescription
         }
     }
 
+    /// При ошибке чтения не выдаём предыдущие остатки за текущие.
     func observeBalances() async {
         do {
             for try await balances in repository.observeBalances() {
+                guard !Task.isCancelled else { return }
                 self.balances = balances
             }
         } catch {
+            guard !Task.isCancelled else { return }
+            balances = [:]
             errorMessage = error.localizedDescription
         }
     }
@@ -56,7 +68,7 @@ final class AccountsViewModel {
         do {
             let updated = try Self.edited(
                 account, name: name, kind: kind,
-                currentBalance: currentBalance, knownBalance: balances[account.id]
+                currentBalance: currentBalance, knownBalance: balance(of: account)
             )
             await save(updated)
         } catch {
@@ -80,14 +92,22 @@ final class AccountsViewModel {
         }
     }
 
+    /// Итоги по валютам в порядке появления. Если хотя бы одна сумма не помещается
+    /// в Money, не показываем неполную разбивку и общий баланс.
     static func totals(_ balances: [Money]) -> [Money] {
         var order: [Currency] = []
-        var sums: [Currency: Int64] = [:]
+        // Промежуточный итог может быть больше итогового, например у пары переводов.
+        var sums: [Currency: Int128] = [:]
         for balance in balances {
             if sums[balance.currency] == nil { order.append(balance.currency) }
-            sums[balance.currency, default: 0] += balance.minorUnits
+            sums[balance.currency, default: 0] += Int128(balance.minorUnits)
         }
-        return order.map { Money(minorUnits: sums[$0] ?? 0, currency: $0) }
+        var totals: [Money] = []
+        for currency in order {
+            guard let units = Int64(exactly: sums[currency, default: 0]) else { return [] }
+            totals.append(Money(minorUnits: units, currency: currency))
+        }
+        return totals
     }
 
     /// Счёт после правки. Без известного остатка (поток ещё не пришёл) начальный остаток не меняется.
@@ -109,26 +129,41 @@ final class AccountsViewModel {
 }
 
 public struct AccountsScreen: View {
+    @AppStorage(SettingsKey.convertToBaseCurrency) private var convertsToBase = true
+    @AppStorage(SettingsKey.baseCurrencyCode) private var baseCurrencyCode = Currency.byn.code
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var rateDay = ExchangeRateKey.day(for: .now)
+    @State private var rates: BalanceRates
+    @State private var rateRetry = 0
     @State private var model: AccountsViewModel
     @State private var isAdding = false
     @State private var editing: Account?
     @State private var accountToDelete: Account?
 
-    public init(repository: any AccountRepository) {
+    /// Повтор заново открывает поток, в том числе после ошибки чтения кэша.
+    private struct RateObservation: Equatable {
+        let keys: Set<ExchangeRateKey>
+        let retry: Int
+    }
+
+    /// Счета с остатками и пересчётом по курсам НБ РБ на сегодня.
+    /// Загрузчик пополняет тот же кэш, за которым наблюдает экран.
+    public init(
+        repository: any AccountRepository,
+        observeRates: @escaping @Sendable (Set<ExchangeRateKey>) -> AsyncThrowingStream<[ExchangeRateKey: Decimal], any Error>,
+        loadRates: @escaping @Sendable (Set<ExchangeRateKey>) async -> Void
+    ) {
         _model = State(initialValue: AccountsViewModel(repository: repository))
+        _rates = State(initialValue: BalanceRates(cache: observeRates, load: loadRates))
     }
 
     public var body: some View {
+        let mode: AmountDisplayMode = convertsToBase ? .converted(to: Currency(code: baseCurrencyCode)) : .perCurrency
+        let summary = BalanceSummary(totals: model.totals, mode: mode, day: rateDay, rates: rates.values)
         NavigationStack {
             List {
-                if !model.totals.isEmpty {
-                    Section("Итого") {
-                        ForEach(model.totals, id: \.currency) { total in
-                            LabeledContent(total.currency.code) {
-                                BalanceText(balance: total)
-                            }
-                        }
-                    }
+                if !summary.totals.isEmpty {
+                    totalsSection(summary)
                 }
                 Section {
                     ForEach(model.accounts) { account in
@@ -189,6 +224,53 @@ public struct AccountsScreen: View {
             .errorAlert($model.errorMessage)
             .task { await model.observe() }
             .task { await model.observeBalances() }
+            .task(id: scenePhase) { await updateRateDay() }
+            .task(id: RateObservation(keys: summary.requiredRates, retry: rateRetry)) {
+                do {
+                    try await rates.observe(summary.requiredRates)
+                } catch {
+                    if !Task.isCancelled { model.errorMessage = error.localizedDescription }
+                }
+            }
+        }
+    }
+
+    /// После полуночи в Минске и при возврате из фона нужен курс нового дня.
+    private func updateRateDay() async {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = ExchangeRateKey.minsk
+        while scenePhase == .active && !Task.isCancelled {
+            let now = Date.now
+            rateDay = ExchangeRateKey.day(for: now)
+            guard let end = calendar.dateInterval(of: .day, for: now)?.end else { return }
+            try? await Task.sleep(for: .seconds(end.timeIntervalSince(now)))
+        }
+    }
+
+    /// Сохраняет разбивку по валютам, кроме случая, когда единственная строка повторяет общий баланс.
+    private func totalsSection(_ summary: BalanceSummary) -> some View {
+        Section("Итого") {
+            if let overall = summary.overall {
+                LabeledContent("Общий баланс") { BalanceText(balance: overall) }
+                    .font(.headline)
+            } else if !summary.missingRates.isEmpty {
+                if rates.isLoading(summary.missingRates) {
+                    ProgressView("Загрузка курсов…")
+                } else {
+                    let codes = summary.missingRates.sorted().map(\.currency.code).joined(separator: ", ")
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Для общего баланса не хватает курсов НБ РБ на сегодня (\(codes)).")
+                        Button("Повторить загрузку курсов") { rateRetry += 1 }
+                            .buttonStyle(.borderless)
+                    }
+                    .font(.subheadline)
+                }
+            }
+            if summary.totals.count > 1 || summary.totals.first != summary.overall {
+                ForEach(summary.totals, id: \.currency) { total in
+                    LabeledContent(total.currency.code) { BalanceText(balance: total) }
+                }
+            }
         }
     }
 }
