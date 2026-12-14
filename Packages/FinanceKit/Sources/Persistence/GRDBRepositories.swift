@@ -114,7 +114,15 @@ public struct GRDBTransactionRepository: TransactionRepository {
         try await persist(transactions, rule: rule)
     }
 
-    private func persist(_ transactions: [FinanceTransaction], rule: CategoryRule?) async throws {
+    public func saveReview(
+        _ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction], rule: CategoryRule?
+    ) async throws {
+        try await persist(transactions, rule: rule, replacing: originals)
+    }
+
+    private func persist(
+        _ transactions: [FinanceTransaction], rule: CategoryRule?, replacing originals: [FinanceTransaction]? = nil
+    ) async throws {
         let now = Date.now
         let records = transactions.map { transaction in
             var transaction = transaction
@@ -122,6 +130,14 @@ public struct GRDBTransactionRepository: TransactionRepository {
             return TransactionRecord(transaction)
         }
         try await database.writer.write { db in
+            if let originals {
+                guard originals.count == transactions.count else { throw TransactionReviewError.changed }
+                for (before, after) in zip(originals, transactions) {
+                    guard before.id == after.id, before.deletedAt == nil,
+                          try TransactionRecord.fetchOne(db, key: before.id.rawValue)?.domain == before
+                    else { throw TransactionReviewError.changed }
+                }
+            }
             if let rule { try saveCategoryRule(rule, at: now, in: db) }
             for record in records {
                 try record.save(db)

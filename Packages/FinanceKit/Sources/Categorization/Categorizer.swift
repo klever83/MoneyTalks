@@ -100,7 +100,7 @@ public struct RuleCategorizer: Categorizer {
     }
 }
 
-private typealias RuleRank = (user: Int, constraints: Int, priority: Int, length: Int, precision: Int, mcc: Int)
+private typealias RuleRank = (user: Int, constraints: Int, first: Int, second: Int, third: Int, mcc: Int)
 
 private extension CategoryRule {
     var reason: CategorySuggestion.Reason {
@@ -142,6 +142,8 @@ private extension CategoryRule {
                 break
             }
         }
-        return (origin == .user ? 1 : 0, origin == .user ? unique.count : 0, priority, length, precision, -width)
+        // Разрешение конфликта увеличивает приоритет только внутри одинаково точных правил.
+        if origin == .user { return (1, unique.count, precision, priority, length, -width) }
+        return (0, 0, priority, length, precision, -width)
     }
 }

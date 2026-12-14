@@ -282,6 +282,37 @@ struct TransactionsViewModelTests {
         #expect(saved.first { $0.id == payment.id }?.kind == .transfer)
     }
 
+    @Test("Устаревший ответ не меняет группу, не воскрешает операцию и не создаёт правило", arguments: [false, true])
+    func staleAnswer(delete: Bool) async throws {
+        let account = try await cardAccount()
+        var first = imported("LUNA", account: account)
+        let second = imported("LUNA", account: account)
+        try await transactions.save([first, second])
+        let snapshot = try await transactions.transactions(TransactionQuery())
+        let group = try #require(UncategorizedReview.groups(snapshot).first)
+        #expect(group.transactions.count == 2)
+        if delete {
+            try await transactions.delete(first.id)
+        } else {
+            first.categoryID = groceries
+            first.categoryLocked = true
+            try await transactions.save([first])
+        }
+        let saved = await model.review.assign(group, to: gifts, always: true)
+        #expect(!saved)
+        #expect(model.review.errorMessage != nil)
+        let rows = try await transactions.transactions(TransactionQuery())
+        let original = rows.first { $0.id == first.id }
+        if delete {
+            #expect(original == nil)
+        } else {
+            #expect(original?.categoryID == groceries)
+            #expect(original?.categoryLocked == true)
+        }
+        #expect(rows.first { $0.id == second.id }?.categoryID == nil)
+        #expect(try await rules.rules().isEmpty)
+    }
+
     @Test("При ошибке записи операции правило мерчанта тоже откатывается")
     func rollbackMerchantAnswer() async throws {
         let missingAccount = Account(name: "Карта", kind: .card, currency: .byn)
@@ -301,7 +332,7 @@ struct TransactionsViewModelTests {
         let purchase = imported("MOBILE BANK MINSK", account: account)
         let channel = try #require(QuickReview.channelGroups([own, purchase]).first)
         let selected = try #require(channel.selecting([own.id]))
-        // Запись со ссылкой на отсутствующий счёт отклоняется базой.
+        // Операция из снимка отсутствует в базе.
         let failed = await model.review.markAsTransfers(selected)
         #expect(!failed)
         #expect(model.review.errorMessage != nil)
@@ -309,7 +340,9 @@ struct TransactionsViewModelTests {
 
         try await accounts.save(account)
         try await transactions.save([own, purchase])
-        let saved = await model.review.markAsTransfers(selected)
+        let persisted = try await transactions.transactions(TransactionQuery())
+        let retried = try #require(QuickReview.channelGroups(persisted).first?.selecting([own.id]))
+        let saved = await model.review.markAsTransfers(retried)
         #expect(saved)
         let rows = try await transactions.transactions(TransactionQuery())
         #expect(rows.first { $0.id == own.id }?.kind == .transfer)

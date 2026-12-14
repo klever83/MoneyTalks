@@ -26,12 +26,19 @@ public protocol AccountRepository: Sendable {
     func observeBalances() -> AsyncThrowingStream<[Account.ID: Money], any Error>
 }
 
+public enum TransactionReviewError: Error {
+    case changed
+}
+
 public protocol TransactionRepository: Sendable {
     func observeTransactions(_ query: TransactionQuery) -> AsyncThrowingStream<[FinanceTransaction], any Error>
     func transactions(_ query: TransactionQuery) async throws -> [FinanceTransaction]
     func save(_ transactions: [FinanceTransaction]) async throws
     /// Применяет ответ по мерчанту и сохраняет правило одной транзакцией базы.
     func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws
+    /// Сверяет показанные операции и сохраняет ответ вместе с правилом атомарно.
+    /// При удалении или изменении хотя бы одной строки отклоняет весь ответ.
+    func saveReview(_ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction], rule: CategoryRule?) async throws
     func delete(_ id: FinanceTransaction.ID) async throws
     /// Отпечатки операций счёта для дедупликации при импорте, включая удалённые:
     /// удалённая пользователем операция не возвращается при импорте пересекающейся выписки.

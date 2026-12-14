@@ -177,12 +177,15 @@ final class TransactionsViewModel {
                 by: offer.rule, in: try await transactionRepository.transactions(TransactionQuery()),
                 existing: try await ruleRepository.rules()
             )
-            let updated = past.filter { shown.contains($0.id) }.map { transaction in
+            let matching = past.filter { shown.contains($0.id) }
+            let updated = matching.map { transaction in
                 var transaction = transaction
                 transaction.categoryID = offer.rule.categoryID
                 return transaction
             }
-            try await transactionRepository.save(updated, with: offer.rule)
+            try await transactionRepository.saveReview(updated, replacing: matching, rule: offer.rule)
+        } catch TransactionReviewError.changed {
+            errorMessage = String(localized: "Операции изменились. Откройте список заново.")
         } catch {
             errorMessage = error.localizedDescription
         }

@@ -17,10 +17,12 @@ package struct MerchantSides {
             self.batch = batch
             account = item.accountID
             currency = item.amount.currency
-            raw = explicitRefund
-                ? item.merchantRaw.replacing(/(?i)\b(?:возврат(?:\s+(?:покупки|товара))?|refund)\b/, with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            // Убираем разделители у пометки банка, сохраняя номера и знаки внутри названия.
+            let name = explicitRefund
+                ? item.merchantRaw.replacing(/(?i)\b(?:возврат(?:\s+(?:покупки|товара))?|refund)\b/, with: " ")
                 : item.merchantRaw
+            raw = name.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ":.,–—-")))
+                .split(whereSeparator: \.isWhitespace).joined(separator: " ").uppercased()
         }
     }
 

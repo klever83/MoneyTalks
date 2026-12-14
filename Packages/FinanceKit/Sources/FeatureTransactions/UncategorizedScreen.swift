@@ -61,7 +61,7 @@ final class UncategorizedViewModel {
 
     @discardableResult
     func markAsTransfers(_ channel: QuickReview.ChannelGroup) async -> Bool {
-        await save(QuickReview.markAsTransfers(channel))
+        await save(QuickReview.markAsTransfers(channel), replacing: channel.transactions)
     }
 
     /// Сколько и на какую сумму уйдёт из расходов, если ответить «Переводы на свои карты».
@@ -72,13 +72,18 @@ final class UncategorizedViewModel {
 
     @discardableResult
     func assign(_ channel: QuickReview.ChannelGroup, to categoryID: FinanceCategory.ID) async -> Bool {
-        await save(QuickReview.assign(channel, to: categoryID))
+        await save(QuickReview.assign(channel, to: categoryID), replacing: channel.transactions)
     }
 
-    private func save(_ transactions: [FinanceTransaction]) async -> Bool {
+    private func save(
+        _ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction], rule: CategoryRule? = nil
+    ) async -> Bool {
         do {
-            try await transactionRepository.save(transactions)
+            try await transactionRepository.saveReview(transactions, replacing: originals, rule: rule)
             return true
+        } catch TransactionReviewError.changed {
+            errorMessage = String(localized: "Операции изменились. Откройте список заново.")
+            return false
         } catch {
             errorMessage = error.localizedDescription
             return false
@@ -111,12 +116,7 @@ final class UncategorizedViewModel {
                 group, to: categoryID, always: always,
                 rules: try await ruleRepository.rules()
             )
-            if let rule = assignment.rule {
-                try await transactionRepository.save(assignment.updated, with: rule)
-            } else {
-                try await transactionRepository.save(assignment.updated)
-            }
-            return true
+            return await save(assignment.updated, replacing: group.transactions, rule: assignment.rule)
         } catch {
             errorMessage = error.localizedDescription
             return false

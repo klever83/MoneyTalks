@@ -2920,6 +2920,16 @@
           }
         }
       }
+    },
+    "Операции изменились. Откройте список заново.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transactions changed. Reopen the list."
+          }
+        }
+      }
     }
   },
   "version": "1.0"

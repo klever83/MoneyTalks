@@ -45,6 +45,11 @@ extension UncategorizedReviewTests {
         }
         let confirmed = transaction("Возврат покупки EVROOPT", minor: 1000) { $0.importBatchID = batch }
         #expect(engine.apply(to: [confirmed, partial, purchase]).map(\.categoryID) == [cafes, nil, cafes])
+        for name in ["Возврат: EVROOPT", "Refund — evroopt", "EVROOPT: возврат"] {
+            let marked = transaction(name, minor: 1000, daysAgo: 1) { $0.importBatchID = batch }
+            let credit = transaction("EVROOPT", minor: 500) { $0.importBatchID = batch }
+            #expect(MerchantSides([purchase, marked, credit]).side(of: credit) == nil)
+        }
         let another = transaction("EVROOPT", minor: 500) { $0.importBatchID = batch }
         for items in [[purchase, partial, another], [another, partial, purchase]] {
             #expect(engine.apply(to: items).compactMap(\.categoryID) == [cafes])
@@ -83,7 +88,9 @@ extension UncategorizedReviewTests {
         let general = try #require(AlwaysRule.make(for: purchase, categoryID: cafes, existing: []))
         let negative = CategoryRule(conditions: [.merchantKey("luna"), .amountSign(.negative)],
                                     categoryID: FinanceCategory.systemID(for: "gifts"), origin: .user)
-        for rules in [[general, negative], [negative, general]] {
+        var resolved = general
+        resolved.priority = 1
+        for rules in [[general, negative], [negative, general], [resolved, negative], [negative, resolved]] {
             let engine = RuleCategorizer(rules: rules)
             #expect(engine.suggest(for: purchase)?.ruleID == negative.id)
             #expect(engine.suggest(for: refund)?.ruleID == general.id)
