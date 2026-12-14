@@ -46,13 +46,16 @@ public enum QuickReview {
     }
 
     /// Расходы без категории через канал платежа, по одному на канал, самые крупные первыми.
+    /// Канал ищем в том же описании, что и при обучении. В группу передаём
+    /// исходные операции, исключая отдельные комиссии за эти платежи.
     public static func channelGroups(_ transactions: [FinanceTransaction]) -> [ChannelGroup] {
         let pending = transactions
-            .filter { UncategorizedReview.isPending($0) && $0.amount.isNegative && !BankOperation.isSeparateFee($0) }
+            .filter { UncategorizedReview.isPending($0) && $0.amount.isNegative }
             .sorted { $0.bookedAt > $1.bookedAt }
         var byKey: [String: [FinanceTransaction]] = [:]
         for item in pending {
-            if let key = AlwaysRule.channelKey(for: item.merchantRaw) {
+            let description = RuleMerchantDescription(item)
+            if !description.isSeparateFee, let key = AlwaysRule.channelKey(for: description.transaction.merchantRaw) {
                 byKey[key, default: []].append(item)
             }
         }

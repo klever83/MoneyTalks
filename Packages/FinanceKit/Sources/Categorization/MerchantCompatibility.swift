@@ -28,10 +28,10 @@ extension CategoryRule {
         return nil
     }
 
-    /// У версий 4 и 5 один формат подтверждения. Совпадение счёта и MCC
+    /// У версий 4–6 один формат подтверждения. Совпадение счёта и MCC
     /// не отменяет проверку старого ключа по истории сервисов.
     private var knownConfirmation: Bool {
-        keyVersion == RuleMerchantKey.variantVersion || keyVersion == RuleMerchantKey.version
+        (RuleMerchantKey.variantVersion...RuleMerchantKey.version).contains(keyVersion)
     }
 
     /// Сравниваем только со счетами и MCC явного ответа. Автоматические
@@ -57,7 +57,7 @@ extension CategoryRule {
         // Счёт, MCC и категория могут совпасть даже у разных сервисов.
         // Уточнить значение прежнего ключа нужно до проверки локального исключения.
         if keyVersion != RuleMerchantKey.version, let saved = merchantKey,
-           history.hasCollision(saved: RuleMerchantKey.canonical(saved), current: current, side: side) {
+           history.hasCollision(saved: RuleMerchantKey.canonical(saved), version: keyVersion, current: current, side: side) {
             return MerchantConflict(.keyVersion, [categoryID])
         }
         guard !confirmed(for: transaction) else { return nil }

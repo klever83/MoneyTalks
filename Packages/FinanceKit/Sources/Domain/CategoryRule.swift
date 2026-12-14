@@ -92,9 +92,10 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
     /// Переданный ключ соответствует правилам без условия стороны. Признак
     /// отдельного сервиса сохраняем и для них, даже если его убрал нормализатор.
     public func matches(_ transaction: FinanceTransaction, merchantKey: () -> String) -> Bool {
-        matches(
-            transaction, merchantKey: { RuleMerchantKey.preservingService(merchantKey(), raw: transaction.merchantRaw) },
-            scopedKey: { RuleMerchantKey.scoped(for: transaction) }, side: transaction.merchantSide
+        let description = RuleMerchantDescription(transaction)
+        return matches(
+            description.transaction, merchantKey: { description.unscopedKey(using: merchantKey) },
+            scopedKey: { RuleMerchantKey.scoped(for: description.transaction) }, side: transaction.merchantSide
         )
     }
 
@@ -105,8 +106,9 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
         }
     }
 
-    /// Оба ключа уже учитывают сервис. У старых правил без стороны ключ
-    /// содержит исходные слова «refund» или «покупки». Варианты имени разрешены
+    /// Описание уже отделено от заголовка платежа, оба ключа учитывают сервис.
+    /// У старых правил без стороны ключ содержит исходные слова «refund»
+    /// или «покупки». Варианты имени разрешены
     /// только при наличии версии, которую затем проверяет движок категоризации.
     package func matches(
         _ transaction: FinanceTransaction, merchantKey: () -> String, scopedKey: () -> String, side: FinanceCategory.Kind
@@ -135,9 +137,11 @@ extension CategoryRule.Condition {
         matches(transaction) { MerchantNormalizer.key(transaction.merchantRaw) }
     }
 
+    /// Для одиночного условия применяем тот же разбор, что и для всего правила.
     public func matches(_ transaction: FinanceTransaction, merchantKey: () -> String) -> Bool {
-        matches(transaction, merchantKey: {
-            RuleMerchantKey.preservingService(merchantKey(), raw: transaction.merchantRaw)
+        let description = RuleMerchantDescription(transaction)
+        return matches(description.transaction, merchantKey: {
+            description.unscopedKey(using: merchantKey)
         }, side: transaction.merchantSide)
     }
 

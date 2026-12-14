@@ -78,9 +78,14 @@ public struct RuleCategorizer: Categorizer {
 
     /// Сначала сохраняем приоритет узких уточнений по знаку, счёту и MCC.
     /// Среди равнозначных ответов предпочтение имеет явный выбор для этой операции.
-    func decision(for transaction: FinanceTransaction, side: FinanceCategory.Kind?) -> Decision {
-        guard let side, transaction.kind != .transfer, !BankOperation.isCashOperation(transaction) else { return .none }
-        let fee = BankOperation.isSeparateFee(transaction)
+    /// Описание разбираем один раз до обхода правил. Для отдельной комиссии
+    /// разрешены только встроенные правила комиссий независимо от имени и MCC покупки.
+    func decision(for original: FinanceTransaction, side: FinanceCategory.Kind?) -> Decision {
+        guard let side, original.kind != .transfer else { return .none }
+        let description = RuleMerchantDescription(original)
+        let transaction = description.transaction
+        let fee = description.isSeparateFee
+        guard fee || !BankOperation.isCashOperation(original) else { return .none }
         var cachedKey: String?
         let merchantKey: () -> String = {
             if let cachedKey { return cachedKey }
@@ -137,7 +142,8 @@ public struct RuleCategorizer: Categorizer {
             // GREEN CAFE без MCC даёт два несовместимых признака.
             let conflict = rules.contains {
                 $0.origin == .builtIn && $0.priority == BuiltInRules.keywordPriority
-                    && $0.categoryID != rule.categoryID && $0.matches(transaction, merchantKey: merchantKey)
+                    && $0.categoryID != rule.categoryID
+                    && $0.matches(transaction, merchantKey: merchantKey, scopedKey: scopedKey, side: side)
             }
             if conflict { return .none }
         }

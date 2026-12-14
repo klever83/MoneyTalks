@@ -6,6 +6,61 @@ import GRDB
 import Testing
 
 extension CategoryEvidenceTests {
+    @Test("Старое правило v5 для карточной покупки не переходит на банковский бренд",
+          arguments: [false, true])
+    func oldCardPrefixKey(isRefund: Bool) async throws {
+        let db = try AppDatabase.inMemory()
+        let other = Account(name: "Другой банк", kind: .card, currency: .byn, bankID: "test.b")
+        let saved = isRefund ? refund("REFUND BANK CARD PAYMENT LUNA", category: gifts)
+            : purchase("BANK CARD PAYMENT LUNA", category: gifts, locked: true)
+        let old = CategoryRule(
+            conditions: [.merchantKey("luna bank"), .merchantSide(.expense)], categoryID: gifts, origin: .user,
+            confirmation: .init(keyVersion: 5, contexts: [.init(saved)])
+        )
+        try await GRDBImportRepository(database: db).commitImport(accounts: [card, other], transactions: [saved], links: [])
+        let rules = GRDBCategoryRuleRepository(database: db)
+        let transactions = GRDBTransactionRepository(database: db)
+        try await rules.save(old)
+        let engine = RuleBasedTransactionCategorizer(repository: rules, categories: GRDBCategoryRepository(database: db))
+        var target = isRefund ? refund("REFUND LUNA BANK") : purchase("LUNA BANK")
+        #expect(try await engine.categorize([target]) == [target])
+        target.accountID = other.id
+        #expect(try await engine.categorize([target]) == [target])
+        try await transactions.save([target])
+        let before = try await transactions.transactions(TransactionQuery())
+        let group = try #require(UncategorizedReview.groups(before, rules: [old]).first)
+        #expect(group.conflict?.reason == .keyVersion)
+        #expect(try await CategoryBackfill.run(transactions: transactions, categorizer: engine) == 0)
+        #expect(Set(try await transactions.transactions(TransactionQuery())) == Set(before))
+        let answer = UncategorizedReview.assign(group, to: groceries, always: true, rules: [old])
+        let current = try #require(answer.rule)
+        try await transactions.save(answer.updated, with: current)
+        #expect(try await engine.categorize([target]).first?.categoryEvidence?.ruleID == current.id)
+        #expect(Set(try await rules.rules()) == [old, current])
+        var shop = purchase("BANK CARD PAYMENT LUNA")
+        shop.accountID = other.id
+        #expect(try await engine.categorize([shop]) == [shop])
+    }
+
+    @Test("Подтверждённое правило магазина v5 сохраняется при наличии одноимённого банка")
+    func compatibleV5Shop() async throws {
+        let db = try AppDatabase.inMemory()
+        let shop = purchase("LUNA", category: groceries, locked: true)
+        let bank = purchase("LUNA BANK", category: gifts, locked: true)
+        try await GRDBImportRepository(database: db).commitImport(accounts: [card], transactions: [bank, shop], links: [])
+        let old = CategoryRule(
+            conditions: [.merchantKey("luna"), .merchantSide(.expense)], categoryID: groceries, origin: .user,
+            confirmation: .init(keyVersion: 5, contexts: [.init(shop)])
+        )
+        let rules = GRDBCategoryRuleRepository(database: db)
+        try await rules.save(old)
+        var target = purchase("BANK CARD PAYMENT LUNA")
+        target.accountID = Account.ID()
+        let engine = RuleBasedTransactionCategorizer(repository: rules)
+        #expect(try await engine.categorize([target]).first?.categoryEvidence?.ruleID == old.id)
+        #expect(try await rules.rules() == [old])
+    }
+
     /// Явный возврат в выписке имеет положительную сумму и остаётся на стороне покупок.
     private func refund(_ raw: String, category: FinanceCategory.ID? = nil) -> FinanceTransaction {
         var item = purchase(raw, category: category, locked: category != nil)
@@ -15,7 +70,8 @@ extension CategoryEvidenceTests {
     }
 
     @Test("Старое правило возврата проверяет MCC и категории по истории продавца при любом порядке банков",
-          arguments: ["REFUND LUNA", "Возврат покупки LUNA"], [false, true])
+          arguments: ["REFUND LUNA", "Возврат покупки LUNA", "REFUND BANK CARD PAYMENT LUNA",
+                      "Возврат покупки BANK CARD PAYMENT LUNA"], [false, true])
     func legacyRefundHistory(raw: String, reverse: Bool) async throws {
         let db = try AppDatabase.inMemory()
         let other = Account(name: "Другой банк", kind: .card, currency: .byn, bankID: "test.b")
@@ -56,6 +112,8 @@ extension CategoryEvidenceTests {
     @Test("После восстановления прежний общий ключ магазина и банка требует нового подтверждения", arguments: [
         ("OZON BANK", "OZON", false), ("WILDBERRIES BANK", "WILDBERRIES", true),
         ("REFUND LUNA BANK", "REFUND LUNA", false),
+        ("LUNA BANK", "BANK CARD PAYMENT LUNA", true),
+        ("REFUND LUNA BANK", "REFUND BANK CARD PAYMENT LUNA", false),
     ])
     func oldServiceKey(bankName: String, name: String, scoped: Bool) async throws {
         let source = try AppDatabase.inMemory()

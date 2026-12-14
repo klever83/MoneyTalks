@@ -4,6 +4,97 @@ import Foundation
 import Testing
 
 extension QuickReviewTests {
+    @Test("Служебное описание карты не превращает покупку LUNA в банковскую услугу", arguments: [
+        "BANK CARD PAYMENT LUNA", "Bank-card payment: LUNA 15", "PAYMENT BY BANK CARD LUNA",
+        "Оплата банковской картой LUNA", "ОПЛАТА КАРТОЙ: LUNA", "Оплата по банковской карте LUNA",
+        "Безналичная оплата банковской картой LUNA", "Retail BLR MINSK BANK CARD PAYMENT LUNA",
+    ])
+    func cardPaymentPrefix(raw: String) throws {
+        for (first, second) in [(card, otherBank), (otherBank, card)] {
+            let shop = transaction(raw, account: first) { $0.fingerprint = "stable" }
+            let plain = transaction("LUNA", account: second)
+            let bank = transaction("LUNA BANK", account: second)
+            let bankRule = try #require(AlwaysRule.make(for: bank, categoryID: taxi, existing: []))
+            let shopRule = try #require(AlwaysRule.make(for: shop, categoryID: cafes, existing: [bankRule]))
+            #expect(AlwaysRule.merchantKey(for: shop) == "luna")
+            #expect(!bankRule.matches(shop) && !shopRule.matches(bank))
+            #expect(AlwaysRule.affected(by: bankRule, in: [shop, plain]).isEmpty)
+            #expect(RuleCategorizer(rules: [bankRule]).apply(to: [shop]) == [shop])
+            #expect(UncategorizedReview.groups([shop, plain, bank]).count == 2)
+            for rules in [[bankRule, shopRule], [shopRule, bankRule]] {
+                let engine = RuleCategorizer(rules: rules + BuiltInRules.all)
+                let result = engine.apply(to: [bank, shop, plain])
+                #expect(result.map(\.categoryID) == [taxi, cafes, cafes])
+                #expect(result[1].merchantRaw == raw && result[1].fingerprint == "stable")
+            }
+            let old = CategoryRule(conditions: [.merchantKey("luna")], categoryID: groceries, origin: .user)
+            #expect(old.matches(shop) && !old.matches(bank))
+            #expect(RuleCategorizer(rules: [old]).suggest(for: shop)?.ruleID == old.id)
+        }
+    }
+
+    @Test("Значимый BANK в имени сохраняется независимо от положения и языка", arguments: [
+        "BANK NOVA", "NOVA BANK", "БАНК NOVA", "NOVA БАНК", "BANK CARD PAYMENT NOVA BANK",
+        "BANK CARD PAYMENT BANK NOVA", "Оплата картой БАНК NOVA", "NOVA BANK CARD PAYMENT",
+        "BANK PAYMENT NOVA", "PAYMENT BY BANK CARD NOVA BANK", "CARD PAYMENT BANK NOVA",
+    ])
+    func preserveBankInMerchant(raw: String) throws {
+        let shop = transaction("NOVA")
+        let bank = transaction(raw, account: otherBank)
+        let rule = try #require(AlwaysRule.make(for: shop, categoryID: cafes, existing: []))
+        let service = try #require(AlwaysRule.make(for: bank, categoryID: taxi, existing: [rule]))
+        #expect(!rule.matches(bank) && !service.matches(shop))
+        #expect(!CategoryRule.Condition.merchantWord("NOVA").matches(bank))
+        #expect(RuleCategorizer(rules: [rule]).suggest(for: bank) == nil)
+    }
+
+    @Test("Префикс покупки не маскирует канал и сам не даёт правила",
+          arguments: ["MOBILE BANK", "INTERNET BANK", "МОБИЛЬНЫЙ БАНК", "SMS BANK", "INTERNET"])
+    func paymentPrefixChannel(channel: String) {
+        let old = CategoryRule(conditions: [.merchantContains(channel)], categoryID: groceries, origin: .user)
+        for prefix in ["BANK CARD PAYMENT", "Оплата банковской картой"] {
+            let item = transaction("\(prefix) \(channel) 123")
+            #expect(AlwaysRule.make(for: item, categoryID: cafes, existing: []) == nil)
+            #expect(RuleCategorizer(rules: [old]).suggest(for: item) == nil)
+            #expect(QuickReview.channelGroups([item]).first?.transactions == [item])
+            #expect(UncategorizedReview.groups([item], rules: [old]).first?.conflict == nil)
+        }
+    }
+
+    @Test("Заголовок не входит в имя и не скрывает признаки обрезанного названия")
+    func incompleteCardPayment() {
+        let old = CategoryRule(conditions: [.merchantContains("BANK")], categoryID: groceries, origin: .user)
+        #expect(!old.matches(transaction("BANK CARD PAYMENT LUNA")))
+        let rule = CategoryRule(conditions: [.merchantKey("luna")], categoryID: groceries, origin: .user)
+        for raw in ["BANK CARD PAYMENT 123", "BANK CARD PAYMENT …LUNA", "Оплата картой: ...LUNA", "CARD PAYMENT LUNA…"] {
+            let item = transaction(raw)
+            #expect(AlwaysRule.merchantKey(for: item) == nil)
+            #expect(RuleCategorizer(rules: [rule]).suggest(for: item) == nil)
+        }
+    }
+
+    @Test("Отдельная комиссия определяется по пометке до названия банка", arguments: [
+        "Комиссия: БАНК NOVA", "комиссия : BANK NOVA", "Комиссия: NOVA BANK",
+        "Комиссия за БАНК NOVA", "Оплата комиссии за BANK NOVA", "Комиссия: MOBILE BANK",
+        "Комиссия: BANK CARD PAYMENT WILDBERRIES", "Fee: BANK NOVA", "Commission: NOVA BANK",
+        "Commission: INTERNET BANK", "Fee: МОБИЛЬНЫЙ БАНК",
+    ])
+    func feeBeforeBank(raw: String) throws {
+        let fee = transaction(raw, mcc: 5812)
+        let fees = FinanceCategory.systemID(for: "fees")
+        let old = CategoryRule(conditions: [.merchantContains("NOVA")], categoryID: taxi, origin: .user)
+        let bank = try #require(AlwaysRule.make(for: transaction("БАНК NOVA"), categoryID: groceries, existing: []))
+        let engine = RuleCategorizer(rules: [old, bank] + BuiltInRules.all)
+        let decision = engine.suggest(for: fee)
+        #expect(decision?.categoryID == fees && decision?.reason == .bankFee)
+        #expect(AlwaysRule.merchantKey(for: fee) == nil && QuickReview.channelGroups([fee]).isEmpty)
+        #expect(UncategorizedReview.groups([fee], rules: [old, bank]).first?.conflict == nil)
+        #expect(RuleCategorizer(rules: [old, bank]).suggest(for: fee) == nil)
+        #expect(engine.apply(to: [fee], visible: [groceries, taxi, cafes]) == [fee])
+        #expect(engine.suggest(for: transaction(raw, minor: 100))?.categoryID != fees)
+        #expect(engine.suggest(for: transaction("NO FEE BANK NOVA"))?.categoryID != fees)
+    }
+
     @Test("Банковская услуга и магазин различаются для любого продавца и обоих направлений", arguments: [
         ("I.-SHOP -WILDBERRIES.BY-", "WILDBERRIES BANK", "WILDBERRIES"),
         ("ЕВРООПТ", "EVROOPT-BANK", "EVROOPT"),

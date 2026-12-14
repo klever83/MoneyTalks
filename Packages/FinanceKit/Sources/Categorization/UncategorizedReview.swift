@@ -62,6 +62,7 @@ public enum UncategorizedReview {
 
     /// Совместимые операции разбираются вместе. При конфликте изолируем каждый
     /// счёт и MCC. Ненадёжные названия остаются разовыми операциями без обучения.
+    /// У платёжных каналов и отдельных комиссий нет имени продавца для проверки.
     public static func groups(
         _ transactions: [FinanceTransaction], rules: [CategoryRule] = [],
         index: QuickReview.SuggestionIndex? = nil
@@ -86,8 +87,10 @@ public enum UncategorizedReview {
                     id = .choice(key, side, CategoryRule.Context(transaction))
                     conflicts[id] = conflict
                 } else if case .single = id {
-                    let key = transaction.ruleMerchantKey
-                    if !key.isEmpty && !RuleMerchantKey.isChannel(key, raw: transaction.merchantRaw) {
+                    let description = RuleMerchantDescription(transaction)
+                    let key = description.transaction.ruleMerchantKey
+                    if !description.isSeparateFee, !key.isEmpty,
+                       !RuleMerchantKey.isChannel(key, raw: description.transaction.merchantRaw) {
                         conflicts[id] = MerchantConflict(.weakKey, [])
                     }
                 }

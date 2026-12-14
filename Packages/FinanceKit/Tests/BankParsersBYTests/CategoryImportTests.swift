@@ -9,6 +9,34 @@ import Testing
 
 @Suite("Категоризация синтетических PDF", .serialized)
 struct CategoryImportTests {
+    @Test("В мини-выписке Белинвестбанка комиссия БАНК NOVA остаётся отдельным расходом без MCC")
+    func bankBrandFee() throws {
+        var pdf = BelinvestbankParserTests.card()
+        let place = try #require(pdf.pages[0].firstIndex { $0.text == "SHOP TEST" })
+        pdf.pages[0][place].text = "БАНК NOVA"
+        pdf.pages[0].removeAll { $0.text == "g MINSK" }
+        let parsed = try BelinvestbankParserTests.parseCard(pdf)
+        let account = Account.ID()
+        let items = parsed.rows.prefix(2).map {
+            FinanceTransaction(accountID: account, bookedAt: $0.bookedAt, amount: $0.amount,
+                               merchantRaw: $0.description, mcc: $0.mcc, source: .imported)
+        }
+        try #require(items.map(\.merchantRaw) == ["БАНК NOVA", "Комиссия: БАНК NOVA"])
+        #expect(items.map(\.mcc) == [5411, nil])
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        let fees = FinanceCategory.systemID(for: "fees")
+        let rule = try #require(AlwaysRule.make(for: items[0], categoryID: gifts, existing: []))
+        let engine = RuleCategorizer(rules: [rule] + BuiltInRules.all)
+        for rows in [items, Array(items.reversed())] {
+            let assigned = engine.apply(to: rows)
+            let purchase = try #require(assigned.first { $0.amount.minorUnits == -2950 })
+            let fee = try #require(assigned.first { $0.amount.minorUnits == -50 })
+            #expect(purchase.categoryID == gifts && purchase.categoryEvidence?.ruleID == rule.id)
+            #expect(fee.categoryID == fees && fee.categoryEvidence?.reason == .bankFee)
+            #expect(AlwaysRule.merchantKey(for: fee) == nil)
+        }
+    }
+
     @Test("Семейства и ключи независимы, в матрице все парсеры")
     func inventory() {
         let dev = MerchantSet.development.merchants

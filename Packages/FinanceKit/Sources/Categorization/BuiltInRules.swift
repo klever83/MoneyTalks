@@ -24,7 +24,8 @@ public enum BuiltInRules {
     /// 9: комиссии отдельно от покупок, общие слова уступают MCC.
     /// 10: перенос подтверждённых решений с проверкой MCC и версии ключа.
     /// 11: разделение магазинов и банковских сервисов, проверка прежних ключей возвратов.
-    public static let version = 11
+    /// 12: заголовок карточной покупки и пометка отдельной комиссии отделены от имени.
+    public static let version = 12
 
     public static let all: [CategoryRule] = merchantRules + mccRules + keywordRules
 
@@ -152,6 +153,12 @@ public enum BuiltInRules {
         // БСБ: «Плата за Р2Р перевод в устройствах банка» (Р2Р кириллицей).
         for text in ["УСЛУГ БАНКА", "КОМИССИЯ", "ОПЛАТА КОМИССИИ", "ЕДИНОГО ВОЗНАГРАЖДЕНИЯ"] {
             rules.append(rule("fees", [.merchantContains(text), .amountSign(.negative)], priority: merchantPriority, name: "fees:\(text)"))
+        }
+        // После разбора отдельной комиссии остаётся только её метка. Поиск по
+        // подстроке захватил бы и названия магазинов, и сообщения об отсутствии комиссии.
+        for marker in ["FEE:", "COMMISSION:"] {
+            rules.append(rule("fees", [.merchantEquals(marker), .amountSign(.negative)],
+                              priority: merchantPriority, name: "fee-marker:\(marker)"))
         }
         // «Плата за …» отдельным словом: «Оплата за перевод документов» (бюро переводов) — не комиссия.
         for text in ["ПЛАТА ЗА Р2Р", "ПЛАТА ЗА P2P", "ПЛАТА ЗА ПЕРЕВОД"] {

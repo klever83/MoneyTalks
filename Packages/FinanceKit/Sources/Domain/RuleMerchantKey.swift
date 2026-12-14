@@ -2,34 +2,53 @@ import Foundation
 
 /// Ключ для «всегда так» и формы, по которым ищем историю. Версии 1–3
 /// относятся к MerchantNormalizer и миграциям v12–v13. Версия 4 добавила
-/// варианты названий, версия 5 отделяет банковский сервис от любого магазина.
+/// варианты названий, версия 5 отделила банковский сервис от магазина.
+/// Версия 6 выделяет заголовок карточного платежа до проверки названия банка.
 /// Ключи и отпечатки импорта остаются прежними.
 package struct RuleMerchantKey: Sendable {
-    package static let version = 5
+    package static let version = 6
+    package static let serviceVersion = 5
     package static let variantVersion = 4
     package static let legacyVersion = 3
 
     /// Только эта форма допускает объединение покупок, возвратов и подсказок.
     package let current: String
-    /// Прежние формы нужны исключительно для поиска правил и выявления конфликтов.
-    /// Совпадение по ним не даёт разрешения на перенос.
-    package let lookupKeys: Set<String>
+    /// Последняя версия, в которой описание давало каждую из этих форм.
+    /// Например, при поиске коллизий v5 для LUNA нельзя учитывать объединение
+    /// LUNA с LUNA BANK, которое было устранено уже в v5.
+    fileprivate let forms: [String: Int]
+
+    /// Прежние формы служат только для поиска правил и выявления конфликтов.
+    package var lookupKeys: Dictionary<String, Int>.Keys { forms.keys }
 
     /// Вычисляем формы из исходной операции. Повторный разбор сохранённого
     /// ключа может потерять часть имени или ошибочно убрать пометку возврата.
     package init?(_ item: FinanceTransaction) {
+        let description = RuleMerchantDescription(item)
+        guard !description.isSeparateFee else { return nil }
         let base = item.ruleMerchantKey
-        let scoped = Self.preservingService(base, raw: item.merchantRaw)
-        guard Self.canLearn(scoped, raw: item.merchantRaw) else { return nil }
+        guard !base.isEmpty else { return nil }
+        let qualified = Self.preservingService(base, raw: item.merchantRaw)
+        let scoped = description.changed ? Self.scoped(for: description.transaction) : qualified
+        guard Self.canLearn(scoped, raw: description.transaction.merchantRaw) else { return nil }
         current = Self.canonical(scoped)
-        var keys: Set<String> = [current, Self.canonical(base)]
+        var keys: [String: Int] = [:]
+        // У одной операции ключ со стороной и без неё мог совпадать в разных версиях.
+        func remember(_ value: String, through version: Int) {
+            let key = Self.canonical(value)
+            keys[key] = max(keys[key] ?? 0, version)
+        }
+        remember(base, through: Self.variantVersion)
+        remember(qualified, through: Self.serviceVersion)
         if !item.amount.isNegative && item.merchantSide == .expense {
             // До появления условия стороны «refund» и «покупки» входили в ключ.
             let original = MerchantNormalizer.key(item.merchantRaw)
-            keys.insert(Self.canonical(original))
-            keys.insert(Self.canonical(Self.preservingService(original, raw: item.merchantRaw)))
+            remember(original, through: Self.variantVersion)
+            remember(Self.preservingService(original, raw: item.merchantRaw), through: Self.serviceVersion)
+            remember(description.unscopedKey { original }, through: Self.version)
         }
-        lookupKeys = keys
+        keys[current] = Self.version
+        forms = keys
     }
 
     /// Совпадение по части строки или транслитерации произвольного названия небезопасно.
@@ -89,7 +108,8 @@ package struct RuleMerchantKey: Sendable {
         return key + " bank"
     }
 
-    /// Одинаковый ключ со стороной нужен при сопоставлении, обучении и чтении истории.
+    /// Принимает описание после отделения заголовка. На этом этапе пометка
+    /// возврата уже может быть исключена из имени с учётом знака операции.
     package static func scoped(for item: FinanceTransaction) -> String {
         preservingService(item.ruleMerchantKey, raw: item.merchantRaw)
     }
@@ -164,8 +184,13 @@ public struct MerchantHistory: Sendable {
     private struct Observations: Sendable {
         var categories = Set<FinanceCategory.ID>()
         var codes = Set<Int>()
-        /// На какие другие ключи теперь указывают строки со старым именем.
-        var replacements = Set<String>()
+        /// Текущий ключ сервиса и последняя версия, в которой он имел старое имя.
+        var replacements: [String: Int] = [:]
+
+        /// Последняя версия коллизии не зависит от порядка загрузки банков.
+        mutating func recordReplacement(_ current: String, through version: Int) {
+            replacements[current] = max(replacements[current] ?? 0, version)
+        }
     }
 
     private var choices: [String: [FinanceCategory.Kind: Observations]] = [:]
@@ -186,9 +211,9 @@ public struct MerchantHistory: Sendable {
         matching requested: Set<String>? = nil
     ) {
         guard let id = item.categoryID, !item.isPending, item.deletedAt == nil, item.kind != .transfer else { return }
-        for form in key.lookupKeys where requested?.contains(form) != false {
+        for (form, version) in key.forms where requested?.contains(form) != false {
             if form != key.current {
-                choices[form, default: [:]][side, default: Observations()].replacements.insert(key.current)
+                choices[form, default: [:]][side, default: Observations()].recordReplacement(key.current, through: version)
                 continue
             }
             choices[form, default: [:]][side, default: Observations()].categories.insert(id)
@@ -198,13 +223,13 @@ public struct MerchantHistory: Sendable {
         }
     }
 
-    /// Проверяем прежнее имя и общий ключ покупок с возвратами. Сам переход
+    /// Проверяем только пересечения, возможные в версии правила. Сам переход
     /// «refund luna» → «luna» безопасен, пока он ведёт к тому же продавцу.
-    package func hasCollision(saved: String, current: String, side: FinanceCategory.Kind) -> Bool {
+    package func hasCollision(saved: String, version: Int, current: String, side: FinanceCategory.Kind) -> Bool {
         for form in [saved, current] {
             guard let observed = choices[form]?[side] else { continue }
             if form != current && !observed.categories.isEmpty { return true }
-            if observed.replacements.contains(where: { $0 != current }) { return true }
+            if observed.replacements.contains(where: { $0.key != current && $0.value >= version }) { return true }
         }
         return false
     }
