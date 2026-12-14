@@ -5,6 +5,63 @@ import StatementImport
 import Testing
 
 extension ImportModelTests {
+    @Test("Пересчёт категорий сохраняет ручную правку только для неизменённого холда", arguments: [true, false])
+    func replanAfterHoldCategoryEdit(holdChanged: Bool) async throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "test.bank", maskedNumber: "1234")
+        try await accounts.save(card)
+        let purchase = Self.rows[0]
+        var hold = FinanceTransaction(
+            accountID: card.id, bookedAt: purchase.bookedAt, amount: purchase.amount,
+            merchantRaw: purchase.description, source: .imported, isPending: true
+        )
+        try await transactions.save([hold])
+        let model = makeModel(FakeParser(rows: [purchase]))
+        let observing = Task { await model.observeAccounts() }
+        defer { observing.cancel() }
+        try await waitUntil { model.accounts.count == 1 }
+        let url = try file()
+        await model.open(url)
+        #expect(model.plan?.supersededHolds == [hold.id])
+        let row = try #require(model.plan?.newTransactions.first)
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        model.setCategory(cafes, for: row.id)
+        #expect(model.plan?.newTransactions.first?.categoryID == cafes)
+
+        if holdChanged {
+            hold.categoryID = FinanceCategory.systemID(for: "travel")
+            hold.categoryLocked = true
+            try await transactions.save([hold])
+        }
+        // Скрытие посторонней категории запускает автоматический пересчёт превью.
+        let observer = Task { await model.observePreviewCategories() }
+        defer { observer.cancel() }
+        var other = try #require(model.categories.all.first { $0.systemKey == "taxi" })
+        other.isHidden = true
+        try await GRDBCategoryRepository(database: database).save(other)
+        try await waitUntil {
+            model.phase != .preview || model.categories.all.contains { $0.id == other.id && $0.isHidden }
+        }
+        await model.confirm()
+
+        if holdChanged {
+            try #require(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+            #expect(model.plan == nil && !model.isPlanning)
+            let saved = try await transactions.transactions(TransactionQuery())
+            #expect(saved.map(\.id) == [hold.id])
+            #expect(saved.first?.categoryID == hold.categoryID)
+
+            // Повторный выбор того же файла начинает превью с актуальной категорией холда.
+            await model.open(url)
+            #expect(model.plan?.newTransactions.first?.categoryID == hold.categoryID)
+            await model.confirm()
+        }
+        #expect(model.phase == .done(imported: 1))
+        let posted = try await transactions.transactions(TransactionQuery())
+        #expect(posted.map(\.id) == [row.id])
+        #expect(posted.first?.categoryID == (holdChanged ? hold.categoryID : cafes))
+        #expect(posted.first?.categoryLocked == true)
+    }
+
     @Test("Возврат с MCC 5411 можно перенести в другую расходную категорию, сохранив положительную сумму")
     func editRefundCategory() async throws {
         let refund = ParsedRow(

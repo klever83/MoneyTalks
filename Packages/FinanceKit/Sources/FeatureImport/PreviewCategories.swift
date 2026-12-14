@@ -34,6 +34,7 @@ struct PreviewCategories {
 /// Отсутствие правки и явный выбор «Без категории» — разные состояния.
 struct PreviewCategoryEdit {
     let categoryID: FinanceCategory.ID?
+    let originalHold: FinanceTransaction?
 
     @discardableResult
     func apply(to transaction: inout FinanceTransaction, categories: PreviewCategories) -> Bool {

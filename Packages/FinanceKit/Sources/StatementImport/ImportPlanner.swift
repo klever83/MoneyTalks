@@ -49,6 +49,8 @@ public struct ImportPlan: Sendable {
     public var mayMissPeriod = false
     /// Сохранённые холды, которые эта выписка принесла проведёнными: они удаляются.
     public var replacedHolds: [FinanceTransaction] = []
+    /// Исходный холд по ID проведённой строки, для проверки ручных правок при пересчёте.
+    package let replacedHoldByTransactionID: [FinanceTransaction.ID: FinanceTransaction]
     /// Сохранённые холды, отменённые банком (см. `HoldMatcher.expiry`): они удаляются.
     public var cancelledHolds: [FinanceTransaction] = []
     /// Холды новых строк выписки.
@@ -274,6 +276,7 @@ public enum ImportPlanner {
             mayMissPeriod: updatesOpeningBalance
                 && mayMissPeriod(statement: statement, earliestTransactionDate: earliestTransactionDate),
             replacedHolds: imported.compactMap { holds.replaced[$0.id] },
+            replacedHoldByTransactionID: holds.replaced,
             cancelledHolds: holds.cancelled
         )
     }

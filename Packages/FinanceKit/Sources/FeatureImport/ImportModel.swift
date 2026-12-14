@@ -227,7 +227,7 @@ final class ImportModel {
         guard phase == .preview, !isPlanning, var plan,
               let index = plan.newTransactions.firstIndex(where: { $0.id == id })
         else { return }
-        let edit = PreviewCategoryEdit(categoryID: categoryID)
+        let edit = PreviewCategoryEdit(categoryID: categoryID, originalHold: plan.replacedHoldByTransactionID[id])
         guard edit.apply(to: &plan.newTransactions[index], categories: categories) else { return }
         categoryEdits[id] = edit
         self.plan = plan
@@ -266,8 +266,7 @@ final class ImportModel {
             )
             phase = .done(imported: plan.newTransactions.count)
         } catch ImportCommitError.stalePreview {
-            self.plan = nil
-            phase = .failed(Self.message(for: ImportCommitError.stalePreview))
+            invalidatePreview()
         } catch ImportCommitError.categoryDeleted {
             await replan()
             if phase == .preview {
@@ -321,6 +320,11 @@ final class ImportModel {
         }
     }
 
+    private func invalidatePreview() {
+        plan = nil
+        phase = .failed(Self.message(for: ImportCommitError.stalePreview))
+    }
+
     /// Пересчёт превью. Если за время запросов к базе пользователь снова что-то переключил,
     /// результат устарел и отбрасывается: применяется только последний пересчёт.
     private func replan() async {
@@ -337,16 +341,14 @@ final class ImportModel {
         switch target {
         case .new:
             guard matchingAccountIDs == initialAccountIDs else {
-                plan = nil
-                phase = .failed(Self.message(for: ImportCommitError.stalePreview))
+                invalidatePreview()
                 return
             }
             account = proposedAccount
             isNew = true
         case let .existing(id):
             guard let existing = targetAccounts.first(where: { $0.id == id }) else {
-                plan = nil
-                phase = .failed(Self.message(for: ImportCommitError.stalePreview))
+                invalidatePreview()
                 return
             }
             account = existing
@@ -399,7 +401,13 @@ final class ImportModel {
             if !edits.isEmpty {
                 for index in plan.newTransactions.indices {
                     let id = plan.newTransactions[index].id
-                    edits[id]?.apply(to: &plan.newTransactions[index], categories: categories)
+                    guard let edit = edits[id] else { continue }
+                    // Свежий снимок при записи уже не обнаружит изменение холда до пересчёта.
+                    guard edit.originalHold == plan.replacedHoldByTransactionID[id] else {
+                        invalidatePreview()
+                        return
+                    }
+                    edit.apply(to: &plan.newTransactions[index], categories: categories)
                 }
             }
             self.categories = categories
