@@ -108,7 +108,7 @@ struct BSBBankParserTests {
     /// Три операции на двух страницах. На первой странице вторая операция заканчивается
     /// на y = 437. Первая строка следующего листа может оказаться даже ниже неё.
     private static func twoPages(
-        secondPageY: CGFloat, wrapAmount: Bool, wrapPlace: Bool = false
+        secondPageY: CGFloat, wrapAmount: Bool, wrapPlace: Bool = false, fullPage: Bool = false
     ) -> PDFFixture {
         var pdf = header(period: "2024-02-28 по 2024-03-01")
         func operation(_ y: CGFloat, _ date: String, _ place: String, _ balance: String, refund: Bool = false) {
@@ -126,7 +126,7 @@ struct BSBBankParserTests {
             pdf.text(balance, x: 1051, y: y)
         }
         operation(390, "28-02-2024", "NORTH", "99.99")
-        operation(wrapPlace ? 1500 : 422, "29-02-2024", "EAST", "112.33", refund: true)
+        operation(wrapPlace || fullPage ? 1500 : 422, "29-02-2024", "EAST", "112.33", refund: true)
         pdf.newPage()
         addTableHeader(to: &pdf)
         if wrapPlace { pdf.text("PART-EAST", x: 531, y: 380) }
@@ -161,9 +161,9 @@ struct BSBBankParserTests {
         #expect(statement.warnings.isEmpty)
     }
 
-    @Test("Верхушка трёхстрочной ячейки остаётся у первой покупки нового листа")
-    func centeredPlace() throws {
-        var pdf = Self.twoPages(secondPageY: 390, wrapAmount: false)
+    @Test("Верхушка трёхстрочной ячейки остаётся у первой покупки нового листа", arguments: [true, false])
+    func centeredPlace(fullPage: Bool) throws {
+        var pdf = Self.twoPages(secondPageY: 390, wrapAmount: false, fullPage: fullPage)
         pdf.text("TOP", x: 531, y: 375)
         let rows = try Self.parse(pdf).rows
         #expect(rows.map(\.description) == ["Оплата NORTH PART-NORTH", "Возврат EAST PART-EAST", "Оплата TOP SOUTH PART-SOUTH"])

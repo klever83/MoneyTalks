@@ -119,12 +119,14 @@ public enum TableExtractor {
                 while start < first {
                     // Если вокруг даты в этой колонке есть симметричные строки,
                     // это единая центрированная ячейка первой операции нового листа.
-                    // Если предыдущая запись дошла до нижнего поля листа, перенос
-                    // возможен даже при одинаковом межстрочном интервале.
+                    // При симметрии считаем верхнюю строку переносом, только если
+                    // на предыдущем листе у самого края начата однострочная ячейка.
+                    // Уже перенесённое описание не удлиняем по одному положению на листе.
                     let previous = pageIndex - 1
                     // Нижнее поле обосновывает перенос первой строки. После неё
                     // снова проверяем выравнивание относительно нового платежа.
-                    let atBottom = start == page.startIndex && pageHeights.indices.contains(previous)
+                    let atBottom = start == page.startIndex && table[last].columns[column].count == 1
+                        && pageHeights.indices.contains(previous)
                         && (pages[previous].last?.frame.maxY ?? 0) >= pageHeights[previous] * 0.85
                     if !atBottom, first + 1 < (anchors.dropFirst().first ?? page.endIndex) {
                         let top = page[first].frame.midY - page[start].frame.midY
