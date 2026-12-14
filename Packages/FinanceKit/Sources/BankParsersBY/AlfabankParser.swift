@@ -83,38 +83,22 @@ public struct AlfabankParser: StatementParser {
                 warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
                 continue
             }
-            var note = cells[1]
-            var bookedAt = postedAt
-            // Карточная операция: «20261104 MINSK Покупка товара / …», дата совершения в начале.
-            // В пределах 60 дней год может отличаться максимум на один. Иначе это просто номер.
-            if let match = note.firstMatch(of: /^(\d{4})(\d{2})(\d{2})\s/),
-               note.lowercased().contains(/\b(?:покупка товара|получение услуг|выдача наличных|снятие наличных|возврат покупки)\b/),
-               let year = Int(match.1), abs(year - BYDate.calendar.component(.year, from: postedAt)) <= 1 {
-                if let date = BYDate.date(year: match.1, month: match.2, day: match.3) {
-                    if abs(date.timeIntervalSince(postedAt)) < 60 * 86_400 {
-                        bookedAt = date
-                        note = String(note[match.range.upperBound...])
-                    }
-                } else {
-                    warnings.append(ParseWarning(line: nil, message: "Неверная дата операции №\(index + 1): \(match.1)\(match.2)\(match.3)"))
-                    continue
-                }
+            guard let (bookedAt, note) = Self.cardDetails(cells[1], postedAt: postedAt) else {
+                warnings.append(ParseWarning(line: nil, message: "Неверная дата операции №\(index + 1): \(cells[1].prefix(8))"))
+                continue
             }
             var original: Money?
             if let operation = StatementAmount.money(cells[3]), operation.currency != accountCurrency {
                 original = operation
             }
             rows.append(ParsedRow(bookedAt: bookedAt, amount: amount, originalAmount: original, description: note))
-            if let previous = table.previousCells[index], let last = rows.indices.last {
+            // Маркер «возврат покупки» мог быть разделён страницами. Старое описание
+            // могло распознаться с другой датой, поэтому разбираем обе версии независимо.
+            if let previous = table.previousCells[index], let last = rows.indices.last,
+               let prior = Self.cardDetails(previous.text, postedAt: postedAt) {
                 rows[last].previousPageBreak = previous.boundary
-                let original = cells[1]
-                if previous.text.hasSuffix(" " + original) {
-                    // Префикс перед датой в прежнем описании мешал распознаванию даты карты.
-                    rows[last].previousPageDescription = previous.text
-                    rows[last].previousPageDate = postedAt
-                } else if previous.text.count <= original.count {
-                    rows[last].previousPageDescription = String(note.dropLast(original.count - previous.text.count))
-                }
+                rows[last].previousPageDescription = prior.note
+                rows[last].previousPageDate = prior.date
             }
         }
 
@@ -144,6 +128,26 @@ public struct AlfabankParser: StatementParser {
             rows: rows,
             warnings: warnings
         )
+    }
+
+    private static func cardDetails(_ text: String, postedAt: Date) -> (date: Date, note: String)? {
+        var note = text
+        var bookedAt = postedAt
+        // Карточная операция: «20261104 MINSK Покупка товара / …», дата совершения в начале.
+        // В пределах 60 дней год может отличаться максимум на один. Иначе это просто номер.
+        if let match = note.firstMatch(of: /^(\d{4})(\d{2})(\d{2})\s/),
+           note.lowercased().contains(/\b(?:покупка товара|получение услуг|выдача наличных|снятие наличных|возврат покупки)\b/),
+           let year = Int(match.1), abs(year - BYDate.calendar.component(.year, from: postedAt)) <= 1 {
+            if let date = BYDate.date(year: match.1, month: match.2, day: match.3) {
+                if abs(date.timeIntervalSince(postedAt)) < 60 * 86_400 {
+                    bookedAt = date
+                    note = String(note[match.range.upperBound...])
+                }
+            } else {
+                return nil
+            }
+        }
+        return (bookedAt, note)
     }
 
     /// Последняя строка шапки таблицы: только слова заголовков сумм, заканчивается на «операции».

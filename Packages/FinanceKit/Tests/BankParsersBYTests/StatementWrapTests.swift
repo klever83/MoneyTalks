@@ -174,6 +174,30 @@ struct StatementWrapTests {
         #expect(ImportDeduplicator.split(statement.rows, accountID: account, existing: Set(current)).new.isEmpty)
     }
 
+    @Test("Альфа: разрыв маркера возврата меняет дату, но не создаёт дубли при обновлении")
+    func previousVersionCardDate() throws {
+        var pdf = fixture(.alfabank, .pageWrap)
+        for i in pdf.pages[0].indices where pdf.pages[0][i].text == "EAST" {
+            pdf.pages[0][i].text = "20261001 MINSK Возврат"
+        }
+        for i in pdf.pages[1].indices where pdf.pages[1][i].text == "PART-EAST" {
+            pdf.pages[1][i].text = "покупки EAST"
+        }
+        let rows = try parse(pdf, bank: .alfabank).rows
+        try #require(rows.count == 3)
+        #expect(rows[1].bookedAt == rows[0].bookedAt)
+        #expect(rows[1].description == "MINSK Возврат покупки EAST")
+        var old = rows
+        old[1].bookedAt = rows[0].bookedAt.addingTimeInterval(86_400)
+        old[1].description = "20261001 MINSK Возврат"
+        old[2].description = "покупки EAST SOUTH PART-SOUTH"
+        let account = Account.ID()
+        let previous = ImportDeduplicator.fingerprints(for: old, accountID: account)
+        let updated = ImportDeduplicator.split(rows, accountID: account, existing: Set(previous))
+        #expect(updated.new.isEmpty && updated.duplicates.count == 3)
+        #expect(ImportDeduplicator.split(rows, accountID: account, existing: [previous[1]]).new.count == 3)
+    }
+
     @Test("Старое и новое описания не занимают номер следующей одинаковой покупки")
     func previousVersionRepeated() throws {
         var rows = try parse(fixture(.alfabank, .pageWrap), bank: .alfabank).rows
