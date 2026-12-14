@@ -23,8 +23,7 @@ final class OverviewViewModel {
     private let categoryRepository: any CategoryRepository
     private let calendar: Calendar
     private let loadRates: @Sendable (Set<ExchangeRateKey>) async -> Void
-    /// Курсы, которые уже запрашивали: без сети или на день без курса не спрашиваем снова по кругу.
-    private var requestedRates: Set<ExchangeRateKey> = []
+    private var ratesInFlight: Set<ExchangeRateKey> = []
 
     init(
         analytics: any AnalyticsRepository,
@@ -56,10 +55,19 @@ final class OverviewViewModel {
     /// Пересчёт за показанные месяцы (и выбранный, и на графике) шёл не по точным курсам на день.
     var isApproximate: Bool { summaries.contains(where: \.isApproximate) }
 
-    /// Валюты без единого курса: их операции за показанные месяцы в итоги не попали.
+    /// Валюты без единого курса, включая основную, если её курс нужен для пересчёта.
     var unconvertedCurrencies: [Currency] {
         Set(summaries.flatMap(\.unconvertedCurrencies)).sorted { $0.code < $1.code }
     }
+
+    var isMonthIncomplete: Bool { current?.unconvertedCurrencies.isEmpty == false }
+
+    var missingRates: Set<ExchangeRateKey> {
+        guard base != nil else { return [] }
+        return summaries.reduce(into: []) { $0.formUnion($1.missingRates) }
+    }
+
+    var isLoadingRates: Bool { !ratesInFlight.isDisjoint(with: missingRates) }
 
     var currency: Currency {
         if let base { return base }
@@ -74,7 +82,7 @@ final class OverviewViewModel {
 
     /// Изменение расходов к прошлому месяцу.
     var expenseChange: Double? {
-        guard let previous else { return nil }
+        guard let previous, !isMonthIncomplete, previous.unconvertedCurrencies.isEmpty else { return nil }
         return Totals.change(current: totals.expense, previous: previous.incomeExpense(in: currency).expense)
     }
 
@@ -90,7 +98,7 @@ final class OverviewViewModel {
 
     /// За месяц нет ни одной операции: тогда уместно предложить импорт.
     var isMonthEmpty: Bool {
-        current?.totals.isEmpty != false
+        current?.totals.isEmpty != false && !isMonthIncomplete
     }
 
     var history: [(month: Date, expense: Money)] {
@@ -112,24 +120,34 @@ final class OverviewViewModel {
 
     func observeSummaries() async {
         let months = Totals.months(endingAt: month, count: Self.historyLength, calendar: calendar)
+        var previousMissing: Set<ExchangeRateKey> = []
         do {
             for try await items in analytics.observeSummaries(months, convertingTo: base) {
+                guard !Task.isCancelled else { return }
                 summaries = items
-                requestMissingRates(in: items)
+                // Запись части курсов тоже обновляет итоги. Автоматически запрашиваем
+                // только новые пропуски, в том числе после восстановления копии.
+                let missing = missingRates
+                requestRates(missing.subtracting(previousMissing))
+                previousMissing = missing
             }
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
-    /// Недостающие курсы догружаются в фоне; новые курсы в базе сами пересчитают итоги.
-    private func requestMissingRates(in items: [PeriodSummary]) {
-        let missing = items.reduce(into: Set<ExchangeRateKey>()) { $0.formUnion($1.missingRates) }
-            .subtracting(requestedRates)
-        guard !missing.isEmpty else { return }
-        requestedRates.formUnion(missing)
-        let loadRates = loadRates
-        Task { await loadRates(missing) }
+    func retryMissingRates() {
+        requestRates(missingRates)
+    }
+
+    private func requestRates(_ keys: Set<ExchangeRateKey>) {
+        let pending = keys.subtracting(ratesInFlight)
+        guard !pending.isEmpty else { return }
+        ratesInFlight.formUnion(pending)
+        Task { [weak self, loadRates] in
+            await loadRates(pending)
+            self?.ratesInFlight.subtract(pending)
+        }
     }
 
     func observeCategories() async {
@@ -185,18 +203,16 @@ public struct AnalyticsScreen: View {
 
                 Section {
                     summary
-                } footer: {
-                    let unconverted = model.unconvertedCurrencies.map(\.code)
-                    if unconverted.count > 1 {
-                        Text("Нет курсов \(unconverted.joined(separator: ", ")): операции в этих валютах не учтены. Курсы загрузятся при подключении к сети.")
-                    } else if let code = unconverted.first {
-                        Text("Нет курса \(code): операции в этой валюте не учтены. Курс загрузится при подключении к сети.")
-                    } else if model.isApproximate {
-                        Text("≈ Курса НБ РБ на часть дней ещё нет: пересчёт по ближайшему известному курсу.")
+                    if !model.missingRates.isEmpty {
+                        rateNotice
                     }
                 }
 
-                if model.slices.isEmpty {
+                if model.slices.isEmpty && model.isMonthIncomplete {
+                    Section {
+                        ContentUnavailableView("Для диаграммы нужны курсы валют", systemImage: "chart.pie")
+                    }
+                } else if model.slices.isEmpty {
                     Section {
                         ContentUnavailableView(
                             "Расходов нет",
@@ -246,6 +262,27 @@ public struct AnalyticsScreen: View {
         .buttonStyle(.borderless)
     }
 
+    private var rateNotice: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            let codes = model.unconvertedCurrencies.map(\.code).joined(separator: ", ")
+            if model.isMonthIncomplete {
+                Text("Итоги за месяц неполные. Без курсов \(codes) часть операций не учтена.")
+            } else if !codes.isEmpty {
+                Text("Итоги за прошлые месяцы неполные. Не хватает курсов \(codes).")
+            }
+            if model.isApproximate {
+                Text("≈ Для части операций использован ближайший известный курс НБ РБ.")
+            }
+            if model.isLoadingRates {
+                ProgressView("Загрузка курсов…")
+            } else {
+                Button("Повторить загрузку курсов") { model.retryMissingRates() }
+                    .buttonStyle(.borderless)
+            }
+        }
+        .font(.subheadline)
+    }
+
     private var summary: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Расходы").font(.subheadline).foregroundStyle(.secondary)
@@ -278,7 +315,8 @@ public struct AnalyticsScreen: View {
         }
         .chartBackground { _ in
             VStack(spacing: 2) {
-                Text("Всего").font(.caption).foregroundStyle(.secondary)
+                (model.isMonthIncomplete ? Text("Учтено") : Text("Всего"))
+                    .font(.caption).foregroundStyle(.secondary)
                 Text(model.slicesTotal.formatted()).font(.headline).monospacedDigit()
             }
         }
