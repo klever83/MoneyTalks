@@ -207,16 +207,42 @@ public struct GRDBTransactionRepository: TransactionRepository {
         }
     }
 
+    /// Удалённые пользователем операции и подтверждённые повторы одинаково
+    /// защищены от повторной загрузки, пока соответствующий импорт не отменён.
     public func fingerprints(accountID: Account.ID) async throws -> Set<String> {
+        try await importFingerprints(accountID: accountID).all
+    }
+
+    /// Отпечатки и их происхождение читаются в одной транзакции. Между
+    /// выборками нельзя потерять причину пропуска из-за параллельного отката.
+    public func importFingerprints(accountID: Account.ID) async throws -> ImportFingerprints {
         try await database.writer.read { db in
-            try TransactionRecord
-                .filter(Column("accountID") == accountID.rawValue && Column("fingerprint") != nil)
-                .select(Column("fingerprint"), as: String.self)
-                .fetchSet(db)
+            try Self.importFingerprints(accountID: accountID, in: db)
         }
     }
 
-    private static func request(for query: TransactionQuery) -> QueryInterfaceRequest<TransactionRecord> {
+    /// История привязана к счёту. Дата покупки может лежать за пределами
+    /// окна поиска переводов, поэтому исходный отпечаток читаем здесь же.
+    fileprivate static func importFingerprints(accountID: Account.ID, in db: Database) throws -> ImportFingerprints {
+        let exact = try String.fetchSet(db, sql: """
+            SELECT fingerprint FROM transactions WHERE accountID = ? AND fingerprint IS NOT NULL
+            """, arguments: [accountID.rawValue])
+        let rows = try Row.fetchCursor(db, sql: """
+            SELECT e.fingerprint, e.transactionID, e.batchID, t.fingerprint AS original
+            FROM importPostingExclusions e JOIN transactions t ON t.id = e.transactionID
+            WHERE e.accountID = ?
+            """, arguments: [accountID.rawValue])
+        var confirmed: [String: ImportFingerprints.Confirmation] = [:]
+        while let row = try rows.next() {
+            confirmed[row["fingerprint"]] = ImportFingerprints.Confirmation(
+                transactionID: FinanceTransaction.ID(row["transactionID"]),
+                originalFingerprint: row["original"], batchID: row["batchID"]
+            )
+        }
+        return ImportFingerprints(exact: exact, confirmed: confirmed)
+    }
+
+    fileprivate static func request(for query: TransactionQuery) -> QueryInterfaceRequest<TransactionRecord> {
         var request = TransactionRecord.filter(deletedAt == nil)
         if let accountID = query.accountID {
             request = request.filter(Column("accountID") == accountID.rawValue)
@@ -393,6 +419,8 @@ public struct GRDBImportRepository: ImportRepository {
         self.database = database
     }
 
+    /// Сохраняет решения о повторах в той же транзакции, что и партию.
+    /// Ошибка записи любого платежа или перевода отменяет и новые отпечатки.
     public func commitImport(
         batch: ImportBatch?,
         accounts: [Account],
@@ -432,6 +460,14 @@ public struct GRDBImportRepository: ImportRepository {
             }
             // После счетов: у партии внешний ключ на счёт, а счёт может быть новым.
             try batchRecord?.insert(db)
+            if let batch, let snapshot {
+                for (id, row) in snapshot.excludedPostings {
+                    try db.execute(sql: """
+                        INSERT INTO importPostingExclusions (batchID, accountID, fingerprint, transactionID)
+                        VALUES (?, ?, ?, ?)
+                        """, arguments: [batch.id, batch.accountID.rawValue, row.fingerprint, id.rawValue])
+                }
+            }
             if let balanceBatch {
                 try balanceBatch.applyOpeningBalance(from: accountRecords, in: db)
             }
@@ -486,14 +522,27 @@ public struct GRDBImportRepository: ImportRepository {
             walletIDs.contains($0.id) || (batch.createdAccount && $0.bankID == target?.bankID && $0.currency == target?.currency)
         }
         guard Set(related) == snapshot.relatedAccounts else { throw ImportCommitError.stalePreview }
-        if let accepted = snapshot.acceptedOverlap, let period = batch.period {
-            guard let currency = (snapshot.account ?? target)?.currency else { throw ImportCommitError.stalePreview }
+        if let accepted = snapshot.acceptedOverlap {
+            guard let period = batch.period, let currency = (snapshot.account ?? target)?.currency else {
+                throw ImportCommitError.stalePreview
+            }
             let batches = try ImportBatchRecord
                 .filter(Column("rolledBackAt") == nil && Column("bankName") == batch.bankName)
                 .fetchAll(db).map(\.domain)
+            // Партия из одних решений не входит в пересечения по периоду.
+            // Если другое превью успело сохранить тот же файл, проверяем и его счёт.
+            if let hash = batch.fileHash,
+               let previous = batches.filter({ $0.fileHash == hash }).max(by: { $0.importedAt < $1.importedAt }),
+               previous.accountID != batch.accountID,
+               live.contains(where: { $0.id == previous.accountID && $0.kind != .cash && $0.currency == currency }) {
+                throw ImportCommitError.stalePreview
+            }
             let current = ImportBatch.overlaps(in: batches, accounts: live, bankName: batch.bankName,
                                                currency: currency, period: period)
             guard Set(current.map(\.id)) == accepted else { throw ImportCommitError.stalePreview }
+            try validatePostings(snapshot, batch: batch, overlapping: current, transactions: transactions, in: db)
+        } else if !snapshot.excludedPostings.isEmpty {
+            throw ImportCommitError.stalePreview
         }
         for account in accounts where account.id != snapshot.account?.id {
             guard try !AccountRecord.exists(db, key: account.id.rawValue) else { throw ImportCommitError.stalePreview }
@@ -509,14 +558,43 @@ public struct GRDBImportRepository: ImportRepository {
                 throw ImportCommitError.stalePreview
             }
         }
-        let rows = TransactionRecord.filter(Column("accountID") == id)
-        let fingerprints = try rows.filter(Column("fingerprint") != nil)
-            .select(Column("fingerprint"), as: String.self).fetchSet(db)
+        let fingerprints = try GRDBTransactionRepository.importFingerprints(accountID: batch.accountID, in: db)
         let earliest = try Date.fetchOne(
             db, sql: "SELECT MIN(bookedAt) FROM transactions WHERE accountID = ? AND deletedAt IS NULL", arguments: [id]
         )
-        guard fingerprints == snapshot.fingerprints, earliest == snapshot.earliest else {
+        guard fingerprints.exact == snapshot.fingerprints, fingerprints.confirmed == snapshot.confirmedPostings,
+              earliest == snapshot.earliest else {
             throw ImportCommitError.stalePreview
+        }
+    }
+
+    /// Повторяем запрос превью до вставки партии. Одних отпечатков недостаточно:
+    /// при правке описания, даты, суммы или мягком удалении они не меняются.
+    private static func validatePostings(
+        _ snapshot: ImportSnapshot, batch: ImportBatch, overlapping: [ImportBatch],
+        transactions: [FinanceTransaction], in db: Database
+    ) throws {
+        guard let reviewed = snapshot.reviewedPostings else {
+            guard snapshot.excludedPostings.isEmpty else { throw ImportCommitError.stalePreview }
+            return
+        }
+        let query = TransactionQuery.postings(in: Set(overlapping.map(\.id)))
+        let current = try GRDBTransactionRepository.request(for: query).fetchAll(db).map(\.domain)
+        guard Set(current) == reviewed else { throw ImportCommitError.stalePreview }
+        guard !snapshot.excludedPostings.isEmpty else { return }
+        guard !batch.createdAccount, let account = snapshot.account else { throw ImportCommitError.stalePreview }
+        let targetBatches = Set(overlapping.filter { $0.accountID == account.id }.map(\.id))
+        let byID = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
+        var used = snapshot.fingerprints.union(transactions.compactMap(\.fingerprint))
+        for (id, incoming) in snapshot.excludedPostings {
+            guard !snapshot.usedPostingIDs.contains(id), let saved = byID[id],
+                  let savedBatch = saved.importBatchID, targetBatches.contains(savedBatch),
+                  saved.accountID == account.id, incoming.accountID == account.id,
+                  incoming.amount.currency == account.currency, incoming.importBatchID == batch.id,
+                  let key = PostingKey(saved), PostingKey(incoming) == key,
+                  let fingerprint = incoming.fingerprint, snapshot.confirmedPostings[fingerprint] == nil,
+                  used.insert(fingerprint).inserted
+            else { throw ImportCommitError.stalePreview }
         }
     }
 
@@ -545,11 +623,18 @@ public struct GRDBImportRepository: ImportRepository {
     /// Партии удалённых счетов не показываются и не считаются повтором: их операции удалены вместе со счётом.
     private static let liveAccountsFilter = "accountID IN (SELECT id FROM accounts WHERE deletedAt IS NULL)"
 
+    /// Убирает обе разновидности связей с партией до снятия отпечатков операций.
+    /// Удаление платежа пользователем отдельно от отката сохраняет защиту от повторов.
     @discardableResult
     public func rollback(_ batchID: UUID) async throws -> [FinanceTransaction] {
         let now = Date.now
         return try await database.writer.write { db -> [FinanceTransaction] in
             guard let batch = try ImportBatchRecord.fetchOne(db, key: batchID), batch.rolledBackAt == nil else { return [] }
+            // Освобождаем и отпечатки этой выписки, и ссылки на её платежи из других выписок.
+            try db.execute(sql: """
+                DELETE FROM importPostingExclusions WHERE batchID = ?
+                    OR transactionID IN (SELECT id FROM transactions WHERE importBatchID = ?)
+                """, arguments: [batchID, batchID])
             let batchTransactions = TransactionRecord.filter(Column("importBatchID") == batchID)
             let released = try deleteTransactions(batchTransactions, at: now, in: db)
             // Без отпечатка удалённая операция не считается дублем: выписку можно загрузить заново.

@@ -310,6 +310,44 @@ struct TransactionsViewModelTests {
         #expect(next.map(\.categoryID) == [gifts, cafes])
     }
 
+    @Test("До уведомления базы итог и конфликт следующего счёта учитывают только что сохранённое правило")
+    func merchantConflictBeforeNotification() async throws {
+        let source = try await cardAccount()
+        let first = try await cardAccount()
+        let second = try await cardAccount()
+        let original = try #require(AlwaysRule.make(for: imported("LUNA", account: source), categoryID: gifts, existing: []))
+        try await rules.save(original)
+        var a = imported("BANK CARD PAYMENT LUNA", account: first)
+        var b = imported("LUNA", account: second)
+        a.mcc = 5812
+        b.mcc = 5812
+        try await transactions.save([a, b])
+        let before = try await transactions.transactions(TransactionQuery())
+        let review = model.review
+        let observing = Task { await review.observe() }
+        try await waitUntil { review.isLoaded }
+        observing.cancel()
+        await observing.value
+        #expect(review.merchants.count == 2 && review.merchants.allSatisfy { $0.conflict?.reason == .mcc })
+        let question = try #require(review.merchants.first { $0.transactions.first?.id == a.id })
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        #expect(await review.assign(question, to: cafes, always: true))
+        #expect(review.progress?.categorizedShare == 0.5 && review.count == 1)
+        let next = try #require(review.merchants.first)
+        #expect(next.transactions.map(\.id) == [b.id])
+        #expect(next.conflict?.reason == .categories)
+        #expect(Set(next.conflict?.categories ?? []) == [gifts, cafes])
+
+        // Запоздалый снимок не должен вернуть прежний вопрос или убрать новый ответ.
+        review.receive(before)
+        #expect(review.progress?.categorizedShare == 0.5 && review.count == 1)
+        #expect(review.merchants.first?.conflict == next.conflict)
+        let stored = try await rules.rules()
+        #expect(stored.count == 2 && stored.contains(original))
+        let reloaded = UncategorizedReview.groups(try await transactions.transactions(TransactionQuery()), rules: stored)
+        #expect(reloaded.first?.id == next.id && reloaded.first?.conflict == next.conflict)
+    }
+
     @Test("Устаревший ответ не меняет группу, не воскрешает операцию и не создаёт правило", arguments: [false, true])
     func staleAnswer(delete: Bool) async throws {
         let account = try await cardAccount()

@@ -260,6 +260,14 @@ private struct ImportRun {
         try #require(model.overlaps.count == (requiresConfirmation ? 1 : 0), "\(file)")
         if requiresConfirmation {
             try #require(model.overlapBlocksImport, "\(file)")
+            // Здесь действительно два разных счёта. Как и в превью, подтверждаем
+            // создание второго только после загрузки сравнения с первым.
+            let comparison = Task { await model.observePostingMatches() }
+            defer { comparison.cancel() }
+            while model.postingMatches == nil, ContinuousClock.now < waitUntil {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            try #require(model.postingMatches?.groups.isEmpty == true)
             model.overlapAccepted = true
         }
         try #require(!model.overlapBlocksImport, "\(file)")
