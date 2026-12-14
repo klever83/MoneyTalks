@@ -172,10 +172,19 @@ struct BNBBankParserTests {
         #expect(statement.warnings.isEmpty)
     }
 
-    @Test("При сдвиге колонок нулевой итог не скрывает пропуск страницы")
-    func uncertainContinuation() throws {
+    @Test("Номер страницы над продолжением таблицы не обрезает операции")
+    func pageNumberAboveRows() throws {
         var pdf = Self.continuation(netZero: true)
-        for index in pdf.pages[2].indices { pdf.pages[2][index].x += 45 }
+        for i in pdf.pages[2].indices where pdf.pages[2][i].text == "3/3" { pdf.pages[2][i].y = 35 }
+        let statement = try Self.parse(pdf)
+        #expect(statement.rows.map(\.amount.minorUnits) == [-1, 1, -1])
+        #expect(statement.warnings.isEmpty)
+    }
+
+    @Test("При сдвиге колонок нулевой итог не скрывает пропуск страницы", arguments: [45, -18])
+    func uncertainContinuation(shift: Int) throws {
+        var pdf = Self.continuation(netZero: true)
+        for index in pdf.pages[2].indices { pdf.pages[2][index].x += CGFloat(shift) }
         let statement = try Self.parse(pdf)
         #expect(statement.rows.map(\.amount.minorUnits) == [-1])
         #expect(statement.warnings.count == 1)

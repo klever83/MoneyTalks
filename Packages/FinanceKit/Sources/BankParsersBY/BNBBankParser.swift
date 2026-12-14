@@ -67,7 +67,8 @@ public struct BNBBankParser: StatementParser {
         var lastBoundaries: [CGFloat]?
         for (index, page) in layout.pages.enumerated() {
             let header = Self.header(in: page.lines)
-            let body = page.lines[(header?.upperBound ?? 0)...].prefix { $0.text.wholeMatch(of: /\d+\/\d+/) == nil }
+            // Номер листа бывает и над таблицей. Он не обозначает конец данных.
+            let body = page.lines[(header?.upperBound ?? 0)...].filter { $0.text.wholeMatch(of: /\d+\/\d+/) == nil }
             if let header {
                 let boundaries = TableExtractor.columnBoundaries(for: Array(page.lines[header]), minGap: 4)
                 guard boundaries.count == Self.columnCount - 1 else { throw .missingColumn("Шапка таблицы") }
@@ -76,7 +77,7 @@ public struct BNBBankParser: StatementParser {
                     cells[1].firstMatch(of: /^\d{2}\.\d{2}\.\d{4}/) != nil
                 }
             } else {
-                let continuation = Self.continuation(in: body, boundaries: lastBoundaries, currency: accountCurrency)
+                let continuation = Self.continuation(in: body[...], boundaries: lastBoundaries, currency: accountCurrency)
                 table += continuation.rows
                 if continuation.incomplete {
                     warnings.append(ParseWarning(
@@ -180,9 +181,19 @@ public struct BNBBankParser: StatementParser {
         }
         // Импортируем только строки, совпадающие с разметкой последней шапки.
         let rows = candidates.filter { cells in
-            (cells[0].hasPrefix("В обработке") || cells[0].contains(/^\d{2}\.\d{2}\.\d{4}/))
+            // При сдвиге страницы сумма может попасть в соседнюю колонку, а на её
+            // место — остаток. Проверяем три денежных поля независимо друг от друга.
+            guard let operation = money(cells[4]), let account = money(cells[5]),
+                  account.currency == currency else { return false }
+            let balance = cells[6].filter { !$0.isWhitespace }
+            guard money(balance)?.currency == currency || balance.wholeMatch(of: /[+-]?\d+\.\d{2}/) != nil else {
+                return false
+            }
+            if cells[2] == "Безналичная оплата", operation.currency == currency, operation != account {
+                return false
+            }
+            return (cells[0].hasPrefix("В обработке") || cells[0].contains(/^\d{2}\.\d{2}\.\d{4}/))
                 && BYDate.dateTime(cells[1]) != nil && !cells[2].isEmpty
-                && money(cells[4]) != nil && money(cells[5])?.currency == currency
         }
         return (rows, rows.isEmpty || rows.count != candidates.count)
     }
