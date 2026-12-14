@@ -49,6 +49,11 @@ final class ImportModel {
     private var bank: BankInfo?
     private var excluded: Set<UUID> = []
     private var batchID = UUID()
+    /// Переключение связи в превью не должно подтверждать появление второго счёта.
+    private var initialAccountIDs: Set<Account.ID> = []
+    private var matchingAccountIDs: Set<Account.ID> {
+        Set(targetAccounts.filter { $0.bankID == proposedAccount?.bankID }.map(\.id))
+    }
 
     private let registry: ParserRegistry
     private let accountRepository: any AccountRepository
@@ -267,6 +272,7 @@ final class ImportModel {
             bank = parser.bank
             let proposed = ImportPlanner.proposedAccount(for: statement, bank: parser.bank)
             proposedAccount = proposed
+            initialAccountIDs = matchingAccountIDs
             target = ImportPlanner.matchAccount(for: statement.accountHint, bank: parser.bank, among: accounts)
                 .map { .existing($0.id) } ?? .new
             await replan()
@@ -287,10 +293,15 @@ final class ImportModel {
         let isNew: Bool
         switch target {
         case .new:
+            guard matchingAccountIDs == initialAccountIDs else {
+                plan = nil
+                phase = .failed(Self.message(for: ImportCommitError.stalePreview))
+                return
+            }
             account = proposedAccount
             isNew = true
         case let .existing(id):
-            guard let existing = accounts.first(where: { $0.id == id }) else {
+            guard let existing = targetAccounts.first(where: { $0.id == id }) else {
                 plan = nil
                 phase = .failed(Self.message(for: ImportCommitError.stalePreview))
                 return

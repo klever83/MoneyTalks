@@ -97,12 +97,17 @@ public struct ImportSnapshot: Sendable {
     public let fingerprints: Set<String>
     public let earliest: Date?
     public let relatedAccounts: Set<Account>
+    public let supersededHolds: [FinanceTransaction]
 
-    public init(account: Account?, fingerprints: Set<String>, earliest: Date?, relatedAccounts: Set<Account>) {
+    public init(
+        account: Account?, fingerprints: Set<String>, earliest: Date?,
+        relatedAccounts: Set<Account>, supersededHolds: [FinanceTransaction]
+    ) {
         self.account = account
         self.fingerprints = fingerprints
         self.earliest = earliest
         self.relatedAccounts = relatedAccounts
+        self.supersededHolds = supersededHolds
     }
 }
 

@@ -166,6 +166,54 @@ final class ImportModelTests {
         }
     }
 
+    @Test("Изменение связи не отменяет проверку валюты и появления второго счёта", arguments: [true, false])
+    func toggleAfterAccountChange(existing: Bool) async throws {
+        var card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "test.bank", maskedNumber: "1234")
+        let cash = ParsedRow(bookedAt: Self.day, amount: Money(minorUnits: -500, currency: .byn), description: "ATM BLR MINSK 1")
+        let model = makeModel(FakeParser(rows: [cash]))
+        let observing = Task { await model.observeAccounts() }
+        defer { observing.cancel() }
+        if existing {
+            try await accounts.save(card)
+            try await waitUntil { model.accounts.count == 1 }
+        }
+        await model.open(try file())
+        let link = try #require(model.plan?.links.first)
+        if existing {
+            card.currency = .usd
+            card.openingBalance = .zero(.usd)
+        }
+        try await accounts.save(card)
+        let currency = card.currency
+        try await waitUntil { model.accounts.first?.currency == currency }
+        await model.setIncluded(false, link: link)
+        await model.confirm()
+        #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        #expect(model.plan == nil)
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+    }
+
+    @Test("Изменение заметки холда после превью не теряется")
+    func holdEditedAfterPreview() async throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "test.bank", maskedNumber: "1234")
+        try await accounts.save(card)
+        let model = makeModel()
+        let observing = Task { await model.observeAccounts() }
+        defer { observing.cancel() }
+        try await waitUntil { model.accounts.count == 1 }
+        var hold = FinanceTransaction(accountID: card.id, bookedAt: Self.day, amount: Self.rows[0].amount,
+                                      merchantRaw: Self.rows[0].description, source: .imported, isPending: true)
+        try await transactions.save([hold])
+        await model.open(try file())
+        #expect(model.plan?.supersededHolds == [hold.id])
+        hold.note = "Дополнение"
+        try await transactions.save([hold])
+        await model.confirm()
+        #expect(model.plan == nil)
+        #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        #expect(try await transactions.transactions(TransactionQuery()).map(\.note) == ["Дополнение"])
+    }
+
     @Test("Откат: счёт удаляется вместе с импортом, только если в нём нет других операций")
     func rollback() async throws {
         let model = makeModel()

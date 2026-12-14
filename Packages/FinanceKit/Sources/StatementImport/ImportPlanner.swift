@@ -258,7 +258,8 @@ public enum ImportPlanner {
                 account: existingAccount, fingerprints: existingFingerprints, earliest: earliestTransactionDate,
                 relatedAccounts: Set(existingAccounts.filter {
                     usedWallets.contains($0.id) || (isNewAccount && $0.bankID == account.bankID && $0.currency == account.currency)
-                })
+                }),
+                supersededHolds: Array(holds.replaced.values) + holds.cancelled
             ),
             isNewAccount: isNewAccount,
             batchID: batchID,

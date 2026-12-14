@@ -413,6 +413,11 @@ public struct GRDBImportRepository: ImportRepository {
         }
         guard let original = snapshot.account,
               live.first(where: { $0.id == batch.accountID }) == original else { throw ImportCommitError.stalePreview }
+        for hold in snapshot.supersededHolds {
+            guard try TransactionRecord.fetchOne(db, key: hold.id.rawValue)?.domain == hold else {
+                throw ImportCommitError.stalePreview
+            }
+        }
         let rows = TransactionRecord.filter(Column("accountID") == id)
         let fingerprints = try rows.filter(Column("fingerprint") != nil)
             .select(Column("fingerprint"), as: String.self).fetchSet(db)
