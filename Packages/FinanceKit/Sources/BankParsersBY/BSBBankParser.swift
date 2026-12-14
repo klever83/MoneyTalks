@@ -113,8 +113,11 @@ public struct BSBBankParser: StatementParser {
                 isCredit = Self.creditPrefixes.contains { title.lowercased().hasPrefix($0) }
             }
             var original: Money?
-            if cells[5].wholeMatch(of: /[A-Z]{3}/) != nil, cells[5] != currency.code,
-               let value = Self.decimal(row.columns[6]) {
+            if cells[5].wholeMatch(of: /[A-Z]{3}/) != nil, cells[5] != currency.code {
+                guard let value = Self.originalAmount(row.columns[6]) else {
+                    warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать сумму в валюте операции №\(index + 1)"))
+                    continue
+                }
                 original = Money(isCredit ? value : -value, currency: Currency(code: cells[5]))
             }
             rows.append(ParsedRow(
@@ -161,6 +164,16 @@ public struct BSBBankParser: StatementParser {
             rows: rows,
             warnings: warnings
         )
+    }
+
+    /// В валюте покупки возможен перенос по пробелу между разрядами тысяч.
+    /// Требуем полную младшую группу из трёх цифр и явную дробную часть.
+    private static func originalAmount(_ parts: [String]) -> Decimal? {
+        if parts.count == 2, parts[0].wholeMatch(of: /\d{1,3}/) != nil,
+           parts[1].wholeMatch(of: /\d{3}[.,]\d{1,2}/) != nil {
+            return AmountParser.decimal(from: parts.joined())
+        }
+        return decimal(parts)
     }
 
     /// В одной строке допустимы пробелы между разрядами. На отдельной строке

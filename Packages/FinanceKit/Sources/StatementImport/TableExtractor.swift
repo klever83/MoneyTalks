@@ -116,6 +116,13 @@ public enum TableExtractor {
                table[last].columns.indices.contains(column), !table[last].columns[column].isEmpty,
                first == page.endIndex || !cells[first][column].isEmpty {
                 while start < first {
+                    // Если вокруг даты в этой колонке есть симметричные строки,
+                    // это единая центрированная ячейка первой операции нового листа.
+                    if first + 1 < (anchors.dropFirst().first ?? page.endIndex) {
+                        let top = page[first].frame.midY - page[start].frame.midY
+                        let bottom = page[first + 1].frame.midY - page[first].frame.midY
+                        if !cells[first + 1][column].isEmpty && abs(top - bottom) <= 1 { break }
+                    }
                     let line = cells[start]
                     guard !line[column].isEmpty,
                           line.indices.allSatisfy({ $0 == column || line[$0].isEmpty }) else { break }

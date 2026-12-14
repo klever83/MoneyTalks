@@ -160,6 +160,38 @@ struct BSBBankParserTests {
         #expect(statement.warnings.isEmpty)
     }
 
+    @Test("Верхушка трёхстрочной ячейки остаётся у первой покупки нового листа")
+    func centeredPlace() throws {
+        var pdf = Self.twoPages(secondPageY: 390, wrapAmount: false)
+        pdf.text("TOP", x: 531, y: 375)
+        let rows = try Self.parse(pdf).rows
+        #expect(rows.map(\.description) == ["Оплата NORTH PART-NORTH", "Возврат EAST PART-EAST", "Оплата TOP SOUTH PART-SOUTH"])
+    }
+
+    @Test("Разряды валютной суммы на двух строках сохраняются, неоднозначное снятие пропускается",
+          arguments: ["000.00", "00.00"])
+    func foreignCash(tail: String) throws {
+        var pdf = Self.statement()
+        for i in pdf.pages[0].indices where pdf.pages[0][i].y == 650 {
+            switch pdf.pages[0][i].x {
+            case 531: pdf.pages[0][i].text = "ATM BLR"
+            case 836: pdf.pages[0][i].text = "1"
+            case 947: pdf.pages[0][i].text = "3000.00"
+            default: break
+            }
+        }
+        pdf.text(tail, x: 836, y: 665)
+        let statement = try Self.parse(pdf)
+        let cash = statement.rows.first { $0.description.contains("ATM BLR") }
+        if tail == "000.00" {
+            #expect(cash?.originalAmount == Money(minorUnits: -100_000, currency: .usd))
+            #expect(cash?.amount == Money(minorUnits: -300_000, currency: .byn))
+        } else {
+            #expect(cash == nil)
+            #expect(statement.warnings.contains { $0.message.contains("в валюте операции") })
+        }
+    }
+
     @Test("Отдельные цифры перед суммой на новом листе не увеличивают её")
     func ambiguousAmount() throws {
         var pdf = Self.twoPages(secondPageY: 390, wrapAmount: false)
