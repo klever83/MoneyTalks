@@ -49,7 +49,7 @@ public enum QuickReview {
     /// Расходы без категории через канал платежа, по одному на канал, самые крупные первыми.
     public static func channelGroups(_ transactions: [FinanceTransaction]) -> [ChannelGroup] {
         let pending = transactions
-            .filter { UncategorizedReview.isPending($0) && $0.amount.isNegative }
+            .filter { UncategorizedReview.isPending($0) && $0.amount.isNegative && !BankOperation.isSeparateFee($0) }
             .sorted { $0.bookedAt > $1.bookedAt }
         var byKey: [String: [FinanceTransaction]] = [:]
         for item in pending {

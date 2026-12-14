@@ -132,6 +132,11 @@ public enum BuiltInRules {
                 rules.append(rule(entry.key, [.merchantWord(word)], priority: priority, name: "word:\(word)"))
             }
         }
+        // 7997 охватывает разные клубы. Спорт выбираем только при явном признаке зала.
+        rules.append(rule(
+            "sport", [.merchantWord("GYM"), .mccRange(7997...7997)],
+            priority: merchantPriority, name: "gym:7997"
+        ))
         // Зарплата: только поступления. «Зачисление по ведомости» — зарплата в выписке по счёту Приорбанка.
         for text in ["ЗАРАБОТН", "ЗАРПЛАТ", "SALARY", "ПО ВЕДОМОСТИ"] {
             rules.append(rule("salary", [.merchantContains(text), .amountSign(.positive)], priority: merchantPriority, name: "salary:\(text)"))

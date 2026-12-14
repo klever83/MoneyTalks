@@ -16,6 +16,8 @@ extension BuiltInRulesTests {
         #expect(key("KAFE MILA") == nil)
         #expect(key("FLASH BAR", mcc: 5812) == FinanceCategory.systemID(for: "cafes"))
         #expect(key("SNAIL BAR", mcc: 5812) == FinanceCategory.systemID(for: "cafes"))
+        #expect(key("GYM TEST", mcc: 7997) == FinanceCategory.systemID(for: "sport"))
+        #expect(key("CLUB TEST", mcc: 7997) == FinanceCategory.systemID(for: "entertainment"))
         #expect(key("NAIL BAR") == FinanceCategory.systemID(for: "beauty"))
         #expect(key("SHOP GREEN") == FinanceCategory.systemID(for: "groceries"))
     }
@@ -55,6 +57,14 @@ extension BuiltInRulesTests {
 }
 
 extension QuickReviewTests {
+    @Test("Отдельная комиссия без категории не становится переводом при разборе канала")
+    func channelExcludesFee() throws {
+        let payment = transaction("MOBILE BANK")
+        let fee = transaction("Комиссия: MOBILE BANK")
+        let groups = QuickReview.channelGroups([fee, payment])
+        #expect(groups.count == 1 && groups.first?.transactions == [payment])
+    }
+
     @Test("В анкете поиск по MCC изолирован от совпадений по бренду")
     func codeOnly() throws {
         let payment = transaction("YANDEX GO", mcc: 5411)
