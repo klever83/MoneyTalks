@@ -292,6 +292,12 @@ struct ImportPlannerTests {
         hold.categoryID = groceries
         hold.categoryLocked = true
         hold.note = "в долг"
+        // При пропуске другой строки не подтверждаем замену и не списываем сумму дважды.
+        let partial = plan([posted], saved: [hold], warnings: [.init(line: 2, message: "Неверная дата")])
+        #expect(partial.supersededHolds.isEmpty && partial.newTransactions.isEmpty)
+        #expect(partial.walletTransactions.isEmpty && partial.duplicates == 0)
+        #expect(partial.statement.warnings.last?.message.contains("Отложены") == true)
+        // В исправленной выписке операция доступна для обычного сопоставления.
         let second = plan([posted], saved: [hold])
         #expect(second.replacedHolds.map(\.id) == [hold.id])
         #expect(second.supersededHolds == [hold.id])

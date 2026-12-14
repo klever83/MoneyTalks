@@ -172,13 +172,23 @@ public enum ImportPlanner {
         let complete = statement.warnings.allSatisfy(\.isInformational)
         let holds = HoldMatcher.resolve(
             new: imported,
-            // Уже проведённые платежи нужны даже для неполной выписки:
-            // повтор более старого файла не должен вернуть их холды.
-            existing: accountTransactions.filter { $0.accountID == account.id && (complete || !$0.isPending) },
+            existing: accountTransactions.filter { $0.accountID == account.id },
             statementFingerprints: Set(ImportDeduplicator.fingerprints(for: statement.rows, accountID: account.id)),
-            period: statement.period
+            period: complete ? statement.period : nil
         )
         imported.removeAll { holds.alreadyPosted.contains($0.id) }
+        var statement = statement
+        if !complete && !holds.replaced.isEmpty {
+            // До полной выписки не списываем сумму второй раз и не удаляем старый холд.
+            // Отложенные строки не получают отпечатка и доступны при повторном импорте.
+            imported.removeAll { holds.replaced[$0.id] != nil }
+            statement.warnings.append(ParseWarning(
+                line: nil,
+                message: "Отложены операции, похожие на сохранённые холды (\(holds.replaced.count)). Импортируйте полную выписку без ошибок."
+            ))
+            account.openingBalance = originalOpeningBalance
+            updatesOpeningBalance = false
+        }
         for index in imported.indices {
             guard let hold = holds.replaced[imported[index].id] else { continue }
             // Что пользователь выбрал для холда, переходит к проведённой операции.
