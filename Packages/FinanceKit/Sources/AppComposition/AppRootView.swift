@@ -16,7 +16,8 @@ public struct AppRootView: View {
     @State private var lock = AppLock()
     @State private var selectedTab = RootTab.overview
     /// Выписка, открытая в MoneyTalks через «Поделиться» или «Открыть в»: её подхватывает вкладка импорта.
-    @State private var incomingFile: URL?
+    @State private var incomingFiles: [URL] = []
+    @State private var shouldSelectImport = false
     /// Анкета разбора трат, открытая с экрана импорта.
     @State private var isQuickReviewPresented = false
 
@@ -29,6 +30,8 @@ public struct AppRootView: View {
     }
 
     public var body: some View {
+        // Пока сцена закрыта, не меняем вкладку и не отдаём файл даже уже открытому импорту.
+        let fileToOpen = lock.nextFile(in: $incomingFiles)
         TabView(selection: $selectedTab) {
             Tab("Обзор", systemImage: "chart.pie", value: .overview) {
                 AnalyticsScreen(
@@ -55,7 +58,7 @@ public struct AppRootView: View {
                     transactions: dependencies.transactions,
                     imports: dependencies.imports,
                     categorizer: dependencies.categorizer,
-                    incomingFile: $incomingFile,
+                    incomingFile: fileToOpen,
                     onReviewCategories: {
                         selectedTab = .transactions
                         isQuickReviewPresented = true
@@ -73,7 +76,14 @@ public struct AppRootView: View {
         }
         .onOpenURL { url in
             guard url.isFileURL else { return }
-            incomingFile = url
+            guard !incomingFiles.contains(url) else { return }
+            incomingFiles.append(url)
+            shouldSelectImport = true
+        }
+        .onChange(of: shouldSelectImport && fileToOpen.wrappedValue != nil) { _, ready in
+            guard ready else { return }
+            // Ожидающий файл не возвращает пользователя на вкладку после каждой разблокировки.
+            shouldSelectImport = false
             selectedTab = .import
         }
         .appLock(lock)
