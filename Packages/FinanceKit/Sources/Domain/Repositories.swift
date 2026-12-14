@@ -8,6 +8,10 @@ public struct TransactionQuery: Hashable, Sendable {
     /// nil — без ограничения, пустое множество — ни одной партии.
     package var importBatchIDs: Set<UUID>?
 
+    /// Только при сверке старой разметки листов. Возвращает также снятые
+    /// импортом холды с deletedAt. Обычная история по-прежнему их не видит.
+    package var includeSupersededHolds = false
+
     public init(interval: DateInterval? = nil, accountID: Account.ID? = nil, limit: Int? = nil) {
         self.interval = interval
         self.accountID = accountID

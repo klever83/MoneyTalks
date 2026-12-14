@@ -150,7 +150,7 @@ public enum ImportDeduplicator {
         guard !existing.isEmpty, rows.contains(where: { $0.previousPageDescription != nil }),
               !current.allSatisfy(existing.contains) else { return current }
         let previousRows = rows.map(previousRow)
-        let previous = fingerprints(for: previousRows, accountID: accountID)
+        var previous = fingerprints(for: previousRows, accountID: accountID)
         var selected = rows
         var paired: Set<Int> = []
         var changedStatus: Set<Int> = []
@@ -165,6 +165,11 @@ public enum ImportDeduplicator {
             rows: rows, previousRows: previousRows, accountID: accountID, history: accountHistory ?? [],
             previous: previous, current: current, existing: existing
         )
+        // Номер ожидающей операции мог поменяться ещё до текущей
+        // выписки. Для проверки стыка нужен номер из исходной истории.
+        for (index, group) in exchange.repeatKeys where rows[index].isPending {
+            if let key = group[index] { previous[index] = "p" + key }
+        }
         let currentExchange = exchange.current
         let exchanged = exchange.previous
         let ambiguousExchange = exchange.uncertain
@@ -264,6 +269,9 @@ public enum ImportDeduplicator {
                     corrected[index] = candidate[index]
                 }
             }
+        }
+        for (index, key) in repeatKeys where rows[index].isPending {
+            corrected[index] = "p" + key
         }
         // Не теряем точные совпадения. Полностью актуальная история
         // проверена до сверки со старыми описаниями.

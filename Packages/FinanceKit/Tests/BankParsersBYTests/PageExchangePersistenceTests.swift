@@ -20,9 +20,11 @@ struct PageExchangePersistenceTests {
             for (currency, first, second) in cases {
                 // Порядок в промежуточной выписке может отличаться от итоговой.
                 for (waiting, reorder) in [(0, false), (1, false), (2, false), (1, true), (2, true)] {
-                    try await checkHolds(offset: offset, reverse: reverse, currency: currency,
-                                         changedFirst: first, changedSecond: second, missing: missing,
-                                         waiting: waiting, reorder: reorder)
+                    for (inverted, delayed) in [(false, 0), (true, 0), (false, 1), (true, 2)] {
+                        try await checkHolds(offset: offset, reverse: reverse, currency: currency,
+                                             changedFirst: first, changedSecond: second, missing: missing,
+                                             waiting: waiting, reorder: reorder, inverted: inverted, delayed: delayed)
+                    }
                 }
             }
         }
@@ -30,9 +32,9 @@ struct PageExchangePersistenceTests {
 
     private func checkHolds(
         offset: Int, reverse: Bool, currency: Currency?, changedFirst: Bool, changedSecond: Bool,
-        missing: Int, waiting: Int, reorder: Bool
+        missing: Int, waiting: Int, reorder: Bool, inverted: Bool, delayed: Int
     ) async throws {
-        let scenario = "\(offset) \(reverse) \(currency?.code ?? "BYN") \(changedFirst) \(changedSecond) MCC \(missing) ожидание \(waiting) перестановка \(reorder)"
+        let scenario = "\(offset) \(reverse) \(currency?.code ?? "BYN") \(changedFirst) \(changedSecond) MCC \(missing) ожидание \(waiting) перестановка \(reorder) история \(inverted) сдвиг \(delayed)"
         let database = try AppDatabase.inMemory()
         let transactions = GRDBTransactionRepository(database: database)
         let imports = GRDBImportRepository(database: database)
@@ -49,12 +51,19 @@ struct PageExchangePersistenceTests {
         second.mcc = 5912
         let old = ParsedStatement(accountHint: AccountHint(currency: .byn), rows: [credit, first, second])
         let account = ImportPlanner.proposedAccount(for: old, bank: bank, now: date)
+        var imported = old
+        if inverted { imported.rows = [second, credit, first] }
         var initial = ImportPlanner.plan(
-            statement: old, bank: bank, account: account, isNewAccount: true, existingFingerprints: [],
+            statement: imported, bank: bank, account: account, isNewAccount: true, existingFingerprints: [],
             existingAccounts: [], earliestTransactionDate: nil, recentTransactions: [], walletName: "Наличные", now: date
         )
-        initial.newTransactions[1].note = "Один"
-        initial.newTransactions[2].note = "Два"
+        for index in initial.newTransactions.indices {
+            switch initial.newTransactions[index].mcc {
+            case 5411: initial.newTransactions[index].note = "Один"
+            case 5912: initial.newTransactions[index].note = "Два"
+            default: break
+            }
+        }
         func commit(_ plan: ImportPlan) async throws {
             let batch = ImportBatch(
                 id: plan.batchID, accountID: account.id, bankName: bank.name, fileName: "sample.pdf",
@@ -81,9 +90,12 @@ struct PageExchangePersistenceTests {
         // У одного проведения банк может не указать MCC. У второго он
         // различает исходные холды, даже при обратном порядке строк.
         if missing > 0 { current.rows[missing].mcc = nil }
+        if delayed != 0 { current.rows[delayed].bookedAt.addTimeInterval(60) }
         if reverse { current.rows.reverse() }
         func replan(_ statement: ParsedStatement) async throws -> ImportPlan {
-            let history = try await transactions.transactions(TransactionQuery())
+            var query = TransactionQuery(accountID: account.id)
+            query.includeSupersededHolds = true
+            let history = try await transactions.transactions(query)
             var accounts = GRDBAccountRepository(database: database).observeAccounts().makeAsyncIterator()
             let account = try #require(try await accounts.next()?.first)
             return ImportPlanner.plan(
@@ -97,6 +109,7 @@ struct PageExchangePersistenceTests {
             var partial = current
             let position = reverse ? 2 - waiting : waiting
             partial.rows[position].amount = oldAmount
+            partial.rows[position].bookedAt = old.rows[waiting].bookedAt
             partial.rows[position].isPending = true
             if reorder { partial.rows.reverse() }
             let half = try await replan(partial)
@@ -120,8 +133,8 @@ struct PageExchangePersistenceTests {
         for index in current.rows.indices { current.rows[index].originalAmount = nil }
         if reorder { current.rows.reverse() }
         let repeated = try await replan(current)
-        #expect(repeated.duplicates == 3)
-        #expect(!repeated.hasChanges && repeated.statement.warnings.isEmpty)
+        #expect(repeated.duplicates == 3 && !repeated.hasChanges && repeated.statement.warnings.isEmpty,
+                "Проверка \(scenario) новые \(repeated.newTransactions.map(\.merchantRaw))")
         let history = try await transactions.transactions(TransactionQuery())
         #expect(history.count == 3 && history.allSatisfy { !$0.isPending })
         #expect(history.first { $0.merchantRaw == "SOUTH" }?.note == "Один", "\(scenario)")
@@ -140,6 +153,6 @@ struct PageExchangePersistenceTests {
         let retry = try await replan(current)
         #expect(retry.replacedHolds.count == count)
         try await commit(retry)
-        #expect(try await replan(current).duplicates == 3)
+        #expect(try await replan(current).duplicates == 3, "После отката \(scenario)")
     }
 }

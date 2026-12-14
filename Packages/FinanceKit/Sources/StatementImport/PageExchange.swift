@@ -71,6 +71,13 @@ struct PageExchange {
                 result.current.insert(index)
             }
         }
+        // Банк вправе перенести проведение на другое время. При следующей
+        // загрузке старого отпечатка на эту дату нет. Сохранившийся в базе
+        // холд подтверждает стык только вместе с проведением из той же партии.
+        let archived = Dictionary(grouping: history.filter {
+            $0.isPending && $0.deletedAt != nil && $0.source == .imported && $0.accountID == accountID
+                && $0.supersededByBatchID != nil && $0.fingerprint.map(existing.contains) == true
+        }, by: \.supersededByBatchID)
         let keys = Set(current)
         let shown = Set(previous).union(keys)
         let recorded = Dictionary(grouping: saved.values.filter {
@@ -97,6 +104,18 @@ struct PageExchange {
             let key = previous[index]
             let opposite = alternate(index)
             let row = rows[index]
+            if !row.isPending, var posted = saved[current[index]], !posted.isPending,
+               let batch = posted.importBatchID, let prior = archived[batch],
+               row.mcc == nil || posted.mcc == nil || row.mcc == posted.mcc,
+               row.originalAmount == nil || posted.originalAmount == nil || row.originalAmount == posted.originalAmount {
+                posted.merchantRaw = previousRows[index].description
+                posted.bookedAt = previousRows[index].bookedAt
+                posted.fingerprint = key
+                if prior.contains(where: { HoldMatcher.matches(hold: $0, posted: posted) }) {
+                    result.current.insert(index)
+                    return false
+                }
+            }
             // Устойчивые номера сверяются обычным путём. Удалённый холд
             // не даёт разрешения выбрать вместо него другой.
             if existing.contains(opposite) {
@@ -191,25 +210,22 @@ struct PageExchange {
         rows: [ParsedRow], previousRows: [ParsedRow], current: [String],
         saved: [String: FinanceTransaction], existing: Set<String>, accountID: Account.ID
     ) -> [Int: [Int: String]] {
-        struct Group: Hashable {
-            let time: Int64
-            let merchant: String
-            init(_ date: Date, _ name: String) {
-                time = Int64(date.timeIntervalSince1970)
-                merchant = name.lowercased().filter { !$0.isWhitespace }
-            }
+        // Банк может сдвинуть время проведения. Проверяем его в окне
+        // HoldMatcher только после подбора операций с одним описанием.
+        func merchant(_ name: String) -> String {
+            name.lowercased().filter { !$0.isWhitespace }
         }
         let groups = Dictionary(grouping: previousRows.indices.filter { previousRows[$0].bankReference == nil }) {
-            Group(previousRows[$0].bookedAt, previousRows[$0].description)
+            merchant(previousRows[$0].description)
         }
         let repeated = groups.filter { $0.value.count > 1 && $0.value.contains { rows[$0].previousPageDescription != nil } }
         guard !repeated.isEmpty else { return [:] }
-        let holds = Dictionary(grouping: saved.values.filter { $0.isPending }) { Group($0.bookedAt, $0.merchantRaw) }
+        let holds = Dictionary(grouping: saved.values.filter { $0.isPending }) { merchant($0.merchantRaw) }
         var result: [Int: [Int: String]] = [:]
         for (group, indices) in repeated {
             guard let active = holds[group] else { continue }
             let remaining = indices.filter { rows[$0].isPending || saved[current[$0]] == nil }
-            guard remaining.count == active.count, indices.allSatisfy({ index in
+            guard !remaining.isEmpty, indices.allSatisfy({ index in
                 guard !rows[index].isPending, let posted = saved[current[index]] else { return true }
                 let row = rows[index]
                 return !posted.isPending && (row.mcc == nil || posted.mcc == nil || row.mcc == posted.mcc)
@@ -225,16 +241,22 @@ struct PageExchange {
                 )
                 for item in active {
                     guard let key = item.fingerprint, key.hasPrefix("ph:"), existing.contains(key),
-                          !row.isPending || row.amount == item.amount,
+                          !row.isPending || (row.amount == item.amount && row.bookedAt == item.bookedAt),
                           HoldMatcher.matches(hold: item, posted: posted) else { continue }
                     options[index, default: []].append(Option(key: key, legacy: true, exact: false, distance: 0))
                 }
             }
+            // Отдельная новая покупка у того же продавца без подходящих
+            // холдов не должна мешать сверке прежних покупок.
+            let count = options.count
+            guard count > 0, Set(options.values.flatMap { $0.map(\.key) }).count == count else { continue }
             let pairs = assign(&options)
-            guard pairs.count == remaining.count else { continue }
+            guard pairs.count == count else { continue }
             let keys = pairs.mapValues { String($0.key.dropFirst()) }
             for index in indices where rows[index].previousPageDescription != nil {
-                result[index] = keys
+                if keys[index] != nil || (!rows[index].isPending && saved[current[index]] != nil) {
+                    result[index] = keys
+                }
             }
         }
         return result
