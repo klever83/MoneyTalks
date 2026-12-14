@@ -68,6 +68,34 @@ class LocalizationTests(unittest.TestCase):
         self.assertTrue(issues("Операций: %lld", "Transactions: %@"))
         self.assertTrue(issues("%@ из %@", "%1$@ of %1$@"))
 
+    def test_extra_and_escaped_arguments(self):
+        for extra in ("%s", "%p", "%2$zu", "%04X", "%.02f", "%*.*f", "%c"):
+            with self.subTest(extra=extra):
+                self.assertTrue(issues("Операций: %lld", "Transactions: %lld " + extra))
+        self.assertFalse(issues("Объём %lld%%", "Volume %lld%%"))
+        self.assertEqual(arguments("%*.*f"), [(1, "d"), (2, "d"), (3, "f")])
+
+    def test_language_and_arguments_in_variations(self):
+        key = "Счетов: %lld"
+        plural = {"one": unit("One account"), "other": unit("%lld accounts")}
+        entry = {"variations": {"plural": plural}}
+        compound = {**unit("%#@count@"), "substitutions": {"count": {
+            **entry, "argNum": 1, "formatSpecifier": "lld",
+        }}}
+        for item in (entry, compound):
+            catalog = {"sourceLanguage": "ru", "strings": {key: {"localizations": {"en": item}}}}
+
+            def errors():
+                return list(check_table("Localizable", {key}, catalog, {"en": {key: {}}, "ru": {}}))
+
+            self.assertFalse(errors())
+            plural["other"] = unit("%@ неверно")
+            self.assertEqual(len(errors()), 2)
+            plural["other"] = unit("%lld accounts")
+            plural["one"] = unit("%s account")
+            self.assertEqual(len(errors()), 1)
+            plural["one"] = unit("One account")
+
     def test_every_plural_form_is_required(self):
         plural = {"one": unit("One account"), "other": unit("%lld accounts")}
         entry = {"variations": {"plural": plural}}

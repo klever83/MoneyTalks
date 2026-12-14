@@ -90,14 +90,48 @@ def translated(entry, allow_empty=False):
     )
 
 
+FORMAT = re.compile(
+    r"%%|%(?:(\d+)\$)?[-+ 0#']*(\*|\d+)?(?:\.(\*|\d+))?"
+    r"(@|(?:hh|ll|[hljztqL])?[diuoxXfFeEgGaAcCsSpnDOU])"
+)
+
+
 def arguments(value):
-    """Проверяем тип и номер каждой подстановки Swift, допуская перестановку через %2$@."""
+    """Сравниваем позиции и типы аргументов, включая ширину и точность через звёздочку."""
     result = []
-    for match in re.finditer(r"%%|%(?:(\d+)\$)?(@|(?:ll|l)?[diu]|f)", value):
-        position, kind = match.groups()
-        if kind:
-            result.append((int(position) if position else len(result) + 1, kind))
+    for match in FORMAT.finditer(value):
+        position, width, precision, kind = match.groups()
+        if not kind:
+            continue
+        for parameter in (width, precision):
+            if parameter == "*":
+                result.append((len(result) + 1, "d"))
+        result.append((int(position) if position else len(result) + 1, kind))
     return sorted(result)
+
+
+def translated_forms(entry, expected, form=None):
+    """Обходим каждую форму каталога, включая подстановки Xcode с собственным типом."""
+    substitutions = entry.get("substitutions", {})
+    if "stringUnit" in entry:
+        value = entry["stringUnit"]["value"]
+        for name, child in substitutions.items():
+            specifier = child.get("formatSpecifier", "")
+            position = child.get("argNum")
+            placeholder = (str(position) + "$" if position else "") + specifier
+            value = value.replace(f"%#@{name}@", "%" + placeholder)
+        actual = arguments(value)
+        # В «One account» числовой аргумент может быть выражен словом.
+        implicit = (form in ("zero", "one", "two") and not actual and len(expected) == 1
+                    and expected[0][1].endswith(("d", "i", "u")))
+        yield value, actual == expected or implicit
+    for axis, options in entry.get("variations", {}).items():
+        for name, child in options.items():
+            yield from translated_forms(child, expected, name if axis == "plural" else form)
+    for child in substitutions.values():
+        specifier = child.get("formatSpecifier")
+        child_args = arguments("%" + specifier) if specifier else expected
+        yield from translated_forms(child, child_args)
 
 
 def bundled(app, table, language):
@@ -137,18 +171,17 @@ def check_table(table, keys, catalog, resources):
             if key not in values:
                 yield f"{label} — нет в MoneyTalks.app."
                 continue
-            # Варианты Xcode компилирует в отдельную структуру .stringsdict.
-            if "variations" in entry or "substitutions" in entry:
-                continue
-            value = entry["stringUnit"]["value"]
-            if values[key] != value:
+            # Для простых строк сверяем и фактическую сборку. Формы в .stringsdict
+            # устроены иначе, поэтому их аргументы и язык проверяем в самом каталоге.
+            if not ("variations" in entry or "substitutions" in entry) and values[key] != entry["stringUnit"]["value"]:
                 yield f"{label} — перевод в MoneyTalks.app отличается от каталога."
-            if arguments(value) != arguments(key):
-                yield f"{label} — изменились аргументы форматирования."
-            if lang == "en" and CYRILLIC.search(value):
-                yield f"{label} — кириллица в английском переводе."
-            if lang == "ru" and (symbolic or CYRILLIC.search(key)) and not CYRILLIC.search(value):
-                yield f"{label} — нет русского текста."
+            for value, compatible in translated_forms(entry, arguments(key)):
+                if not compatible:
+                    yield f"{label} — изменились аргументы форматирования."
+                if lang == "en" and CYRILLIC.search(value):
+                    yield f"{label} — кириллица в английском переводе."
+                if lang == "ru" and (symbolic or CYRILLIC.search(key)) and not CYRILLIC.search(value):
+                    yield f"{label} — нет русского текста."
 
 
 def main(derived_data):
