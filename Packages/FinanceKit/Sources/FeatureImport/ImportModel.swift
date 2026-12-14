@@ -52,6 +52,11 @@ final class ImportModel {
     private var excluded: Set<UUID> = []
     private var categoryEdits: [FinanceTransaction.ID: PreviewCategoryEdit] = [:]
     private var batchID = UUID()
+    /// Переключение связи в превью не должно подтверждать появление второго счёта.
+    private var initialAccountIDs: Set<Account.ID> = []
+    private var matchingAccountIDs: Set<Account.ID> {
+        Set(targetAccounts.filter { $0.bankID == proposedAccount?.bankID }.map(\.id))
+    }
 
     let allowedContentTypes: [UTType]
     private let registry: ParserRegistry
@@ -234,7 +239,7 @@ final class ImportModel {
     }
 
     func confirm() async {
-        guard let plan, !isPlanning else { return }
+        guard phase == .preview, let plan, !isPlanning else { return }
         phase = .working
         let rows = plan.statement.rows.map(\.bookedAt)
         let batch = ImportBatch(
@@ -256,9 +261,13 @@ final class ImportModel {
                 accounts: plan.accountsToSave,
                 transactions: plan.transactionsToSave,
                 links: plan.transferLinks,
-                supersededHolds: plan.supersededHolds
+                supersededHolds: plan.supersededHolds,
+                snapshot: plan.snapshot
             )
             phase = .done(imported: plan.newTransactions.count)
+        } catch ImportCommitError.stalePreview {
+            self.plan = nil
+            phase = .failed(Self.message(for: ImportCommitError.stalePreview))
         } catch ImportCommitError.categoryDeleted {
             await replan()
             if phase == .preview {
@@ -303,7 +312,8 @@ final class ImportModel {
             bank = parser.bank
             let proposed = ImportPlanner.proposedAccount(for: statement, bank: parser.bank)
             proposedAccount = proposed
-            target = ImportPlanner.matchAccount(for: statement.accountHint, bank: parser.bank, among: accounts)
+            initialAccountIDs = matchingAccountIDs
+            target = ImportPlanner.matchAccount(for: statement.accountHint, bank: parser.bank, among: targetAccounts)
                 .map { .existing($0.id) } ?? .new
             await replan()
         } catch {
@@ -319,14 +329,26 @@ final class ImportModel {
         let current = generation
         isPlanning = true
         defer { if current == generation { isPlanning = false } }
+        // Во время запросов к базе поток observeAccounts может принести новый счёт.
+        // В план передаём тот же список, который проверили до первого await.
+        let previewAccounts = accounts
         let account: Account
         let isNew: Bool
         switch target {
         case .new:
+            guard matchingAccountIDs == initialAccountIDs else {
+                plan = nil
+                phase = .failed(Self.message(for: ImportCommitError.stalePreview))
+                return
+            }
             account = proposedAccount
             isNew = true
         case let .existing(id):
-            guard let existing = accounts.first(where: { $0.id == id }) else { return }
+            guard let existing = targetAccounts.first(where: { $0.id == id }) else {
+                plan = nil
+                phase = .failed(Self.message(for: ImportCommitError.stalePreview))
+                return
+            }
             account = existing
             isNew = false
         }
@@ -356,7 +378,7 @@ final class ImportModel {
                 account: account,
                 isNewAccount: isNew,
                 existingFingerprints: fingerprints,
-                existingAccounts: accounts,
+                existingAccounts: previewAccounts,
                 earliestTransactionDate: earliest,
                 deletedAccountIDs: deletedAccounts,
                 recentTransactions: recent,
@@ -426,7 +448,7 @@ final class ImportModel {
             String(localized: "Формат файла не поддерживается.")
         case ImportFileError.unreadable:
             String(localized: "Не удалось прочитать файл.")
-        case ImportCommitError.transactionChanged:
+        case ImportCommitError.transactionChanged, ImportCommitError.stalePreview:
             String(localized: "Операции изменились, пока шёл импорт. Выберите файл ещё раз.")
         default:
             error.localizedDescription
