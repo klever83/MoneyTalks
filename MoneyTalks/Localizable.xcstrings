@@ -2021,6 +2021,116 @@
         }
       }
     },
+    "Не удалось открыть базу данных. Повторите попытку или выберите резервную копию. Перед заменой приложение проверит файл.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The database couldn’t be opened. Try again or select a backup. MoneyTalks will check the file before replacing your data."
+          }
+        }
+      }
+    },
+    "Восстановление": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Data recovery"
+          }
+        }
+      }
+    },
+    "Повторить попытку": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try again"
+          }
+        }
+      }
+    },
+    "Данные хранятся на этом устройстве. Сохраняйте копию в надёжном месте, чтобы перенести историю на другой телефон.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your data is stored on this device. Keep a backup in a safe place to transfer your history to a new phone."
+          }
+        }
+      }
+    },
+    "Сохранить копию без пароля?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save a backup without a password?"
+          }
+        }
+      }
+    },
+    "Файл SQLite содержит финансовую историю без пароля. Любой, у кого есть файл, сможет её прочитать. Настройки приложения на этом устройстве, включая блокировку, в копию не входят.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The SQLite file contains your financial history without password protection. Anyone with the file can read it. The backup excludes app settings on this device, including app lock."
+          }
+        }
+      }
+    },
+    "Не удалось сохранить копию. Проверьте свободное место и повторите попытку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t save the backup. Check the available storage and try again."
+          }
+        }
+      }
+    },
+    "Не удалось открыть файл. Выберите его ещё раз.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t open the file. Select it again."
+          }
+        }
+      }
+    },
+    "Файл «%@» заменит все счета, операции, категории и правила. Настройки приложения и блокировки сохранятся.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@” will replace all accounts, transactions, categories and rules. Your app and lock settings will stay the same."
+          }
+        }
+      }
+    },
+    "Файл повреждён или не является резервной копией MoneyTalks. Выберите другую копию.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This file is damaged or isn’t a MoneyTalks backup. Choose another backup."
+          }
+        }
+      }
+    },
+    "Не удалось восстановить копию. Проверьте доступ к файлу и свободное место.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t restore the backup. Check file access and available storage."
+          }
+        }
+      }
+    },
     "Все счета, операции и настройки категорий на этом устройстве заменятся данными из копии.": {
       "localizations": {
         "en": {

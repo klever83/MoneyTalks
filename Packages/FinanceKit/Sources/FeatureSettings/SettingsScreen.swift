@@ -66,7 +66,7 @@ public struct SettingsScreen<Categories: View>: View {
                     }
                 }
 
-                BackupSection(service: backup)
+                BackupSection(service: backup, lock: lock)
 
                 Section {
                     NavigationLink("Категории") { categories() }

@@ -15,12 +15,24 @@ public final class AppDatabase: Sendable {
         }
     }
 
+    public static let databaseName = "moneytalks.sqlite"
+
     /// База в Application Support. На iOS файл защищён до первой разблокировки устройства.
-    public static func onDisk(fileName: String = "moneytalks.sqlite") throws -> AppDatabase {
+    public static func onDisk(fileName: String = databaseName) throws -> AppDatabase {
+        try open(at: databaseDirectory().appendingPathComponent(fileName))
+    }
+
+    static func databaseDirectory() throws -> URL {
         let fileManager = FileManager.default
         let folder = try fileManager
             .url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
             .appendingPathComponent("Database", isDirectory: true)
+        try prepareDirectory(folder)
+        return folder
+    }
+
+    static func prepareDirectory(_ folder: URL) throws {
+        let fileManager = FileManager.default
         try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
         #if os(iOS)
         try fileManager.setAttributes(
@@ -28,8 +40,21 @@ public final class AppDatabase: Sendable {
             ofItemAtPath: folder.path
         )
         #endif
-        let pool = try DatabasePool(path: folder.appendingPathComponent(fileName).path)
-        return try AppDatabase(pool)
+    }
+
+    static func open(at url: URL) throws -> AppDatabase {
+        let pool = try DatabasePool(path: url.path)
+        do {
+            // Если журнал миграций цел, а таблицы потеряны, обычная миграция пропустит
+            // повреждение. В симуляторе она даже может стереть базу до экрана восстановления.
+            try pool.read { db in
+                guard try !migrator.hasSchemaChanges(db) else { throw CocoaError(.fileReadCorruptFile) }
+            }
+            return try AppDatabase(pool)
+        } catch {
+            try? pool.close()
+            throw error
+        }
     }
 
     /// База в памяти для тестов и SwiftUI-превью.

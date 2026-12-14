@@ -4,90 +4,118 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Резервная копия базы (#69): сохранить в файл и восстановить из файла.
+/// Общий сценарий выбора и подтверждения для настроек и сбоя при запуске.
 @MainActor
 @Observable
 final class BackupModel {
+    enum Mode {
+        case settings(any BackupService)
+        case recovery(retry: @MainActor () -> Void, restore: @MainActor (URL) async throws -> Void)
+    }
+
     private(set) var isWorking = false
-    /// Готовая копия для системного экспорта файлов.
-    var exportDocument: BackupDocument?
-    /// Выбранный файл, ждёт подтверждения замены данных.
+    private(set) var exportDocument: BackupDocument?
+    // Система закрывает окно до вызова обработчика. Сохраняем документ до завершения экспорта.
+    var isExporting = false
     var pendingRestore: URL?
-    /// Итог операции для пользователя.
     var message: String?
 
-    private let service: any BackupService
+    let mode: Mode
+    let lock: AppLock
     private let defaults: UserDefaults
 
-    init(service: any BackupService, defaults: UserDefaults = .standard) {
-        self.service = service
+    init(mode: Mode, lock: AppLock, defaults: UserDefaults = .standard) {
+        self.mode = mode
+        self.lock = lock
         self.defaults = defaults
     }
 
-    /// Имя файла копии: с датой, чтобы копии не путались.
     nonisolated static func fileName(on date: Date = .now) -> String {
         "MoneyTalks-\(ExchangeRateKey.day(for: date)).sqlite"
     }
 
+    var canStart: Bool { !lock.isLocked && !isWorking && exportDocument == nil }
+
+    func retry() {
+        guard canStart, case let .recovery(retry, _) = mode else { return }
+        retry()
+    }
+
     func prepareExport() async {
-        guard !isWorking else { return }
+        guard canStart, case let .settings(service) = mode else { return }
         isWorking = true
         defer { isWorking = false }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent(Self.fileName())
+        let document = BackupDocument()
         do {
-            try await service.exportBackup(to: url)
-            exportDocument = BackupDocument(url: url)
+            try await service.exportBackup(to: document.url)
+            guard !lock.isLocked else { return }
+            exportDocument = document
+            isExporting = true
         } catch {
-            message = String(localized: "Не удалось сохранить копию: \(error.localizedDescription)")
+            message = String(localized: "Не удалось сохранить копию. Проверьте свободное место и повторите попытку.")
         }
     }
 
-    func finishExport(_ result: Result<URL, any Error>) {
-        if let url = exportDocument?.url { try? FileManager.default.removeItem(at: url) }
+    func finishExport(_ result: Result<URL, any Error>?) {
+        guard let document = exportDocument else { return }
+        document.remove()
         exportDocument = nil
+        isExporting = false
         switch result {
         case .success:
             message = String(localized: "Резервная копия сохранена.")
-        case let .failure(error):
-            // Отмена пользователем — не ошибка.
-            if (error as? CocoaError)?.code != .userCancelled {
-                message = String(localized: "Не удалось сохранить копию: \(error.localizedDescription)")
-            }
+        case let .failure(error) where (error as? CocoaError)?.code != .userCancelled:
+            message = String(localized: "Не удалось сохранить копию. Проверьте свободное место и повторите попытку.")
+        default:
+            break
         }
     }
 
-    func restore() async {
-        guard let url = pendingRestore, !isWorking else { return }
+    func finishImport(_ result: Result<[URL], any Error>?) {
         pendingRestore = nil
+        guard canStart else { return }
+        switch result {
+        case let .success(urls):
+            pendingRestore = urls.first
+        case let .failure(error) where (error as? CocoaError)?.code != .userCancelled:
+            message = String(localized: "Не удалось открыть файл. Выберите его ещё раз.")
+        default:
+            break
+        }
+    }
+
+    func restore(from url: URL) async {
+        guard canStart else { return }
         isWorking = true
         defer { isWorking = false }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         do {
-            try await service.restoreBackup(from: url)
-            // Копию могли сделать до новых встроенных правил: её операции без категории
-            // раскладываются заново (приложение следит за этой версией и запускает раскладку сразу).
+            switch mode {
+            case let .settings(service):
+                try await service.restoreBackup(from: url)
+                message = String(localized: "Данные восстановлены из копии.")
+            case let .recovery(_, restore):
+                try await restore(url)
+            }
+            // После успешной замены заново применяем текущие встроенные правила.
             defaults.removeObject(forKey: SettingsKey.categorizedWithRulesVersion)
-            message = String(localized: "Данные восстановлены из копии.")
         } catch BackupError.notBackup {
-            message = String(localized: "Этот файл не резервная копия MoneyTalks.")
+            message = String(localized: "Файл повреждён или не является резервной копией MoneyTalks. Выберите другую копию.")
         } catch BackupError.newerVersion {
             message = String(localized: "Копия сделана более новой версией MoneyTalks. Обновите приложение и повторите.")
         } catch {
-            message = String(localized: "Не удалось восстановить копию: \(error.localizedDescription)")
+            message = String(localized: "Не удалось восстановить копию. Проверьте доступ к файлу и свободное место.")
         }
     }
 }
 
-/// Файл копии для `fileExporter`: отдаёт уже записанный снимок базы.
-struct BackupDocument: FileDocument {
+/// Каждый экспорт владеет отдельным файлом, в том числе при ошибке или закрытии экрана.
+final class BackupDocument: FileDocument {
     static let readableContentTypes: [UTType] = [.data]
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("MoneyTalks-\(UUID()).sqlite")
 
-    let url: URL
-
-    init(url: URL) {
-        self.url = url
-    }
+    init() {}
 
     init(configuration: ReadConfiguration) throws {
         throw CocoaError(.featureUnsupported)
@@ -96,53 +124,95 @@ struct BackupDocument: FileDocument {
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
         try FileWrapper(url: url)
     }
-}
 
-struct BackupSection: View {
-    @State private var model: BackupModel
-    @State private var isImporting = false
-
-    init(service: any BackupService) {
-        _model = State(initialValue: BackupModel(service: service))
+    func remove() {
+        try? FileManager.default.removeItem(at: url)
     }
 
-    var body: some View {
+    deinit { remove() }
+}
+
+public struct BackupSection: View {
+    @State private var model: BackupModel
+    @State private var isImporting = false
+    @State private var confirmsExport = false
+
+    init(service: any BackupService, lock: AppLock) {
+        _model = State(initialValue: BackupModel(mode: .settings(service), lock: lock))
+    }
+
+    public init(
+        lock: AppLock,
+        retry: @escaping @MainActor () -> Void,
+        restore: @escaping @MainActor (URL) async throws -> Void
+    ) {
+        _model = State(initialValue: BackupModel(mode: .recovery(retry: retry, restore: restore), lock: lock))
+    }
+
+    public var body: some View {
         Section {
-            Button("Сохранить резервную копию") {
-                Task { await model.prepareExport() }
+            switch model.mode {
+            case .settings:
+                Button("Сохранить резервную копию") { confirmsExport = true }
+            case .recovery:
+                Button("Повторить попытку") { model.retry() }
             }
             Button("Восстановить из копии") { isImporting = true }
+            if model.isWorking { ProgressView() }
         } header: {
             Text("Данные")
         } footer: {
-            Text("Данные хранятся только на этом устройстве. Сохраняйте копию в Файлы или iCloud Drive, чтобы не потерять историю при смене телефона. Настройки приложения в копию не входят.")
+            if case .settings = model.mode {
+                Text("Данные хранятся на этом устройстве. Сохраняйте копию в надёжном месте, чтобы перенести историю на другой телефон.")
+            }
         }
-        .disabled(model.isWorking)
+        .disabled(!model.canStart)
+        .confirmationDialog("Сохранить копию без пароля?", isPresented: $confirmsExport, titleVisibility: .visible) {
+            Button("Сохранить") { Task { await model.prepareExport() } }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Файл SQLite содержит финансовую историю без пароля. Любой, у кого есть файл, сможет её прочитать. Настройки приложения на этом устройстве, включая блокировку, в копию не входят.")
+        }
         .fileExporter(
-            isPresented: Binding(get: { model.exportDocument != nil }, set: { if !$0 { model.exportDocument = nil } }),
+            isPresented: $model.isExporting,
             document: model.exportDocument,
-            contentType: .data,
+            contentTypes: [.data],
             defaultFilename: BackupModel.fileName()
         ) { result in
             model.finishExport(result)
+        } onCancellation: {
+            model.finishExport(nil)
         }
-        .fileImporter(isPresented: $isImporting, allowedContentTypes: [.data]) { result in
-            if case let .success(url) = result { model.pendingRestore = url }
+        .fileImporter(isPresented: $isImporting, allowedContentTypes: [.data], allowsMultipleSelection: false) { result in
+            model.finishImport(result)
+        } onCancellation: {
+            model.finishImport(nil)
         }
         .confirmationDialog(
             "Заменить данные копией?",
             isPresented: Binding(get: { model.pendingRestore != nil }, set: { if !$0 { model.pendingRestore = nil } }),
-            titleVisibility: .visible
-        ) {
-            Button("Заменить", role: .destructive) { Task { await model.restore() } }
-        } message: {
-            Text("Все счета, операции и настройки категорий на этом устройстве заменятся данными из копии.")
+            titleVisibility: .visible,
+            presenting: model.pendingRestore
+        ) { url in
+            // URL принадлежит этому диалогу. SwiftUI может очистить pendingRestore до запуска Task.
+            Button("Заменить", role: .destructive) { Task { await model.restore(from: url) } }
+            Button("Отмена", role: .cancel) {}
+        } message: { url in
+            Text("Файл «\(url.lastPathComponent)» заменит все счета, операции, категории и правила. Настройки приложения и блокировки сохранятся.")
         }
         .alert(
             model.message ?? "",
-            isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } })
+            isPresented: Binding(get: { model.message != nil && !model.lock.isLocked }, set: { if !$0 { model.message = nil } })
         ) {
             Button("OK", role: .cancel) {}
+        }
+        .onChange(of: model.lock.isLocked) { _, locked in
+            if locked {
+                confirmsExport = false
+                isImporting = false
+                model.pendingRestore = nil
+                model.finishExport(nil)
+            }
         }
     }
 }
