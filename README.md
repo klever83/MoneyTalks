@@ -64,14 +64,29 @@ xcodebuild build -project MoneyTalks.xcodeproj -scheme MoneyTalks \
 ### Проверки CI
 
 [Обычная команда](#сборка-и-тесты) запускает все тесты пакета. В CI замеры аналитики идут
-после остальных тестов на той же сборке и не пересекаются с тестами импорта. Если набор
-замеров пуст, проверка списка завершает шаг с ошибкой. Оба шага можно повторить из корня проекта.
+после остальных тестов на той же сборке и не пересекаются с тестами импорта. Обязательны
+оба замера — по валютам (`perCurrency()`) и с пересчётом в BYN (`converted()`).
+Оба шага можно повторить из корня проекта.
 
 ```bash
 BENCHMARK_SUITE=AnalyticsBenchmarkTests
 swift test --package-path Packages/FinanceKit --force-resolved-versions --skip "$BENCHMARK_SUITE" &&
-swift test --package-path Packages/FinanceKit --force-resolved-versions list --skip-build | grep -F ".$BENCHMARK_SUITE/" &&
+test_ids=$(swift test --package-path Packages/FinanceKit --force-resolved-versions list --skip-build) &&
+grep -Fx "PersistenceTests.$BENCHMARK_SUITE/perCurrency()" <<< "$test_ids" &&
+grep -Fx "PersistenceTests.$BENCHMARK_SUITE/converted()" <<< "$test_ids" &&
 swift test --package-path Packages/FinanceKit --force-resolved-versions --skip-build --filter "$BENCHMARK_SUITE"
+```
+
+Если остался только тест плана запроса, цепочка должна завершиться с кодом 1 до `--filter`.
+Для проверки замените строку `test_ids=$(...) &&` на
+`test_ids="PersistenceTests.$BENCHMARK_SUITE/usesDateIndex()" &&`. Тот же результат
+ожидается, если оставить только `perCurrency()` или только `converted()`.
+
+Для диагностики на готовой сборке можно запустить каждый замер отдельно.
+
+```bash
+swift test --package-path Packages/FinanceKit --force-resolved-versions --skip-build --filter 'PersistenceTests\.AnalyticsBenchmarkTests/perCurrency\(\)'
+swift test --package-path Packages/FinanceKit --force-resolved-versions --skip-build --filter 'PersistenceTests\.AnalyticsBenchmarkTests/converted\(\)'
 ```
 
 Оба задания используют Xcode 26.3. При смене GRDB обновляйте обе копии `Package.resolved`

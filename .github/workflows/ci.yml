@@ -34,8 +34,10 @@ jobs:
       - name: Замеры скорости аналитики
         shell: bash
         run: |
-          # При пустом --filter SwiftPM может вернуть код 0.
-          swift test --package-path Packages/FinanceKit --force-resolved-versions list --skip-build | grep -F ".$BENCHMARK_SUITE/"
+          # Проверка плана запроса usesDateIndex() не заменяет ни один из двух замеров.
+          test_ids=$(swift test --package-path Packages/FinanceKit --force-resolved-versions list --skip-build)
+          grep -Fx "PersistenceTests.$BENCHMARK_SUITE/perCurrency()" <<< "$test_ids"
+          grep -Fx "PersistenceTests.$BENCHMARK_SUITE/converted()" <<< "$test_ids"
           swift test --package-path Packages/FinanceKit --force-resolved-versions --skip-build --filter "$BENCHMARK_SUITE"
 
   app-build:
