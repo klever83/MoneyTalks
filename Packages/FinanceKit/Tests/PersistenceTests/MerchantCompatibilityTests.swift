@@ -7,8 +7,8 @@ import Testing
 
 extension CategoryEvidenceTests {
     @Test("Старое правило v5 для карточной покупки не переходит на банковский бренд",
-          arguments: [false, true])
-    func oldCardPrefixKey(isRefund: Bool) async throws {
+          arguments: [false, true], [false, true])
+    func oldCardPrefixKey(isRefund: Bool, removeOriginal: Bool) async throws {
         let db = try AppDatabase.inMemory()
         let other = Account(name: "Другой банк", kind: .card, currency: .byn, bankID: "test.b")
         let saved = isRefund ? refund("REFUND BANK CARD PAYMENT LUNA", category: gifts)
@@ -21,6 +21,11 @@ extension CategoryEvidenceTests {
         let rules = GRDBCategoryRuleRepository(database: db)
         let transactions = GRDBTransactionRepository(database: db)
         try await rules.save(old)
+        if removeOriginal {
+            try await transactions.delete(saved.id)
+            #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+            #expect(try await rules.rules() == [old])
+        }
         let engine = RuleBasedTransactionCategorizer(repository: rules, categories: GRDBCategoryRepository(database: db))
         var target = isRefund ? refund("REFUND LUNA BANK") : purchase("LUNA BANK")
         #expect(try await engine.categorize([target]) == [target])
@@ -233,12 +238,13 @@ extension CategoryEvidenceTests {
         #expect(try await rules.rules() == [rule])
     }
 
-    @Test("Восстановление v17 сохраняет старое точное правило без расширения на новые написания")
-    func legacyMerchantBackup() async throws {
+    @Test("Восстановление сохраняет точное правило без метаданных и не расширяет его на новые написания",
+          arguments: ["v17-transaction-posted-at", "v19-posting-exclusions-per-batch"])
+    func legacyMerchantBackup(migration: String) async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
         defer { try? FileManager.default.removeItem(at: file) }
         let source = try DatabaseQueue(path: file.path)
-        try AppDatabase.migrator.migrate(source, upTo: "v17-transaction-posted-at")
+        try AppDatabase.migrator.migrate(source, upTo: migration)
         let old = CategoryRule(conditions: [.merchantKey("евроопт"), .merchantSide(.expense)],
                                categoryID: gifts, origin: .user)
         let saved = purchase("ЕВРООПТ 17", category: gifts)

@@ -43,10 +43,9 @@ package struct RuleMerchantDescription {
         "оплата банковской картой", "оплата по банковской карте", "оплата картой",
     ].map { $0.split(separator: " ").map(String.init) }
 
-    /// Перед заголовком допускаются только пометка возврата либо пустой по
-    /// правилам выписки контекст, например «Retail BLR MINSK». Сам контекст
-    /// сохраняем для разбора места и старых правил. Многоточие в начале имени
-    /// указывает на обрезку, поэтому не считаем его разделителем заголовка.
+    /// Пометка возврата может стоять до или после места операции. Убираем её
+    /// только для проверки контекста. Если остаётся имя, фраза находится внутри
+    /// названия. Многоточие сохраняем как признак обрезки.
     private static func withoutPaymentPrefix(_ raw: String) -> String? {
         let words = raw.split { $0.isWhitespace || "-–—/:_,*".contains($0) }
         let tokens = words.map { $0.lowercased() }
@@ -54,9 +53,10 @@ package struct RuleMerchantDescription {
             let tail = tokens[offset...]
             guard let prefix = paymentPrefixes.first(where: { tail.starts(with: $0) }) else { continue }
             let leading = raw[..<words[offset].startIndex]
-            let before = tokens[..<offset]
-            guard before.isEmpty || before == ["refund"] || before == ["возврат", "покупки"]
-                    || MerchantNormalizer.key(String(leading)).isEmpty else { return nil }
+            if !leading.isEmpty {
+                let context = FinanceTransaction.withoutRefundMarker(String(leading))
+                guard MerchantNormalizer.key(context).isEmpty else { return nil }
+            }
             let end = offset + prefix.count
             let start = end < words.count ? words[end].startIndex : raw.endIndex
             return String(leading) + raw[start...]

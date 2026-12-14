@@ -1,25 +1,18 @@
 import Foundation
 
-/// Ключ для «всегда так» и формы, по которым ищем историю. Версии 1–3
-/// относятся к MerchantNormalizer и миграциям v12–v13. Версия 4 добавила
-/// варианты названий, версия 5 отделила банковский сервис от магазина.
-/// Версия 6 выделяет заголовок карточного платежа до проверки названия банка.
-/// Ключи и отпечатки импорта остаются прежними.
+/// После миграций v12–v13 у правила без метаданных остался точный ключ
+/// MerchantNormalizer. Номер для такого ключа выводим при чтении. В историю
+/// не записываем промежуточные формы, отпечаток импорта остаётся прежним.
 package struct RuleMerchantKey: Sendable {
     package static let version = 6
+    /// Начиная с этого формата магазин и банковский сервис имели разные ключи.
     package static let serviceVersion = 5
-    package static let variantVersion = 4
     package static let legacyVersion = 3
 
     /// Только эта форма допускает объединение покупок, возвратов и подсказок.
     package let current: String
-    /// Последняя версия, в которой описание давало каждую из этих форм.
-    /// Например, при поиске коллизий v5 для LUNA нельзя учитывать объединение
-    /// LUNA с LUNA BANK, которое было устранено уже в v5.
-    fileprivate let forms: [String: Int]
-
     /// Прежние формы служат только для поиска правил и выявления конфликтов.
-    package var lookupKeys: Dictionary<String, Int>.Keys { forms.keys }
+    package let lookupKeys: Set<String>
 
     /// Вычисляем формы из исходной операции. Повторный разбор сохранённого
     /// ключа может потерять часть имени или ошибочно убрать пометку возврата.
@@ -28,27 +21,18 @@ package struct RuleMerchantKey: Sendable {
         guard !description.isSeparateFee else { return nil }
         let base = item.ruleMerchantKey
         guard !base.isEmpty else { return nil }
-        let qualified = Self.preservingService(base, raw: item.merchantRaw)
-        let scoped = description.changed ? Self.scoped(for: description.transaction) : qualified
+        let scoped = description.changed ? Self.scoped(for: description.transaction)
+            : Self.preservingService(base, raw: item.merchantRaw)
         guard Self.canLearn(scoped, raw: description.transaction.merchantRaw) else { return nil }
         current = Self.canonical(scoped)
-        var keys: [String: Int] = [:]
-        // У одной операции ключ со стороной и без неё мог совпадать в разных версиях.
-        func remember(_ value: String, through version: Int) {
-            let key = Self.canonical(value)
-            keys[key] = max(keys[key] ?? 0, version)
-        }
-        remember(base, through: Self.variantVersion)
-        remember(qualified, through: Self.serviceVersion)
+        var keys: Set<String> = [current, Self.canonical(base)]
         if !item.amount.isNegative && item.merchantSide == .expense {
             // До появления условия стороны «refund» и «покупки» входили в ключ.
             let original = MerchantNormalizer.key(item.merchantRaw)
-            remember(original, through: Self.variantVersion)
-            remember(Self.preservingService(original, raw: item.merchantRaw), through: Self.serviceVersion)
-            remember(description.unscopedKey { original }, through: Self.version)
+            keys.insert(Self.canonical(original))
+            keys.insert(Self.canonical(description.unscopedKey { original }))
         }
-        keys[current] = Self.version
-        forms = keys
+        lookupKeys = keys
     }
 
     /// Совпадение по части строки или транслитерации произвольного названия небезопасно.
@@ -100,11 +84,16 @@ package struct RuleMerchantKey: Sendable {
         text.lowercased().split { !$0.isLetter }
     }
 
+    package static func hasBankMarker(_ text: String) -> Bool {
+        words(text).contains(where: bankWords.contains)
+    }
+
     /// Если нормализатор отбросил признак банковского сервиса, восстанавливаем
-    /// его до поиска вариантов написания. Пустое имя остаётся пустым.
+    /// его до поиска вариантов написания. Если после удаления места остался
+    /// только канал, слово BANK из отброшенного хвоста не даёт имени продавца.
     package static func preservingService(_ key: String, raw: String) -> String {
-        guard !key.isEmpty, words(raw).contains(where: bankWords.contains),
-              !words(key).contains(where: bankWords.contains) else { return key }
+        guard !key.isEmpty, !MerchantNormalizer.channelKeys.contains(key),
+              hasBankMarker(raw), !hasBankMarker(key) else { return key }
         return key + " bank"
     }
 
@@ -143,24 +132,39 @@ package struct RuleMerchantKey: Sendable {
     }()
 
     private static let bsbKey = MerchantNormalizer.key(MerchantNormalizer.bsbDescription)
+    private static let bsbPrefix = bsbKey + " "
+    private static let bsbWords = words(MerchantNormalizer.bsbDescription)
+
+    /// Заголовок БСБ остаётся в сохранённых ключах. При оценке их надёжности
+    /// учитываем только сохранившееся за заголовком имя, без попыток восстановить
+    /// из исходной строки часть, которую нормализатор принял за место операции.
+    private static func recipient(_ key: String) -> String {
+        key.hasPrefix(bsbPrefix) ? String(key.dropFirst(bsbPrefix.count)) : key
+    }
 
     /// Ищем полное обозначение канала в любой части исходной строки.
     /// В формате БСБ после известного префикса может остаться реальный магазин.
     package static func channelKey(_ key: String, raw: String) -> String? {
         if key == bsbKey { return key }
-        guard !key.hasPrefix(bsbKey + " ") else { return nil }
-        let tokens = words(raw)
-        for (index, word) in tokens.enumerated() {
-            if let channel = channelNames[String(word)] { return channel }
-            if index > 0, let channel = channelNames[String(tokens[index - 1] + word)] { return channel }
+        let name = recipient(key)
+        var tokens = words(raw)[...]
+        if name != key {
+            guard tokens.starts(with: bsbWords) else { return bsbKey }
+            tokens = tokens.dropFirst(bsbWords.count)
         }
-        return MerchantNormalizer.channelKeys.contains(key) ? key : nil
+        var previous: Substring?
+        for word in tokens {
+            if let channel = channelNames[String(word)] { return channel }
+            if let previous, let channel = channelNames[String(previous + word)] { return channel }
+            previous = word
+        }
+        return MerchantNormalizer.channelKeys.contains(name) ? name : nil
     }
 
     /// Канал не идентифицирует получателя. Варианты с номером и служебным хвостом
     /// тоже не должны оживить общее правило из старой копии.
     package static func isChannel(_ key: String, raw: String) -> Bool {
-        key.hasPrefix("mobile ") || channelKey(key, raw: raw) != nil
+        recipient(key).hasPrefix("mobile ") || channelKey(key, raw: raw) != nil
     }
 
     /// Слабые и явно оборванные описания оставляем для разового ручного выбора.
@@ -168,7 +172,7 @@ package struct RuleMerchantKey: Sendable {
     package static func canLearn(_ key: String, raw: String) -> Bool {
         guard !key.isEmpty, !isChannel(key, raw: raw), !raw.contains("…"), !raw.contains("...") else { return false }
         // Признак сервиса различает имена, но сам не добавляет сведений о продавце.
-        let tokens = key.split(separator: " ").filter { !bankWords.contains($0) }
+        let tokens = recipient(key).split(separator: " ").filter { !bankWords.contains($0) }
         let name = tokens.joined(separator: " ")
         if names.contains(name) { return true }
         if incomplete.contains(name) { return false }
@@ -184,13 +188,7 @@ public struct MerchantHistory: Sendable {
     private struct Observations: Sendable {
         var categories = Set<FinanceCategory.ID>()
         var codes = Set<Int>()
-        /// Текущий ключ сервиса и последняя версия, в которой он имел старое имя.
-        var replacements: [String: Int] = [:]
-
-        /// Последняя версия коллизии не зависит от порядка загрузки банков.
-        mutating func recordReplacement(_ current: String, through version: Int) {
-            replacements[current] = max(replacements[current] ?? 0, version)
-        }
+        var replacements = Set<String>()
     }
 
     private var choices: [String: [FinanceCategory.Kind: Observations]] = [:]
@@ -211,9 +209,9 @@ public struct MerchantHistory: Sendable {
         matching requested: Set<String>? = nil
     ) {
         guard let id = item.categoryID, !item.isPending, item.deletedAt == nil, item.kind != .transfer else { return }
-        for (form, version) in key.forms where requested?.contains(form) != false {
+        for form in key.lookupKeys where requested?.contains(form) != false {
             if form != key.current {
-                choices[form, default: [:]][side, default: Observations()].recordReplacement(key.current, through: version)
+                choices[form, default: [:]][side, default: Observations()].replacements.insert(key.current)
                 continue
             }
             choices[form, default: [:]][side, default: Observations()].categories.insert(id)
@@ -223,13 +221,12 @@ public struct MerchantHistory: Sendable {
         }
     }
 
-    /// Проверяем только пересечения, возможные в версии правила. Сам переход
-    /// «refund luna» → «luna» безопасен, пока он ведёт к тому же продавцу.
-    package func hasCollision(saved: String, version: Int, current: String, side: FinanceCategory.Kind) -> Bool {
+    /// Переход «refund luna» → «luna» безопасен, пока он ведёт к тому же продавцу.
+    package func hasCollision(saved: String, current: String, side: FinanceCategory.Kind) -> Bool {
         for form in [saved, current] {
             guard let observed = choices[form]?[side] else { continue }
             if form != current && !observed.categories.isEmpty { return true }
-            if observed.replacements.contains(where: { $0.key != current && $0.value >= version }) { return true }
+            if observed.replacements.contains(where: { $0 != current }) { return true }
         }
         return false
     }

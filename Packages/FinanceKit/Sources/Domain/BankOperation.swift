@@ -18,8 +18,13 @@ package extension FinanceTransaction {
             return ""
         }
         guard !amount.isNegative else { return MerchantNormalizer.key(merchantRaw) }
-        let name = merchantRaw.replacing(/(?i)\b(?:возврат\s+(?:покупки|товара)|refund)\b/, with: " ")
-        return MerchantNormalizer.key(name)
+        return MerchantNormalizer.key(Self.withoutRefundMarker(merchantRaw))
+    }
+
+    /// Одни и те же пометки допустимы рядом с местом операции и с именем продавца.
+    /// В исходном описании они нужны для определения стороны и для правил без стороны.
+    static func withoutRefundMarker(_ raw: String) -> String {
+        raw.replacing(/(?i)\b(?:возврат\s+(?:покупки|товара)|refund)\b/, with: " ")
     }
 }
 

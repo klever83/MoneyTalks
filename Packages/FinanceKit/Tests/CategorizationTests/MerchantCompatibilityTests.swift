@@ -4,6 +4,63 @@ import Foundation
 import Testing
 
 extension QuickReviewTests {
+    @Test("Служебное описание БСБ не усиливает исчезнувшее имя, канал или слабый остаток", arguments: [
+        "BLR MINSK MOBILE BANK 123", "BLR MINSK LUNA BANK", "BLR, MINSK БАНК LUNA",
+        "BLR MINSK INTERNET BANK 456", "MOBILE BANK 123", "Оплата через МОБИЛЬНЫЙ БАНК",
+        "SMS BANK 321", "SHOP BANK", "LUN BANK",
+    ])
+    func bsbChannelSuffix(suffix: String) {
+        let prefix = MerchantNormalizer.bsbDescription
+        let first = transaction("\(prefix) \(suffix)")
+        let second = transaction("\(prefix) BLR MINSK MOBILE BANK 456", account: otherBank)
+        let items = [first, second]
+        #expect(items.allSatisfy { AlwaysRule.merchantKey(for: $0) == nil })
+        #expect(AlwaysRule.make(for: first, categoryID: groceries, existing: []) == nil)
+        let badKey = MerchantNormalizer.key(prefix) + " bank"
+        let old = CategoryRule(conditions: [.merchantKey(badKey)], categoryID: groceries, origin: .user)
+        #expect(RuleCategorizer(rules: [old]).apply(to: items) == items)
+        #expect(AlwaysRule.affected(by: old, in: items).isEmpty)
+        let groups = UncategorizedReview.groups(items, rules: [old])
+        #expect(groups.count == 2 && groups.allSatisfy { !$0.canCreateRule })
+        #expect(QuickReview.queue(groups).isEmpty)
+    }
+
+    @Test("За заголовком БСБ сохраняется самостоятельное имя магазина или банковского сервиса")
+    func bsbExplicitMerchant() throws {
+        let prefix = MerchantNormalizer.bsbDescription
+        let store = transaction("\(prefix) МАГАЗИН РОМАШКА")
+        let bank = transaction("\(prefix) РОМАШКА BANK", account: otherBank)
+        let rule = try #require(AlwaysRule.make(for: store, categoryID: groceries, existing: []))
+        #expect(AlwaysRule.merchantKey(for: bank) != nil)
+        #expect(!rule.matches(bank))
+        #expect(QuickReview.channelGroups([store, bank]).isEmpty)
+    }
+
+    @Test("Пометка возврата и место не превращают карточный платёж в банковский сервис", arguments: [
+        "Retail BLR MINSK REFUND BANK CARD PAYMENT", "REFUND Retail BLR MINSK BANK CARD PAYMENT",
+        "Retail BLR MINSK Возврат покупки BANK CARD PAYMENT", "Возврат товара Retail BLR MINSK BANK CARD PAYMENT",
+        "Retail BLR MINSK REFUND: PAYMENT BY BANK CARD", "Retail BLR MINSK Возврат покупки Оплата банковской картой",
+    ])
+    func refundAfterPlace(prefix: String) throws {
+        for (one, two) in [(card, otherBank), (otherBank, card)] {
+            let store = transaction("LUNA", account: one)
+            let bank = transaction("LUNA BANK", account: one)
+            let refund = transaction("\(prefix) LUNA", minor: 500, account: two)
+            let service = transaction("\(prefix) LUNA BANK", minor: 500, account: two)
+            let bankRule = try #require(AlwaysRule.make(for: bank, categoryID: taxi, existing: []))
+            let shopRule = try #require(AlwaysRule.make(for: store, categoryID: groceries, existing: []))
+            #expect(AlwaysRule.merchantKey(for: refund) == "luna")
+            #expect(AlwaysRule.merchantKey(for: service) == "luna bank")
+            #expect(!bankRule.matches(refund) && !shopRule.matches(service))
+            #expect(RuleCategorizer(rules: [bankRule]).apply(to: [refund]) == [refund])
+            #expect(AlwaysRule.affected(by: bankRule, in: [refund]).isEmpty)
+            let result = RuleCategorizer(rules: [bankRule, shopRule]).apply(to: [refund, service])
+            #expect(result.map(\.categoryID) == [groceries, taxi])
+            #expect(result[0].merchantRaw == refund.merchantRaw)
+            #expect(UncategorizedReview.groups([store, bank, refund, service]).map(\.transactions.count) == [2, 2])
+        }
+    }
+
     @Test("Служебное описание карты не превращает покупку LUNA в банковскую услугу", arguments: [
         "BANK CARD PAYMENT LUNA", "Bank-card payment: LUNA 15", "PAYMENT BY BANK CARD LUNA",
         "Оплата банковской картой LUNA", "ОПЛАТА КАРТОЙ: LUNA", "Оплата по банковской карте LUNA",

@@ -45,7 +45,8 @@ final class UncategorizedViewModel {
             .mapValues(Date.init(timeIntervalSince1970:))
     }
 
-    /// Очередь анкеты на сейчас: экран анкеты берёт её снимок при открытии.
+    /// При открытии анкеты определяет порядок вопросов с учётом «Не знаю».
+    /// Дальше экран находит актуальную группу в полном списке по операциям.
     func quickQueue(now: Date = .now) -> [UncategorizedReview.Group] {
         QuickReview.queue(groups, snoozedUntil: snoozedUntil, now: now)
     }

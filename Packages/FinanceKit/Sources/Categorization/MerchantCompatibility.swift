@@ -28,10 +28,8 @@ extension CategoryRule {
         return nil
     }
 
-    /// У версий 4–6 один формат подтверждения. Совпадение счёта и MCC
-    /// не отменяет проверку старого ключа по истории сервисов.
     private var knownConfirmation: Bool {
-        (RuleMerchantKey.variantVersion...RuleMerchantKey.version).contains(keyVersion)
+        keyVersion > RuleMerchantKey.legacyVersion && keyVersion <= RuleMerchantKey.version
     }
 
     /// Сравниваем только со счетами и MCC явного ответа. Автоматические
@@ -54,11 +52,19 @@ extension CategoryRule {
             return MerchantConflict(.keyVersion, [categoryID])
         }
         let current = RuleMerchantKey.canonical(key)
-        // Счёт, MCC и категория могут совпасть даже у разных сервисов.
-        // Уточнить значение прежнего ключа нужно до проверки локального исключения.
-        if keyVersion != RuleMerchantKey.version, let saved = merchantKey,
-           history.hasCollision(saved: RuleMerchantKey.canonical(saved), version: keyVersion, current: current, side: side) {
-            return MerchantConflict(.keyVersion, [categoryID])
+        if keyVersion != RuleMerchantKey.version, let saved = merchantKey {
+            // Старое подтверждение могло принять BANK из заголовка за часть имени.
+            // Откат исходной выписки стирает это свидетельство, поэтому даже на том
+            // же счёте и MCC разрешить неоднозначность может только новый ответ.
+            if confirmation != nil, RuleMerchantKey.hasBankMarker(saved) {
+                return MerchantConflict(.keyVersion, [categoryID])
+            }
+            // Коллизии старого нормализатора относятся только к правилам,
+            // созданным до разделения магазина и банковского сервиса.
+            if keyVersion < RuleMerchantKey.serviceVersion,
+               history.hasCollision(saved: RuleMerchantKey.canonical(saved), current: current, side: side) {
+                return MerchantConflict(.keyVersion, [categoryID])
+            }
         }
         guard !confirmed(for: transaction) else { return nil }
         for case .mccRange in conditions { return nil }

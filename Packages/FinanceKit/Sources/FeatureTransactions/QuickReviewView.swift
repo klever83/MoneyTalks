@@ -5,17 +5,17 @@ import SwiftUI
 
 /// Анкета «что это за место?»: по карточке на мерчанта, ответ в одно касание.
 ///
-/// Очередь фиксируется при открытии, чтобы карточки не прыгали, пока ответы сохраняются.
+/// При открытии фиксируются порядок и состав вопросов. Причина конфликта
+/// и подсказки относятся к текущему снимку операций и правил.
 /// Каждый ответ по мерчанту сохраняется сразу как правило «всегда так»: анкету можно закрыть
 /// в любой момент, сделанное не теряется.
 struct QuickReviewView: View {
     @Environment(\.dismiss) private var dismiss
     let model: TransactionsViewModel
     @AppStorage("quickReview.introSeen") private var introSeen = false
-    @State private var steps: [Step]?
+    @State private var queue: Queue?
     @State private var index = 0
     @State private var startShare: Double?
-    @State private var chips: [FinanceCategory] = []
     @State private var pickingCategoryFor: Step?
     /// Канал, для которого ждём подтверждения «Переводы на свои карты».
     @State private var confirmingTransfers: QuickReview.ChannelGroup?
@@ -40,21 +40,72 @@ struct QuickReviewView: View {
         }
     }
 
+    /// Очередь хранит только ссылки на операции. У одного мерчанта может быть
+    /// несколько вопросов, а после ответа тип группы и причина конфликта могут
+    /// измениться. Ищем карточку по составу, сохраняя пропуски и лимит сеанса.
+    @MainActor
+    struct Queue {
+        private enum Slot {
+            case channel(String, Set<FinanceTransaction.ID>)
+            case merchant(String, Set<FinanceTransaction.ID>)
+        }
+
+        private let slots: [Slot]
+        var count: Int { slots.count }
+
+        init(_ review: UncategorizedViewModel) {
+            let channels = review.channels.prefix(QuickReview.defaultLimit).map {
+                Slot.channel($0.id, Set($0.transactions.map(\.id)))
+            }
+            let merchants = review.quickQueue().prefix(QuickReview.defaultLimit - channels.count).compactMap { group -> Slot? in
+                guard let key = group.merchantKey else { return nil }
+                return .merchant(key, Set(group.transactions.map(\.id)))
+            }
+            slots = channels + merchants
+        }
+
+        /// Уже разобранные вопросы пропускаем. Если состав группы изменился,
+        /// оставляем её на следующий сеанс, чтобы в ответ не вошли новые строки
+        /// или платежи из пропущенной карточки. У канала разрешён явный поднабор.
+        func current(from index: Int, in review: UncategorizedViewModel) -> (position: Int, step: Step)? {
+            for position in slots.indices.dropFirst(index) {
+                switch slots[position] {
+                case .channel(let id, let ids):
+                    if let channel = review.channels.first(where: { $0.id == id })?.selecting(ids) {
+                        return (position, .channel(channel))
+                    }
+                case .merchant(let key, let ids):
+                    if let group = review.groups.first(where: {
+                        $0.isExpense && $0.merchantKey == key && $0.transactions.count == ids.count
+                            && $0.transactions.allSatisfy { ids.contains($0.id) }
+                    }) {
+                        return (position, .merchant(group))
+                    }
+                }
+            }
+            return nil
+        }
+    }
+
+    private var current: (position: Int, step: Step)? {
+        queue?.current(from: index, in: review)
+    }
+
     var body: some View {
         NavigationStack {
             Group {
                 if !introSeen {
                     intro
-                } else if steps == nil {
+                } else if queue == nil {
                     ProgressView()
-                } else if let steps, index < steps.count {
+                } else if let queue, let current {
                     VStack(alignment: .leading, spacing: 16) {
-                        ProgressView(value: Double(index), total: Double(steps.count))
-                        Text("\(index + 1) из \(steps.count)")
+                        ProgressView(value: Double(current.position), total: Double(queue.count))
+                        Text("\(current.position + 1) из \(queue.count)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         ScrollView {
-                            card(for: steps[index])
+                            card(for: current.step, at: current.position)
                         }
                     }
                     .padding()
@@ -76,7 +127,10 @@ struct QuickReviewView: View {
         .interactiveDismissDisabled(saving)
         .onAppear(perform: start)
         .onChange(of: review.isLoaded) { start() }
-        .onChange(of: index) { updateChips() }
+        .onChange(of: current?.position) {
+            choosingRows = false
+            selectedRows.removeAll()
+        }
         .sheet(item: $pickingCategoryFor) { step in
             CategoryListSheet(categories: model.pickerCategories(isExpense: true)) { categoryID in
                 answer(step, with: categoryID)
@@ -89,7 +143,7 @@ struct QuickReviewView: View {
             presenting: confirmingTransfers
         ) { channel in
             Button("Да, это переводы") {
-                persist { await review.markAsTransfers(channel) }
+                persist(.channel(channel)) { await review.markAsTransfers(channel) }
             }
             Button("Отмена", role: .cancel) {}
         } message: { channel in
@@ -135,7 +189,7 @@ struct QuickReviewView: View {
     }
 
     @ViewBuilder
-    private func card(for step: Step) -> some View {
+    private func card(for step: Step, at position: Int) -> some View {
         switch step {
         case .merchant(let group):
             VStack(alignment: .leading, spacing: 16) {
@@ -150,7 +204,7 @@ struct QuickReviewView: View {
                 Text("Что это за место?")
                     .font(.headline)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 150))], spacing: 8) {
-                    ForEach(chips) { category in
+                    ForEach(chips(for: group)) { category in
                         Button {
                             answer(step, with: category.id)
                         } label: {
@@ -163,7 +217,7 @@ struct QuickReviewView: View {
                 Button("Другая категория…") { pickingCategoryFor = step }
                 Button("Не знаю") {
                     review.snooze(group)
-                    next()
+                    index = position + 1
                 }
                 .foregroundStyle(.secondary)
                 Text("Ответ запомнится для следующих выписок.")
@@ -195,7 +249,7 @@ struct QuickReviewView: View {
                     }
                     channelActions(target)
                 }
-                Button("Пропустить") { next() }
+                Button("Пропустить") { index = position + 1 }
                     .foregroundStyle(.secondary)
             }
         }
@@ -289,14 +343,13 @@ struct QuickReviewView: View {
     // MARK: - Действия
 
     private func start() {
-        guard steps == nil, review.isLoaded else { return }
+        guard queue == nil, review.isLoaded else { return }
         startShare = review.progress?.categorizedShare
-        steps = Array((review.channels.map(Step.channel) + review.quickQueue().map(Step.merchant)).prefix(QuickReview.defaultLimit))
-        updateChips()
+        queue = Queue(review)
     }
 
     private func answer(_ step: Step, with categoryID: FinanceCategory.ID) {
-        persist {
+        persist(step) {
             switch step {
             case .merchant(let group):
                 return await review.assign(group, to: categoryID, always: true)
@@ -306,29 +359,21 @@ struct QuickReviewView: View {
         }
     }
 
-    private func persist(_ action: @escaping @MainActor () async -> Bool) {
-        guard !saving else { return }
+    /// Успешная запись может убрать вопрос из модели ещё до возврата из await.
+    /// Продвигаемся от исходной позиции, чтобы не перескочить следующую карточку.
+    private func persist(_ step: Step, _ action: @escaping @MainActor () async -> Bool) {
+        guard !saving, let current, current.step.id == step.id else { return }
         saving = true
         Task { @MainActor in
             defer { saving = false }
-            if await action() { next() }
+            if await action() { index = current.position + 1 }
         }
     }
 
-    private func next() {
-        choosingRows = false
-        selectedRows.removeAll()
-        index += 1
-    }
-
-    private func updateChips() {
-        guard let steps, index < steps.count, case .merchant(let group) = steps[index] else {
-            chips = []
-            return
-        }
+    private func chips(for group: UncategorizedReview.Group) -> [FinanceCategory] {
         let allowed = model.pickerCategories(isExpense: group.isExpense).map(\.category)
         let ids = review.suggestions(for: group, categories: allowed)
-        chips = ids.compactMap { id in allowed.first { $0.id == id } }
+        return ids.compactMap { id in allowed.first { $0.id == id } }
     }
 
     /// Системная категория «Переводы людям», если она видна: ответ для платежей через приложение банка.
