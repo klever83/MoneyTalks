@@ -596,9 +596,10 @@ final class ImportModel {
         }
     }
 
-    /// Не даём уже запущенному пересчёту вернуть на экран устаревшие данные.
+    /// Останавливаем пересчёт и отзываем согласие, данное для устаревшего превью.
     private func invalidatePreview() {
         cancelWork()
+        acceptedOverlap = []
         plan = nil
         phase = .failed(Self.message(for: ImportCommitError.stalePreview))
     }
@@ -636,7 +637,7 @@ final class ImportModel {
         }
         let build = { @Sendable [
             transactionRepository, accountRepository, categorizer, categoryRepository,
-            excluded, postingSelection, batchID, categoryEdits, previous = plan
+            excluded, postingSelection, acceptedOverlap, batchID, categoryEdits, previous = plan
         ] in
             let fingerprints = isNew ? ImportFingerprints()
                 : try await transactionRepository.importFingerprints(accountID: account.id)
@@ -709,6 +710,13 @@ final class ImportModel {
                     }
                     edit.apply(to: &plan.newTransactions[index], categories: categories)
                 }
+            }
+            // У ручной операции нет отпечатка. Если она сдвинула начало истории,
+            // прежнее согласие на замену остатка или на пересечение больше не действует.
+            if let before = previous, before.account.id == plan.account.id,
+               before.snapshot.earliest != plan.snapshot.earliest,
+               !postingSelection.isEmpty || !acceptedOverlap.isEmpty || before.updatesOpeningBalance {
+                throw ImportCommitError.stalePreview
             }
             // Не подменяем снимок истории при смене связи или обновлении справочника.
             if !postingSelection.isEmpty {
