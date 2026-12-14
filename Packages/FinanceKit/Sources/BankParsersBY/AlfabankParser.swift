@@ -79,11 +79,17 @@ public struct AlfabankParser: StatementParser {
             var note = cells[1]
             var bookedAt = postedAt
             // Карточная операция: «20261104 MINSK Покупка товара / …», дата совершения в начале.
+            // В пределах 60 дней год может отличаться максимум на один. Иначе это просто номер.
             if let match = note.firstMatch(of: /^(\d{4})(\d{2})(\d{2})\s/),
-               let date = BYDate.calendar.date(from: DateComponents(year: Int(match.1), month: Int(match.2), day: Int(match.3))),
-               abs(date.timeIntervalSince(postedAt)) < 60 * 86_400 {
-                bookedAt = date
-                note = String(note[match.range.upperBound...])
+               let year = Int(match.1), abs(year - BYDate.calendar.component(.year, from: postedAt)) <= 1 {
+                guard let date = BYDate.date(year: match.1, month: match.2, day: match.3) else {
+                    warnings.append(ParseWarning(line: nil, message: "Неверная дата операции №\(index + 1): \(match.1)\(match.2)\(match.3)"))
+                    continue
+                }
+                if abs(date.timeIntervalSince(postedAt)) < 60 * 86_400 {
+                    bookedAt = date
+                    note = String(note[match.range.upperBound...])
+                }
             }
             var original: Money?
             if let operation = Self.money(cells[3]), operation.currency != accountCurrency {

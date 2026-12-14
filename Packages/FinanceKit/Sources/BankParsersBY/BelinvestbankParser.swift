@@ -170,10 +170,8 @@ public struct BelinvestbankParser: StatementParser {
     /// `2026-11-04 11:56:29`
     private static func dateTime(_ text: String) -> Date? {
         guard let match = text.wholeMatch(of: /(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})/) else { return nil }
-        return BYDate.calendar.date(from: DateComponents(
-            year: Int(match.1), month: Int(match.2), day: Int(match.3),
-            hour: Int(match.4), minute: Int(match.5), second: Int(match.6)
-        ))
+        return BYDate.date(year: match.1, month: match.2, day: match.3,
+                           hour: match.4, minute: match.5, second: match.6)
     }
 
     /// `-1.15/0.00 BYN`: сумма и комиссия в валюте счёта.
