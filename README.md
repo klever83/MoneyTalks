@@ -4,6 +4,7 @@ iOS-приложение для учёта личных финансов: сче
 категоризация, аналитика с графиками, мультивалютность (BYN, USD, EUR, RUB).
 
 Для продолжения работы откройте [карту MVP](docs/PROJECT.md) и [журнал решений](docs/DECISIONS.md).
+Общие компоненты SwiftUI и проверка крупных шрифтов описаны в [руководстве по интерфейсу](docs/INTERFACE.md).
 Приоритет и статус каждой задачи смотрите на [доске](https://github.com/users/klever83/projects/1/views/1).
 
 Архитектурный документ: https://claude.ai/artifact/L377kdMDNaY4iuQZ6QdQZ7
@@ -99,3 +100,23 @@ swift test --package-path Packages/FinanceKit --force-resolved-versions --skip-b
 `-derivedDataPath`. Передайте этот путь в `python3 Scripts/check_localization.py ПУТЬ`.
 Проверяются ключи таблицы Localizable, которые компилятор извлёк из приложения и пакета FinanceKit.
 Текст, составленный динамически, требует отдельной проверки на устройстве.
+
+### Конфиденциальность перед публикацией
+
+[Манифест приложения](MoneyTalks/PrivacyInfo.xcprivacy) указывает причину
+[CA92.1](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype) для собственных настроек MoneyTalks в
+`UserDefaults` и `@AppStorage`. Сюда входят валюта, внешний вид, блокировка и состояние разбора.
+По [правилам Apple](https://developer.apple.com/documentation/bundleresources/privacy-manifest-files)
+приложение и его зависимости описывают собственное использование API. CI проверяет файл в корне собранного приложения.
+
+```bash
+python3 -B Scripts/check_privacy.py /путь/к/MoneyTalks.xcarchive/Products/Applications/MoneyTalks.app
+```
+
+Перед публикацией сравните отчёт о конфиденциальности в Xcode с декларациями в App Store Connect.
+Проверка файла не анализирует сетевой трафик. В текущем коде
+[запрос курса](Packages/FinanceKit/Sources/ExchangeRates/ExchangeRateProvider.swift)
+передаёт в НБРБ код валюты, дату и режим запроса. В него не входят PDF, описания и суммы операций.
+Пользователь сам выбирает место экспорта резервной копии со всей историей.
+При изменении запросов, зависимостей, общей группы приложений или состава собираемых данных
+снова проверьте основания доступа, манифест и ожидаемые декларации в `Scripts/check_privacy.py`.

@@ -244,8 +244,8 @@ struct UncategorizedScreen: View {
         .buttonStyle(.plain)
         .overlay {
             if review.groups.isEmpty {
-                ContentUnavailableView(
-                    "Всё разложено",
+                FinanceEmptyState(
+                    Text("Всё разложено"),
                     systemImage: "checkmark.circle",
                     description: Text("Операций без категории нет")
                 )
@@ -277,33 +277,24 @@ struct UncategorizedScreen: View {
 private struct UncategorizedGroupRow: View {
     let group: UncategorizedReview.Group
 
+    private var detail: Text {
+        if group.transactions.count == 1, let transaction = group.transactions.first {
+            Text(transaction.bookedAt, format: .dateTime.day().month().year())
+        } else {
+            Text("Операций: \(group.transactions.count)")
+        }
+    }
+
     var body: some View {
-        HStack {
-            VStack(alignment: .leading) {
-                Text(group.title)
-                    .lineLimit(2)
-                Group {
-                    if group.transactions.count == 1, let transaction = group.transactions.first {
-                        Text(transaction.bookedAt, format: .dateTime.day().month().year())
-                    } else {
-                        Text("Операций: \(group.transactions.count)")
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-            Spacer()
-            VStack(alignment: .trailing) {
-                ForEach(group.currencyTotals, id: \.currency) { total in
-                    if let money = total.money {
-                        MoneyText(money)
-                    } else {
-                        Text(total.reviewAmount).monospacedDigit()
-                    }
+        FinanceRow(title: Text(group.title), detail: detail) {
+            ForEach(group.currencyTotals, id: \.currency) { total in
+                if let money = total.money {
+                    MoneyText(money)
+                } else {
+                    Text(total.reviewAmount).monospacedDigit()
                 }
             }
         }
-        .contentShape(Rectangle())
     }
 }
 
