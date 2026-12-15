@@ -34,9 +34,35 @@ enum StatementAmount {
         return try checked(value, currency: currency)
     }
 
-    static func money(_ text: String) throws(ParseError) -> Money? {
-        guard let match = text.wholeMatch(of: /(.+) ([A-Z]{3})/),
-              let value = decimal(String(match.1)) else { return nil }
-        return try checked(value, currency: Currency(code: String(match.2)))
+    /// В сводке Приорбанка каждая денежная колонка заканчивается дробной частью.
+    /// Пробел перед тысячами и отдельный знак входят в ту же колонку. Если
+    /// разделить строку на слова, «− 1 949.11» превратится в «949.11».
+    static func priorColumns(_ text: String) throws(ParseError) -> [Decimal] {
+        let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var result: [Decimal] = []
+        for match in line.matches(of: /(?:[+−‒–—﹣－-] ?)?[0-9][0-9, ]*\.[0-9]+/) {
+            let raw = String(match.output)
+            guard raw.wholeMatch(of: /(?:[+−‒–—﹣－-] ?)?(?:[0-9]+|[0-9]{1,3}(?:[ ,][0-9]{3})+)\.[0-9]+/) != nil,
+                  let amount = AmountParser.decimal(from: raw) else { throw .amountOutOfRange }
+            result.append(amount)
+        }
+        return result
+    }
+
+    /// Отсутствие дополнительной колонки допустимо. Если банк явно указал сумму
+    /// в другой валюте, молча терять её при записи операции нельзя.
+    static func money(
+        _ text: String, wrapped: Bool = false, originalFor account: Currency? = nil
+    ) throws(ParseError) -> Money? {
+        guard let match = text.wholeMatch(of: /(.+?)( ?)([A-Z]{3})/), wrapped || !match.2.isEmpty
+        else { return nil }
+        let currency = Currency(code: String(match.3))
+        let number = String(match.1)
+        guard let value = wrapped ? wrappedDecimal(number) : decimal(number) else {
+            if let account, account != currency, number.contains(where: \.isNumber) { throw .amountOutOfRange }
+            return nil
+        }
+        let result = try checked(value, currency: currency)
+        return account == currency ? nil : result
     }
 }

@@ -119,10 +119,7 @@ public struct BelinvestbankParser: StatementParser {
             let description = type == "Покупка" && !place.isEmpty
                 ? place
                 : [type, place].filter { !$0.isEmpty }.joined(separator: " ")
-            var original: Money?
-            if let operation = try StatementAmount.money(cells[7]), operation.currency != accountCurrency {
-                original = operation
-            }
+            let original = try StatementAmount.money(cells[7], originalFor: accountCurrency)
             // Код авторизации повторяется со временем, поэтому в паре с моментом операции.
             let reference = cells[3].isEmpty ? nil : "\(Int64(bookedAt.timeIntervalSince1970))/\(cells[3])"
             let first = rows.count

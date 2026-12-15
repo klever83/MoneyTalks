@@ -91,10 +91,7 @@ public struct AlfabankParser: StatementParser {
                 ))
                 continue
             }
-            var original: Money?
-            if let operation = try StatementAmount.money(cells[3]), operation.currency != accountCurrency {
-                original = operation
-            }
+            let original = try StatementAmount.money(cells[3], originalFor: accountCurrency)
             rows.append(ParsedRow(bookedAt: bookedAt, amount: amount, originalAmount: original, description: note))
             // Маркер «возврат покупки» мог быть разделён страницами. Старое описание
             // могло распознаться с другой датой, поэтому разбираем обе версии независимо.

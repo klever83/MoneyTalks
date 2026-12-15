@@ -120,9 +120,12 @@ public struct BelarusbankParser: StatementParser {
             }
             var original: Money?
             let currencyCode = cell(.currency)
-            if currencyCode.wholeMatch(of: /[A-Z]{3}/) != nil, currencyCode != accountCurrency.code,
-               let amount = StatementAmount.wrappedDecimal(cell(.amount)) {
-                original = try StatementAmount.checked(sign * abs(amount), currency: Currency(code: currencyCode))
+            if currencyCode.wholeMatch(of: /[A-Z]{3}/) != nil, currencyCode != accountCurrency.code {
+                if let amount = StatementAmount.wrappedDecimal(cell(.amount)) {
+                    original = try StatementAmount.checked(sign * abs(amount), currency: Currency(code: currencyCode))
+                } else if cell(.amount).contains(where: \.isNumber) {
+                    throw .amountOutOfRange
+                }
             }
             if card == nil, let match = cell(.card).firstMatch(of: /(\d{4})$/) {
                 card = String(match.1)

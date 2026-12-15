@@ -140,10 +140,7 @@ public struct BNBBankParser: StatementParser {
                 if type == "Безналичная оплата" && !details.isEmpty { return details }
                 return [type, details].filter { !$0.isEmpty }.joined(separator: " ")
             }
-            var original: Money?
-            if let operation = try Self.money(cells[4]), operation.currency != accountCurrency {
-                original = operation
-            }
+            let original = try StatementAmount.money(cells[4], wrapped: true, originalFor: accountCurrency)
             rows.append(ParsedRow(
                 bookedAt: bookedAt,
                 amount: amount,
@@ -295,9 +292,6 @@ public struct BNBBankParser: StatementParser {
 
     /// `- 11.45 BYN`, `100.00 BYN`, `- 1 250.00 USD`
     private static func money(_ text: String) throws(ParseError) -> Money? {
-        guard let match = text.wholeMatch(of: /(.+?) ?([A-Z]{3})/),
-              let value = StatementAmount.wrappedDecimal(String(match.1))
-        else { return nil }
-        return try StatementAmount.checked(value, currency: Currency(code: String(match.2)))
+        try StatementAmount.money(text, wrapped: true)
     }
 }

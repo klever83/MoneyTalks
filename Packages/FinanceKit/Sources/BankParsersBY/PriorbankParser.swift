@@ -75,12 +75,12 @@ public struct PriorbankParser: StatementParser {
                let start = BYDate.date(String(match.1)), let end = BYDate.date(String(match.2)) {
                 period = DateInterval(start: start, end: end.addingTimeInterval(86_399))
             }
-            if opening == nil, !inOtherCurrency, let match = text.firstMatch(of: /Начальный баланс: ([+−-]?[0-9][0-9, ]*\.[0-9]+)/) {
-                opening = AmountParser.decimal(from: String(match.1))
+            if opening == nil, !inOtherCurrency, let caption = text.range(of: "Начальный баланс:") {
+                opening = try StatementAmount.priorColumns(String(text[caption.upperBound...])).first
             }
             if text.hasPrefix("Всего в данной валюте"), !inOtherCurrency, closing == nil, index + 1 < lines.count {
                 // Строка под заголовком итогов: зачислено, списано, комиссия, конечный баланс.
-                closing = Self.closingBalance(in: lines[index + 1].text)
+                closing = try Self.closingBalance(in: lines[index + 1].text)
             }
             if text.hasPrefix("Заблокированные суммы") {
                 inBlockedSection = true
@@ -229,9 +229,8 @@ public struct PriorbankParser: StatementParser {
 
     /// В последнем столбце стоит остаток. При повреждении числа нельзя подставить
     /// соседнюю комиссию или отрезать дробные знаки до проверки точности.
-    private static func closingBalance(in text: String) -> Decimal? {
-        guard let match = text.firstMatch(of: /(?:^| )([+−-]?[0-9]+(?:[ ,][0-9]{3})*\.[0-9]+)(?: [A-Z]{3})?$/)
-        else { return nil }
-        return AmountParser.decimal(from: String(match.1))
+    private static func closingBalance(in text: String) throws(ParseError) -> Decimal? {
+        guard text.contains(/\.[0-9]+(?: [A-Z]{3})?\s*$/) else { return nil }
+        return try StatementAmount.priorColumns(text).last
     }
 }

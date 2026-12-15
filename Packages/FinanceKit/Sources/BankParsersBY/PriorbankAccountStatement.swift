@@ -63,16 +63,16 @@ enum PriorbankAccountStatement {
         for line in lines[headerIndex...] {
             let text = line.text
             if text.hasPrefix("Входящий остаток") {
-                opening = balance(in: text)
+                opening = try balance(in: text)
                 continue
             }
             if text.hasPrefix("Итого оборотов") {
-                let values = amounts(in: text)
+                let values = try StatementAmount.priorColumns(text)
                 if values.count >= 2 { totals = (values[values.count - 2], values[values.count - 1]) }
                 continue
             }
             if text.hasPrefix("Исходящий остаток") {
-                closing = balance(in: text)
+                closing = try balance(in: text)
                 break
             }
             let cells = TableExtractor.cells(of: line, boundaries: boundaries)
@@ -285,19 +285,9 @@ enum PriorbankAccountStatement {
     }
 
     /// Остаток из строки «Входящий остаток | дебет | кредит»: положительный остаток стоит в кредите.
-    private static func balance(in text: String) -> Decimal? {
-        let values = amounts(in: text)
+    private static func balance(in text: String) throws(ParseError) -> Decimal? {
+        let values = try StatementAmount.priorColumns(text)
         guard values.count >= 2 else { return nil }
         return values[values.count - 1] - values[values.count - 2]
-    }
-
-    /// В остатках и оборотах встречается «1,972.11». Проверяем всю ячейку,
-    /// иначе у числа без группировки «1972.11» можно прочитать только «972.11».
-    private static func amounts(in text: String) -> [Decimal] {
-        text.split(whereSeparator: \.isWhitespace).compactMap { part in
-            guard part.wholeMatch(of: /-?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)\.[0-9]+/) != nil
-            else { return nil }
-            return AmountParser.decimal(from: String(part))
-        }
     }
 }

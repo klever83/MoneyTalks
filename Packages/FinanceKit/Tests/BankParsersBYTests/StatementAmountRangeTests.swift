@@ -97,7 +97,7 @@ struct StatementAmountRangeTests {
     }
 
     @Test("Приорбанк читает весь остаток, без потери старших разрядов",
-          arguments: ["92,233,720,368,547,758.08", "92233720368547758.08"])
+          arguments: ["92,233,720,368,547,758.08", "92233720368547758.08", "92 233 720 368 547 800.00"])
     func priorOpening(_ value: String) throws {
         let source = CategoryStatement(format: .priorAccount, currency: .byn, set: .development,
                                        includeMCC: false, afterReview: false)
@@ -106,7 +106,7 @@ struct StatementAmountRangeTests {
     }
 
     @Test("Четыре и более цифр перед точкой не теряются без разделителей тысяч",
-          arguments: ["1,500.47", "1500.47"])
+          arguments: ["1,500.47", "1500.47", "1 500.47", "1\u{00a0}500.47"])
     func priorOpeningValid(_ value: String) throws {
         let source = CategoryStatement(format: .priorAccount, currency: .byn, set: .development,
                                        includeMCC: false, afterReview: false)
@@ -123,5 +123,44 @@ struct StatementAmountRangeTests {
             let file = try PDFStatementReader.document(from: pdf.data(), fileName: "contract.pdf")
             #expect(throws: ParseError.amountOutOfRange) { try PriorbankParser().parse(file) }
         }
+    }
+
+    @Test("Знак в отдельном слове относится к целому остатку контракта",
+          arguments: ["-", "−"])
+    func detachedBalanceSign(_ minus: String) throws {
+        let pdf = PriorbankParserTests.statement(
+            opening: "\(minus) 1 000.00", totals: "2 588.00 3 537.11 0.00 \(minus) 1 949.11"
+        )
+        let file = try PDFStatementReader.document(from: pdf.data(), fileName: "contract.pdf")
+        let statement = try PriorbankParser().parse(file)
+        #expect(statement.openingBalance?.minorUnits == -100_000)
+        #expect(statement.closingBalance?.minorUnits == -194_911)
+    }
+
+    @Test("Пробелы в обоих остатках счёта не должны скрыть потерю одной и той же тысячи")
+    func spacedBalances() throws {
+        let source = CategoryStatement(format: .priorAccount, currency: .byn, set: .development,
+                                       includeMCC: false, afterReview: false)
+        var pdf = source.pdf()
+        for i in pdf.pages[0].indices {
+            if pdf.pages[0][i].text.hasPrefix("Входящий остаток") {
+                pdf.pages[0][i].text = "Входящий остаток 0.00 1 800.00"
+            }
+            if pdf.pages[0][i].text.hasPrefix("Исходящий остаток") {
+                pdf.pages[0][i].text = "Исходящий остаток 0.00 1 787.16"
+            }
+        }
+        let file = try PDFStatementReader.document(from: pdf.data(), fileName: "statement.pdf")
+        let statement = try PriorbankParser().parse(file)
+        #expect(statement.openingBalance?.minorUnits == 180_000)
+        #expect(statement.closingBalance?.minorUnits == 178_716)
+    }
+
+    @Test("БНБ отклоняет неразрешимую точность исходной суммы при верном списании")
+    func originalPrecision() throws {
+        var pdf = BNBBankParserTests.statement()
+        let i = try #require(pdf.pages[1].firstIndex { $0.text == "- 11.45 BYN" })
+        pdf.pages[1][i].text = "- 5.123 USD"
+        #expect(throws: ParseError.amountOutOfRange) { try BNBBankParserTests.parse(pdf) }
     }
 }
