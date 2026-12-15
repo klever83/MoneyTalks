@@ -147,13 +147,17 @@ struct StatementAmountRangeTests {
                 pdf.pages[0][i].text = "Входящий остаток 0.00 1 800.00"
             }
             if pdf.pages[0][i].text.hasPrefix("Исходящий остаток") {
-                pdf.pages[0][i].text = "Исходящий остаток 0.00 1 787.16"
+                pdf.pages[0][i].text = "Исходящий остаток 0.00 1 752.54"
             }
         }
         let file = try PDFStatementReader.document(from: pdf.data(), fileName: "statement.pdf")
         let statement = try PriorbankParser().parse(file)
         #expect(statement.openingBalance?.minorUnits == 180_000)
-        #expect(statement.closingBalance?.minorUnits == 178_716)
+        #expect(statement.closingBalance?.minorUnits == 175_254)
+        #expect(!statement.warnings.contains {
+            if case .balanceMismatch = $0.reason { return true }
+            return false
+        })
     }
 
     @Test("БНБ отклоняет неразрешимую точность исходной суммы при верном списании")
