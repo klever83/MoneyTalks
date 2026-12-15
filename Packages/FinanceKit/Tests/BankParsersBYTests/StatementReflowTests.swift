@@ -7,6 +7,85 @@ import Testing
 
 /// История до исправления переноса, последующее изменение страниц и откат.
 extension StatementWrapTests {
+    @Test("Выписка может опустить валюту покупки на одной из сторон",
+          arguments: [false, true], [false, true])
+    func previousLayoutForeign(skipOld: Bool, reverse: Bool) throws {
+        var old = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+        var current = try parse(fixture(.bnb, .comma), bank: .bnb)
+        for i in [1, 2] {
+            old.rows[i].description = try #require(old.rows[i].previousPageDescription)
+        }
+        let price = Money(minorUnits: -3_498, currency: .byn)
+        let foreign = Money(minorUnits: -1_000, currency: .eur)
+        old.rows[2].amount = price
+        current.rows[2].amount = price
+        old.rows[2].originalAmount = skipOld ? nil : foreign
+        current.rows[2].originalAmount = skipOld ? foreign : nil
+        old.closingBalance = Money(minorUnits: 7_735, currency: .byn)
+        current.closingBalance = old.closingBalance
+        if reverse { current.rows.reverse() }
+        let bank = BankParsersBY.bnb
+        let card = ImportPlanner.proposedAccount(for: old, bank: bank)
+        let first = ImportPlanner.plan(
+            statement: old, bank: bank, account: card, isNewAccount: true, existingFingerprints: [],
+            existingAccounts: [], earliestTransactionDate: nil, recentTransactions: [], walletName: "Наличные"
+        )
+        let saved = first.newTransactions
+        let plan = ImportPlanner.plan(
+            statement: current, bank: bank, account: first.account, isNewAccount: false,
+            existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: [first.account],
+            earliestTransactionDate: saved.map(\.bookedAt).min(), recentTransactions: [],
+            accountTransactions: saved, walletName: "Наличные"
+        )
+        #expect(plan.duplicates == 3 && !plan.hasChanges)
+        #expect(plan.statement.warnings.isEmpty)
+        let balance = (saved + plan.newTransactions).reduce(plan.account.openingBalance.minorUnits) {
+            $0 + $1.amount.minorUnits
+        }
+        #expect(balance == 7_735)
+    }
+
+    @Test("Точный повтор защищён от случайного совпадения слов на произвольном расстоянии",
+          arguments: [false, true], [false, true])
+    func previousLayoutDirect(adjacent: Bool, reverse: Bool) throws {
+        let bank = BankParsersBY.alfabank
+        var old = try parse(fixture(.alfabank, .comma), bank: .alfabank)
+        let date = try #require(old.rows.first?.bookedAt)
+        func purchase(_ label: String, _ amount: Int64) -> ParsedRow {
+            var row = ParsedRow(bookedAt: date, amount: Money(minorUnits: amount, currency: .byn), description: label)
+            row.pageDetail = label
+            return row
+        }
+        old.rows = [purchase("CAFE", -500), purchase("CENTRAL MARKET", -700)]
+        old.closingBalance = Money(minorUnits: 8_800, currency: .byn)
+        var current = old
+        let extra = [purchase("CAFE CENTRAL", -500), purchase("MARKET", -700)]
+        current.rows = adjacent ? extra + old.rows : [extra[0], old.rows[0], extra[1], old.rows[1]]
+        if reverse { current.rows.reverse() }
+        current.closingBalance = Money(minorUnits: 7_600, currency: .byn)
+        let account = ImportPlanner.proposedAccount(for: old, bank: bank)
+        let first = ImportPlanner.plan(
+            statement: old, bank: bank, account: account, isNewAccount: true, existingFingerprints: [],
+            existingAccounts: [], earliestTransactionDate: nil, recentTransactions: [], walletName: "Наличные"
+        )
+        let saved = first.newTransactions
+        let next = ImportPlanner.plan(
+            statement: current, bank: bank, account: first.account, isNewAccount: false,
+            existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: [first.account],
+            earliestTransactionDate: date, recentTransactions: [], accountTransactions: saved, walletName: "Наличные"
+        )
+        #expect(next.duplicates == 2 && next.newTransactions.count == 2)
+        #expect(Set(next.newTransactions.map(\.merchantRaw)) == Set(extra.map(\.description)))
+        #expect(next.statement.warnings.isEmpty)
+        let live = saved + next.newTransactions
+        let last = ImportPlanner.plan(
+            statement: current, bank: bank, account: first.account, isNewAccount: false,
+            existingFingerprints: Set(live.compactMap(\.fingerprint)), existingAccounts: [first.account],
+            earliestTransactionDate: date, recentTransactions: [], accountTransactions: live, walletName: "Наличные"
+        )
+        #expect(last.newTransactions.isEmpty && last.duplicates == 4)
+    }
+
     @Test("Старая выписка с другой разбивкой по страницам учитывается только один раз",
           arguments: [Bank.alfabank, .bnb, .belarusbank])
     func previousLayout(_ bank: Bank) throws {
