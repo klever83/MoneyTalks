@@ -58,8 +58,10 @@ final class MoneyTalksSmoke: XCTestCase {
         checkEntry("LUNA", "Продукты", "-5,00")
         capture("Операции после перезапуска")
         tap(app.tabBars.buttons["Счета"])
+        // Список счетов может появиться раньше независимого потока остатков.
+        // Сначала ждём сумму, затем проверяем число целиком вместе с валютой.
         let balance = app.buttons.matching(NSPredicate(
-            format: "label BEGINSWITH %@", "Приорбанк •• 0042"
+            format: "label BEGINSWITH %@ AND label CONTAINS %@", "Приорбанк •• 0042", ", 70,00"
         )).firstMatch
         XCTAssertTrue(balance.waitForExistence(timeout: 8))
         let value = try XCTUnwrap(balance.label.components(separatedBy: ", ").last)
