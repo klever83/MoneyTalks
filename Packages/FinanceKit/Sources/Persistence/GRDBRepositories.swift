@@ -289,7 +289,11 @@ public struct GRDBTransactionRepository: TransactionRepository {
     }
 
     fileprivate static func request(for query: TransactionQuery) -> QueryInterfaceRequest<TransactionRecord> {
-        var request = TransactionRecord.filter(deletedAt == nil)
+        var visible: SQLExpression = deletedAt == nil
+        if query.includeSupersededHolds {
+            visible = visible || (Column("supersededByBatchID") != nil && Column("isPending") == true)
+        }
+        var request = TransactionRecord.filter(visible)
         if let accountID = query.accountID {
             request = request.filter(Column("accountID") == accountID.rawValue)
         }

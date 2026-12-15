@@ -188,9 +188,59 @@ struct BNBBankParserTests {
         #expect(statement.warnings.isEmpty)
     }
 
-    @Test("Название над первой датой сохраняется и при обычной записи сумм")
-    func placeAboveDate() throws {
+    @Test("При повторной шапке минусы на разных строках над названием сохраняются в обеих суммах",
+          arguments: ["-", "−"], ["BYN", "USD"])
+    func signsAboveShopWithHeader(sign: String, currency: String) throws {
+        for shopFirst in [false, true] {
+            for cityWithShop in [false, true] {
+                try checkSignsWithHeader(sign: sign, currency: currency, shopFirst: shopFirst, cityWithShop: cityWithShop)
+            }
+        }
+    }
+
+    private func checkSignsWithHeader(sign: String, currency: String, shopFirst: Bool, cityWithShop: Bool) throws {
         var pdf = Self.continuation(netZero: false)
+        pdf.pages[2] += Self.statement().pages[2].filter { $0.y < 90 }
+        for i in pdf.pages[2].indices where pdf.pages[2][i].text == "- 0.01" {
+            pdf.pages[2][i].text = "0.01"
+        }
+        let code = try #require(pdf.pages[2].firstIndex { $0.x == 339 && $0.text == "BYN" })
+        pdf.pages[2][code].text = currency
+        let shopY: CGFloat = shopFirst ? 90 : 110
+        if cityWithShop {
+            let city = try #require(pdf.pages[2].firstIndex { $0.text == "BLR" })
+            pdf.pages[2][city].y = shopY
+        }
+        pdf.text(sign, x: 325, y: shopFirst ? 100 : 90)
+        pdf.text(sign, x: 379, y: shopFirst ? 110 : 100)
+        pdf.text("SHOP", x: 263, y: shopY)
+        let statement = try Self.parse(pdf)
+        #expect(statement.rows.map(\.amount.minorUnits) == [-1, 1_234, -1])
+        #expect(statement.rows.last?.originalAmount == (currency == "USD" ? Money(minorUnits: -1, currency: .usd) : nil))
+        #expect(statement.rows.last?.description == "SHOP SOUTH PART-SOUTH")
+        #expect(statement.warnings.isEmpty)
+    }
+
+    @Test("Без повторной шапки дробную часть склеиваем до проверки суммы")
+    func fractionInContinuation() throws {
+        var pdf = Self.continuation(netZero: false)
+        for i in pdf.pages[2].indices where pdf.pages[2][i].text == "- 0.01" {
+            if pdf.pages[2][i].x == 379 {
+                pdf.pages[2][i].text = "- 12.3"
+            } else {
+                pdf.pages[2][i].text = "- 12.34"
+            }
+        }
+        pdf.text("4", x: 379, y: 130)
+        let statement = try Self.parse(pdf)
+        #expect(statement.rows.map(\.amount.minorUnits) == [-1, 1_234, -1_234])
+        #expect(!statement.warnings.contains { $0.message.contains("Импорт неполный") })
+    }
+
+    @Test("Название над первой датой сохраняется и при обычной записи сумм", arguments: [false, true])
+    func placeAboveDate(header: Bool) throws {
+        var pdf = Self.continuation(netZero: false)
+        if header { pdf.pages[2] += Self.statement().pages[2].filter { $0.y < 90 } }
         pdf.text("SHOP", x: 263, y: 110)
         let statement = try Self.parse(pdf)
         #expect(statement.rows.last?.description == "SHOP SOUTH PART-SOUTH")

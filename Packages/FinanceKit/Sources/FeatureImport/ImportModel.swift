@@ -726,9 +726,9 @@ final class ImportModel {
                     // Холды счёта, которые выписка может провести или отменить, и уже проведённые операции.
                     let start = min(first, statement.period?.start ?? first).addingTimeInterval(-HoldMatcher.window)
                     let end = max(last, statement.period?.end ?? last).addingTimeInterval(HoldMatcher.window + 1)
-                    accountTransactions = try await transactionRepository.transactions(
-                        TransactionQuery(interval: DateInterval(start: start, end: end), accountID: account.id)
-                    )
+                    var query = TransactionQuery(interval: DateInterval(start: start, end: end), accountID: account.id)
+                    query.includeSupersededHolds = statement.rows.contains { $0.previousPageDescription != nil }
+                    accountTransactions = try await transactionRepository.transactions(query)
                 }
             }
             var plan = try ImportPlanner.plan(
