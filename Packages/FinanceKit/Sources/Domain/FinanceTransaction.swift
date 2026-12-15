@@ -64,17 +64,31 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
     /// данные, поэтому в тестовых примерах и диагностике используйте замену.
     public var merchantRaw: String
     public var merchantNormalized: String
-    public var mcc: Int?
+    /// Код из самой строки выписки. Проведение без MCC не получает код холда.
+    public var mcc: Int? {
+        didSet { if mcc != nil { confirmedHoldMCC = nil } }
+    }
+    /// Код, при котором пользователь разобрал холд. Он может ограничить перенос
+    /// решения, но не участвует в сверке выписок и не расширяет правило.
+    package private(set) var confirmedHoldMCC: Int?
     /// При смене категории прежнее объяснение автоматического выбора теряет силу.
     public var categoryID: FinanceCategory.ID? {
-        didSet { if categoryID != oldValue { categoryEvidence = nil } }
+        didSet {
+            if categoryID != oldValue { categoryEvidence = nil }
+            if categoryID == nil { confirmedHoldMCC = nil }
+        }
     }
     /// Категорию выбрал пользователь: правила её больше не трогают.
     public var categoryLocked: Bool {
         didSet { if categoryLocked { categoryEvidence = nil } }
     }
     public var kind: Kind {
-        didSet { if kind == .transfer { categoryEvidence = nil } }
+        didSet {
+            if kind == .transfer {
+                categoryEvidence = nil
+                confirmedHoldMCC = nil
+            }
+        }
     }
     /// Основание назначения по правилу, включая ответ в анкете.
     public private(set) var categoryEvidence: CategoryEvidence?
@@ -86,6 +100,19 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
         categoryLocked || categoryEvidence?.userConfirmed == true
     }
 
+    /// Код для поиска противоречий в истории. Для проверки условий правила
+    /// и подтверждения будущих операций используем только исходное поле mcc.
+    package var historyMCC: Int? {
+        mcc ?? (hasUserCategoryDecision ? confirmedHoldMCC : nil)
+    }
+
+    /// Вызывается после переноса решения на проведение и при чтении его снимка.
+    /// У автоматического назначения нет подтверждённого контекста холда.
+    package mutating func retainHoldMCC(_ code: Int?) {
+        guard mcc == nil, !isPending, kind != .transfer, categoryID != nil, hasUserCategoryDecision else { return }
+        confirmedHoldMCC = code
+    }
+
     /// Общий идентификатор двух сторон перевода между своими счетами.
     public var transferPairID: UUID?
     /// Явный отказ от перевода сохраняется при проведении холда. Автоматический
@@ -94,6 +121,9 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
     public var note: String
     public var source: Source
     public var importBatchID: UUID?
+    /// Партия, которая заменила или сняла холд. Действующие операции и
+    /// операции, удалённые вручную, не доказывают такую связь.
+    package var supersededByBatchID: UUID?
     public var fingerprint: String?
     /// Операция ещё в обработке у банка (холд): при проведении следующий импорт заменит её проведённой.
     /// В остатке счёта учитывается, как и проведённая.

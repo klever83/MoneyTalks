@@ -4,6 +4,28 @@ import Foundation
 import Testing
 
 extension QuickReviewTests {
+    @Test("Страна и город после заголовка не превращают два платежа через INTERNET в одного продавца",
+          arguments: [false, true])
+    func channelAfterPlace(reverse: Bool) throws {
+        let one = transaction("BANK CARD PAYMENT KAZ ALMATY INTERNET 123", account: reverse ? otherBank : card)
+        let two = transaction("BANK CARD PAYMENT KAZ ALMATY INTERNET 456", account: reverse ? card : otherBank)
+        let rows = [one, two]
+        let old = CategoryRule(conditions: [.merchantKey("kaz almaty internet")], categoryID: groceries, origin: .user)
+        #expect(rows.allSatisfy { AlwaysRule.merchantKey(for: $0) == nil })
+        #expect(AlwaysRule.make(for: one, categoryID: groceries, existing: []) == nil)
+        #expect(!old.matches(two))
+        #expect(RuleCategorizer(rules: [old]).apply(to: rows) == rows)
+        #expect(AlwaysRule.affected(by: old, in: rows).isEmpty)
+        let groups = UncategorizedReview.groups(rows, rules: [old])
+        #expect(groups.count == 2 && groups.allSatisfy { !$0.canCreateRule && $0.conflict == nil })
+        let channel = try #require(QuickReview.channelGroups(rows).first)
+        #expect(channel.id == "internet" && Set(channel.transactions) == Set(rows))
+        let selected = try #require(channel.selecting([one.id]))
+        let answer = QuickReview.assign(selected, to: groceries)
+        #expect(answer.count == 1 && answer.first?.categoryLocked == true)
+        #expect(QuickReview.channelGroups(answer + [two]).first?.transactions == [two])
+    }
+
     @Test("Служебное описание БСБ не усиливает исчезнувшее имя, канал или слабый остаток", arguments: [
         "BLR MINSK MOBILE BANK 123", "BLR MINSK LUNA BANK", "BLR, MINSK БАНК LUNA",
         "BLR MINSK INTERNET BANK 456", "MOBILE BANK 123", "Оплата через МОБИЛЬНЫЙ БАНК",

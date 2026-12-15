@@ -84,14 +84,21 @@ extension TransactionsViewModelTests {
     }
 
     @Test("Явный доход вместо возврата не спорит с покупками, MCC по-прежнему проверяется",
-          arguments: [nil, 5411, 5812, 9999] as [Int?])
-    func manualIncomeOverridesRefund(code: Int?) async throws {
+          arguments: [nil, 5411, 5812, 9999] as [Int?], [false, true])
+    func manualIncomeOverridesRefund(code: Int?, fromHold: Bool) async throws {
         let account = try await cardAccount()
         let other = try await cardAccount()
         let salary = FinanceCategory.systemID(for: "salary")
         let purchase = imported("LUNA", account: account, categoryID: groceries, locked: true)
         var marked = imported("Возврат LUNA", account: account, minor: 500)
-        marked.mcc = code
+        if fromHold {
+            // Банк провёл разобранный холд без MCC. Затем пользователь исправил категорию.
+            marked.categoryID = groceries
+            marked.categoryLocked = true
+            marked.retainHoldMCC(code)
+        } else {
+            marked.mcc = code
+        }
         try await transactions.save([purchase, marked])
         var draft = TransactionDetailView.Draft(marked)
         draft.categoryID = salary
@@ -108,6 +115,8 @@ extension TransactionsViewModelTests {
         let next = imported("LUNA", account: other)
         let income = imported("LUNA", account: other, minor: 700)
         let rows = try await transactions.transactions(TransactionQuery()) + [next, income]
+        let saved = try #require(rows.first { $0.id == marked.id })
+        #expect(saved.historyMCC == code && saved.mcc == (fromHold ? nil : code))
         let index = QuickReview.SuggestionIndex(rows, categoryKinds: try await rules.categoryKinds())
         let groups = UncategorizedReview.groups(rows, index: index)
         let expenses = try #require(groups.first { $0.isExpense })
@@ -131,6 +140,23 @@ extension TransactionsViewModelTests {
         let backfill = try await categorizer.categorizeHistory(rows)
         #expect(backfill.first { $0.id == next.id }?.categoryID == expected)
         #expect(backfill.first { $0.id == marked.id }?.categoryID == salary)
+    }
+
+    @Test("После ручного выбора дохода только MCC из выписки даёт подсказку для покупки без конфликта",
+          arguments: [false, true])
+    func refundCodeSuggestion(fromHold: Bool) async throws {
+        let account = try await cardAccount()
+        let salary = FinanceCategory.systemID(for: "salary")
+        var credit = imported("Возврат LUNA", account: account, minor: 500, categoryID: salary, locked: true)
+        if fromHold { credit.retainHoldMCC(5812) } else { credit.mcc = 5812 }
+        let rows = [credit, imported("ORBIT", account: account, categoryID: gifts, locked: true),
+                    imported("LUNA", account: account)]
+        let index = QuickReview.SuggestionIndex(rows, categoryKinds: try await rules.categoryKinds())
+        let group = try #require(UncategorizedReview.groups(rows, index: index).first)
+        #expect(group.isExpense && group.conflict == nil)
+        let catalog = try await GRDBCategoryRepository(database: database).categories()
+        let ids = QuickReview.suggestions(for: group, index: index, categories: catalog)
+        #expect(ids.first == (fromHold ? gifts : FinanceCategory.systemID(for: "cafes")))
     }
 
     @Test("После уточнения описания прямой ответ важнее пометки банка, срабатывание правила такого права не даёт",

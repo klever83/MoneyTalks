@@ -62,24 +62,6 @@ public enum AlwaysRule {
         RuleMerchantKey(transaction)?.current
     }
 
-    private static let bsbDescription = MerchantNormalizer.bsbDescription
-
-    /// Канал распознаём по исходной строке. У БСБ после BLR может
-    /// стоять настоящий магазин, поэтому там отдельно проверяем хвост описания.
-    static func channelKey(for raw: String) -> String? {
-        guard let key = RuleMerchantKey.channelKey(MerchantNormalizer.key(raw), raw: raw) else { return nil }
-        if key == bsbKey {
-            let words = raw.uppercased().split { !$0.isLetter && !$0.isNumber }
-            let prefix = bsbDescription.uppercased().split { !$0.isLetter && !$0.isNumber }
-            guard words.starts(with: prefix) else { return nil }
-            let suffix = Array(words.dropFirst(prefix.count))
-            guard suffix.isEmpty || suffix == ["BLR", "MINSK"] else { return nil }
-        }
-        return key
-    }
-
-    private static let bsbKey = MerchantNormalizer.key(bsbDescription)
-
     /// Прошлые операции, которым правило поменяет категорию: подходят под правило, не переводы,
     /// категория не закреплена вручную и отличается от категории правила.
     /// Прямой ответ из анкеты сохраняем, даже если он не был разовым закреплением.

@@ -86,21 +86,15 @@ public struct RuleCategorizer: Categorizer {
         let transaction = description.transaction
         let fee = description.isSeparateFee
         guard fee || !BankOperation.isCashOperation(original) else { return .none }
-        var cachedKey: String?
-        let merchantKey: () -> String = {
-            if let cachedKey { return cachedKey }
-            let raw = transaction.merchantRaw
-            let key = RuleMerchantKey.preservingService(MerchantNormalizer.key(raw), raw: raw)
-            cachedKey = key
-            return key
+        var cached: RuleMerchantDescription.Identity?
+        func identity() -> RuleMerchantDescription.Identity {
+            if let cached { return cached }
+            let result = description.identity()
+            cached = result
+            return result
         }
-        var cachedScopedKey: String?
-        let scopedKey: () -> String = {
-            if let cachedScopedKey { return cachedScopedKey }
-            let key = RuleMerchantKey.scoped(for: transaction)
-            cachedScopedKey = key
-            return key
-        }
+        let merchantKey = { identity().unscopedKey }
+        let scopedKey = { identity().scopedKey }
         // Даже правило «всегда так» для магазина не распространяется на отдельную
         // комиссию за покупку. Если категорию комиссий скрыли, оставляем выбор человеку.
         var matches: [Int] = []
@@ -117,7 +111,7 @@ public struct RuleCategorizer: Categorizer {
             let preferred = Self.preferred(candidates, for: transaction)
             guard let first = preferred.first else { return .none }
             rule = first
-            if RuleMerchantKey.isChannel(merchantKey(), raw: transaction.merchantRaw) { return .none }
+            if case .channel = identity() { return .none }
             // Слабое совпадение не доказывает даже принадлежность старых
             // вариантов к этому продавцу. Не предлагаем их как конфликт категорий.
             guard preferred.allSatisfy({ $0.hasReliableKey(for: transaction, scopedKey: scopedKey) }) else {

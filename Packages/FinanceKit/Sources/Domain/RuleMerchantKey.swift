@@ -18,19 +18,15 @@ package struct RuleMerchantKey: Sendable {
     /// ключа может потерять часть имени или ошибочно убрать пометку возврата.
     package init?(_ item: FinanceTransaction) {
         let description = RuleMerchantDescription(item)
-        guard !description.isSeparateFee else { return nil }
-        let base = item.ruleMerchantKey
-        guard !base.isEmpty else { return nil }
-        let scoped = description.changed ? Self.scoped(for: description.transaction)
-            : Self.preservingService(base, raw: item.merchantRaw)
-        guard Self.canLearn(scoped, raw: description.transaction.merchantRaw) else { return nil }
+        let original = MerchantNormalizer.key(item.merchantRaw)
+        guard case .candidate(let scoped, let unscoped) = description.identity(originalKey: original),
+              Self.canLearn(scoped, raw: description.transaction.merchantRaw) else { return nil }
         current = Self.canonical(scoped)
-        var keys: Set<String> = [current, Self.canonical(base)]
+        var keys: Set<String> = [current, Self.canonical(original)]
         if !item.amount.isNegative && item.merchantSide == .expense {
             // До появления условия стороны «refund» и «покупки» входили в ключ.
-            let original = MerchantNormalizer.key(item.merchantRaw)
-            keys.insert(Self.canonical(original))
-            keys.insert(Self.canonical(description.unscopedKey { original }))
+            keys.insert(Self.canonical(MerchantNormalizer.key(FinanceTransaction.withoutRefundMarker(item.merchantRaw))))
+            keys.insert(Self.canonical(unscoped))
         }
         lookupKeys = keys
     }
@@ -97,12 +93,6 @@ package struct RuleMerchantKey: Sendable {
         return key + " bank"
     }
 
-    /// Принимает описание после отделения заголовка. На этом этапе пометка
-    /// возврата уже может быть исключена из имени с учётом знака операции.
-    package static func scoped(for item: FinanceTransaction) -> String {
-        preservingService(item.ruleMerchantKey, raw: item.merchantRaw)
-    }
-
     /// Правило по слову или подстроке не должно распознать магазин внутри
     /// названия банка. Проверяем соседство с названием, а не любой BANK в строке:
     /// после банка выписка может указывать самостоятельное назначение платежа.
@@ -131,6 +121,13 @@ package struct RuleMerchantKey: Sendable {
         return names
     }()
 
+    /// PDF может разбить слово пробелами. Собираем только полное название
+    /// известного канала на границах слов, пока начало есть в том же словаре.
+    /// Префикс сам по себе не доказывает наличие канала.
+    private static let channelPrefixes = Set(channelNames.keys.flatMap { name in
+        name.indices.dropFirst().map { String(name[..<$0]) }
+    })
+
     private static let bsbKey = MerchantNormalizer.key(MerchantNormalizer.bsbDescription)
     private static let bsbPrefix = bsbKey + " "
     private static let bsbWords = words(MerchantNormalizer.bsbDescription)
@@ -144,7 +141,7 @@ package struct RuleMerchantKey: Sendable {
 
     /// Ищем полное обозначение канала в любой части исходной строки.
     /// В формате БСБ после известного префикса может остаться реальный магазин.
-    package static func channelKey(_ key: String, raw: String) -> String? {
+    private static func channelKey(_ key: String, raw: String) -> String? {
         if key == bsbKey { return key }
         let name = recipient(key)
         var tokens = words(raw)[...]
@@ -152,19 +149,36 @@ package struct RuleMerchantKey: Sendable {
             guard tokens.starts(with: bsbWords) else { return bsbKey }
             tokens = tokens.dropFirst(bsbWords.count)
         }
-        var previous: Substring?
-        for word in tokens {
-            if let channel = channelNames[String(word)] { return channel }
-            if let previous, let channel = channelNames[String(previous + word)] { return channel }
-            previous = word
+        for start in tokens.indices {
+            var label = ""
+            for fragment in tokens[start...] {
+                label += fragment
+                if let channel = channelNames[label] { return channel }
+                if !channelPrefixes.contains(label) { break }
+            }
         }
-        return MerchantNormalizer.channelKeys.contains(name) ? name : nil
+        if MerchantNormalizer.channelKeys.contains(name) { return name }
+        // Без банковской пометки допускаем только целый остаток строки.
+        // Например, «A1 INTERNET» не является каналом.
+        guard name.contains(" ") else { return nil }
+        let joined = name.filter { !$0.isWhitespace }
+        return MerchantNormalizer.channelKeys.contains(joined) ? joined : nil
     }
 
-    /// Канал не идентифицирует получателя. Варианты с номером и служебным хвостом
-    /// тоже не должны оживить общее правило из старой копии.
-    package static func isChannel(_ key: String, raw: String) -> Bool {
-        recipient(key).hasPrefix("mobile ") || channelKey(key, raw: raw) != nil
+    /// Если за описанием БСБ мог стоять магазин, потерянный при удалении места,
+    /// запрещаем обучение и неточное сопоставление холда. Вопрос о платежах
+    /// через БСБ показываем лишь для известного описания без получателя.
+    static func channel(_ key: String, raw: String) -> RuleMerchantDescription.Identity? {
+        guard let channel = channelKey(key, raw: raw) else {
+            return recipient(key).hasPrefix("mobile ") ? .channel(nil) : nil
+        }
+        if channel == bsbKey {
+            let words = raw.lowercased().split { !$0.isLetter && !$0.isNumber }
+            guard words.starts(with: bsbWords) else { return .channel(nil) }
+            let suffix = words.dropFirst(bsbWords.count)
+            guard suffix.isEmpty || suffix.elementsEqual(["blr", "minsk"]) else { return .channel(nil) }
+        }
+        return .channel(channel)
     }
 
     /// Дополнительный запрет после точного совпадения условия. У старого правила
@@ -188,7 +202,7 @@ package struct RuleMerchantKey: Sendable {
     /// Слабые и явно оборванные описания оставляем для разового ручного выбора.
     /// Номера терминалов и юридическая форма сами по себе не усиливают название.
     private static func canLearn(_ key: String, raw: String) -> Bool {
-        guard !key.isEmpty, !isChannel(key, raw: raw), !raw.contains("…"), !raw.contains("...") else { return false }
+        guard !key.isEmpty, channel(key, raw: raw) == nil, !raw.contains("…"), !raw.contains("...") else { return false }
         // Признак сервиса различает имена, но сам не добавляет сведений о продавце.
         let tokens = recipient(key).split(separator: " ").filter { !bankWords.contains($0) }
         let name = tokens.joined(separator: " ")
@@ -232,6 +246,8 @@ public struct MerchantHistory: Sendable {
     /// Общая проекция для базы, повторной раскладки и анкеты. Категорию и MCC
     /// учитываем раздельно под текущим ключом. У прежних форм отмечаем смену смысла,
     /// даже когда у разных сервисов совпадают и категория, и код.
+    /// Если при проведении банк не повторил MCC, код подтверждённого холда
+    /// ограничивает перенос на той же стороне, что и код из выписки.
     /// До проведения учитываем только личный выбор. Предварительное
     /// автоназначение не доказывает ни совпадение, ни конфликт.
     package mutating func record(
@@ -247,7 +263,7 @@ public struct MerchantHistory: Sendable {
                 continue
             }
             choices[form, default: [:]][side, default: Observations()].categories.insert(id)
-            if let mcc = item.mcc {
+            if let mcc = item.historyMCC {
                 let codeSide = Self.compatibilitySide(of: item, categorySide: side)
                 choices[form, default: [:]][codeSide, default: Observations()].codes.insert(mcc)
                 if item.hasUserCategoryDecision {

@@ -45,8 +45,7 @@ public enum QuickReview {
             }
         var byKey: [String: [FinanceTransaction]] = [:]
         for item in pending {
-            let description = RuleMerchantDescription(item)
-            if !description.isSeparateFee, let key = AlwaysRule.channelKey(for: description.transaction.merchantRaw) {
+            if case .channel(let key?) = RuleMerchantDescription(item).identity() {
                 byKey[key, default: []].append(item)
             }
         }
@@ -126,7 +125,9 @@ public enum QuickReview {
         /// продавца. У одной строки эти стороны могут различаться.
         fileprivate struct Merchant {
             var items: [FinanceTransaction] = []
-            var codes: [Int] = []
+            /// Код из холда ограничивает перенос, но сам по себе не даёт
+            /// подсказку для новой операции без конфликта.
+            var codes: [(value: Int, fromHold: Bool)] = []
         }
 
         fileprivate let byMerchant: [UncategorizedReview.Group.ID: Merchant]
@@ -157,9 +158,9 @@ public enum QuickReview {
                     side == .expense ? .merchant(key.current) : .income(key.current)
                 }
                 grouped[groupID(side), default: Merchant()].items.append(item)
-                if let code = item.mcc {
+                if let code = item.historyMCC {
                     let codeSide = MerchantHistory.compatibilitySide(of: item, categorySide: side)
-                    grouped[groupID(codeSide), default: Merchant()].codes.append(code)
+                    grouped[groupID(codeSide), default: Merchant()].codes.append((code, item.mcc == nil))
                 }
                 guard let category = item.categoryID else { continue }
                 if side == .expense { expenses.append(category) } else { income.append(category) }
@@ -194,7 +195,7 @@ public enum QuickReview {
                         }
                     }
                 }
-                for code in merchant.codes {
+                for (code, _) in merchant.codes {
                     if let id = BuiltInRules.category(forMCC: code) { categories.insert(id) }
                     else { unknownCode = code }
                 }
@@ -202,8 +203,8 @@ public enum QuickReview {
                     return MerchantConflict(.categories, categories.sorted { $0.rawValue < $1.rawValue })
                 }
                 // Неизвестный MCC совместим лишь с самим собой, даже в группе со строкой без кода.
-                if let unknownCode, merchant.codes.contains(where: { $0 != unknownCode })
-                    || merchant.items.contains(where: { $0.mcc == nil }) {
+                if let unknownCode, merchant.codes.contains(where: { $0.value != unknownCode })
+                    || merchant.items.contains(where: { $0.historyMCC == nil }) {
                     return MerchantConflict(.mcc, [])
                 }
                 // По тем же счетам можно заменить правило, по части — уточнить.
@@ -263,7 +264,7 @@ public enum QuickReview {
         // 1. Тот же мерчант уже разложен в другой операции.
         known.forEach(add)
         // 2. MCC из операции, где он есть.
-        for code in merchant?.codes ?? [] {
+        for (code, fromHold) in merchant?.codes ?? [] where !fromHold {
             add(BuiltInRules.category(forMCC: code))
         }
         // 3. Частые категории пользователя. На первом импорте истории может ещё не быть.

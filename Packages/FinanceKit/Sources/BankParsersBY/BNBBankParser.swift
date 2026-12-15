@@ -62,7 +62,8 @@ public struct BNBBankParser: StatementParser {
         }
         guard let accountCurrency else { throw .missingColumn("Валюта счёта") }
 
-        var table: [[String]] = []
+        var table = PagedStatementTable(descriptionColumn: 3, amountColumns: [4, 5])
+        var withoutHeader = Set<Int>()
         var warnings: [ParseWarning] = []
         var lastBoundaries: [CGFloat]?
         for (index, page) in layout.pages.enumerated() {
@@ -76,24 +77,49 @@ public struct BNBBankParser: StatementParser {
                 let boundaries = TableExtractor.columnBoundaries(for: Array(page.lines[header]), minGap: 4)
                 guard boundaries.count == Self.columnCount - 1 else { throw .missingTableHeader }
                 lastBoundaries = boundaries
-                table += TableExtractor.rows(Array(body), boundaries: boundaries) { cells in
+                table.append(Array(body), pageIndex: index, page: page, boundaries: boundaries) { cells in
                     cells[1].firstMatch(of: /^\d{2}\.\d{2}\.\d{4}/) != nil
                 }
-            } else if let start {
+            } else {
+                // На последнем листе может не быть ни даты, ни повторной шапки.
+                // Окончание суммы относится к предыдущему листу даже в этом случае.
+                let interrupted = lastBoundaries.map {
+                    table.interruptedCents(
+                        beforeFirstDate: lines[..<(start ?? lines.endIndex)], pageIndex: index,
+                        boundaries: $0, skipNextInTable: false
+                    )
+                } ?? false
+                guard let start else { continue }
                 let above = Self.linesAbove(start, in: lines, boundaries: lastBoundaries)
                 let continuation = Self.continuation(
-                    in: body, above: above, boundaries: lastBoundaries, currency: accountCurrency
+                    in: body, above: above, boundaries: lastBoundaries, currency: accountCurrency,
+                    table: table, interrupted: interrupted
                 )
-                table += continuation.rows
-                if continuation.incomplete {
+                if let boundaries = lastBoundaries, !continuation.incomplete {
+                    // Ближние строки со знаками и названием уже вошли в проверенные операции.
+                    // Хвост предыдущего описания ищем выше них, до первого разрыва в колонке.
+                    let prefix = lines[..<above.startIndex].reversed().prefix { line in
+                        let cells = TableExtractor.cells(of: line, boundaries: boundaries)
+                        return !cells[3].isEmpty && cells.indices.allSatisfy { $0 == 3 || cells[$0].isEmpty }
+                    }
+                    let start = table.rows.count
+                    withoutHeader.formUnion(start..<(start + continuation.rows.count))
+                    table.appendPage(
+                        continuation.rows, prefix: Array(prefix.reversed()), body: lines[above.startIndex..<body.endIndex],
+                        pageIndex: index, page: page, boundaries: boundaries, previousIncludedPrefix: false
+                    )
+                } else {
+                    table.appendPartial(continuation.rows, pageIndex: index)
                     warnings.append(ParseWarning(reason: .missingHeader(page: index + 1)))
                 }
             }
         }
 
         var rows: [ParsedRow] = []
+        warnings += table.warnings
         var pendingDates: [Date] = []
-        for (index, cells) in table.enumerated() {
+        for (index, cells) in table.rows.enumerated() {
+            guard !table.uncertainAmountRows.contains(index) else { continue }
             guard let bookedAt = BYDate.dateTime(cells[1]),
                   let amount = Self.money(cells[5]), amount.currency == accountCurrency
             else {
@@ -107,12 +133,13 @@ public struct BNBBankParser: StatementParser {
             let isPending = cells[0].hasPrefix("В обработке")
             if isPending { pendingDates.append(bookedAt) }
 
-            let type = cells[2]
-            let details = cells[3] == "-" ? "" : cells[3]
-            // У покупки описание — название магазина, у остального (зачисления, списания, ЕРИП) важен и тип.
-            let description = type == "Безналичная оплата" && !details.isEmpty
-                ? details
-                : [type, details].filter { !$0.isEmpty }.joined(separator: " ")
+            func description(of values: [String]) -> String {
+                let type = values[2]
+                let details = values[3] == "-" ? "" : values[3]
+                // У покупок оставляем название магазина, у остальных операций важен и тип.
+                if type == "Безналичная оплата" && !details.isEmpty { return details }
+                return [type, details].filter { !$0.isEmpty }.joined(separator: " ")
+            }
             var original: Money?
             if let operation = Self.money(cells[4]), operation.currency != accountCurrency {
                 original = operation
@@ -121,10 +148,19 @@ public struct BNBBankParser: StatementParser {
                 bookedAt: bookedAt,
                 amount: amount,
                 originalAmount: original,
-                description: description,
+                description: description(of: cells),
                 mcc: Int(cells[8]),
                 isPending: isPending
             ))
+            if let previous = table.previousCells[index], let last = rows.indices.last {
+                rows[last].previousPageBreaks = previous.boundaries
+                rows[last].previousPageDescription = description(of: previous.values)
+                // Без шапки прежний парсер проверял сразу три денежные колонки.
+                // С шапкой запятая в сумме покупки не мешала прочитать списание.
+                let commaInDetails = previous.values[4].contains(",") || previous.values[6].contains(",")
+                rows[last].previouslySkippedAmount = previous.values[5].contains(",")
+                    || (withoutHeader.contains(index) && commaInDetails)
+            }
         }
 
         if let earliest = pendingDates.min() {
@@ -202,7 +238,8 @@ public struct BNBBankParser: StatementParser {
     /// На странице без шапки ищем признаки операции независимо от координат: при сдвиге
     /// колонок нужно предупредить о пропуске, даже если итоговый остаток сошёлся.
     private static func continuation(
-        in lines: ArraySlice<TextLine>, above: ArraySlice<TextLine>, boundaries: [CGFloat]?, currency: Currency
+        in lines: ArraySlice<TextLine>, above: ArraySlice<TextLine>, boundaries: [CGFloat]?, currency: Currency,
+        table: PagedStatementTable, interrupted: Bool
     ) -> (rows: [[String]], incomplete: Bool) {
         guard let boundaries else { return ([], true) }
         // Знаки и начало описания могут занимать разные строки. Цифры с отдельной
@@ -212,16 +249,19 @@ public struct BNBBankParser: StatementParser {
         let distantSign = zip(above, above.dropFirst() + lines.prefix(1)).contains { upper, lower in
             lower.frame.minY - upper.frame.maxY > 2 * lower.frame.height
         }
-        let skipFirst = hasAmount && (distantSign || !amounts.allSatisfy { ["", "-", "−", "+"].contains($0) })
+        let skipFirst = interrupted
+            || (hasAmount && (distantSign || !amounts.allSatisfy { ["", "-", "−", "+"].contains($0) }))
         let onlyPlace = !above.isEmpty && above.allSatisfy { line in
             let cells = TableExtractor.cells(of: line, boundaries: boundaries)
             return !cells[3].isEmpty && cells.indices.allSatisfy { $0 == 3 || cells[$0].isEmpty }
         }
         var body = Array(lines)
         if (hasAmount || onlyPlace) && !skipFirst { body.insert(contentsOf: above, at: 0) }
-        let candidates = TableExtractor.rows(body, boundaries: boundaries) { cells in
+        func isAnchor(_ cells: [String]) -> Bool {
             looksLikeOperation(cells.filter { !$0.isEmpty }.joined(separator: " "))
         }
+        let joined = table.joiningCents(body, boundaries: boundaries, isAnchor: isAnchor)
+        let candidates = TableExtractor.rows(joined, boundaries: boundaries, isAnchor: isAnchor)
         // Импортируем только строки, совпадающие с разметкой последней шапки.
         let rows = candidates.dropFirst(skipFirst ? 1 : 0).filter { cells in
             // При сдвиге страницы сумма может попасть в соседнюю колонку, а на её
@@ -251,9 +291,8 @@ public struct BNBBankParser: StatementParser {
 
     /// `- 11.45 BYN`, `100.00 BYN`, `- 1 250.00 USD`
     private static func money(_ text: String) -> Money? {
-        let compact = text.filter { !$0.isWhitespace }
-        guard let match = compact.wholeMatch(of: /([+−-]?\d+(?:\.\d+)?)([A-Z]{3})/),
-              let value = AmountParser.decimal(from: String(match.1))
+        guard let match = text.wholeMatch(of: /(.+?) ?([A-Z]{3})/),
+              let value = StatementAmount.wrappedDecimal(String(match.1))
         else { return nil }
         return Money(value, currency: Currency(code: String(match.2)))
     }

@@ -190,7 +190,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
             }
             if let rule { try saveCategoryRule(rule, at: now, in: db) }
             for record in records {
-                try record.save(db)
+                try record.saveDecision(in: db)
             }
         }
     }
@@ -289,7 +289,11 @@ public struct GRDBTransactionRepository: TransactionRepository {
     }
 
     fileprivate static func request(for query: TransactionQuery) -> QueryInterfaceRequest<TransactionRecord> {
-        var request = TransactionRecord.filter(deletedAt == nil)
+        var visible: SQLExpression = deletedAt == nil
+        if query.includeSupersededHolds {
+            visible = visible || (Column("supersededByBatchID") != nil && Column("isPending") == true)
+        }
+        var request = TransactionRecord.filter(visible)
         if let accountID = query.accountID {
             request = request.filter(Column("accountID") == accountID.rawValue)
         }
@@ -521,7 +525,7 @@ public struct GRDBImportRepository: ImportRepository {
                 try balanceBatch.applyOpeningBalance(from: accountRecords, in: db)
             }
             for record in transactionRecords {
-                try record.save(db)
+                try record.saveDecision(in: db)
             }
             for link in links {
                 if let batch {

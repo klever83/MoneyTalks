@@ -93,9 +93,11 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
     /// отдельного сервиса сохраняем и для них, даже если его убрал нормализатор.
     public func matches(_ transaction: FinanceTransaction, merchantKey: () -> String) -> Bool {
         let description = RuleMerchantDescription(transaction)
-        let scopedKey = { RuleMerchantKey.scoped(for: description.transaction) }
+        let identity = description.identity(originalKey: merchantKey())
+        if origin == .user, case .channel = identity { return false }
+        let scopedKey = { identity.scopedKey }
         return matches(
-            description.transaction, merchantKey: { description.unscopedKey(using: merchantKey) },
+            description.transaction, merchantKey: { identity.unscopedKey },
             scopedKey: scopedKey, side: transaction.merchantSide
         ) && hasReliableKey(for: description.transaction, scopedKey: scopedKey)
     }
@@ -146,10 +148,11 @@ extension CategoryRule.Condition {
     /// Для одиночного условия применяем тот же разбор, что и для всего правила.
     public func matches(_ transaction: FinanceTransaction, merchantKey: () -> String) -> Bool {
         let description = RuleMerchantDescription(transaction)
+        let identity = description.identity(originalKey: merchantKey())
         return matches(description.transaction, merchantKey: {
-            description.unscopedKey(using: merchantKey)
+            identity.unscopedKey
         }, side: transaction.merchantSide) && hasReliableKey(for: description.transaction) {
-            RuleMerchantKey.scoped(for: description.transaction)
+            identity.scopedKey
         }
     }
 
