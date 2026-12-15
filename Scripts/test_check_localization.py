@@ -1,8 +1,10 @@
 """Регрессии проверки локализации. Запуск из корня проекта через python3 -m unittest discover -s Scripts."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from check_localization import (
-    FACE_ID, SCENARIOS, arguments, bank_keys, category_keys, check_table, missing_scenarios, pdf_type_names, translated,
+    FACE_ID, SCENARIOS, arguments, bank_keys, category_keys, check_table, load_catalog, missing_scenarios, pdf_type_names, translated,
 )
 
 
@@ -19,6 +21,37 @@ def issues(key, english, russian=None, table="Localizable", resources=None):
     if resources is None:
         resources = {"en": {key: english}, "ru": {} if russian is None else {key: russian}}
     return list(check_table(table, {key}, catalog, resources))
+
+
+class CatalogTests(unittest.TestCase):
+    def test_committed_catalogs_have_unique_keys(self):
+        app = Path(__file__).resolve().parents[1] / "MoneyTalks"
+        for name in ("Localizable.xcstrings", "InfoPlist.xcstrings"):
+            with self.subTest(name=name):
+                self.assertIn("strings", load_catalog(app / name))
+
+    def test_reject_duplicate_even_when_values_match(self):
+        cases = (
+            ('{"strings":{"Выберите счёт":"Select an account","Выберите счёт":"Choose an account"}}', "Выберите счёт"),
+            ('{"strings":{"a":1,"a":1}}', "a"),
+            ('{"strings":{"a":{"localizations":{"en":{},"en":{}}}}}', "en"),
+        )
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "Localizable.xcstrings"
+            for data, key in cases:
+                with self.subTest(data=data):
+                    path.write_text(data, encoding="utf-8")
+                    with self.assertRaises(ValueError) as error:
+                        load_catalog(path)
+                    self.assertIn(path.name, str(error.exception))
+                    self.assertIn(repr(key), str(error.exception))
+
+    def test_keys_can_repeat_in_different_objects_and_catalogs(self):
+        with TemporaryDirectory() as folder:
+            for name in ("Localizable.xcstrings", "InfoPlist.xcstrings"):
+                path = Path(folder) / name
+                path.write_text('{"strings":{"a":{"en":"same"},"b":{"en":"same"}}}', encoding="utf-8")
+                self.assertEqual(len(load_catalog(path)["strings"]), 2)
 
 
 class LocalizationTests(unittest.TestCase):
