@@ -239,10 +239,11 @@ public struct GRDBTransactionRepository: TransactionRepository {
                     else { throw TransactionReviewError.changed }
                 }
             }
-            // У старой операции уже может быть ссылка на удалённую категорию.
-            // Проверяем выбор формы после правки, чтобы можно было исправить такую строку.
-            if account != nil, let categoryID = records.first?.categoryID,
-               try CategoryRecord.filter(key: categoryID).filter(deletedAt == nil).isEmpty(db) {
+            // Проверяем итоговый выбор. Исходная ссылка уже могла устареть,
+            // и это не должно мешать исправить операцию или снять категорию.
+            var targets = Set(records.compactMap(\.categoryID))
+            if let rule { targets.insert(rule.categoryID.rawValue) }
+            guard try availableCategoryIDs(targets, in: db) == targets else {
                 throw CategoryError.unavailable
             }
             if let rule { try saveCategoryRule(rule, at: now, in: db) }
@@ -255,9 +256,12 @@ public struct GRDBTransactionRepository: TransactionRepository {
         guard !transactions.isEmpty else { return 0 }
         let now = Date.now
         return try await database.write { db in
+            let targets = Set(transactions.compactMap { $0.categoryID?.rawValue })
+            let available = try availableCategoryIDs(targets, in: db)
             var count = 0
             for transaction in transactions {
-                guard let categoryID = transaction.categoryID, !transaction.hasUserCategoryDecision,
+                guard let categoryID = transaction.categoryID, available.contains(categoryID.rawValue),
+                      !transaction.hasUserCategoryDecision,
                       transaction.kind != .transfer, transaction.transferPairID == nil, transaction.deletedAt == nil,
                       let current = try TransactionRecord.fetchOne(db, key: transaction.id.rawValue)?.domain
                 else { continue }
@@ -444,6 +448,15 @@ public struct GRDBCategoryRepository: CategoryRepository {
     }
 }
 
+/// Проверяет выбранные категории в той же транзакции, где записывается решение.
+/// Скрытие оставляет ссылку действующей. Внешний ключ сам по себе не обнаружит мягкое удаление.
+private func availableCategoryIDs(_ ids: Set<UUID>, in db: Database) throws -> Set<UUID> {
+    guard !ids.isEmpty else { return [] }
+    let rows = try CategoryRecord.filter(keys: ids).filter(deletedAt == nil)
+        .select(Column("id"), as: UUID.self).fetchAll(db)
+    return Set(rows)
+}
+
 /// Повтор того же ответа не меняет дату решения и не вызывает лишний UPDATE.
 private func saveCategoryRule(_ rule: CategoryRule, at now: Date, in db: Database) throws {
     let previous = try CategoryRuleRecord.fetchOne(db, key: rule.id.rawValue)
@@ -514,6 +527,9 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
     public func save(_ rule: CategoryRule) async throws {
         let now = Date.now
         try await database.write { db in
+            guard try !availableCategoryIDs([rule.categoryID.rawValue], in: db).isEmpty else {
+                throw CategoryError.unavailable
+            }
             try saveCategoryRule(rule, at: now, in: db)
         }
     }

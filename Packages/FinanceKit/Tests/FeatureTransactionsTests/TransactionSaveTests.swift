@@ -260,10 +260,11 @@ extension TransactionsViewModelTests {
         try await categories.save(removed)
         try await categories.delete(removed.id)
 
-        // Воспроизводим строку старой версии через обычный репозиторий вне формы.
+        // Воспроизводим строку старой версии напрямую. Репозиторий больше
+        // не разрешает создавать такую ссылку даже за пределами формы.
         let account = try await cardAccount()
         let item = imported("LUNA", account: account, categoryID: removed.id, locked: true)
-        try await transactions.save([item])
+        try await database.write { db in try TransactionRecord(item).insert(db) }
         let original = try await stored(item)
         try #require(original.categoryID == removed.id && original.categoryLocked)
 

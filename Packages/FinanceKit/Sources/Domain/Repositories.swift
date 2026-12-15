@@ -123,6 +123,7 @@ public protocol TransactionRepository: Sendable {
     /// Записывает состояния операций без сверки с ранее показанными версиями.
     /// Недопустимая сумма в любой из валют или итоговый остаток затронутого счёта
     /// отклоняет весь набор с `MoneyError.outOfRange`. При переносе проверяются оба счёта.
+    /// Если хотя бы одна итоговая категория удалена или отсутствует, бросает `CategoryError.unavailable`.
     func save(_ transactions: [FinanceTransaction]) async throws
     /// Записывает одну операцию из формы в валюте выбранного счёта.
     /// В той же транзакции сверяет исходный счёт и, при правке, исходную операцию.
@@ -139,7 +140,7 @@ public protocol TransactionRepository: Sendable {
         _ transaction: FinanceTransaction, replacing original: FinanceTransaction?, in account: Account
     ) async throws
     /// Применяет ответ по мерчанту и сохраняет правило одной транзакцией базы.
-    /// При `MoneyError.outOfRange` операция и правило остаются без изменений.
+    /// При `CategoryError.unavailable` или `MoneyError.outOfRange` операция и правило остаются без изменений.
     func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws
     /// Атомарно сверяет исходные операции и сохраняет ответ вместе с правилом.
     ///
@@ -150,7 +151,8 @@ public protocol TransactionRepository: Sendable {
     /// - Throws: ``TransactionReviewError/changed``, если состав или порядок ID различается
     ///   либо исходная операция или зависимость изменилась с момента показа.
     ///   При недопустимой сумме операции или остатке счёта бросает `MoneyError.outOfRange`.
-    ///   В обоих случаях ни правило, ни операции не сохраняются.
+    ///   Отсутствие или удаление категории ответа либо правила вызывает `CategoryError.unavailable`.
+    ///   При ошибке не сохраняется ни одна часть ответа.
     func saveReview(
         _ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction],
         rule: CategoryRule?, checking dependencies: [FinanceTransaction]
@@ -170,7 +172,7 @@ public protocol TransactionRepository: Sendable {
     /// Ставит категории только тем операциям, которые всё ещё её ждут: без категории, не закреплённым,
     /// не переводам и не удалённым. Передайте считанный снимок, дополненный
     /// только категорией и основанием. В транзакции записи пропускаем изменённые
-    /// строки. Правка одной заметки допустима и сохраняется.
+    /// строки и назначения в уже удалённые категории. Правка одной заметки допустима и сохраняется.
     /// - Returns: сколько операций получили категорию.
     func fillCategories(_ transactions: [FinanceTransaction]) async throws -> Int
     /// Отмечает операции переводом без пары (`OwnTransfers`) с теми же условиями, что `fillCategories`:
@@ -220,6 +222,7 @@ public protocol CategoryRuleRepository: Sendable {
     /// Категории и MCC по текущим ключам, признаки расхождения по прежним.
     /// При импорте сами операции в аргументы категоризатора не входят.
     func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory
+    /// Проверяет доступность категории при записи. Скрытая категория остаётся доступной.
     func save(_ rule: CategoryRule) async throws
     func delete(_ id: CategoryRule.ID) async throws
 }
