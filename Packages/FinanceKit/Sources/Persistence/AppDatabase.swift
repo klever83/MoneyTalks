@@ -5,6 +5,9 @@ import GRDB
 public final class AppDatabase: Sendable {
     let writer: any DatabaseWriter
 
+    /// После миграций исправляет старые связи переводов в отдельной транзакции.
+    /// Если удаление зависимой стороны выводит остаток за допустимые пределы,
+    /// исправление откатывается, а открытие завершается ошибкой `MoneyError.outOfRange`.
     public init(_ writer: any DatabaseWriter) throws {
         self.writer = writer
         let migrator = Self.migrator

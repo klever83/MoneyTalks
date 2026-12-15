@@ -358,7 +358,7 @@ public extension AccountRepository {
 }
 
 public enum BackupError: Error, Equatable, Sendable {
-    /// Файл не база MoneyTalks.
+    /// Файл не содержит пригодную для восстановления базу MoneyTalks.
     case notBackup
     /// Копия сделана более новой версией приложения: её схему эта версия не знает.
     case newerVersion
@@ -369,7 +369,8 @@ public protocol BackupService: Sendable {
     /// Записывает согласованный снимок базы в файл `url`.
     func exportBackup(to url: URL) async throws
     /// Заменяет содержимое базы копией из `url`. Копия проверяется и доводится миграциями до
-    /// текущей схемы во временном файле. Недопустимый текущий остаток любого действующего
-    /// счёта приводит к `BackupError.notBackup`. При отказе текущие данные не меняются.
+    /// текущей схемы во временном файле. Если остаток действующего счёта недопустим
+    /// до или после исправления пар переводов, восстановление завершается ошибкой `BackupError.notBackup`.
+    /// При отказе текущие данные не меняются.
     func restoreBackup(from url: URL) async throws
 }

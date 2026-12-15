@@ -7,6 +7,8 @@ private let activeOrSuperseded: SQLExpression = Column("deletedAt") == nil || Co
 
 /// До #17 на удалённых строках оставался ID пары. Проверяем и одиночные строки без второй стороны.
 /// Заменённый холд остаётся стороной пары до отката заменившей его выписки.
+/// При запуске и проверке копии вызывается в транзакции. После обработки всех пар
+/// проверяем остатки счетов, с которых исчезли операции. Ошибка отменяет всё исправление.
 func repairBrokenTransferPairs(in db: Database) throws {
     let suspectIDs = TransactionRecord
         .filter(Column("transferPairID") != nil)
@@ -16,7 +18,8 @@ func repairBrokenTransferPairs(in db: Database) throws {
     // На исправной базе не делаем второй проход по операциям.
     guard try suspectIDs.fetchOne(db) != nil else { return }
     let affected = TransactionRecord.filter(suspectIDs.contains(Column("transferPairID")))
-    _ = try releasePartners(affected, removing: [], at: .now, in: db)
+    let repair = try releasePartners(affected, removing: [], at: .now, in: db)
+    try AccountRecord.validateBalances(repair.affectedAccountIDs, in: db)
 }
 
 /// Проверяет исходную строку счёта и выбирает все операции, которые может затронуть удаление,
@@ -50,7 +53,7 @@ func deleteTransactions(
         let pairIDs = paired.select(Column("transferPairID"))
         let affected = TransactionRecord.filter(pairIDs.contains(Column("transferPairID")))
         accountIDs.formUnion(try affected.select(Column("accountID"), as: UUID.self).fetchSet(db))
-        released = try releasePartners(affected, removing: removing, at: now, in: db)
+        released = try releasePartners(affected, removing: removing, at: now, in: db).released
     }
     try markDeleted(request.filter(activeOrSuperseded), at: now, in: db)
     return (released, accountIDs)
@@ -65,15 +68,18 @@ private func markDeleted(
     )
 }
 
+/// Возвращает самостоятельные операции и счета, где каскадно удалена действующая
+/// сторона перевода. Разрыв связи и удаление уже скрытого холда не меняют остаток.
 private func releasePartners(
     _ affected: QueryInterfaceRequest<TransactionRecord>, removing: Set<UUID>, at now: Date, in db: Database
-) throws -> [FinanceTransaction] {
+) throws -> (released: [FinanceTransaction], affectedAccountIDs: Set<UUID>) {
     let records = try affected.fetchAll(db)
-    guard !records.isEmpty else { return [] }
+    guard !records.isEmpty else { return ([], []) }
     let deleted = affected.filter(!activeOrSuperseded)
     let alreadyDeleted = try records.contains(where: { $0.deletedAt != nil })
         ? deleted.select(Column("id"), as: UUID.self).fetchSet(db) : []
     var released: [FinanceTransaction] = []
+    var affectedAccountIDs = Set<UUID>()
     for (pairID, group) in Dictionary(grouping: records, by: \.transferPairID) {
         let active = group.filter { !alreadyDeleted.contains($0.id) }
         // Старый ID на удалённой строке не должен разорвать новую пару или стереть её историю.
@@ -83,6 +89,7 @@ private func releasePartners(
             let removed = group.count == 2 ? group.first { $0.id != partner.id } : nil
             if let removed, partner.isDependentSide(of: removed) {
                 try markDeleted(TransactionRecord.filter(key: partner.id), at: now, in: db)
+                if partner.deletedAt == nil { affectedAccountIDs.insert(partner.accountID) }
                 continue
             }
             partner.kind = try partner.kindBeforePairing(with: removed, in: db).rawValue
@@ -98,7 +105,7 @@ private func releasePartners(
         // Не меняем дату удаления и отпечаток, который защищает от повторного импорта.
         _ = try deleted.updateAll(db, Column("transferPairID").set(to: nil), Column("updatedAt").set(to: now))
     }
-    return released
+    return (released, affectedAccountIDs)
 }
 
 private extension TransactionRecord {
