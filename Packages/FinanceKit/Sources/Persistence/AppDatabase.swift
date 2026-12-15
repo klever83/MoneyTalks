@@ -62,6 +62,22 @@ public final class AppDatabase: Sendable {
         try AppDatabase(DatabaseQueue())
     }
 
+    /// Проверяет историю в одном снимке, независимо от выбранного месяца и видимости счетов.
+    /// Удалённые строки тоже учитываем. Начальные категории и кэш курсов не означают,
+    /// что пользователь уже работал с базой. Чтение не загружает сами операции.
+    package func observeUserHistory() -> AsyncThrowingStream<Bool, any Error> {
+        stream(ValueObservation.tracking { db in
+            guard let hasHistory = try Bool.fetchOne(db, sql: """
+                SELECT EXISTS(SELECT 1 FROM accounts)
+                    OR EXISTS(SELECT 1 FROM transactions)
+                    OR EXISTS(SELECT 1 FROM importBatches)
+                    OR EXISTS(SELECT 1 FROM categoryRules)
+                    OR EXISTS(SELECT 1 FROM categories WHERE systemKey IS NULL OR isHidden OR deletedAt IS NOT NULL)
+                """) else { throw CocoaError(.fileReadCorruptFile) }
+            return hasHistory
+        })
+    }
+
     /// Оборачивает `ValueObservation` в `AsyncThrowingStream`, чтобы наружу не торчали типы GRDB.
     func stream<Reducer: ValueReducer>(
         _ observation: ValueObservation<Reducer>

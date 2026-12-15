@@ -352,6 +352,23 @@ final class ImportModelTests {
         #expect(model.plan?.newTransactions.count == 2)
     }
 
+    @Test("Повтор URL во время превью не требует второго открытия, а после отмены документ доступен снова")
+    func sameIncomingFile() async throws {
+        let model = makeModel()
+        let url = try file()
+        await model.open(url, source: .openIn)
+        try #require(model.phase == .preview)
+        #expect(model.isOpening(url))
+        #expect(!model.isOpening(folder.appendingPathComponent("other/statement.csv")))
+        model.reset()
+        #expect(!model.isOpening(url))
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+        await model.open(url, source: .openIn)
+        #expect(model.phase == .preview)
+        await model.confirm()
+        #expect(model.phase == .done(imported: 2) && !model.isOpening(url))
+    }
+
     @Test("Только «Открыть в MoneyTalks» удаляет прочитанные копии в собственных Inbox")
     func inboxCopy() async throws {
         let model = makeModel()

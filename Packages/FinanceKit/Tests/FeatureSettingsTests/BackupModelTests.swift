@@ -78,6 +78,21 @@ struct BackupModelTests {
         #expect(await service.restored.isEmpty)
     }
 
+    @Test("Только подтверждённое восстановление приостанавливает первый запуск", arguments: [false, true])
+    func restoreEvents(fails: Bool) async {
+        var events: [RestoreEvent] = []
+        let service = FakeBackup(error: fails ? .notBackup : nil)
+        let model = BackupModel(
+            mode: .settings(service), lock: AppLock(defaults: defaults), defaults: defaults,
+            onRestore: { events.append($0) }
+        )
+        model.finishImport(.success([url]))
+        model.finishImport(nil)
+        #expect(events.isEmpty)
+        await model.restore(from: url)
+        #expect(events == [.started, fails ? .failed : .succeeded])
+    }
+
     @Test("Старое окно после блокировки не может закрыть новый экспорт")
     func lateDismissal() async throws {
         let model = settings(FakeBackup())

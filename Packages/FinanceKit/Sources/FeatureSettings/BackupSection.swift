@@ -4,6 +4,11 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// События подтверждённой замены базы. Отмена выбора файла ничего не меняет.
+public enum RestoreEvent: Sendable {
+    case started, succeeded, failed
+}
+
 /// Общий сценарий выбора и подтверждения для настроек и сбоя при запуске.
 @MainActor
 @Observable
@@ -26,7 +31,14 @@ final class BackupModel {
     let lock: AppLock
     private let defaults: UserDefaults
 
-    init(mode: Mode, lock: AppLock, defaults: UserDefaults = .standard) {
+    private let onRestore: @MainActor (RestoreEvent) -> Void
+
+    /// Сообщает о замене базы отдельно от экспорта и выбора файла.
+    init(
+        mode: Mode, lock: AppLock, defaults: UserDefaults = .standard,
+        onRestore: @escaping @MainActor (RestoreEvent) -> Void = { _ in }
+    ) {
+        self.onRestore = onRestore
         self.mode = mode
         self.lock = lock
         self.defaults = defaults
@@ -115,10 +127,16 @@ final class BackupModel {
         }
     }
 
+    /// Между началом и результатом восстановления прежний снимок базы нельзя считать актуальным.
     func restore(from url: URL) async {
         guard canStart else { return }
         isWorking = true
-        defer { isWorking = false }
+        onRestore(.started)
+        var result = RestoreEvent.failed
+        defer {
+            isWorking = false
+            onRestore(result)
+        }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         do {
@@ -131,6 +149,7 @@ final class BackupModel {
             }
             // После успешной замены заново применяем текущие встроенные правила.
             defaults.removeObject(forKey: SettingsKey.categorizedWithRulesVersion)
+            result = .succeeded
         } catch BackupError.notBackup {
             message = String(localized: "Файл повреждён или не является резервной копией MoneyTalks. Выберите другую копию.")
         } catch BackupError.newerVersion {
@@ -146,8 +165,9 @@ public struct BackupSection: View {
     @State private var isImporting = false
     @State private var confirmsExport = false
 
-    init(service: any BackupService, lock: AppLock) {
-        _model = State(initialValue: BackupModel(mode: .settings(service), lock: lock))
+    /// Из настроек передаём события восстановления корневой навигации.
+    init(service: any BackupService, lock: AppLock, onRestore: @escaping @MainActor (RestoreEvent) -> Void) {
+        _model = State(initialValue: BackupModel(mode: .settings(service), lock: lock, onRestore: onRestore))
     }
 
     public init(

@@ -101,16 +101,19 @@ public final class AppLock {
 
     public var method: DeviceAuthMethod { authenticator.method() }
 
-    var canInteract: Bool { phase == .active && !isLocked }
+    /// Переход по входящему файлу и его чтение разрешены только в активной разблокированной сцене.
+    package var canInteract: Bool { phase == .active && !isLocked }
     var shouldCover: Bool { isEnabled && !canInteract }
 
-    /// Событие извне ждёт активной сцены. Проверяем доступ при каждом чтении,
-    /// в том числе когда отложенная задача импорта уже создана.
-    package func nextFile(in queue: Binding<[URL]>) -> Binding<URL?> {
+    /// Событие извне ждёт активной сцены и готовности базы. Проверяем доступ даже
+    /// в уже созданной задаче импорта, в том числе перед снятием файла с очереди.
+    package func nextFile(
+        in queue: Binding<[URL]>, when ready: @escaping @MainActor () -> Bool = { true }
+    ) -> Binding<URL?> {
         Binding(
-            get: { self.canInteract ? queue.wrappedValue.first : nil },
+            get: { self.canInteract && ready() ? queue.wrappedValue.first : nil },
             set: { value in
-                guard self.canInteract, value == nil, !queue.wrappedValue.isEmpty else { return }
+                guard self.canInteract, ready(), value == nil, !queue.wrappedValue.isEmpty else { return }
                 queue.wrappedValue.removeFirst()
             }
         )

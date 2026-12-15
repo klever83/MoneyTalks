@@ -9,6 +9,8 @@ import StatementImport
 
 /// Все зависимости приложения в одном месте. Фичи получают только нужные им протоколы.
 public struct Dependencies: Sendable {
+    /// Проверка первого запуска не зависит от подписок экранов и текущей вкладки.
+    let observeUserHistory: @Sendable () -> AsyncThrowingStream<Bool, any Error>
     public let accounts: any AccountRepository
     public let transactions: any TransactionRepository
     public let categories: any CategoryRepository
@@ -25,6 +27,7 @@ public struct Dependencies: Sendable {
     public let parserRegistry: ParserRegistry
 
     init(database: AppDatabase) {
+        observeUserHistory = database.observeUserHistory
         accounts = GRDBAccountRepository(database: database)
         transactions = GRDBTransactionRepository(database: database)
         categories = GRDBCategoryRepository(database: database)

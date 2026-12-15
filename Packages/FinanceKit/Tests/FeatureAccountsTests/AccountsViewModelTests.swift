@@ -6,6 +6,25 @@ import Testing
 @Suite("Счета: остатки")
 @MainActor
 struct AccountsViewModelTests {
+    @Test("Запись нового счёта сохраняет выбранную валюту и введённый остаток")
+    func successfulCreation() async {
+        let repository = Snapshot(accounts: [], balances: [:]) { account in
+            #expect(account.name == "Карта" && account.kind == .card)
+            #expect(account.currency == .eur && account.openingBalance == Money(-12, currency: .eur))
+        }
+        let model = AccountsViewModel(repository: repository)
+        #expect(await model.add(name: "Карта", kind: .card, currency: .eur, balance: -12))
+        #expect(model.errorMessage == nil)
+    }
+
+    @Test("При ошибке записи форма нового счёта остаётся открытой")
+    func failedCreation() async {
+        let repository = Snapshot(accounts: [], balances: [:]) { _ in throw CocoaError(.fileWriteOutOfSpace) }
+        let model = AccountsViewModel(repository: repository)
+        #expect(await model.add(name: "Счёт", kind: .current, currency: .eur, balance: 12) == false)
+        #expect(model.errorMessage != nil && model.accounts.isEmpty)
+    }
+
     @Test("Итоги по валютам в порядке появления")
     func totals() {
         let totals = AccountsViewModel.totals([
@@ -303,6 +322,7 @@ private struct Snapshot: AccountRepository {
     let accounts: [Account]
     let balances: [Account.ID: Money]
     var writeError: CocoaError?
+    var onSave: @Sendable (Account) throws -> Void = { _ in Issue.record("Неожиданная запись полного счёта") }
 
     func observeAccounts() -> AsyncThrowingStream<[Account], any Error> {
         AsyncThrowingStream { $0.yield(accounts); $0.finish() }
@@ -312,7 +332,7 @@ private struct Snapshot: AccountRepository {
         AsyncThrowingStream { $0.yield(balances); $0.finish() }
     }
 
-    func save(_ account: Account) { Issue.record("Неожиданная запись полного счёта") }
+    func save(_ account: Account) throws { try onSave(account) }
 
     func update(_ edit: AccountEdit) throws {
         if let writeError { throw writeError }

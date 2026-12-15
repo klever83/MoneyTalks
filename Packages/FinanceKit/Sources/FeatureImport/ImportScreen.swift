@@ -62,11 +62,17 @@ public struct ImportScreen: View {
 
     /// Входящий файл открывается, когда экран свободен: во время чтения или сохранения он ждёт,
     /// иначе `open` сбросил бы экран посреди записи и результат прошлого импорта потерялся бы.
+    /// Повторное событие для текущего документа не должно заново открывать его после отмены.
     private func openIncomingFile() {
         Task {
             // До старта задачи сцена могла снова заблокироваться.
             // Следующая выписка не должна подменять превью, выбор банка или результат предыдущей.
-            guard let url = incomingFile, !isPickingFile, model.phase == .idle else { return }
+            guard let url = incomingFile, !isPickingFile else { return }
+            if model.isOpening(url) {
+                incomingFile = nil
+                return
+            }
+            guard model.phase == .idle else { return }
             incomingFile = nil
             await model.open(url, source: .openIn)
         }

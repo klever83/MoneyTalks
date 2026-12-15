@@ -44,6 +44,7 @@ final class ImportModel {
     /// Этот же файл уже импортирован: превью предупреждает.
     private(set) var alreadyImported: ImportBatch?
     var errorMessage: String?
+    private var openedURL: URL?
     private var fileHash: String?
     private var generation = 0
     private var document: StatementDocument?
@@ -346,8 +347,19 @@ final class ImportModel {
         }
     }
 
+    /// Повторное «Открыть в» для уже открытого документа только возвращает пользователя
+    /// к текущему выбору. После отмены или завершения файл можно загрузить заново.
+    func isOpening(_ url: URL) -> Bool {
+        switch phase {
+        case .working, .choosingBank, .preview: openedURL == url
+        case .idle, .done, .failed: false
+        }
+    }
+
+    /// Помним конкретный URL до сброса, чтобы не спутать одноимённые документы из разных папок.
     func open(_ url: URL, source: FileSource = .picker, inbox: Inbox = Inbox()) async {
         reset()
+        openedURL = url
         phase = .working
         fileName = url.lastPathComponent
         do {
@@ -497,6 +509,7 @@ final class ImportModel {
         excluded = []
         categoryEdits = [:]
         target = .new
+        openedURL = nil
         fileHash = nil
         alreadyImported = nil
         batchID = UUID()

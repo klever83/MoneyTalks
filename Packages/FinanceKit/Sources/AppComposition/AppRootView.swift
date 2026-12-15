@@ -10,6 +10,34 @@ import FeatureTransactions
 import Persistence
 import SwiftUI
 
+/// Повторное открытие того же документа запрашивает переход заново, без копии в очереди.
+/// После перехода оставшийся файл не перехватывает вкладку при каждой разблокировке.
+struct TabNavigation {
+    /// Порядок вкладок совпадает с корневым TabView.
+    enum Tab: Hashable {
+        case overview, transactions, `import`, accounts, settings
+    }
+
+    var selectedTab = Tab.overview
+    var incomingFiles: [URL] = []
+    private(set) var importRequested = false
+
+    /// Принимает события и во время открытия базы, восстановления или блокировки приложения.
+    mutating func receive(_ url: URL) {
+        guard url.isFileURL else { return }
+        if !incomingFiles.contains(url) { incomingFiles.append(url) }
+        importRequested = true
+    }
+
+    /// Забираем только запрос перехода. Сам файл по очереди заберёт экран импорта.
+    mutating func selectImportIfNeeded(canOpen: Bool) {
+        guard canOpen, importRequested else { return }
+        importRequested = false
+        selectedTab = .import
+    }
+}
+
+/// Вкладки и первый запуск доступны только после открытия базы или восстановления из копии.
 public struct AppRootView: View {
     private enum Launch {
         case opening, failed
@@ -20,17 +48,13 @@ public struct AppRootView: View {
     @State private var lock = AppLock()
     @AppStorage(SettingsKey.appearance) private var appearance: Appearance = .dark
     @AppStorage(SettingsKey.categorizedWithRulesVersion) private var categorizedWithRulesVersion = 0
-    @State private var selectedTab = RootTab.overview
-    /// Выписка, открытая в MoneyTalks через «Поделиться» или «Открыть в»: её подхватывает вкладка импорта.
-    @State private var incomingFiles: [URL] = []
-    @State private var shouldSelectImport = false
+    @State private var navigation = TabNavigation()
+    @State private var firstLaunch = FirstLaunch()
+    @State private var historyRetry = 0
     /// Анкета разбора трат, открытая с экрана импорта.
     @State private var isQuickReviewPresented = false
 
-    private enum RootTab: Hashable {
-        case overview, transactions, `import`, accounts, settings
-    }
-
+    /// Без переданных зависимостей сначала открывает базу на диске с возможностью восстановления.
     public init(dependencies: Dependencies? = nil) {
         _launch = State(initialValue: dependencies.map(Launch.ready) ?? .opening)
     }
@@ -59,6 +83,7 @@ public struct AppRootView: View {
                             launch = .opening
                         } restore: { url in
                             let database = try await AppDatabase.recoverOnDisk(from: url)
+                            firstLaunch.finish()
                             launch = .ready(Dependencies(database: database))
                         }
                     }
@@ -70,31 +95,52 @@ public struct AppRootView: View {
                 tabs(dependencies)
             }
         }
-        .onOpenURL { url in
-            guard url.isFileURL else { return }
-            guard !incomingFiles.contains(url) else { return }
-            incomingFiles.append(url)
-            shouldSelectImport = true
-        }
-        .onChange(of: shouldSelectImport && lock.nextFile(in: $incomingFiles).wrappedValue != nil) { _, ready in
-            guard ready else { return }
-            // Ожидающий файл не возвращает пользователя на вкладку после каждой разблокировки.
-            shouldSelectImport = false
-            selectedTab = .import
-        }
+        .onOpenURL { navigation.receive($0) }
         // Одна блокировка на весь запуск, включая сбой, повтор и восстановление.
         .appLock(lock)
         .preferredColorScheme(appearance.colorScheme)
     }
 
+    /// Не заменяем содержимое обычного «Обзора» при смене вкладки или блокировке.
+    @ViewBuilder
+    private func overview(_ dependencies: Dependencies) -> some View {
+        switch firstLaunch.state {
+        case .finished:
+            AnalyticsScreen(
+                analytics: dependencies.analytics,
+                categories: dependencies.categories,
+                loadRates: { [loader = dependencies.exchangeRates] keys in _ = await loader.load(keys) }
+            )
+        case .checking:
+            ProgressView()
+        case .failed:
+            ContentUnavailableView {
+                Label("Не удалось загрузить обзор", systemImage: "exclamationmark.triangle")
+            } actions: {
+                Button("Повторить попытку") { historyRetry += 1 }
+            }
+        case .welcome:
+            // Сохраняем стек и черновик при блокировке. Файл открывается на другой вкладке.
+            let show = canOpen && !navigation.importRequested
+            WelcomeOverview(
+                accounts: dependencies.accounts,
+                openImport: { navigation.selectedTab = .import },
+                skip: firstLaunch.finish
+            )
+            .disabled(!show)
+            .accessibilityHidden(!show)
+            .opacity(show ? 1 : 0)
+            .background { if !show { ProgressView() } }
+        }
+    }
+
+    /// При восстановлении не начинаем импорт на основании прежних данных.
+    private var canOpen: Bool { lock.canInteract && !firstLaunch.isRestoring }
+
     private func tabs(_ dependencies: Dependencies) -> some View {
-        TabView(selection: $selectedTab) {
+        TabView(selection: $navigation.selectedTab) {
             Tab("Обзор", systemImage: "chart.pie", value: .overview) {
-                AnalyticsScreen(
-                    analytics: dependencies.analytics,
-                    categories: dependencies.categories,
-                    loadRates: { [loader = dependencies.exchangeRates] keys in _ = await loader.load(keys) }
-                )
+                overview(dependencies)
             }
             Tab("Операции", systemImage: "list.bullet.rectangle", value: .transactions) {
                 TransactionsScreen(
@@ -115,9 +161,9 @@ public struct AppRootView: View {
                     imports: dependencies.imports,
                     categories: dependencies.categories,
                     categorizer: dependencies.categorizer,
-                    incomingFile: lock.nextFile(in: $incomingFiles),
+                    incomingFile: lock.nextFile(in: $navigation.incomingFiles) { !firstLaunch.isRestoring },
                     onReviewCategories: {
-                        selectedTab = .transactions
+                        navigation.selectedTab = .transactions
                         isQuickReviewPresented = true
                     }
                 )
@@ -130,10 +176,16 @@ public struct AppRootView: View {
                 )
             }
             Tab("Настройки", systemImage: "gearshape", value: .settings) {
-                SettingsScreen(lock: lock, backup: dependencies.backup) {
+                SettingsScreen(lock: lock, backup: dependencies.backup, onRestore: firstLaunch.handleRestore) {
                     CategoriesScreen(repository: dependencies.categories, rules: dependencies.categoryRules)
                 }
             }
+        }
+        .onChange(of: navigation.importRequested && canOpen, initial: true) { _, _ in
+            navigation.selectImportIfNeeded(canOpen: canOpen)
+        }
+        .task(id: firstLaunch.state == .finished ? nil : historyRetry) {
+            await firstLaunch.observeHistory(dependencies.observeUserHistory)
         }
         // Версию сбрасывает и восстановление из копии: тогда раскладка запускается сразу, без перезапуска.
         .task(id: categorizedWithRulesVersion) { await categorizeWithNewRules(dependencies) }
