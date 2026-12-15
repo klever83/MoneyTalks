@@ -35,7 +35,8 @@ struct AddTransactionForm: View {
     }
 
     private var amount: Decimal? {
-        AmountInput.parse(amountText)
+        guard let account = accounts.first(where: { $0.id == accountID }) else { return nil }
+        return AmountInput.parse(amountText, currency: account.currency)
     }
 
     private var canSave: Bool {
@@ -56,6 +57,9 @@ struct AddTransactionForm: View {
                     .keyboardType(.decimalPad)
                     #endif
 
+                if accountID != nil && !amountText.isEmpty && amount == nil {
+                    Text(AmountInput.invalidMessage).foregroundStyle(.red)
+                }
                 TextField("Описание", text: $title)
 
                 Picker("Счёт", selection: $accountID) {
@@ -81,7 +85,7 @@ struct AddTransactionForm: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Сохранить") {
-                        guard let accountID else { return }
+                        guard canSave, let accountID else { return }
                         onSave(ManualTransactionDraft(
                             accountID: accountID,
                             isExpense: isExpense,

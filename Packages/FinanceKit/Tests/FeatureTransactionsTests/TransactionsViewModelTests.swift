@@ -67,6 +67,35 @@ struct TransactionsViewModelTests {
         try await waitUntil { model.transactions.count == 1 }
     }
 
+    @Test("Вставка слишком большой суммы не создаёт ошибочную операцию и оставляет правку доступной")
+    func outOfRangeTransaction() async throws {
+        let observing = Task { await model.observe() }
+        defer { observing.cancel() }
+        let account = try await cardAccount()
+        try await waitUntil { !model.accounts.isEmpty }
+        let text = "184467440737095516.17"
+        let value = try #require(Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")))
+        for isExpense in [true, false] {
+            model.errorMessage = nil
+            await model.addManual(ManualTransactionDraft(
+                accountID: account.id, isExpense: isExpense, amount: value, title: "Тест",
+                categoryID: nil, date: .now, note: ""
+            ))
+            #expect(model.errorMessage != nil)
+            let transaction = imported("Тест", account: account)
+            var draft = TransactionDetailView.Draft(transaction)
+            draft.isExpense = isExpense
+            draft.amountText = "5,55"
+            #expect(draft.applied(to: transaction) != nil)
+            draft.amountText = text
+            #expect(draft.applied(to: transaction) == nil)
+            draft.amountText = "12,34"
+            #expect(draft.applied(to: transaction)?.amount.minorUnits == (isExpense ? -1_234 : 1_234))
+        }
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.isEmpty)
+    }
+
     @Test("Ручной ввод: знак суммы, закреплённая категория, подсказка по правилам")
     func addManual() async throws {
         let observing = Task { await model.observe() }
