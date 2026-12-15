@@ -98,6 +98,8 @@ final class AccountsViewModel {
 
     /// У нового счёта введённый остаток становится начальным. Форма закрывается только после записи.
     func add(name: String, kind: Account.Kind, currency: Currency, balance: Decimal?) async -> Bool {
+        let name = AccountDraft.normalizedName(name)
+        guard !name.isEmpty else { return false }
         let opening = balance.flatMap { Money(exactly: $0, currency: currency) }
         guard balance == nil || opening != nil else {
             errorMessage = AmountInput.invalidMessage
@@ -444,7 +446,7 @@ package struct AddAccountForm: View {
     }
 
     private var canSave: Bool {
-        !name.trimmingCharacters(in: .whitespaces).isEmpty && (balanceText.isEmpty || balance != nil)
+        !AccountDraft.normalizedName(name).isEmpty && (balanceText.isEmpty || balance != nil)
     }
 
     package var body: some View {
@@ -481,11 +483,10 @@ package struct AddAccountForm: View {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Сохранить") {
                     guard !isSaving, canSave else { return }
-                    let submittedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
                     isSaving = true
-                    Task { [kind, currency, balance] in
+                    Task { [name, kind, currency, balance] in
                         let saved = await model.add(
-                            name: submittedName, kind: kind, currency: currency, balance: balance
+                            name: name, kind: kind, currency: currency, balance: balance
                         )
                         isSaving = false
                         if saved { dismiss() }

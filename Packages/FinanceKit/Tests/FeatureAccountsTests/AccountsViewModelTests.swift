@@ -17,6 +17,23 @@ struct AccountsViewModelTests {
         #expect(model.errorMessage == nil)
     }
 
+    @Test("Имя счёта проверяется и сохраняется одинаково при вставке из буфера")
+    func pastedName() async throws {
+        let repository = Snapshot(accounts: [], balances: [:]) { account in
+            #expect(account.name == "Карта")
+        }
+        let model = AccountsViewModel(repository: repository)
+        #expect(await model.add(name: " \n\t", kind: .card, currency: .byn, balance: nil) == false)
+        #expect(await model.add(name: "\r\n Карта \n", kind: .card, currency: .byn, balance: nil))
+
+        var draft = AccountDraft(Account(name: "Банк", kind: .card, currency: .byn))
+        draft.name = "\n"
+        #expect(draft.edit == nil)
+        draft.name = " Карта\n"
+        let edited = try #require(draft.edit).applying(to: draft.original, balance: nil)
+        #expect(edited.name == "Карта")
+    }
+
     @Test("При ошибке записи форма нового счёта остаётся открытой")
     func failedCreation() async {
         let repository = Snapshot(accounts: [], balances: [:]) { _ in throw CocoaError(.fileWriteOutOfSpace) }
