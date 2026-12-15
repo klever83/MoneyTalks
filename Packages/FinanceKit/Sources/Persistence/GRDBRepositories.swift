@@ -174,6 +174,16 @@ public struct GRDBTransactionRepository: TransactionRepository {
         try await persist(transactions, rule: nil)
     }
 
+    /// Для правки используем ту же сверку полных строк, что и при разборе операций.
+    /// Проверка счёта в отдельном чтении не защищает от удаления до начала записи.
+    public func saveFromForm(
+        _ transaction: FinanceTransaction, replacing original: FinanceTransaction?, in account: Account
+    ) async throws {
+        guard transaction.accountID == account.id, transaction.amount.currency == account.currency,
+              original == nil || original?.accountID == account.id else { throw AccountEditError.changed }
+        try await persist([transaction], rule: nil, replacing: original.map { [$0] }, account: account)
+    }
+
     public func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws {
         try await persist(transactions, rule: rule)
     }
@@ -188,7 +198,8 @@ public struct GRDBTransactionRepository: TransactionRepository {
     /// Обе суммы и итоговые остатки должны пройти ту же проверку, что и при восстановлении копии.
     private func persist(
         _ transactions: [FinanceTransaction], rule: CategoryRule?,
-        replacing originals: [FinanceTransaction]? = nil, checking dependencies: [FinanceTransaction] = []
+        replacing originals: [FinanceTransaction]? = nil, checking dependencies: [FinanceTransaction] = [],
+        account: Account? = nil
     ) async throws {
         let now = Date.now
         let records = transactions.map { transaction in
@@ -198,6 +209,14 @@ public struct GRDBTransactionRepository: TransactionRepository {
         }
         guard records.allSatisfy(\.hasValidAmounts) else { throw MoneyError.outOfRange }
         try await database.writer.write { db in
+            if let account {
+                guard account.deletedAt == nil,
+                      try AccountRecord.fetchOne(db, key: account.id.rawValue)?.domain == account
+                else { throw AccountEditError.changed }
+                if originals == nil, let record = records.first, try TransactionRecord.exists(db, key: record.id) {
+                    throw TransactionReviewError.changed
+                }
+            }
             if let originals {
                 guard originals.elementsEqual(transactions, by: { $0.id == $1.id }) else {
                     throw TransactionReviewError.changed

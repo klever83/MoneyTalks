@@ -113,6 +113,12 @@ struct CategoryBackfillTests {
                 if let index = stored.firstIndex(where: { $0.id == transaction.id }) { stored[index] = transaction }
             }
         }
+        /// Фоновая раскладка не записывает черновики пользователя.
+        func saveFromForm(
+            _ transaction: FinanceTransaction, replacing original: FinanceTransaction?, in account: Account
+        ) async throws {
+            Issue.record("Backfill не должен сохранять операции из формы")
+        }
         func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws {
             Issue.record("Backfill не должен создавать правила")
         }
