@@ -174,6 +174,17 @@ public struct GRDBTransactionRepository: TransactionRepository {
         try await persist(transactions, rule: nil)
     }
 
+    /// Для правки используем ту же сверку полных строк, что и при разборе операций.
+    /// Счёт и выбранную категорию проверяем при записи. После отдельного чтения
+    /// категорию могут удалить, а её строка по-прежнему удовлетворит внешнему ключу.
+    public func saveFromForm(
+        _ transaction: FinanceTransaction, replacing original: FinanceTransaction?, in account: Account
+    ) async throws {
+        guard transaction.accountID == account.id, transaction.amount.currency == account.currency,
+              original == nil || original?.accountID == account.id else { throw AccountEditError.changed }
+        try await persist([transaction], rule: nil, replacing: original.map { [$0] }, account: account)
+    }
+
     public func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws {
         try await persist(transactions, rule: rule)
     }
@@ -186,9 +197,12 @@ public struct GRDBTransactionRepository: TransactionRepository {
     }
 
     /// Обе суммы и итоговые остатки должны пройти ту же проверку, что и при восстановлении копии.
+    /// Допуск проверяет `database.write` для всех путей, включая черновики из очереди.
+    /// Снимки счёта и операции могут полностью совпасть с восстановленными строками.
     private func persist(
         _ transactions: [FinanceTransaction], rule: CategoryRule?,
-        replacing originals: [FinanceTransaction]? = nil, checking dependencies: [FinanceTransaction] = []
+        replacing originals: [FinanceTransaction]? = nil, checking dependencies: [FinanceTransaction] = [],
+        account: Account? = nil
     ) async throws {
         let now = Date.now
         let records = transactions.map { transaction in
@@ -198,6 +212,14 @@ public struct GRDBTransactionRepository: TransactionRepository {
         }
         guard records.allSatisfy(\.hasValidAmounts) else { throw MoneyError.outOfRange }
         try await database.write { db in
+            if let account {
+                guard account.deletedAt == nil,
+                      try AccountRecord.fetchOne(db, key: account.id.rawValue)?.domain == account
+                else { throw AccountEditError.changed }
+                if originals == nil, let record = records.first, try TransactionRecord.exists(db, key: record.id) {
+                    throw TransactionReviewError.changed
+                }
+            }
             if let originals {
                 guard originals.elementsEqual(transactions, by: { $0.id == $1.id }) else {
                     throw TransactionReviewError.changed
@@ -207,6 +229,12 @@ public struct GRDBTransactionRepository: TransactionRepository {
                           try TransactionRecord.fetchOne(db, key: before.id.rawValue)?.domain == before
                     else { throw TransactionReviewError.changed }
                 }
+            }
+            // У старой операции уже может быть ссылка на удалённую категорию.
+            // Проверяем выбор формы после правки, чтобы можно было исправить такую строку.
+            if account != nil, let categoryID = records.first?.categoryID,
+               try CategoryRecord.filter(key: categoryID).filter(deletedAt == nil).isEmpty(db) {
+                throw CategoryError.unavailable
             }
             if let rule { try saveCategoryRule(rule, at: now, in: db) }
             let affected = try saveTransactions(records, in: db)

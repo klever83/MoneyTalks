@@ -124,6 +124,20 @@ public protocol TransactionRepository: Sendable {
     /// Недопустимая сумма в любой из валют или итоговый остаток затронутого счёта
     /// отклоняет весь набор с `MoneyError.outOfRange`. При переносе проверяются оба счёта.
     func save(_ transactions: [FinanceTransaction]) async throws
+    /// Записывает одну операцию из формы в валюте выбранного счёта.
+    /// В той же транзакции сверяет исходный счёт и, при правке, исходную операцию.
+    /// Проверяет только итоговую категорию. Устаревшую ссылку в исходной строке
+    /// можно заменить действующей категорией или снять, передав `nil`.
+    /// Для добавления передайте `nil` вместо `original`. Идентификатор должен быть свободен.
+    /// - Throws: `AccountEditError.changed` при смене или удалении счёта,
+    ///   `TransactionReviewError.changed` при конфликте операций, `MoneyError.outOfRange`
+    ///   при недопустимой сумме или остатке, `CategoryError.unavailable` при удалённой
+    ///   или отсутствующей категории. Во время восстановления и после замены базы
+    ///   прежний репозиторий отклоняет запись с `CancellationError`, даже при совпадении снимков.
+    ///   При ошибке запись целиком отменяется.
+    func saveFromForm(
+        _ transaction: FinanceTransaction, replacing original: FinanceTransaction?, in account: Account
+    ) async throws
     /// Применяет ответ по мерчанту и сохраняет правило одной транзакцией базы.
     /// При `MoneyError.outOfRange` операция и правило остаются без изменений.
     func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws
@@ -189,6 +203,8 @@ public protocol CategoryRepository: Sendable {
 }
 
 public enum CategoryError: Error, Equatable, Sendable {
+    /// Выбранной категории нет в базе или она удалена. Скрытая категория остаётся действующей.
+    case unavailable
     case systemCategoryCannotBeDeleted
     /// Подкатегорий только два уровня: родитель должен быть верхнего уровня и того же типа.
     case invalidParent

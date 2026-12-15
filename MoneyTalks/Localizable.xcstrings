@@ -2432,12 +2432,102 @@
         }
       }
     },
-    "Не удалось сохранить операцию.": {
+    "Категория недоступна": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Could not save the transaction."
+            "value": "Category unavailable"
+          }
+        }
+      }
+    },
+    "Эта категория больше недоступна. Выберите другую или «Без категории» и повторите попытку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This category is no longer available. Choose another category or “Uncategorized” and try again."
+          }
+        }
+      }
+    },
+    "После операции остаток на счёте выйдет за допустимые пределы. Исправьте сумму и повторите попытку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This transaction would put the account balance out of range. Adjust the amount and try again."
+          }
+        }
+      }
+    },
+    "Счёт изменился или удалён. Проверьте счёт перед повторной попыткой.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The account has changed or was deleted. Check the account before trying again."
+          }
+        }
+      }
+    },
+    "Операция изменилась или удалена. Вернитесь к списку и проверьте её.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The transaction has changed or was deleted. Go back to the list and check the transaction."
+          }
+        }
+      }
+    },
+    "Выберите счёт": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select an account"
+          }
+        }
+      }
+    },
+    "Счёт изменился или удалён. Выберите счёт заново.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The account has changed or was deleted. Select an account again."
+          }
+        }
+      }
+    },
+    "Счёт недоступен": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Account unavailable"
+          }
+        }
+      }
+    },
+    "Операция или счёт изменились. Вернитесь к списку и проверьте данные.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The transaction or account has changed. Go back to the list and check the details."
+          }
+        }
+      }
+    },
+    "Не удалось сохранить операцию. Проверьте данные и повторите попытку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save the transaction. Check the details and try again."
           }
         }
       }
@@ -2452,12 +2542,12 @@
         }
       }
     },
-    "Не удалось применить правило категории.": {
+    "Операция сохранена, но не удалось применить правило категории.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Could not apply the category rule."
+            "value": "The transaction was saved, but the category rule could not be applied."
           }
         }
       }
