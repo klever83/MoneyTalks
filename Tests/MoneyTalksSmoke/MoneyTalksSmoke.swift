@@ -59,9 +59,14 @@ final class MoneyTalksSmoke: XCTestCase {
         capture("Операции после перезапуска")
         tap(app.tabBars.buttons["Счета"])
         let balance = app.buttons.matching(NSPredicate(
-            format: "label CONTAINS %@ AND label CONTAINS %@", "Приорбанк", "70,00"
+            format: "label BEGINSWITH %@", "Приорбанк •• 0042"
         )).firstMatch
         XCTAssertTrue(balance.waitForExistence(timeout: 8))
+        let value = try XCTUnwrap(balance.label.components(separatedBy: ", ").last)
+        let fields = value.split(whereSeparator: \.isWhitespace)
+        XCTAssertEqual(fields.count, 2)
+        XCTAssertEqual(fields.first, "70,00")
+        XCTAssertTrue(fields.last == "Br" || fields.last == "BYN")
         capture("Остаток счёта")
 
         // Вторая загрузка должна использовать те же байты, включая метаданные PDF.

@@ -46,6 +46,21 @@ class SmokeTests(unittest.TestCase):
             self.assertEqual([call.args[2:] for call in run.call_args_list[-2:]],
                              [("shutdown", device), ("delete", device)])
 
+    @patch("run_ui_smoke.uuid.uuid4", return_value="token")
+    @patch("run_ui_smoke.run")
+    def test_timeout_checks_ownership_again_before_cleanup(self, run, _):
+        device = "92FD88D0-4C27-4E20-B10E-1304532DE210"
+        for name, delete in [("MoneyTalks Smoke token", True), ("other", False)]:
+            run.reset_mock()
+            info = {"devices": {"runtime": [{"name": name, "udid": device}]}}
+            run.side_effect = [device, subprocess.TimeoutExpired("list", 60), json.dumps(info), None]
+            with self.assertRaises(subprocess.TimeoutExpired), temporary_device("phone", "runtime"):
+                self.fail("После таймаута не запускаем тест")
+            steps = [call.args[2] for call in run.call_args_list]
+            self.assertEqual(steps, ["create", "list", "list"] + (["delete"] if delete else []))
+            if delete:
+                self.assertEqual(run.call_args.args[3], device)
+
     @patch("run_ui_smoke.run")
     def test_preserve_existing_results(self, run):
         with tempfile.TemporaryDirectory() as work:

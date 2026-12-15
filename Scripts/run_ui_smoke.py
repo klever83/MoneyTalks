@@ -42,11 +42,23 @@ def temporary_device(model, runtime):
     name = f"MoneyTalks Smoke {uuid.uuid4()}"
     value = run(*SIMCTL, "create", name, model, runtime, capture=True, timeout=60)
     device = str(uuid.UUID(value)).upper()
-    devices = json.loads(run(*SIMCTL, "list", "devices", "--json", capture=True, timeout=60))
-    if not any(item["udid"] == device and item["name"] == name
-               for item in devices["devices"].get(runtime, [])):
-        raise RuntimeError(f"Не удалось подтвердить создание {name}. Существующие устройства не трогаем")
     print(f"Создан симулятор {name} ({device})", flush=True)
+
+    def has_own_device():
+        devices = json.loads(run(*SIMCTL, "list", "devices", "--json", capture=True, timeout=60))
+        return any(item["udid"] == device and item["name"] == name
+                   for item in devices["devices"].get(runtime, []))
+
+    try:
+        confirmed = has_own_device()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # При таймауте перепроверяем имя и идентификатор только ради очистки.
+        # Удаление чужого симулятора опаснее оставшегося временного экземпляра.
+        if has_own_device():
+            run(*SIMCTL, "delete", device, timeout=60)
+        raise
+    if not confirmed:
+        raise RuntimeError(f"Не удалось подтвердить создание {name}. Существующие устройства не трогаем")
     try:
         run(*SIMCTL, "bootstatus", device, "-b", timeout=180)
         yield device
