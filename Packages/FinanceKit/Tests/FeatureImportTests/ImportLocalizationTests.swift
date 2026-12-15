@@ -308,6 +308,7 @@ extension ImportModelTests {
             (CocoaError(.fileReadNoPermission), "Нет доступа", "denied"),
             (CocoaError(.fileReadNoSuchFile), "не найден", "could not be found"),
             (CocoaError(.fileReadCorruptFile), "повреждён", "damaged"),
+            (MoneyError.outOfRange, "допустимые пределы", "out of range"),
             (ImportCommitError.categoryDeleted, "категорий удалили", "category was deleted"),
             (ImportCommitError.stalePreview, "Операции изменились", "Transactions changed"),
             (ImportCommitError.transactionChanged, "Операции изменились", "Transactions changed"),

@@ -106,13 +106,20 @@ public struct ImportScreen: View {
             ContentUnavailableView {
                 Label("Импорт завершён", systemImage: "checkmark.circle")
             } description: {
-                Text("Добавлено операций: \(imported)")
+                if let plan = model.plan, plan.onlyOpeningBalance {
+                    Text("Начальный остаток изменён")
+                    Text(plan.account.name)
+                    Text(plan.account.openingBalance.formatted())
+                } else {
+                    Text("Добавлено операций: \(imported)")
+                }
                 if let plan = model.plan, !plan.excludedPostings.isEmpty {
                     Text("Пропущено по вашему выбору: \(plan.excludedPostings.count)")
                     Text(plan.account.name)
                 }
             } actions: {
-                if model.plan?.onlyPostingDecisions != true, let onReviewCategories {
+                if model.plan?.onlyPostingDecisions != true, model.plan?.onlyOpeningBalance != true,
+                   let onReviewCategories {
                     Button("Разложить по категориям") {
                         model.reset()
                         onReviewCategories()
@@ -163,7 +170,10 @@ public struct ImportScreen: View {
                 Button {
                     Task { await model.confirm() }
                 } label: {
-                    if model.plan?.onlyPostingDecisions == true {
+                    if model.plan?.onlyOpeningBalance == true {
+                        Text("Исправить")
+                            .accessibilityLabel("Исправить остаток")
+                    } else if model.plan?.onlyPostingDecisions == true {
                         Text("Сохранить выбор")
                     } else {
                         Text("Импортировать")
@@ -223,7 +233,7 @@ private struct SupportedBanksView: View {
                 } header: {
                     Text("История импорта")
                 } footer: {
-                    Text("Смахните, чтобы отменить импорт: его операции удалятся, и выписку можно будет загрузить заново.")
+                    Text("Смахните запись влево, чтобы отменить изменения этого импорта.")
                 }
             }
             Section("Поддерживаемые банки") {
@@ -247,7 +257,9 @@ private struct SupportedBanksView: View {
                 }
             }
         } message: { batch in
-            if batch.transactionCount == 0, batch.duplicateCount > 0 {
+            if batch.isOpeningBalanceCorrection {
+                Text("Если после этого импорта начальный остаток не меняли, вернётся прежняя сумма. Операции останутся на счёте.")
+            } else if batch.transactionCount == 0, batch.duplicateCount > 0 {
                 Text("При повторной загрузке «\(batch.fileName)» пропущенные платежи снова можно будет выбрать.")
             } else {
                 Text("Операции из «\(batch.fileName)» (\(batch.transactionCount)) будут удалены. Переводы с операциями других выписок снимутся.")
@@ -256,7 +268,7 @@ private struct SupportedBanksView: View {
     }
 }
 
-/// Строка истории: счёт, файл, дата и число операций.
+/// История показывает отдельное исправление остатка вместо счётчика с нулём операций.
 private struct BatchRow: View {
     let batch: ImportBatch
     let accountName: String
@@ -269,9 +281,10 @@ private struct BatchRow: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+            let result = batch.isOpeningBalanceCorrection
+                ? Text("Начальный остаток изменён") : Text("операций: \(batch.transactionCount)")
             Text(batch.importedAt, format: .dateTime.day().month().year().hour().minute())
-                + Text(" · ")
-                + Text("операций: \(batch.transactionCount)")
+                + Text(" · ") + result
             if batch.duplicateCount > 0 {
                 Text("Пропущено повторов: \(batch.duplicateCount)")
                     .foregroundStyle(.secondary)
@@ -339,7 +352,7 @@ struct ImportPreviewView: View {
                     .font(.footnote)
                     .foregroundStyle(.orange)
                 }
-                if plan.hasChanges && plan.updatesOpeningBalance {
+                if plan.hasChanges && plan.updatesOpeningBalance && !plan.onlyOpeningBalance {
                     Text("Выписка начинается раньше операций счёта: начальный остаток счёта возьмётся из неё.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -415,6 +428,10 @@ struct ImportPreviewView: View {
                         .foregroundStyle(.orange)
                 }
                 if let proposed = plan.proposedOpeningBalance, let original = plan.snapshot.account {
+                    if plan.onlyOpeningBalance {
+                        Text("Все операции уже на счёте. Можно исправить только начальный остаток.")
+                            .font(.footnote)
+                    }
                     Toggle(isOn: Binding(
                         get: { plan.updatesOpeningBalance },
                         set: { model.setOpeningBalanceFromStatement($0) }
@@ -422,6 +439,7 @@ struct ImportPreviewView: View {
                         Text("Заменить начальный остаток")
                         Text(original.openingBalance.formatted()) + Text(" → ") + Text(proposed.formatted())
                     }
+                    .disabled(model.isPlanning)
                 }
                 if plan.newHoldCount > 0 {
                     LabeledContent("Из них в обработке", value: plan.newHoldCount, format: .number)

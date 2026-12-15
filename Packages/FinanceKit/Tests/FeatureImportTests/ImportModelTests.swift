@@ -13,6 +13,8 @@ struct FakeParser: StatementParser {
     var formats: Set<StatementFormat> = [.csv]
     var score = 1.0
     var openingBalance: Money?
+    /// Конечный остаток задаётся независимо для проверки расхождений в синтетической выписке.
+    var closingBalance: Money?
     var rows: [ParsedRow]
     var period: DateInterval? = nil
     /// Заданные тестом предупреждения, в том числе для выписки без распознанных операций.
@@ -25,7 +27,7 @@ struct FakeParser: StatementParser {
     func parse(_ document: StatementDocument) throws(ParseError) -> ParsedStatement {
         ParsedStatement(
             accountHint: hint, period: period,
-            openingBalance: openingBalance, rows: rows, warnings: warnings
+            openingBalance: openingBalance, closingBalance: closingBalance, rows: rows, warnings: warnings
         )
     }
 }

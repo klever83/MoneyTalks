@@ -80,6 +80,35 @@ struct TransferDeletionTests {
         #expect(remaining.allSatisfy { $0.transferPairID == untouched && $0.kind == .transfer })
     }
 
+    @Test("Удаление ручного перевода не оставляет второй счёт с переполненным остатком",
+          arguments: [false, true])
+    func overflowOnPartner(wholeAccount: Bool) async throws {
+        var changed = other
+        changed.openingBalance.minorUnits = .max
+        try await accounts.save(changed)
+        let pair = UUID()
+        let incoming = side(card, 1, pair: pair, source: .manual)
+        let outgoing = side(other, -1, pair: pair, source: .manual)
+        try await transactions.save([incoming, outgoing, side(other, 1, pair: nil)])
+        let before = try await transactions.transactions(TransactionQuery())
+        await #expect(throws: MoneyError.outOfRange) { try await delete(incoming, wholeAccount: wholeAccount) }
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+        #expect(try await accounts.deletedAccountIDs().isEmpty)
+    }
+
+    @Test("При переносе расхода прежний счёт также должен сохранить допустимый остаток")
+    func overflowOnMove() async throws {
+        var changed = card
+        changed.openingBalance.minorUnits = .max
+        try await accounts.save(changed)
+        var expense = side(card, -1, pair: nil, source: .manual)
+        try await transactions.save([expense, side(card, 1, pair: nil)])
+        let before = try await transactions.transactions(TransactionQuery())
+        expense.accountID = other.id
+        await #expect(throws: MoneyError.outOfRange) { try await transactions.save([expense]) }
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+    }
+
     @Test("Ручная операция, связанная при импорте, и банковская строка самостоятельны", arguments: [false, true])
     func mixedPair(deleteManual: Bool) async throws {
         let pair = UUID()

@@ -15,12 +15,19 @@ public struct ImportBatch: Identifiable, Hashable, Sendable {
     public var transactionCount: Int
     /// Точные повторы и строки, которые пользователь признал уже учтёнными.
     public var duplicateCount: Int
-    /// Начальный остаток счёта в минимальных единицах его валюты до импорта, если импорт
-    /// его заменил (более ранняя выписка): откат возвращает прежний.
+    /// Начальный остаток до замены, в минимальных единицах валюты счёта.
+    /// При откате предшествующей партии сюда переходит её прежняя сумма.
     public var previousOpeningBalanceMinor: Int64?
     /// Начальный остаток, который поставил импорт. Откат возвращает прежний, только если остаток
     /// с тех пор не менялся: иначе его поменял более поздний импорт или пользователь, и это значение новее.
     public var appliedOpeningBalanceMinor: Int64?
+
+    /// В истории отличаем замену остатка без новых строк от партии с выбором повторов.
+    /// Оба значения уже входят в резервную копию вместе с данными отката.
+    package var isOpeningBalanceCorrection: Bool {
+        transactionCount == 0 && previousOpeningBalanceMinor != nil && appliedOpeningBalanceMinor != nil
+    }
+
     /// Импорт создал счёт: при откате можно предложить удалить и его.
     public var createdAccount: Bool
     public var rolledBackAt: Date?
@@ -55,6 +62,19 @@ public struct ImportBatch: Identifiable, Hashable, Sendable {
         self.rolledBackAt = rolledBackAt
     }
 
+    /// Для счёта без банка и пересекающихся форматов проверяем все действующие партии файла.
+    /// Только одна из них должна содержать операции. Все строки периода должны
+    /// принадлежать именно ей. Исправление остатка само источником операций не служит.
+    package static func confirmsSource(
+        in batches: [ImportBatch], bankName: String, accountID: Account.ID, rows: Set<FinanceTransaction>
+    ) -> Bool {
+        let sources = batches.filter { $0.rolledBackAt == nil && $0.transactionCount > 0 }
+        guard sources.count == 1, let source = sources.first, source.fileHash?.isEmpty == false,
+              source.bankName == bankName, source.accountID == accountID,
+              source.transactionCount == rows.count, source.duplicateCount == 0 else { return false }
+        return rows.allSatisfy { $0.accountID == accountID && $0.importBatchID == source.id }
+    }
+
     /// Единый критерий для предупреждения в превью и повторной проверки перед записью.
     package static func overlaps(
         in batches: [ImportBatch], accounts: [Account], bankName: String, currency: Currency, period: DateInterval
@@ -80,8 +100,11 @@ public struct ImportBatch: Identifiable, Hashable, Sendable {
 /// неотличим от отсутствия импорта, а удаление счёта скрывает новую партию.
 public struct ImportFileSnapshot: Equatable, Sendable {
     public let fileHash: String
+    /// Все действующие партии на неудалённых счетах, от новой к старой. Для исправления
+    /// остатка нужна вся эта выборка, чтобы подтвердить единственную партию с операциями.
+    public let activeBatches: [ImportBatch]
     /// Включает и недоступного получателя (наличные или другую валюту) для предупреждения.
-    public let latest: ImportBatch?
+    public var latest: ImportBatch? { activeBatches.first }
     private let history: Set<ImportBatch>
     private let recipients: Set<Account>
 
@@ -95,9 +118,9 @@ public struct ImportFileSnapshot: Equatable, Sendable {
         let ids = Set(active.map(\.accountID))
         recipients = Set(accounts.filter { ids.contains($0.id) })
         let visible = Set(recipients.filter { $0.deletedAt == nil }.map(\.id))
-        latest = active.filter { visible.contains($0.accountID) }.max {
-            if $0.importedAt != $1.importedAt { return $0.importedAt < $1.importedAt }
-            return $0.id.uuidString < $1.id.uuidString
+        activeBatches = active.filter { visible.contains($0.accountID) }.sorted {
+            if $0.importedAt != $1.importedAt { return $0.importedAt > $1.importedAt }
+            return $0.id.uuidString > $1.id.uuidString
         }
     }
 }

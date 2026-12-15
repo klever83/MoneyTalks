@@ -26,7 +26,9 @@ extension AppDatabase {
     }
 
     /// Проверяем только отдельный файл, без соседних журналов исходной базы.
-    /// Оба пути восстановления используют одни и те же проверки.
+    /// На обоих путях восстановления проверяем остатки всех действующих счетов.
+    /// Если исправление пар удаляет операции, оно повторно проверяет затронутые
+    /// счета в той же транзакции до передачи копии для замены рабочей базы.
     ///
     /// - Parameter destination: свободный путь во временной папке. Миграции могут
     ///   изменить этот файл, поэтому путь рабочей базы здесь недопустим.
@@ -112,6 +114,8 @@ extension AppDatabase {
     /// Проверяем Swift-типы по одной записи и согласованность подсказки с партией.
     /// Маска нового счёта обязана совпасть с исходной. У ранее созданного счёта
     /// карта и договор могут отличаться, если пользователь явно подтвердил связь.
+    /// Для действующих счетов сверяем допустимость полного остатка тем же расчётом,
+    /// что при записи и чтении.
     private static func validateRecords(_ db: Database) throws {
         func decode<T: FetchableRecord & TableRecord>(_ type: T.Type) throws {
             let cursor = try T.fetchCursor(db)
@@ -121,24 +125,18 @@ extension AppDatabase {
         // валюты с нулём, тремя и четырьмя знаками в исходной сумме покупки.
         let accounts = try AccountRecord.fetchCursor(db)
         while let account = try accounts.next() {
-            guard (0...4).contains(account.currencyDigits), account.openingBalanceMinor != Int64.min else {
-                throw BackupError.notBackup
-            }
+            guard account.hasValidAmounts else { throw BackupError.notBackup }
+            if account.deletedAt == nil { _ = try account.currentBalance(in: db) }
         }
         try decode(CategoryRecord.self)
         let transactions = try TransactionRecord.fetchCursor(db)
         while let payment = try transactions.next() {
-            guard (0...4).contains(payment.currencyDigits),
-                  (0...4).contains(payment.originalCurrencyDigits ?? 2),
-                  payment.amountMinor != Int64.min, payment.originalAmountMinor != Int64.min else {
-                throw BackupError.notBackup
-            }
+            guard payment.hasValidAmounts else { throw BackupError.notBackup }
         }
         try decode(CategoryRuleRecord.self)
         let batches = try ImportBatchRecord.fetchCursor(db)
         while let batch = try batches.next() {
-            guard batch.previousOpeningBalanceMinor != Int64.min,
-                  batch.appliedOpeningBalanceMinor != Int64.min else { throw BackupError.notBackup }
+            guard batch.hasValidAmounts else { throw BackupError.notBackup }
         }
         struct Rate: Decodable, FetchableRecord, TableRecord {
             static let databaseTableName = "exchangeRates"

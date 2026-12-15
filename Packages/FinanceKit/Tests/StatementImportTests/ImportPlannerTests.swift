@@ -56,7 +56,9 @@ struct ImportPlannerTests {
         let account = Account(name: "Карта", kind: .card, currency: .byn)
         let payment = row(-250, "SHOP", hours: 24)
         let statement = ParsedStatement(accountHint: AccountHint(currency: .byn),
-            period: DateInterval(start: start, duration: 40 * 86_400), rows: [payment])
+            period: DateInterval(start: start, duration: 40 * 86_400),
+            openingBalance: Money(minorUnits: 1_000, currency: .byn),
+            closingBalance: Money(minorUnits: 750, currency: .byn), rows: [payment])
         let old = FinanceTransaction(accountID: account.id, bookedAt: start, amount: payment.amount,
                                      merchantRaw: "CAFE", source: .imported, isPending: true)
         func plan(_ holds: [FinanceTransaction], incomplete: Bool = false) -> ImportPlan {
@@ -73,6 +75,7 @@ struct ImportPlannerTests {
         let result = plan([old])
         #expect(result.newTransactions.isEmpty && result.hasChanges)
         #expect(result.supersededHolds == [old.id])
+        #expect(result.proposedOpeningBalance == nil && !result.updatesOpeningBalance && result.accountsToSave.isEmpty)
         #expect(!plan([]).hasChanges)
         let incomplete = plan([old], incomplete: true)
         #expect(incomplete.cancelledHolds.isEmpty && !incomplete.hasChanges)
@@ -132,6 +135,19 @@ struct ImportPlannerTests {
         // Остаток в другой валюте не подставляется.
         statement.closingBalance = Money(minorUnits: 38_450, currency: .usd)
         #expect(ImportPlanner.proposedAccount(for: statement, bank: bank).openingBalance == .zero(.byn))
+    }
+
+    @Test("Оборот может на время выйти за Int64, вычисленный остаток должен допускать хранение")
+    func wideTurnover() {
+        var input = statement
+        input.closingBalance = Money(minorUnits: .max - 1, currency: .byn)
+        input.rows = [row(.max, "A"), row(1, "B"), row(-1, "C")]
+        #expect(ImportPlanner.proposedAccount(for: input, bank: bank).openingBalance.minorUnits == -1)
+        input.rows = [row(-2, "D")]
+        #expect(ImportPlanner.proposedAccount(for: input, bank: bank).openingBalance == .zero(.byn))
+        input.closingBalance = Money(minorUnits: .min + 1, currency: .byn)
+        input.rows = [row(1, "E")]
+        #expect(ImportPlanner.proposedAccount(for: input, bank: bank).openingBalance == .zero(.byn))
     }
 
     func plan(
@@ -294,6 +310,70 @@ struct ImportPlannerTests {
         #expect(earlier.account.openingBalance.minorUnits == 5_000)
         #expect(!earlier.accountsToSave.contains { $0.id == account.id })
         #expect(earlier.previousOpeningBalance == nil)
+    }
+
+    @Test("Для исправления нужны обе суммы, полный период и действующий точный повтор на выбранном счёте",
+          arguments: ["opening", "closing", "period", "earlier", "warning", "mismatch", "currency", "zero",
+                      "deleted", "missing", "pending", "hold", "transfer", "original", "date", "other", "file", "alternative"])
+    func rejectsUnverifiedCorrection(_ reason: String) {
+        let account = Account(name: "Карта", kind: .card, currency: .byn, bankID: bank.id, maskedNumber: "4321")
+        var input = ParsedStatement(
+            accountHint: AccountHint(maskedNumber: "4321", currency: .byn), period: DateInterval(start: start, duration: 1),
+            openingBalance: Money(minorUnits: 1_000, currency: .byn), closingBalance: Money(minorUnits: 900, currency: .byn),
+            rows: [row(-100, "Платёж")]
+        )
+        // Номер банка сам по себе не подтверждает сумму, валюту и дату операции.
+        input.rows[0].bankReference = "R1"
+        var earliest = start
+        switch reason {
+        case "opening": input.openingBalance = nil
+        case "closing": input.closingBalance = nil
+        case "period": input.period = nil
+        case "earlier": earliest = start.addingTimeInterval(-1)
+        case "warning": input.warnings = [ParseWarning(reason: .unreadableAmount)]
+        case "mismatch": input.closingBalance?.minorUnits += 1
+        case "currency": input.rows[0].amount.currency = .usd
+        case "zero":
+            input.rows[0].amount = .zero(.byn)
+            input.closingBalance = input.openingBalance
+        case "hold": input.rows[0].isPending = true
+        default: break
+        }
+        let fingerprint = ImportDeduplicator.fingerprints(for: input.rows, accountID: account.id)[0]
+        var saved = FinanceTransaction(
+            accountID: account.id, bookedAt: start, amount: input.rows[0].amount, merchantRaw: "Платёж",
+            source: .imported, importBatchID: UUID(), fingerprint: fingerprint
+        )
+        var confirmed: [String: ImportFingerprints.Confirmation] = [:]
+        switch reason {
+        case "deleted": saved.deletedAt = start
+        case "pending": saved.isPending = true
+        case "transfer":
+            saved.kind = .transfer
+            saved.amount.minorUnits -= 1
+        case "original":
+            saved.kind = .transfer
+            saved.originalAmount = Money(minorUnits: -50, currency: .usd)
+        case "date": saved.bookedAt = start.addingTimeInterval(1)
+        case "other": saved.accountID = Account.ID()
+        case "alternative":
+            saved.fingerprint = "ref:другое"
+            confirmed[fingerprint] = .init(transactionID: saved.id, originalFingerprint: saved.fingerprint, batchID: UUID())
+        default: break
+        }
+        let prior = BankInfo(id: bank.id, name: bank.name, country: bank.country, hasOverlappingFormats: true)
+        let other = ImportBatch(id: UUID(), accountID: Account.ID(), bankName: bank.name, fileName: "Повтор.csv",
+                                fileHash: "file", transactionCount: 1)
+        let plan = ImportPlanner.plan(
+            statement: input, bank: prior, account: account, isNewAccount: false,
+            existingFingerprints: saved.fingerprint.map { [$0] } ?? [], confirmedPostings: confirmed,
+            existingAccounts: [account], earliestTransactionDate: earliest, recentTransactions: [],
+            accountTransactions: reason == "missing" ? [] : [saved],
+            previousFileBatches: reason == "file" ? [other] : [], walletName: "Наличные"
+        )
+        #expect(plan.newTransactions.isEmpty && plan.duplicates == 1)
+        #expect(plan.proposedOpeningBalance == nil && !plan.updatesOpeningBalance)
+        #expect(!plan.hasChanges && plan.accountsToSave.isEmpty && plan.previousOpeningBalance == nil)
     }
 
     @Test("Одинаковый номер операции у двух строк даёт разные отпечатки")

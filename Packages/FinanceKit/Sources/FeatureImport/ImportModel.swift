@@ -226,8 +226,8 @@ final class ImportModel {
         await replan()
     }
 
-    /// При частичном пересечении начальный остаток может относиться к другому
-    /// периоду. По умолчанию сохраняем прежний, замену включают явно.
+    /// Отдельное согласие на замену остатка в текущем превью. При полном повторе
+    /// выключенный переключатель блокирует запись, при частичном сохраняет прежнюю сумму.
     func setOpeningBalanceFromStatement(_ enabled: Bool) {
         guard phase == .preview, !isPlanning, var plan, plan.proposedOpeningBalance != nil else { return }
         plan.useProposedOpeningBalance(enabled)
@@ -583,9 +583,9 @@ final class ImportModel {
     }
 
     /// Фиксируем именно показанные платежи до смены фазы и остановки наблюдения.
-    /// В том числе разрешена партия только с решениями, без движения денег.
-    /// Передаём исходный снимок файла и отдельное согласие запомнить счёт.
-    /// Ручной выбор разрешён только для той истории, которую видел пользователь.
+    /// Партия без новых строк может сохранять решения, снимать холды или отдельно
+    /// исправлять начальный остаток по подтверждённому полному повтору.
+    /// Ручной выбор и отдельное согласие запомнить счёт относятся к исходному снимку файла.
     /// Результат записи относится только к той партии, которую подтвердили.
     /// Если категорию удалили, уход с вкладки сохраняет правки до обновления превью.
     func confirm() async {
@@ -775,11 +775,12 @@ final class ImportModel {
 
     /// Фиксируем счёт, выписку и решения до первого ожидания. Расчёт читает только
     /// этот снимок и репозитории. Новая команда прерывает предыдущий поиск пар.
+    /// Для проверки полного повтора берём все действующие партии из исходного снимка файла.
     /// Только опубликованный план получает предупреждение об откате, даже при смене наблюдателя.
     /// - Parameter keepPreviewOnCancel: сохранить правки при отмене обновления категорий,
     ///   в том числе после отката. Возможность записи отдельно проверяет `canConfirm`.
     private func replan(keepPreviewOnCancel: Bool = false) async {
-        guard let statement, let bank, let proposedAccount else { return }
+        guard let statement, let bank, let proposedAccount, let fileSnapshot else { return }
         // Во время запросов к базе поток observeAccounts может принести новый счёт.
         // В план передаём тот же список, который проверили до первого await.
         let previewAccounts = accounts
@@ -808,7 +809,8 @@ final class ImportModel {
         }
         let build = { @Sendable [
             transactionRepository, accountRepository, categorizer, categoryRepository,
-            excluded, postingSelection, acceptedOverlap, batchID, categoryEdits, previous = plan
+            excluded, postingSelection, acceptedOverlap, batchID, categoryEdits, previous = plan,
+            previousFileBatches = fileSnapshot.activeBatches
         ] in
             let fingerprints = isNew ? ImportFingerprints()
                 : try await transactionRepository.importFingerprints(accountID: account.id)
@@ -846,6 +848,7 @@ final class ImportModel {
                 deletedAccountIDs: deletedAccounts,
                 recentTransactions: recent,
                 accountTransactions: accountTransactions,
+                previousFileBatches: previousFileBatches,
                 walletName: String(localized: "Наличные"),
                 excludedLinks: excluded,
                 excludedPostingIDs: Set(postingSelection.keys),
@@ -862,9 +865,10 @@ final class ImportModel {
             let categories = PreviewCategories(try await categoryRepository.categories())
             try Task.checkCancellation()
             // Пересчёт из-за изменения справочника не должен незаметно
-            // заменить исходный снимок отменяемых или проводимых холдов.
+            // заменить снимок проверенных операций или отменяемых и проводимых холдов.
             if let previous, previous.batchID == plan.batchID, previous.account.id == plan.account.id,
-               Set(previous.cancelledHolds) != Set(plan.cancelledHolds)
+               previous.snapshot.openingBalanceRows != plan.snapshot.openingBalanceRows
+                   || Set(previous.cancelledHolds) != Set(plan.cancelledHolds)
                    || previous.replacedHoldByTransactionID != plan.replacedHoldByTransactionID {
                 throw ImportCommitError.stalePreview
             }
@@ -965,6 +969,7 @@ final class ImportModel {
 
     /// Отдельно переводим служебные причины и оставляем заголовки и значения банка дословными.
     /// При сохранении одинаково сообщаем о нехватке места в хранилище и файловой системе.
+    /// Если сумма или остаток вне диапазона, явно сообщаем об отказе в сохранении.
     /// Для неизвестной ошибки выводим шаг, на котором она произошла.
     static func message(for error: any Error, during action: Action = .readFile, bundle: Bundle = .main) -> String {
         switch error {
@@ -992,6 +997,8 @@ final class ImportModel {
             return String(localized: "Формат файла не поддерживается.", bundle: bundle)
         case ImportFileError.unreadable:
             return String(localized: "Не удалось прочитать файл. Сохраните CSV в кодировке UTF-8 или Windows-1251.", bundle: bundle)
+        case MoneyError.outOfRange:
+            return String(localized: "Сумма или остаток по счёту выходит за допустимые пределы. Изменения не сохранены.", bundle: bundle)
         case ImportCommitError.transactionChanged, ImportCommitError.stalePreview:
             return String(localized: "Операции изменились, пока шёл импорт. Выберите файл ещё раз.", bundle: bundle)
         case ImportCommitError.categoryDeleted:
