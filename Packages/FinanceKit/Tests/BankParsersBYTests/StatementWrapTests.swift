@@ -198,6 +198,45 @@ struct StatementWrapTests {
         #expect(ImportDeduplicator.split(statement.rows, accountID: account, existing: Set(current)).new.isEmpty)
     }
 
+    @Test("Беларусбанк: исправление остатка требует исходных отпечатков всех строк PDF",
+          arguments: [Variant.comma, .pageWrap])
+    func belarusbankOpeningRepeat(_ variant: Variant) throws {
+        let file = try parse(fixture(.belarusbank, variant), bank: .belarusbank)
+        try #require(file.warnings.isEmpty && file.rows.count == 3)
+        let bank = BankParsersBY.belarusbank
+        try #require(!bank.hasOverlappingFormats)
+        // Прежний импорт прочитал операции, но пропустил остатки. При переносе
+        // между страницами он также относил хвост описания к следующей строке.
+        var old = file
+        old.openingBalance = nil
+        old.closingBalance = nil
+        for index in old.rows.indices {
+            if let previous = file.rows[index].previousPageDescription { old.rows[index].description = previous }
+        }
+        let card = ImportPlanner.proposedAccount(for: old, bank: bank)
+        let saved = ImportPlanner.plan(
+            statement: old, bank: bank, account: card, isNewAccount: true, existingFingerprints: [],
+            existingAccounts: [], earliestTransactionDate: nil, recentTransactions: [], walletName: "Наличные"
+        ).newTransactions
+        let previous = Set(saved.compactMap(\.fingerprint))
+        var plan = ImportPlanner.plan(
+            statement: file, bank: bank, account: card, isNewAccount: false, existingFingerprints: previous,
+            existingAccounts: [card], earliestTransactionDate: saved.map(\.bookedAt).min(),
+            recentTransactions: [], accountTransactions: saved, walletName: "Наличные"
+        )
+        let keys = ImportDeduplicator.fingerprints(for: file.rows, accountID: card.id)
+        #expect(plan.statementFingerprints == Set(keys) && keys.count == 3)
+        #expect(plan.duplicates == 3 && !plan.hasChanges && plan.accountsToSave.isEmpty)
+        let exact = variant == .comma
+        #expect((previous == Set(keys)) == exact)
+        #expect(plan.onlyOpeningBalance == exact)
+        let turnover = saved.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(plan.account.openingBalance.minorUnits + turnover == 1_232)
+        plan.useProposedOpeningBalance(true)
+        #expect(plan.account.openingBalance.minorUnits + turnover == (exact ? 11_232 : 1_232))
+        #expect(plan.hasChanges == exact && plan.transactionsToSave.isEmpty)
+    }
+
     @Test("Альфа: разрыв маркера возврата меняет дату, но не создаёт дубли при обновлении")
     func previousVersionCardDate() throws {
         var pdf = fixture(.alfabank, .pageWrap)

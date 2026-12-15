@@ -158,6 +158,35 @@ struct OpeningBalanceHistoryTests {
         #expect(try await opening(account, in: database) == original)
     }
 
+    @Test("При переполнении остатка откат, прямая запись счёта и новая операция не меняют историю")
+    func rollbackOverflow() async throws {
+        let db = try AppDatabase.inMemory()
+        let accounts = GRDBAccountRepository(database: db)
+        let imports = GRDBImportRepository(database: db)
+        let transactions = GRDBTransactionRepository(database: db)
+        var account = card()
+        account.openingBalance.minorUnits = .max
+        try await accounts.save(account)
+        let correction = batch(account, from: .max, to: .max - 1)
+        try await apply(correction, to: account, in: db)
+        let credit = FinanceTransaction(accountID: account.id, bookedAt: .now,
+                                        amount: Money(minorUnits: 1, currency: .byn),
+                                        merchantRaw: "Зачисление", source: .manual)
+        try await transactions.save([credit])
+        await #expect(throws: MoneyError.outOfRange) { try await accounts.save(account) }
+        var extra = credit
+        extra.id = FinanceTransaction.ID()
+        await #expect(throws: MoneyError.outOfRange) { try await transactions.save([extra]) }
+        await #expect(throws: MoneyError.outOfRange) { try await imports.rollback(correction.id) }
+        let batches = try await imports.observeBatches().first { _ in true }
+        #expect(batches?.map(\.id) == [correction.id])
+        #expect(try await transactions.transactions(TransactionQuery()).map(\.id) == [credit.id])
+        #expect(try await opening(account, in: db)?.minorUnits == .max - 1)
+        try await transactions.delete(credit.id)
+        try await imports.rollback(correction.id)
+        #expect(try await opening(account, in: db)?.minorUnits == .max)
+    }
+
     @Test("Изменение остатка после превью отменяет импорт")
     func stalePreview() async throws {
         let database = try AppDatabase.inMemory()
