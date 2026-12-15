@@ -106,7 +106,7 @@ struct StatementAmountRangeTests {
     }
 
     @Test("Четыре и более цифр перед точкой не теряются без разделителей тысяч",
-          arguments: ["1,500.47", "1500.47", "1 500.47", "1\u{00a0}500.47"])
+          arguments: ["1,500.47", "1500.47", "1 500.47", "1\u{00a0}500.47", "1.500,47", "1 500,47"])
     func priorOpeningValid(_ value: String) throws {
         let source = CategoryStatement(format: .priorAccount, currency: .byn, set: .development,
                                        includeMCC: false, afterReview: false)
@@ -162,5 +162,39 @@ struct StatementAmountRangeTests {
         let i = try #require(pdf.pages[1].firstIndex { $0.text == "- 11.45 BYN" })
         pdf.pages[1][i].text = "- 5.123 USD"
         #expect(throws: ParseError.amountOutOfRange) { try BNBBankParserTests.parse(pdf) }
+    }
+
+    @Test("В итогах контракта проверяем каждое число целиком",
+          arguments: ["1.000,50", "1,000.50", "1 000,50", "1 000.50", "1000,50"])
+    func priorContractGrouping(_ amount: String) throws {
+        let pdf = PriorbankParserTests.statement(opening: amount, totals: "2 588.00 3 537.11 0.00 - \(amount)")
+        let file = try PDFStatementReader.document(from: pdf.data(), fileName: "contract.pdf")
+        let statement = try PriorbankParser().parse(file)
+        #expect(statement.openingBalance?.minorUnits == 100_050)
+        #expect(statement.closingBalance?.minorUnits == -100_050)
+    }
+
+    @Test("Комиссия не подменяет отсутствующий последний столбец",
+          arguments: ["2 588.00 3 537.11 0.00", "2 588.00 3 537.11 0.00 -", "2 588.00 3 537.11 0.00 н/д"])
+    func missingContractBalance(_ text: String) throws {
+        let pdf = PriorbankParserTests.statement(opening: "", totals: text)
+        let file = try PDFStatementReader.document(from: pdf.data(), fileName: "contract.pdf")
+        let statement = try PriorbankParser().parse(file)
+        #expect(statement.openingBalance == nil)
+        #expect(statement.closingBalance == nil)
+        #expect(statement.warnings.contains { $0.reason == .noReconciliation })
+    }
+
+    @Test("Исходная сумма, склеенная с кодом валюты, тоже проверяется",
+          arguments: [false, true])
+    func gluedCurrency(_ wrapped: Bool) throws {
+        let usd = try StatementAmount.money("-10.00USD", wrapped: wrapped, originalFor: .byn)
+        #expect(usd == Money(minorUnits: -1000, currency: .usd))
+        for value in ["-10.005USD", "184467440737095516.16USD"] {
+            #expect(throws: ParseError.amountOutOfRange) {
+                try StatementAmount.money(value, wrapped: wrapped, originalFor: .byn)
+            }
+        }
+        #expect(try StatementAmount.money("-", wrapped: wrapped, originalFor: .byn) == nil)
     }
 }

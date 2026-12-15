@@ -76,11 +76,14 @@ public struct PriorbankParser: StatementParser {
                 period = DateInterval(start: start, end: end.addingTimeInterval(86_399))
             }
             if opening == nil, !inOtherCurrency, let caption = text.range(of: "Начальный баланс:") {
-                opening = try StatementAmount.priorColumns(String(text[caption.upperBound...])).first
+                let amounts = try StatementAmount.priorColumns(String(text[caption.upperBound...]))
+                if amounts.count == 1 { opening = amounts[0] }
             }
             if text.hasPrefix("Всего в данной валюте"), !inOtherCurrency, closing == nil, index + 1 < lines.count {
                 // Строка под заголовком итогов: зачислено, списано, комиссия, конечный баланс.
-                closing = try Self.closingBalance(in: lines[index + 1].text)
+                let amounts = try StatementAmount.priorColumns(lines[index + 1].text)
+                // Без четвёртой колонки последнее число может оказаться комиссией.
+                if amounts.count == 4 { closing = amounts[3] }
             }
             if text.hasPrefix("Заблокированные суммы") {
                 inBlockedSection = true
@@ -159,6 +162,8 @@ public struct PriorbankParser: StatementParser {
             if total != closing {
                 warnings.append(ParseWarning(reason: .balanceMismatch(expected: closing, actual: total)))
             }
+        } else {
+            warnings.append(BankParsersBY.noCheckWarning)
         }
 
         return ParsedStatement(
@@ -223,14 +228,5 @@ public struct PriorbankParser: StatementParser {
         return gap >= -1 && gap < previous.height
             && frame.minX >= description.lowerBound - 2
             && frame.maxX <= description.upperBound
-    }
-
-    // MARK: - Числа и даты
-
-    /// В последнем столбце стоит остаток. При повреждении числа нельзя подставить
-    /// соседнюю комиссию или отрезать дробные знаки до проверки точности.
-    private static func closingBalance(in text: String) throws(ParseError) -> Decimal? {
-        guard text.contains(/\.[0-9]+(?: [A-Z]{3})?\s*$/) else { return nil }
-        return try StatementAmount.priorColumns(text).last
     }
 }

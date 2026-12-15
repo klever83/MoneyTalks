@@ -35,18 +35,25 @@ enum StatementAmount {
     }
 
     /// В сводке Приорбанка каждая денежная колонка заканчивается дробной частью.
-    /// Пробел перед тысячами и отдельный знак входят в ту же колонку. Если
-    /// разделить строку на слова, «− 1 949.11» превратится в «949.11».
+    /// Накапливаем отдельный знак и разряды тысяч до слова с разделителем.
+    /// Проверка целой колонки исключает обрезание «1.000,50» до «1.000».
     static func priorColumns(_ text: String) throws(ParseError) -> [Decimal] {
-        let line = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var words = text.split(whereSeparator: \.isWhitespace)
+        if let last = words.last, last.wholeMatch(of: /[A-Z]{3}/) != nil { words.removeLast() }
         var result: [Decimal] = []
-        for match in line.matches(of: /(?:[+−‒–—﹣－-] ?)?[0-9][0-9, ]*\.[0-9]+/) {
-            let raw = String(match.output)
-            guard raw.wholeMatch(of: /(?:[+−‒–—﹣－-] ?)?(?:[0-9]+|[0-9]{1,3}(?:[ ,][0-9]{3})+)\.[0-9]+/) != nil,
+        var parts: [Substring] = []
+        for word in words {
+            guard word.wholeMatch(of: /[0-9+−‒–—﹣－.,-]+/) != nil else { return [] }
+            parts.append(word)
+            guard word.contains(/[.,]/) else { continue }
+            let raw = parts.joined(separator: " ")
+            guard raw.wholeMatch(of: /(?:[+−‒–—﹣－-] ?)?(?:[0-9]+|[0-9]{1,3}(?: [0-9]{3})+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,3}(?:\.[0-9]{3})+)[.,][0-9]{1,2}/) != nil,
                   let amount = AmountParser.decimal(from: raw) else { throw .amountOutOfRange }
             result.append(amount)
+            parts.removeAll(keepingCapacity: true)
         }
-        return result
+        // Незаконченное число не даёт сдвинуть соседнюю колонку на его место.
+        return parts.isEmpty ? result : []
     }
 
     /// Отсутствие дополнительной колонки допустимо. Если банк явно указал сумму
@@ -54,9 +61,8 @@ enum StatementAmount {
     static func money(
         _ text: String, wrapped: Bool = false, originalFor account: Currency? = nil
     ) throws(ParseError) -> Money? {
-        guard let match = text.wholeMatch(of: /(.+?)( ?)([A-Z]{3})/), wrapped || !match.2.isEmpty
-        else { return nil }
-        let currency = Currency(code: String(match.3))
+        guard let match = text.wholeMatch(of: /(.+?) ?([A-Z]{3})/) else { return nil }
+        let currency = Currency(code: String(match.2))
         let number = String(match.1)
         guard let value = wrapped ? wrappedDecimal(number) : decimal(number) else {
             if let account, account != currency, number.contains(where: \.isNumber) { throw .amountOutOfRange }

@@ -67,8 +67,8 @@ enum PriorbankAccountStatement {
                 continue
             }
             if text.hasPrefix("Итого оборотов") {
-                let values = try StatementAmount.priorColumns(text)
-                if values.count >= 2 { totals = (values[values.count - 2], values[values.count - 1]) }
+                let values = try amounts(in: text)
+                if values.count == 2 { totals = (values[0], values[1]) }
                 continue
             }
             if text.hasPrefix("Исходящий остаток") {
@@ -286,8 +286,16 @@ enum PriorbankAccountStatement {
 
     /// Остаток из строки «Входящий остаток | дебет | кредит»: положительный остаток стоит в кредите.
     private static func balance(in text: String) throws(ParseError) -> Decimal? {
-        let values = try StatementAmount.priorColumns(text)
-        guard values.count >= 2 else { return nil }
-        return values[values.count - 1] - values[values.count - 2]
+        let values = try amounts(in: text)
+        guard values.count == 2 else { return nil }
+        return values[1] - values[0]
+    }
+
+    /// Пропускаем два слова названия строки («Входящий остаток», «Исходящий
+    /// остаток» или «Итого оборотов»), оставляя все части обоих чисел.
+    private static func amounts(in text: String) throws(ParseError) -> [Decimal] {
+        let parts = text.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+        guard parts.count == 3 else { return [] }
+        return try StatementAmount.priorColumns(String(parts[2]))
     }
 }
