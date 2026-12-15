@@ -1291,6 +1291,21 @@ struct StatementWrapTests {
         }
     }
 
+    @Test("У БНБ последняя цифра суммы попала на лист без единой операции",
+          arguments: [false, true], ["12.3", "12,3", "12."])
+    func finalPageWithoutPayment(header: Bool, partial: String) throws {
+        var pdf = fixture(.bnb, .pageWrap)
+        let amount = try #require(pdf.pages[1].firstIndex { $0.x == 379 && $0.y == 769 })
+        pdf.pages[1][amount].text = partial
+        let closing = try #require(pdf.pages[0].firstIndex { $0.x == 249 && $0.y == 735 })
+        pdf.pages[0][closing].text = "112.33 BYN"
+        pdf.pages[2].removeAll { !($0.text == "PART-EAST" || $0.text == "3/3" || (header && $0.y < 90)) }
+        pdf.text(partial == "12." ? "34" : "4", x: 379, y: 94)
+        let file = try parse(pdf, bank: .bnb)
+        #expect(file.rows.map(\.description) == ["NORTH PART-NORTH"])
+        #expect(file.warnings.contains { !$0.isInformational && $0.reason == .unassignedAmount(page: 3) })
+    }
+
     @Test("Первая дата листа БНБ между цифрами копеек относится к той же операции")
     func fractionAcrossFirstDate() throws {
         var pdf = fixture(.bnb, .amountWrap)

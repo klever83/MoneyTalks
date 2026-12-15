@@ -80,13 +80,17 @@ public struct BNBBankParser: StatementParser {
                 table.append(Array(body), pageIndex: index, page: page, boundaries: boundaries) { cells in
                     cells[1].firstMatch(of: /^\d{2}\.\d{2}\.\d{4}/) != nil
                 }
-            } else if let start {
-                let above = Self.linesAbove(start, in: lines, boundaries: lastBoundaries)
+            } else {
+                // На последнем листе может не быть ни даты, ни повторной шапки.
+                // Окончание суммы относится к предыдущему листу даже в этом случае.
                 let interrupted = lastBoundaries.map {
                     table.interruptedCents(
-                        beforeFirstDate: lines[..<start], pageIndex: index, boundaries: $0, skipNextInTable: false
+                        beforeFirstDate: lines[..<(start ?? lines.endIndex)], pageIndex: index,
+                        boundaries: $0, skipNextInTable: false
                     )
                 } ?? false
+                guard let start else { continue }
+                let above = Self.linesAbove(start, in: lines, boundaries: lastBoundaries)
                 let continuation = Self.continuation(
                     in: body, above: above, boundaries: lastBoundaries, currency: accountCurrency,
                     table: table, interrupted: interrupted
