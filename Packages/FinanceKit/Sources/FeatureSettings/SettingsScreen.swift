@@ -10,8 +10,16 @@ public struct SettingsScreen<Categories: View>: View {
     private let lock: AppLock
     private let backup: any BackupService
     private let categories: () -> Categories
+    private let onRestore: @MainActor (RestoreEvent) -> Void
 
-    public init(lock: AppLock, backup: any BackupService, @ViewBuilder categories: @escaping () -> Categories) {
+    /// Пока меняется база, корневой экран откладывает первый запуск и обработку входящих файлов.
+    /// При успехе он пересоздаёт вкладки с новыми репозиториями и показывает итог замены.
+    public init(
+        lock: AppLock, backup: any BackupService,
+        onRestore: @escaping @MainActor (RestoreEvent) -> Void,
+        @ViewBuilder categories: @escaping () -> Categories
+    ) {
+        self.onRestore = onRestore
         self.lock = lock
         self.backup = backup
         self.categories = categories
@@ -26,11 +34,7 @@ public struct SettingsScreen<Categories: View>: View {
                 Section {
                     Toggle("Пересчитывать в основную валюту", isOn: $convertsToBase)
                     if convertsToBase {
-                        Picker("Основная валюта", selection: $baseCurrencyCode) {
-                            ForEach(Currency.supported) { currency in
-                                Text(currency.code).tag(currency.code)
-                            }
-                        }
+                        BaseCurrencyPicker(code: $baseCurrencyCode)
                     }
                 } header: {
                     Text("Валюта")
@@ -66,13 +70,34 @@ public struct SettingsScreen<Categories: View>: View {
                     }
                 }
 
-                BackupSection(service: backup, lock: lock)
+                BackupSection(service: backup, lock: lock, onRestore: onRestore)
 
                 Section {
                     NavigationLink("Категории") { categories() }
                 }
             }
             .navigationTitle("Настройки")
+        }
+    }
+}
+
+/// Одно поле для настроек и первого запуска. Выбор валюты не переключает режим пересчёта.
+package struct BaseCurrencyPicker: View {
+    @Binding private var code: String
+
+    /// Связь с кодом основной валюты из настроек устройства.
+    package init(code: Binding<String>) {
+        _code = code
+    }
+
+    package var body: some View {
+        Picker(selection: $code) {
+            ForEach(Currency.supported) { currency in
+                Text(currency.code).tag(currency.code)
+            }
+        } label: {
+            Text("Основная валюта")
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

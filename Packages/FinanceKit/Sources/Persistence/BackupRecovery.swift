@@ -4,11 +4,12 @@ import Foundation
 extension AppDatabase {
     /// Только при сбое запуска, когда нет открытого пула и наблюдателей.
     public static func recoverOnDisk(from backup: URL) async throws -> AppDatabase {
-        try await Task.detached(priority: .userInitiated) {
-            try recover(from: backup, in: databaseDirectory())
-        }.value
+        try Task.checkCancellation()
+        return try recover(from: backup, in: databaseDirectory())
     }
 
+    /// Отмену проверяем до обмена папок. После него обязательно открываем базу
+    /// либо возвращаем исходный комплект файлов, даже если задача уже отменена.
     static func recover(
         from backup: URL,
         in folder: URL,
@@ -39,6 +40,7 @@ extension AppDatabase {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
         }
+        try Task.checkCancellation()
         try swap()
         holdsOriginal = true
         do {

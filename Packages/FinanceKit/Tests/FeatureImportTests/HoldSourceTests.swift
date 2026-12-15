@@ -84,9 +84,16 @@ extension ImportModelTests {
         let posted = try #require(try await transactions.transactions(TransactionQuery()).first)
         let backup = folder.appendingPathComponent("холд.sqlite")
         try database.exportBackup(to: backup)
-        let copy = try AppDatabase.inMemory()
-        try copy.restoreBackup(from: backup)
+        let previous = try AppDatabase.inMemory()
+        let service = GRDBBackupService(database: previous)
+        let stale = GRDBImportRepository(database: previous)
+        try #require(service.session.beginRestore())
+        try await service.restoreBackup(from: backup)
+        service.session.endRestore(replaced: true)
+        let copy = previous.afterRestore()
         let restored = GRDBTransactionRepository(database: copy)
+        // Прежний сеанс видит тот же ID партии, но не может отменить решение из копии.
+        await #expect(throws: CancellationError.self) { try await stale.rollback(first.batchID) }
         let restoredEngine = RuleBasedTransactionCategorizer(repository: GRDBCategoryRuleRepository(database: copy))
         #expect(try await restored.transactions(TransactionQuery()) == [posted])
         #expect(try await restoredEngine.categorize([target]) == [target])
@@ -232,9 +239,11 @@ extension ImportModelTests {
             batch: batch, accounts: [other], transactions: [credit],
             links: [TransferLink(transactionID: debit.id, pairID: pair)]
         )
-        let model = makeModel(categorizer: EditDuringRollback(repository: transactions, confirmed: confirmed))
+        let categorizer = EditDuringRollback(repository: transactions, session: database.session, confirmed: confirmed)
+        let model = makeModel(categorizer: categorizer)
         await model.rollback(batch)
         #expect(model.errorMessage == nil)
+        #expect(database.session.canRestore)
         let saved = try #require(try await transactions.transactions(TransactionQuery()).first)
         #expect(saved.note == "Новая заметка")
         #expect(saved.categoryID == FinanceCategory.systemID(for: confirmed ? "gifts" : "groceries"))
@@ -244,9 +253,12 @@ extension ImportModelTests {
 
     private struct EditDuringRollback: TransactionCategorizer {
         let repository: GRDBTransactionRepository
+        let session: DatabaseSession
         let confirmed: Bool
 
         func categorize(_ items: [FinanceTransaction]) async throws -> [FinanceTransaction] {
+            // Допуск на откат действует и между двумя записями в базу.
+            #expect(await !session.canRestore)
             var latest = try #require(items.first)
             latest.note = "Новая заметка"
             if confirmed {
