@@ -619,7 +619,7 @@ extension ImportModelTests {
         #expect(try await transactions.fingerprints(accountID: source.accountID) == previous)
     }
 
-    @Test("Ошибка перевода после вставки решения откатывает и отпечаток, и партию")
+    @Test("Удаление второй стороны перевода не даёт записать ни отпечаток повтора, ни партию")
     func postingAtomicity() async throws {
         let batch = try await history([payment("Покупка")])
         let other = Account(name: "Другой банк", kind: .card, currency: .byn)
@@ -633,11 +633,11 @@ extension ImportModelTests {
         await model.setAllSinglePostings(true, reviewID: review.id)
         try #require(model.plan?.transferLinks.first?.transactionID == partner.id)
         model.overlapAccepted = true
-        // Партнёр из другого банка не влияет на снимок пересечения.
-        // Ошибка возникнет лишь при обновлении пары, после INSERT отпечатка.
+        // Снимок пересечения не видит другой банк. Партнёра проверяет снимок переводов.
         try await transactions.delete(partner.id)
         await model.confirm()
-        #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.transactionChanged)))
+        #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        #expect(model.plan == nil)
         #expect(try await transactions.transactions(TransactionQuery()).count == 1)
         #expect(try await transactions.fingerprints(accountID: batch.accountID).count == 1)
         let retry = try await comparison(rows)

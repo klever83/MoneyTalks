@@ -70,13 +70,30 @@ public enum TransferMatcher {
         }
     }
 
+    /// Вторая сторона может отстоять от строки выписки на три дня, а её конкурент
+    /// ещё на три дня в том же направлении. Читаем оба окна при подготовке и записи.
+    /// Запрос не включает верхнюю границу. Расстояние внутри каждой пары по-прежнему
+    /// ограничивает `matches`, в том числе для двух строк одного счёта.
+    package static func searchInterval(first: Date, last: Date) -> DateInterval {
+        let reach = 2 * defaultWindow
+        return DateInterval(start: first.addingTimeInterval(-reach), end: last.addingTimeInterval(reach + 1))
+    }
+
     /// Пары переводов среди операций. Порядок операций не важен.
     /// - Parameter checkCancellation: прерывает поиск с ошибкой, не возвращая частичный набор пар.
     public static func pairs(
         in transactions: [FinanceTransaction], window: TimeInterval = defaultWindow,
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [Pair] {
-        let candidates = try transactions.filter { transaction in
+        let candidates = try candidates(in: transactions, checkCancellation: checkCancellation)
+        return try pairs(among: candidates, window: window, checkCancellation: checkCancellation)
+    }
+
+    /// Один и тот же отбор при планировании и при повторном чтении в транзакции.
+    static func candidates(
+        in transactions: [FinanceTransaction], checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> [FinanceTransaction] {
+        try transactions.filter { transaction in
             try checkCancellation?()
             return transaction.deletedAt == nil
                 // Холд связывается переводом, когда проведётся: иначе связь ушла бы вместе с ним.
@@ -88,6 +105,13 @@ public enum TransferMatcher {
                 && !transaction.amount.isZero
                 && looksLikeTransfer(transaction)
         }
+    }
+
+    /// При повторной проверке на входе уже отобранные кандидаты в исходном порядке.
+    static func pairs(
+        among candidates: [FinanceTransaction], window: TimeInterval = defaultWindow,
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> [Pair] {
         let debits = candidates.filter(\.amount.isNegative)
         guard !debits.isEmpty, debits.count != candidates.count else { return [] }
         let outgoing = try debits.map {
@@ -192,6 +216,41 @@ public enum TransferMatcher {
             transfer.categoryID = nil
             transfer.updatedAt = now
             return transfer
+        }
+    }
+
+    /// Исходные кандидаты до разметки переводов, предложенные пары и принятые изменения.
+    /// При неизменном наборе кандидатов повторный поиск пар не нужен. При изменении соседних
+    /// строк проверяем все связи тем же алгоритмом, включая конкуренцию между старыми
+    /// операциями. Подменять показанную пару новой при записи нельзя.
+    struct Snapshot: ImportTransferSnapshot {
+        let interval: DateInterval
+        let imported: [FinanceTransaction]
+        let saved: Set<FinanceTransaction>
+        let pairs: Set<Pair>
+        let inserted: Set<FinanceTransaction>
+        let links: Set<TransferLink>
+
+        /// Время или счёт могут измениться и остаться в пределах правил поиска.
+        /// Для уже выбранной стороны обязательно равенство исходной операции целиком.
+        /// Ручная правка могла появиться после расчёта. Такая строка не должна занять
+        /// конкурента другой пары. При пересчёте сохраняем проверку самой снятой связи.
+        func validateHistory(
+            _ recent: [FinanceTransaction], newTransactions: [FinanceTransaction], includingExcluded: Bool
+        ) throws {
+            let candidates = try TransferMatcher.candidates(in: recent, checkCancellation: Task.checkCancellation)
+            let current = Set(candidates)
+            let accepted = Set(inserted.compactMap(\.transferPairID))
+            let required = pairs.filter { includingExcluded || accepted.contains($0.id) }
+            let sides = Set(required.flatMap { [$0.outgoing, $0.incoming] })
+            let locked = Set(newTransactions.lazy.filter(\.categoryLocked).map(\.id))
+            let available = locked.isEmpty ? imported : imported.filter { !locked.contains($0.id) || sides.contains($0.id) }
+            guard current != saved || available.count != imported.count else { return }
+            guard saved.allSatisfy({ !sides.contains($0.id) || current.contains($0) }) else {
+                throw ImportCommitError.stalePreview
+            }
+            let matches = try TransferMatcher.pairs(among: available + candidates, checkCancellation: Task.checkCancellation)
+            guard required.isSubset(of: matches) else { throw ImportCommitError.stalePreview }
         }
     }
 
