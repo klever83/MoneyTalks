@@ -172,9 +172,10 @@ struct BackupModelTests {
         let (started, signal) = FakeBackup.ExportPause.makeStream()
         let service = FakeBackup(pauseExport: signal)
         let model = BackupModel(mode: .settings(service), lock: lock, defaults: defaults)
-        let task = Task {
-            defer { signal.finish() }
-            await model.prepareExport()
+        let task = try #require(model.confirmExport())
+        Task {
+            await task.value
+            signal.finish()
         }
         var iterator = started.makeAsyncIterator()
         let (file, resume) = try #require(await iterator.next())
@@ -195,7 +196,7 @@ struct BackupModelTests {
             await lock.unlock()
             #expect(!lock.isLocked)
         }
-        await model.prepareExport()
+        #expect(model.confirmExport() == nil)
         #expect(await service.exported == file)
         if fails { resume.resume(throwing: BackupError.notBackup) } else { resume.resume() }
         await task.value
@@ -209,7 +210,7 @@ struct BackupModelTests {
             await lock.unlock()
         }
         #expect(model.canStart && model.message == nil && !model.isExporting)
-        await model.prepareExport()
+        await model.confirmExport()?.value
         let next = try #require(model.exportDocument)
         #expect(next.url != file && model.isExporting)
         model.finishPicker(next, destination: url)
@@ -231,6 +232,24 @@ struct BackupModelTests {
         #expect(!FileManager.default.fileExists(atPath: file.deletingLastPathComponent().path))
         if !replaced { service.session.endRestore(replaced: false) }
         #expect(model.canStart == !replaced)
+    }
+
+    @Test("Отмена восстановления не возвращает прежнее подтверждение, новый экспорт тоже можно отозвать")
+    func retryAfterInterruptedExport() async throws {
+        let (model, service, task, file, resume) = try await startExport()
+        #expect(service.session.beginRestore())
+        service.session.endRestore(replaced: false)
+        resume.resume()
+        await task.value
+        #expect(model.canStart && !model.isExporting && model.message == nil)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+
+        await model.confirmExport()?.value
+        let next = try #require(model.exportDocument)
+        #expect(next.url != file && FileManager.default.fileExists(atPath: next.url.path))
+        _ = model.lock.sceneDidChange(to: .background)
+        #expect(model.exportDocument == nil && !model.isExporting && model.message == nil)
+        #expect(!FileManager.default.fileExists(atPath: next.url.path))
     }
 
     @Test("Отмена задачи или экспорта самой службой не открывает диалог и не показывает ошибку",
@@ -279,10 +298,16 @@ struct BackupModelTests {
     func backgroundDuringPicker(replied: Bool) async throws {
         let model = settings(FakeBackup())
         _ = model.lock.sceneDidChange(to: .active)
-        await model.prepareExport()
+        await model.confirmExport()?.value
         let document = try #require(model.exportDocument)
+        _ = model.lock.sceneDidChange(to: .inactive)
+        #expect(model.isExporting && model.exportDocument === document)
+        #expect(FileManager.default.fileExists(atPath: document.url.path))
         if replied { model.finishPicker(document, destination: url) }
         _ = model.lock.sceneDidChange(to: .background)
+        #expect(!model.isExporting && model.exportDocument == nil && model.message == nil)
+        #expect(!FileManager.default.fileExists(atPath: document.url.path))
+        #expect(!FileManager.default.fileExists(atPath: document.url.deletingLastPathComponent().path))
         _ = model.lock.sceneDidChange(to: .active)
         #expect(!model.lock.isLocked)
         if !replied { model.finishPicker(document, destination: url) }
@@ -291,15 +316,57 @@ struct BackupModelTests {
         #expect(!FileManager.default.fileExists(atPath: document.url.path))
     }
 
+    @Test("Подтверждение до запуска задачи не переносится через фон, но переживает системное окно",
+          arguments: [false, true])
+    func deferredExport(background: Bool) async throws {
+        let service = FakeBackup()
+        let model = settings(service)
+        _ = model.lock.sceneDidChange(to: .active)
+        let task = try #require(model.confirmExport())
+        #expect(model.isWorking && model.confirmExport() == nil)
+        _ = model.lock.sceneDidChange(to: background ? .background : .inactive)
+        _ = model.lock.sceneDidChange(to: .active)
+        await task.value
+        #expect(!model.lock.isLocked && !model.isWorking && model.message == nil)
+        if background {
+            #expect(await service.exported == nil)
+            #expect(model.canStart && !model.isExporting && model.exportDocument == nil)
+            await model.confirmExport()?.value
+        }
+        let document = try #require(model.exportDocument)
+        #expect(model.isExporting)
+        #expect(await service.exported == document.url)
+        model.finishExport(nil)
+    }
+
+    @Test("Начало восстановления отзывает открытый снимок до ответа диалога даже при отмене замены",
+          arguments: [false, true])
+    func restoreDuringPicker(replaced: Bool) async throws {
+        let service = FakeBackup()
+        let model = settings(service)
+        await model.confirmExport()?.value
+        let document = try #require(model.exportDocument)
+        try #require(service.session.beginRestore())
+        #expect(!model.isExporting && model.exportDocument == nil)
+        #expect(!FileManager.default.fileExists(atPath: document.url.deletingLastPathComponent().path))
+        service.session.endRestore(replaced: replaced)
+        model.finishPicker(document, destination: url)
+        model.dismissPicker()
+        #expect(model.message == nil && model.canStart == !replaced)
+    }
+
     @Test("Старое окно после блокировки не может закрыть новый экспорт")
     func lateDismissal() async throws {
         let model = settings(FakeBackup())
-        await model.prepareExport()
+        await model.confirmExport()?.value
         let first = try #require(model.exportDocument)
-        model.finishExport(nil)
-        await model.prepareExport()
+        _ = model.lock.sceneDidChange(to: .background)
+        _ = model.lock.sceneDidChange(to: .active)
+        await model.confirmExport()?.value
         let next = try #require(model.exportDocument)
+        #expect(first !== next)
         model.finishPicker(first, destination: url)
+        model.dismissPicker()
         #expect(model.isExporting && model.exportDocument === next)
         #expect(model.message == nil)
         #expect(FileManager.default.fileExists(atPath: next.url.path))
@@ -312,7 +379,7 @@ struct BackupModelTests {
     @Test("После закрытия системного диалога может прийти успех или не быть ответа")
     func interruptedPicker() async throws {
         let model = settings(FakeBackup())
-        await model.prepareExport()
+        await model.confirmExport()?.value
         let dismissed = try #require(model.exportDocument)
         model.isExporting = false
         model.dismissPicker()
@@ -321,11 +388,11 @@ struct BackupModelTests {
         model.finishPicker(dismissed, destination: url)
         #expect(model.message != nil)
         model.message = nil
-        await model.prepareExport()
+        await model.confirmExport()?.value
         let cancelled = try #require(model.exportDocument)
         model.isExporting = false
         model.dismissPicker()
-        await model.prepareExport()
+        await model.confirmExport()?.value
         let active = try #require(model.exportDocument)
         model.finishPicker(cancelled, destination: url)
         #expect(model.message == nil && model.exportDocument === active)
@@ -338,7 +405,7 @@ struct BackupModelTests {
     func exportCleanup() async throws {
         let service = FakeBackup()
         let model = settings(service)
-        await model.prepareExport()
+        await model.confirmExport()?.value
         let file = try #require(model.exportDocument?.url)
         #expect(model.isExporting)
         model.isExporting = false
@@ -347,7 +414,7 @@ struct BackupModelTests {
         #expect(!FileManager.default.fileExists(atPath: file.path))
         #expect(model.exportDocument == nil && model.message == nil)
 
-        await model.prepareExport()
+        await model.confirmExport()?.value
         let next = try #require(model.exportDocument?.url)
         #expect(next != file)
         model.finishExport(.success(url))
@@ -355,7 +422,7 @@ struct BackupModelTests {
         #expect(model.message != nil && model.exportDocument == nil)
 
         let cancelled = settings(service)
-        await cancelled.prepareExport()
+        await cancelled.confirmExport()?.value
         let cancelledURL = try #require(cancelled.exportDocument?.url)
         cancelled.finishExport(.failure(CocoaError(.userCancelled)))
         #expect(!FileManager.default.fileExists(atPath: cancelledURL.path))
@@ -363,7 +430,7 @@ struct BackupModelTests {
 
         let failing = FakeBackup(error: .notBackup)
         let errorModel = settings(failing)
-        await errorModel.prepareExport()
+        await errorModel.confirmExport()?.value
         let partial = try #require(await failing.exported)
         #expect(!FileManager.default.fileExists(atPath: partial.path))
         #expect(errorModel.message != nil && errorModel.exportDocument == nil)

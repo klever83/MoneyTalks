@@ -1,6 +1,7 @@
 import DesignSystem
 import Domain
 import Foundation
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -23,8 +24,10 @@ final class BackupModel {
     private(set) var exportDocument: BackupDocument?
     // Система закрывает окно до вызова обработчика. Сохраняем документ до завершения экспорта.
     var isExporting = false
-    /// Подтверждение относится к сеансам приложения и базы на момент начала экспорта.
+    /// Сеансы приложения и базы в момент нажатия «Сохранить», до создания задачи.
     private var exportSession: (app: Int, database: DatabaseSession)?
+    /// Повторный экспорт в том же сеансе использует существующую подписку.
+    @ObservationIgnored private weak var observedDatabase: DatabaseSession?
     private weak var dismissedDocument: BackupDocument?
     private var pickerResult: URL?
     var pendingRestore: URL?
@@ -77,22 +80,50 @@ final class BackupModel {
             && session === exportSession.database && exportSession.database.canWrite
     }
 
-    /// Одно подтверждение запускает один экспорт. Ждём окончания записи службой,
-    /// затем передаём снимок диалогу или освобождаем временный файл вместе с документом.
-    func prepareExport() async {
-        guard !Task.isCancelled, canStart, case let .settings(service) = mode else { return }
+    /// Номер сеанса и допуск базы меняются только на MainActor. Наблюдение
+    /// срабатывает до присвоения, поэтому отзываем документ синхронно,
+    /// не перечитывая прежние значения и не дожидаясь перерисовки SwiftUI.
+    private func observeRevocation(in database: DatabaseSession) {
+        guard observedDatabase !== database else { return }
+        observedDatabase = database
+        withObservationTracking {
+            _ = lock.session
+            _ = database.canWrite
+        } onChange: { [weak self, weak database] in
+            MainActor.assumeIsolated {
+                guard let self, let database, self.observedDatabase === database else { return }
+                self.observedDatabase = nil
+                self.finishExport(nil)
+            }
+        }
+    }
+
+    /// Обработчик «Сохранить» фиксирует сеансы и занимает экран синхронно.
+    /// Возвращает задачу подготовки или nil, если подтверждение уже недопустимо.
+    @discardableResult
+    func confirmExport() -> Task<Void, Never>? {
+        guard !Task.isCancelled, canStart, case let .settings(service) = mode else { return nil }
+        let database = service.session
         dismissedDocument = nil
         message = nil
-        exportSession = (lock.session, service.session)
+        exportSession = (lock.session, database)
+        observeRevocation(in: database)
         isWorking = true
-        defer { isWorking = false }
+        return Task { await prepareExport(using: service) }
+    }
+
+    /// Отзыв до старта задачи исключает даже создание файла. Если запись уже идёт,
+    /// документ остаётся локальным до ответа службы и удаляется при выходе без показа.
+    private func prepareExport(using service: any BackupService) async {
+        defer {
+            isWorking = false
+            if exportDocument == nil { exportSession = nil }
+        }
+        guard !Task.isCancelled, canFinishExport else { return }
         do {
             let document = try BackupDocument()
             try await service.exportBackup(to: document.url)
-            guard !Task.isCancelled, canFinishExport else {
-                exportSession = nil
-                return
-            }
+            guard !Task.isCancelled, canFinishExport else { return }
             exportDocument = document
             isExporting = true
         } catch {
@@ -136,13 +167,13 @@ final class BackupModel {
         isExporting = false
     }
 
-    /// Закрываем экспорт и отзываем подтверждение. Отмена и результат из другого
-    /// сеанса не должны показывать ни ошибку, ни сообщение о сохранении.
+    /// При отзыве закрываем диалог и удаляем готовый файл сразу, даже если
+    /// делегат ещё держит документ. Отмена не требует чтения состояния сеансов.
     func finishExport(_ result: Result<URL, any Error>?) {
         dismissedDocument = nil
         releaseDocument()
         defer { exportSession = nil }
-        guard canFinishExport else { return }
+        guard let result, canFinishExport else { return }
         switch result {
         case .success:
             message = String(localized: "Резервная копия сохранена.")
@@ -266,7 +297,7 @@ public struct BackupSection: View {
         }
         .disabled(!model.canStart)
         .confirmationDialog("Сохранить копию без пароля?", isPresented: $confirmsExport, titleVisibility: .visible) {
-            Button("Сохранить") { Task { await model.prepareExport() } }
+            Button("Сохранить") { model.confirmExport() }
             Button("Отмена", role: .cancel) {}
         } message: {
             Text("Файл SQLite содержит финансовую историю без пароля. Любой, у кого есть файл, сможет её прочитать. Настройки приложения на этом устройстве, включая блокировку, в копию не входят.")
@@ -295,12 +326,13 @@ public struct BackupSection: View {
         ) {
             Button("OK", role: .cancel) {}
         }
+        .onChange(of: model.lock.session) { _, _ in
+            confirmsExport = false
+        }
         .onChange(of: model.lock.isLocked) { _, locked in
             if locked {
-                confirmsExport = false
                 isImporting = false
                 model.pendingRestore = nil
-                model.finishExport(nil)
             }
         }
     }
