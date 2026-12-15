@@ -110,7 +110,8 @@ extension AppDatabase {
     }
 
     /// Проверка SQLite не проверяет Swift-типы. Декодируем по одной записи,
-    /// чтобы не держать в памяти всю историю операций.
+    /// чтобы не держать в памяти всю историю операций. Для действующих счетов дополнительно
+    /// сверяем допустимость полного остатка тем же расчётом, что при записи и чтении.
     private static func validateRecords(_ db: Database) throws {
         func decode<T: FetchableRecord & TableRecord>(_ type: T.Type) throws {
             let cursor = try T.fetchCursor(db)
@@ -121,6 +122,7 @@ extension AppDatabase {
         let accounts = try AccountRecord.fetchCursor(db)
         while let account = try accounts.next() {
             guard account.hasValidAmounts else { throw BackupError.notBackup }
+            if account.deletedAt == nil { _ = try account.currentBalance(in: db) }
         }
         try decode(CategoryRecord.self)
         let transactions = try TransactionRecord.fetchCursor(db)

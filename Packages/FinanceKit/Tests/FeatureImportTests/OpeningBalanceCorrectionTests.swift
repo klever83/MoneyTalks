@@ -230,6 +230,37 @@ extension ImportModelTests {
         #expect(try await balance(in: restored) == byn(allowed ? closing : amount))
     }
 
+    @Test("Исправление учитывает операции после выписки и отклоняет недопустимый текущий остаток",
+          arguments: [1, -1, -2] as [Int64])
+    func correctionBeyondStatement(later: Int64) async throws {
+        let amount: Int64 = later > 0 ? 1 : -1
+        let closing = later > 0 ? Int64.max : -Int64.max
+        let row = ParsedRow(bookedAt: Self.day, amount: byn(amount), description: "В выписке")
+        var parser = FakeParser(rows: [row], period: DateInterval(start: Self.day, duration: 1))
+        let first = makeModel(parser)
+        await first.open(try file("Повтор.csv", "Синтетическая выписка"))
+        await first.confirm()
+        try #require(first.phase == .done(imported: 1))
+        let card = try #require(first.plan?.account)
+        let outside = FinanceTransaction(accountID: card.id, bookedAt: Self.day.addingTimeInterval(90 * 86_400),
+                                         amount: byn(later), merchantRaw: "Позже", source: .manual)
+        if later != -2 { try await transactions.save([outside]) }
+        parser.openingBalance = byn(closing - amount)
+        parser.closingBalance = byn(closing)
+        let model = try await previewOnCard(parser)
+        model.setOpeningBalanceFromStatement(true)
+        try #require(model.canConfirm)
+        // Проверка в транзакции должна заметить и операцию, внесённую уже после согласия.
+        if later == -2 { try await transactions.save([outside]) }
+        let before = try await transactions.transactions(TransactionQuery())
+        let batches = try await history(in: database)
+        await model.confirm()
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+        #expect(try await history(in: database) == batches)
+        try #require(model.phase == .failed(ImportModel.message(for: MoneyError.outOfRange, during: .commit)))
+        #expect(try await balance(in: database) == byn(amount + later))
+    }
+
     @Test("При точном повторе подтверждение пересечения и замена остатка требуют разных решений")
     func overlapAndOpeningCorrection() async throws {
         _ = try await repeatWithoutOldBalances()

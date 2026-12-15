@@ -2102,6 +2102,16 @@
         }
       }
     },
+    "Сумма или остаток по счёту выходит за допустимые пределы. Изменения не сохранены.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An amount or the account balance is out of range. No changes were saved."
+          }
+        }
+      }
+    },
     "Не удалось сохранить операции из выписки. Повторите импорт.": {
       "localizations": {
         "en": {

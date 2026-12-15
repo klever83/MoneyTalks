@@ -35,10 +35,12 @@ func transactionsForAccountDeletion(_ account: Account, in db: Database) throws 
     return try TransactionRecord.filter(affected).fetchCursor(db)
 }
 
-/// Вызывается внутри записи GRDB. Возвращает оставшиеся операции для повторной категоризации при откате.
+/// Возвращает оставшиеся операции для повторной категоризации и счета обеих сторон
+/// для проверки итоговых остатков в конце транзакции, после возможного возврата холдов.
 func deleteTransactions(
     _ request: QueryInterfaceRequest<TransactionRecord>, at now: Date, in db: Database
-) throws -> [FinanceTransaction] {
+) throws -> (released: [FinanceTransaction], accountIDs: Set<UUID>) {
+    var accountIDs = try request.select(Column("accountID"), as: UUID.self).distinct().fetchSet(db)
     // При откате учитываем и строки, удалённые старой версией до отката партии.
     let paired = request.filter(Column("transferPairID") != nil)
     let removing = try paired.select(Column("id"), as: UUID.self).fetchSet(db)
@@ -47,10 +49,11 @@ func deleteTransactions(
         // Подзапрос не ограничивает размер счёта числом параметров SQLite.
         let pairIDs = paired.select(Column("transferPairID"))
         let affected = TransactionRecord.filter(pairIDs.contains(Column("transferPairID")))
+        accountIDs.formUnion(try affected.select(Column("accountID"), as: UUID.self).fetchSet(db))
         released = try releasePartners(affected, removing: removing, at: now, in: db)
     }
     try markDeleted(request.filter(activeOrSuperseded), at: now, in: db)
-    return released
+    return (released, accountIDs)
 }
 
 private func markDeleted(

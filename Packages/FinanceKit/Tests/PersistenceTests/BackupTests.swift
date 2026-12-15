@@ -222,6 +222,72 @@ final class BackupTests: Sendable {
         #expect(try await transactions.transactions(TransactionQuery()) == rows)
     }
 
+    @Test("Копия с переполнением текущего остатка не заменяет рабочую базу",
+          arguments: [1, -1, -2] as [Int64])
+    func incompatibleCurrentBalance(amount: Int64) async throws {
+        let (source, _) = try await seeded()
+        let opening = amount > 0 ? Int64.max : -Int64.max
+        // Старая база содержит корректные отдельные суммы, несовместим их итог.
+        let storage = try await source.writer.write { db in
+            try db.execute(sql: "UPDATE accounts SET openingBalanceMinor = ?", arguments: [opening])
+            try db.execute(sql: "UPDATE transactions SET amountMinor = ?", arguments: [amount])
+            return try String.fetchOne(db, sql: """
+                SELECT typeof(openingBalanceMinor + SUM(amountMinor))
+                FROM accounts JOIN transactions ON transactions.accountID = accounts.id
+                """)
+        }
+        #expect(storage == (amount == -1 ? "integer" : "real"))
+        let accounts = GRDBAccountRepository(database: source)
+        await #expect(throws: MoneyError.outOfRange) {
+            _ = try await accounts.observeBalances().first { _ in true }
+        }
+        let file = folder.appendingPathComponent("invalid-total.sqlite")
+        try source.exportBackup(to: file)
+        let (target, previous) = try await seeded()
+        #expect(throws: BackupError.notBackup) { try target.restoreBackup(from: file) }
+        let rows = try await GRDBTransactionRepository(database: target).transactions(TransactionQuery())
+        #expect(rows.map(\.accountID) == [previous.id])
+    }
+
+    @Test("Ошибка старого остатка допускает правку заметки и исправление данных без изменения суммы операции")
+    func repairLegacyBalance() async throws {
+        let (source, card) = try await seeded()
+        let accounts = GRDBAccountRepository(database: source)
+        let transactions = GRDBTransactionRepository(database: source)
+        try await source.writer.write { db in
+            try db.execute(sql: "UPDATE accounts SET openingBalanceMinor = ?", arguments: [-Int64.max])
+        }
+        var payment = try #require(try await transactions.transactions(TransactionQuery()).first)
+        payment.note = "Проверено"
+        try await transactions.save([payment])
+        try await accounts.save(card)
+        let balances = try await accounts.observeBalances().first { _ in true }
+        #expect(balances?[card.id] == payment.amount)
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.count == 1 && saved.first?.note == payment.note)
+    }
+
+    @Test("Большой оборот с допустимым итогом читается точно до и после восстановления",
+          arguments: [Int64.max, -Int64.max])
+    func wideAccountTurnover(limit: Int64) async throws {
+        let source = try AppDatabase.inMemory()
+        let card = Account(name: "Карта", kind: .card, currency: .byn,
+                           openingBalance: Money(minorUnits: -limit, currency: .byn))
+        let rows = [limit, limit, 1, -1].map { amount in
+            FinanceTransaction(accountID: card.id, bookedAt: .now, amount: Money(minorUnits: amount, currency: .byn),
+                               merchantRaw: "Тест", source: .imported)
+        }
+        try await GRDBImportRepository(database: source).commitImport(accounts: [card], transactions: rows, links: [])
+        let file = folder.appendingPathComponent("wide.sqlite")
+        try source.exportBackup(to: file)
+        let restored = try AppDatabase.inMemory()
+        try restored.restoreBackup(from: file)
+        for db in [source, restored] {
+            let balances = try await GRDBAccountRepository(database: db).observeBalances().first { _ in true }
+            #expect(balances?[card.id]?.minorUnits == limit)
+        }
+    }
+
     @Test("Недопустимый остаток старой партии не попадёт в рабочую базу при откате")
     func unsafeBatchBalance() async throws {
         let (source, account) = try await seeded()

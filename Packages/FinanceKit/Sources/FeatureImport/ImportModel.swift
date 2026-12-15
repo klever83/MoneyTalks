@@ -830,6 +830,7 @@ final class ImportModel {
 
     /// Отдельно переводим служебные причины и оставляем заголовки и значения банка дословными.
     /// При сохранении одинаково сообщаем о нехватке места в хранилище и файловой системе.
+    /// Если сумма или остаток вне диапазона, явно сообщаем об отказе в сохранении.
     /// Для неизвестной ошибки выводим шаг, на котором она произошла.
     static func message(for error: any Error, during action: Action = .readFile, bundle: Bundle = .main) -> String {
         switch error {
@@ -857,6 +858,8 @@ final class ImportModel {
             return String(localized: "Формат файла не поддерживается.", bundle: bundle)
         case ImportFileError.unreadable:
             return String(localized: "Не удалось прочитать файл. Сохраните CSV в кодировке UTF-8 или Windows-1251.", bundle: bundle)
+        case MoneyError.outOfRange:
+            return String(localized: "Сумма или остаток по счёту выходит за допустимые пределы. Изменения не сохранены.", bundle: bundle)
         case ImportCommitError.transactionChanged, ImportCommitError.stalePreview:
             return String(localized: "Операции изменились, пока шёл импорт. Выберите файл ещё раз.", bundle: bundle)
         case ImportCommitError.categoryDeleted:
