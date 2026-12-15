@@ -73,6 +73,29 @@ public struct CategoryTotal: Hashable, Sendable {
     }
 }
 
+extension Currency {
+    /// Один код в отчёте соответствует одной валюте. Без заданной валюты
+    /// пересчёта берём самую точную единицу, чтобы сохранить дробные части.
+    package static func mostPreciseByCode(_ currencies: some Sequence<Currency>) -> [String: Currency] {
+        Dictionary(currencies.lazy.map { ($0.code, $0) }, uniquingKeysWith: {
+            $0.minorUnitDigits >= $1.minorUnitDigits ? $0 : $1
+        })
+    }
+
+    /// Приводит целые суммы к более мелкой единице в пределах точности хранимых сумм.
+    fileprivate func scaled(_ units: Int128, to target: Currency) -> Int128? {
+        guard code == target.code, minorUnitDigits >= 0, minorUnitDigits <= target.minorUnitDigits,
+              target.minorUnitDigits <= 4 else { return nil }
+        var result = units
+        for _ in minorUnitDigits..<target.minorUnitDigits {
+            let product = result.multipliedReportingOverflow(by: 10)
+            guard !product.overflow else { return nil }
+            result = product.partialValue
+        }
+        return result
+    }
+}
+
 /// Группа операций до проверки диапазона Money. День нужен только для
 /// округления сумм в другой валюте по курсу на дату операций.
 package struct CategoryGroup: Hashable, Sendable {
@@ -89,10 +112,50 @@ package struct CategoryGroup: Hashable, Sendable {
         self.day = day
     }
 
+    /// SQL и Swift сначала складывают исходные минимальные единицы отдельно.
+    /// Объединяем точности одного кода до проверки диапазона и округления.
+    /// Для другой валюты сохраняем границу дня, так как курсы меняются.
+    static func normalized(_ sums: [Self: Int128], failed: inout Set<Currency>) -> [Self: Int128] {
+        let currencies = Set(sums.keys.map(\.currency))
+        let targets = Currency.mostPreciseByCode(currencies)
+        guard targets.count < currencies.count else { return sums }
+        var result: [Self: Int128] = [:]
+        for (group, units) in sums {
+            let target = targets[group.currency.code] ?? group.currency
+            let key = Self(categoryID: group.categoryID, side: group.side, currency: target, day: group.day)
+            guard let scaled = group.currency.scaled(units, to: target) else {
+                failed.insert(target)
+                continue
+            }
+            let sum = result[key, default: 0].addingReportingOverflow(scaled)
+            guard !sum.overflow else {
+                failed.insert(target)
+                continue
+            }
+            result[key] = sum.partialValue
+        }
+        return result
+    }
+
+    /// Сужаем итог категории после объединения всех единиц и возвратов.
+    /// При ошибке вызывающий исключает валюту целиком из отчёта или диаграммы.
+    static func totals(_ sums: [Self: Int128], failed: inout Set<Currency>) -> [CategoryTotal] {
+        let groups = normalized(sums, failed: &failed)
+        return groups.compactMap { key, units in
+            guard let minor = Int64(exactly: units) else {
+                failed.insert(key.currency)
+                return nil
+            }
+            return CategoryTotal(
+                categoryID: key.categoryID, side: key.side, amount: Money(minorUnits: minor, currency: key.currency)
+            )
+        }
+    }
+
     /// Повторные части одной категории складываются до проверки диапазона.
     static func sums(_ totals: [CategoryTotal], in currency: Currency? = nil) -> [Self: Int128] {
         var sums: [Self: Int128] = [:]
-        for total in totals where currency == nil || total.amount.currency == currency {
+        for total in totals where currency == nil || total.amount.currency.code == currency?.code {
             let key = Self(categoryID: total.categoryID, side: total.side, currency: total.amount.currency)
             sums[key, default: 0] += Int128(total.amount.minorUnits)
         }
@@ -108,9 +171,12 @@ public struct PeriodSummary: Hashable, Sendable {
     public let totals: [CategoryTotal]
     /// Валюты, в которых не помещается категория, доходы, расходы или баланс.
     public let overflowCurrencies: Set<Currency>
-    private let byCurrency: [Currency: IncomeExpense]
+    private let byCurrency: [String: IncomeExpense]
     /// Для части операций применён ближайший известный курс.
     public let isApproximate: Bool
+    /// Ненулевая сумма округлилась до нуля. Данные учтены, но при показе
+    /// нужно пояснить ноль отдельно от отсутствующих операций или курса.
+    public let hasRoundedToZero: Bool
     /// Валюты, для которых отсутствует необходимый курс. Итог неполный.
     /// При пересчёте из BYN в USD без курса доллара здесь будет USD.
     public let unconvertedCurrencies: Set<Currency>
@@ -124,7 +190,7 @@ public struct PeriodSummary: Hashable, Sendable {
         !overflowCurrencies.isEmpty || !unconvertedCurrencies.isEmpty || !missingRates.isEmpty || isApproximate
     }
 
-    /// Собирает готовые итоги категорий, включая повторные строки и возвраты.
+    /// Объединяет строки категории и возвраты по коду валюты в самой точной из её единиц.
     public init(
         interval: DateInterval,
         totals: [CategoryTotal],
@@ -142,27 +208,21 @@ public struct PeriodSummary: Hashable, Sendable {
     /// все строки затронутой валюты, сохраняя остальные и запрос недостающих курсов.
     package init(
         interval: DateInterval, sums: [CategoryGroup: Int128],
-        isApproximate: Bool = false, unconvertedCurrencies: Set<Currency> = [],
+        isApproximate: Bool = false, hasRoundedToZero: Bool = false,
+        unconvertedCurrencies: Set<Currency> = [],
         missingRates: Set<ExchangeRateKey> = [], overflowCurrencies: Set<Currency> = []
     ) {
         var failed = overflowCurrencies
-        var totals: [CategoryTotal] = []
+        let totals = CategoryGroup.totals(sums, failed: &failed)
         var sides: [Currency: SideTotals] = [:]
-        for (key, units) in sums {
-            guard let minor = Int64(exactly: units) else {
-                failed.insert(key.currency)
-                continue
-            }
-            sides[key.currency, default: SideTotals()].add(units, to: key.side)
-            totals.append(CategoryTotal(
-                categoryID: key.categoryID, side: key.side, amount: Money(minorUnits: minor, currency: key.currency)
-            ))
+        for item in totals {
+            sides[item.amount.currency, default: SideTotals()].add(Int128(item.amount.minorUnits), to: item.side)
         }
 
-        var valid: [Currency: IncomeExpense] = [:]
+        var valid: [String: IncomeExpense] = [:]
         for (currency, sum) in sides where !failed.contains(currency) {
             if let value = IncomeExpense(sum, currency: currency) {
-                valid[currency] = value
+                valid[currency.code] = value
             } else {
                 failed.insert(currency)
             }
@@ -175,28 +235,31 @@ public struct PeriodSummary: Hashable, Sendable {
         self.overflowCurrencies = failed
         self.byCurrency = valid
         self.isApproximate = isApproximate
+        self.hasRoundedToZero = hasRoundedToZero
         self.unconvertedCurrencies = unconvertedCurrencies
         self.missingRates = missingRates
     }
 
     /// Включает валюты с ошибкой, чтобы их можно было выбрать и увидеть причину.
     public var currencies: [Currency] {
-        overflowCurrencies.union(byCurrency.keys).sorted { $0.code < $1.code }
+        overflowCurrencies.union(byCurrency.values.map(\.income.currency)).sorted { $0.code < $1.code }
     }
 
-    /// При переполнении или отсутствии всех нужных курсов возвращает nil.
-    /// Без операций в выбранной валюте возвращает нули. При isIncomplete
-    /// доступные суммы показывают с предупреждением о причине неполноты.
+    /// Ищет валюту по коду. Без пересчёта точность результата определяется
+    /// операциями месяца, поэтому в истории один код может иметь разный масштаб.
+    /// При переполнении или отсутствии всех курсов возвращает nil, без операций — нули.
+    /// При isIncomplete доступные суммы показывают с предупреждением о причине неполноты.
     public func incomeExpense(in currency: Currency) -> IncomeExpense? {
-        guard !overflowCurrencies.contains(currency), !totals.isEmpty || unconvertedCurrencies.isEmpty else { return nil }
-        return byCurrency[currency] ?? IncomeExpense(currency: currency)
+        guard !overflowCurrencies.contains(where: { $0.code == currency.code }),
+              !totals.isEmpty || unconvertedCurrencies.isEmpty else { return nil }
+        return byCurrency[currency.code] ?? IncomeExpense(currency: currency)
     }
 
-    /// Расходы от больших к меньшим. Без итога недоступна вся разбивка валюты.
+    /// Расходы по коду валюты в точности отчёта от больших к меньшим. Без итога разбивка недоступна.
     public func expenses(in currency: Currency) -> [CategoryTotal]? {
         guard incomeExpense(in: currency) != nil else { return nil }
         return totals
-            .filter { $0.side == .expense && $0.amount.currency == currency }
+            .filter { $0.side == .expense && $0.amount.currency.code == currency.code }
             .sorted { $0.amount.minorUnits > $1.amount.minorUnits }
     }
 }
@@ -206,7 +269,7 @@ public protocol AnalyticsRepository: Sendable {
     /// Для каждого интервала — итоги по категориям верхнего уровня. Переводы и удалённые операции не учитываются.
     /// Переполнение возвращается в PeriodSummary и не завершает наблюдение.
     /// - Parameter base: основная валюта: всё пересчитывается в неё по курсу НБ РБ на день операции.
-    ///   `nil` — итоги по каждой валюте отдельно.
+    ///   `nil` — итоги по каждому коду отдельно в самой точной единице за период.
     func observeSummaries(_ intervals: [DateInterval], convertingTo base: Currency?) -> AsyncThrowingStream<[PeriodSummary], any Error>
 }
 
@@ -219,14 +282,15 @@ public extension AnalyticsRepository {
 /// Чистые функции аналитики для уже загруженных операций. Агрегаты по базе считает `AnalyticsRepository` в SQL.
 public enum Totals {
     /// Итоги по каждой валюте без пересчёта. Переводы между своими счетами не учитываются,
-    /// сторона определяется по категории (`AnalyticsSide`).
+    /// сторона определяется по категории (`AnalyticsSide`). Для одного кода используем
+    /// максимальную точность среди участвующих в расчёте операций.
     /// - Throws: MoneyError.outOfRange, если доход, расход или баланс любой валюты
     ///   выходит за Int64. Для раздельной доступности итогов используйте PeriodSummary.
     public static func byCurrency(
         _ transactions: [FinanceTransaction],
         categoryKinds: [FinanceCategory.ID: FinanceCategory.Kind] = [:]
     ) throws(MoneyError) -> [Currency: IncomeExpense] {
-        var sums: [Currency: SideTotals] = [:]
+        var raw: [CategoryGroup: Int128] = [:]
         for transaction in transactions where transaction.kind != .transfer && transaction.deletedAt == nil {
             let currency = transaction.amount.currency
             let side = AnalyticsSide.kind(
@@ -234,7 +298,15 @@ public enum Totals {
                 categoryKind: transaction.categoryID.flatMap { categoryKinds[$0] }
             )
             let value = AnalyticsSide.contribution(amount: transaction.amount, side: side)
-            sums[currency, default: SideTotals()].add(value, to: side)
+            let key = CategoryGroup(categoryID: nil, side: side, currency: currency)
+            raw[key, default: 0] += value
+        }
+        var failed = Set<Currency>()
+        let groups = CategoryGroup.normalized(raw, failed: &failed)
+        guard failed.isEmpty else { throw .outOfRange }
+        var sums: [Currency: SideTotals] = [:]
+        for (key, units) in groups {
+            sums[key.currency, default: SideTotals()].add(units, to: key.side)
         }
         var result: [Currency: IncomeExpense] = [:]
         for (currency, sum) in sums {
@@ -245,10 +317,15 @@ public enum Totals {
     }
 
     /// Изменение относительно прошлого периода: `0.12` — на 12% больше. `nil`, если сравнивать не с чем.
+    /// Для одного кода сначала приводим оба месяца к общей точности.
     /// Вычитаем точно до перехода к доле, даже если разность больше Int64.
     public static func change(current: Money, previous: Money) -> Double? {
-        guard previous.minorUnits > 0, current.currency == previous.currency else { return nil }
-        return Double(Int128(current.minorUnits) - Int128(previous.minorUnits)) / Double(previous.minorUnits)
+        let target = current.currency.minorUnitDigits >= previous.currency.minorUnitDigits
+            ? current.currency : previous.currency
+        guard previous.minorUnits > 0,
+              let now = current.currency.scaled(Int128(current.minorUnits), to: target),
+              let prior = previous.currency.scaled(Int128(previous.minorUnits), to: target) else { return nil }
+        return Double(now - prior) / Double(prior)
     }
 
     /// Последние `count` месяцев, заканчивая месяцем `date`, от старых к новым.
@@ -286,12 +363,22 @@ public struct ExpenseBreakdown: Sendable {
     public let slices: [ExpenseSlice]
 
     /// Показывает первые `limit` категорий отдельно, остальные объединяет в «Остальное».
+    /// Объединяет один код по категориям до отбора положительных сумм. Точность
+    /// диаграммы соответствует самой мелкой единице участвующих расходов.
     /// При переполнении положительной суммы недоступна только диаграмма.
     /// Пустой массив соответствует нулевым расходам в указанной валюте.
     public init?(_ totals: [CategoryTotal], currency: Currency, limit: Int = 6) {
-        let positive = totals
-            .filter { $0.amount.currency == currency && $0.side == .expense && $0.amount.minorUnits > 0 }
-            .sorted { $0.amount.minorUnits > $1.amount.minorUnits }
+        let raw = CategoryGroup.sums(totals.filter { $0.side == .expense }, in: currency)
+        var failed = Set<Currency>()
+        let expenses = CategoryGroup.totals(raw, failed: &failed)
+        guard failed.isEmpty else { return nil }
+        let currency = expenses.first?.amount.currency ?? currency
+        let positive = expenses
+            .filter { $0.amount.minorUnits > 0 }
+            .sorted {
+                if $0.amount.minorUnits != $1.amount.minorUnits { return $0.amount.minorUnits > $1.amount.minorUnits }
+                return ($0.categoryID?.description ?? "") < ($1.categoryID?.description ?? "")
+            }
         guard let sum = Int64(exactly: positive.reduce(Int128(0)) { $0 + Int128($1.amount.minorUnits) }) else {
             return nil
         }

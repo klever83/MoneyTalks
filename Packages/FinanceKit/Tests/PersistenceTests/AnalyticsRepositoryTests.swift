@@ -158,6 +158,33 @@ struct AnalyticsRepositoryTests {
         #expect(try await rates.next() == [usd: 3.1234, eur: 3.75])
     }
 
+    @Test("Кэш не принимает усечённый курс за точный, исправление восстанавливает подписку")
+    func ratePrecision() async throws {
+        let cash = Account(name: "Наличные", kind: .cash, currency: .usd)
+        try await GRDBAccountRepository(database: database).save(cash)
+        try await transactions.save([try tx(-3, currency: .usd).with { $0.accountID = cash.id }])
+        let key = ExchangeRateKey(currency: .usd, day: "2026-10-10")
+        let cache = GRDBExchangeRateRepository(database: database)
+        let excess = "0.5" + String(repeating: "0", count: 40) + "1"
+        try await database.writer.write { db in
+            try db.execute(sql: "INSERT INTO exchangeRates (currencyCode, day, bynRate) VALUES ('USD', ?, ?)",
+                           arguments: [key.day, excess])
+        }
+        var rates = cache.observeRates([key]).makeAsyncIterator()
+        var months = analytics.observeSummaries([month], convertingTo: .byn).makeAsyncIterator()
+        let incomplete = try #require(try await months.next()?.first)
+        #expect(incomplete.isIncomplete && incomplete.missingRates == [key])
+        #expect(incomplete.incomeExpense(in: .byn) == nil)
+        #expect(try await rates.next() == [:])
+
+        // Чуть меньше половины. При потере значащих цифр итог был бы две копейки.
+        let rate = try #require(Decimal(string: "0.49999999999999999999999999999999999999"))
+        try await cache.save([key: rate])
+        let recovered = try #require(try await months.next()?.first)
+        #expect(try await rates.next() == [key: rate])
+        #expect(!recovered.isIncomplete && recovered.incomeExpense(in: .byn)?.expense.minorUnits == 1)
+    }
+
     @Test("Итоги обновляются после изменения операций")
     func updates() async throws {
         var iterator = analytics.observeSummaries([month]).makeAsyncIterator()
@@ -275,6 +302,78 @@ struct AnalyticsRepositoryTests {
         let recovered = try #require(try await iterator.next()?.first)
         #expect(recovered.overflowCurrencies.isEmpty)
         #expect(recovered.incomeExpense(in: .usd)?.expense.minorUnits == 4_611_686_018_427_387_905)
+    }
+
+    @Test("Другой масштаб BYN не скрывает расход, переполнение и последующий возврат")
+    func nativePrecision() async throws {
+        let mills = Currency(code: "BYN", minorUnitDigits: 3)
+        let cash = Account(name: "Наличные", kind: .cash, currency: mills)
+        try await GRDBAccountRepository(database: database).save(cash)
+        let payment = try tx(-1_000, category: groceries, currency: mills).with { $0.accountID = cash.id }
+        try await transactions.save([payment])
+        var months = analytics.observeSummaries([month], convertingTo: .byn).makeAsyncIterator()
+        let first = try #require(try await months.next()?.first)
+        #expect(first.currencies == [.byn] && !first.isIncomplete)
+        #expect(first.incomeExpense(in: .byn)?.expense == Money(1, currency: .byn))
+
+        try await transactions.save([try tx(-Int64.max, category: groceries)])
+        let failed = try #require(try await months.next()?.first)
+        #expect(failed.isIncomplete && failed.overflowCurrencies == [.byn])
+        #expect(failed.totals.isEmpty && failed.incomeExpense(in: .byn) == nil)
+
+        let refund = try tx(1_010, category: groceries, currency: mills, day: 11).with { $0.accountID = cash.id }
+        try await transactions.save([refund])
+        let recovered = try #require(try await months.next()?.first)
+        #expect(!recovered.isIncomplete && recovered.currencies == [.byn])
+        #expect(recovered.incomeExpense(in: .byn)?.expense.minorUnits == Int64.max - 1)
+        #expect(recovered.expenses(in: .byn)?.first?.amount.minorUnits == Int64.max - 1)
+    }
+
+    @Test("При увеличении точности возврат в другой единице восстанавливает точный итог без курса")
+    func finerBase() async throws {
+        let whole = Currency(code: "USD", minorUnitDigits: 0)
+        let fine = Currency(code: "USD", minorUnitDigits: 4)
+        let card = Account(name: "Карта", kind: .card, currency: whole)
+        let cash = Account(name: "Наличные", kind: .cash, currency: fine)
+        for item in [card, cash] { try await GRDBAccountRepository(database: database).save(item) }
+        let payment = try tx(-(Int64.max / 10_000 + 1), category: groceries, currency: whole).with { $0.accountID = card.id }
+        let refund = try tx(10_000 - Int64.max % 10_000, category: groceries, currency: fine).with { $0.accountID = cash.id }
+        try await transactions.save([payment])
+        var months = analytics.observeSummaries([month], convertingTo: fine).makeAsyncIterator()
+        let failed = try #require(try await months.next()?.first)
+        #expect(failed.overflowCurrencies == [fine] && failed.missingRates.isEmpty)
+        #expect(failed.incomeExpense(in: fine) == nil)
+
+        try await transactions.save([refund])
+        let recovered = try #require(try await months.next()?.first)
+        let separate = try await summary()
+        let swift = try Totals.byCurrency([refund, payment], categoryKinds: [groceries: .expense])
+        #expect(recovered == separate && !recovered.isIncomplete)
+        #expect(separate.currencies == [fine] && swift.count == 1)
+        #expect(separate.incomeExpense(in: .usd) == swift[fine])
+        #expect(swift[fine]?.expense.minorUnits == .max)
+    }
+
+    @Test("Одна котировка на код, платёж и возврат разной точности округляются вместе")
+    func mixedDailyPrecision() async throws {
+        let mills = Currency(code: "USD", minorUnitDigits: 3)
+        let card = Account(name: "Карта", kind: .card, currency: .usd)
+        let cash = Account(name: "Наличные", kind: .cash, currency: mills)
+        for item in [card, cash] { try await GRDBAccountRepository(database: database).save(item) }
+        try await transactions.save([
+            try tx(-1, category: groceries, currency: .usd).with { $0.accountID = card.id },
+            try tx(5, category: groceries, currency: mills).with { $0.accountID = cash.id },
+        ])
+        let key = ExchangeRateKey(currency: .usd, day: "2026-10-10")
+        try await GRDBExchangeRateRepository(database: database).save([key: 1])
+        for precision in [2, 3] {
+            let base = Currency(code: "BYN", minorUnitDigits: precision)
+            var stream = analytics.observeSummaries([month], convertingTo: base).makeAsyncIterator()
+            let result = try #require(try await stream.next()?.first)
+            #expect(!result.isIncomplete && result.currencies == [base])
+            // 0,01 − 0,005 = 0,005 USD. В копейках половина округляется от нуля.
+            #expect(result.incomeExpense(in: base)?.expense.minorUnits == (precision == 2 ? 1 : 5))
+        }
     }
 
     @Test("Пересчёт в BYN по курсу на день из кэша; новый курс сразу пересчитывает итоги")

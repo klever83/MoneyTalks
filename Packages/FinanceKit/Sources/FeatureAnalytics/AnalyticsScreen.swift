@@ -46,10 +46,11 @@ final class OverviewViewModel {
         return nil
     }
 
-    /// Валюты, в которых были операции за показанные месяцы. При пересчёте — только основная.
+    /// В выборе один пункт на код, даже если точность менялась от месяца к месяцу.
+    /// При пересчёте доступна только основная валюта.
     var currencies: [Currency] {
         if let base { return [base] }
-        return Array(Set(summaries.flatMap(\.currencies))).sorted { $0.code < $1.code }
+        return Currency.mostPreciseByCode(summaries.flatMap(\.currencies)).values.sorted { $0.code < $1.code }
     }
 
     /// Пересчёт за показанные месяцы (и выбранный, и на графике) шёл не по точным курсам на день.
@@ -60,8 +61,9 @@ final class OverviewViewModel {
         (current?.unconvertedCurrencies ?? []).sorted { $0.code < $1.code }
     }
 
+    /// В предупреждении за прошлые месяцы каждый код показываем один раз.
     var unconvertedHistory: [Currency] {
-        Set(summaries.dropLast().flatMap(\.unconvertedCurrencies)).sorted { $0.code < $1.code }
+        Currency.mostPreciseByCode(summaries.dropLast().flatMap(\.unconvertedCurrencies)).values.sorted { $0.code < $1.code }
     }
 
     /// Неполнота относится ко всему месяцу, даже когда выбранная валюта доступна.
@@ -74,7 +76,7 @@ final class OverviewViewModel {
 
     /// Пропуски в истории не влияют на полноту выбранного месяца.
     var overflowHistory: [Currency] {
-        Set(summaries.dropLast().flatMap(\.overflowCurrencies)).sorted { $0.code < $1.code }
+        Currency.mostPreciseByCode(summaries.dropLast().flatMap(\.overflowCurrencies)).values.sorted { $0.code < $1.code }
     }
 
     var missingRates: Set<ExchangeRateKey> {
@@ -84,18 +86,19 @@ final class OverviewViewModel {
 
     var isLoadingRates: Bool { !ratesInFlight.isDisjoint(with: missingRates) }
 
+    /// Сохраняем выбранный код при изменении точности после записи или исправления операции.
     var currency: Currency {
         if let base { return base }
-        if let selectedCurrency, currencies.contains(selectedCurrency) { return selectedCurrency }
-        if currencies.contains(.byn) { return .byn }
-        return currencies.first ?? .byn
+        let choices = currencies
+        if let selectedCurrency, let match = choices.first(where: { $0.code == selectedCurrency.code }) { return match }
+        return choices.first { $0.code == Currency.byn.code } ?? choices.first ?? .byn
     }
 
     /// Переполнение относится к конкретной валюте и месяцу, а не ко всей подписке.
-    var isMonthOverflow: Bool { current?.overflowCurrencies.contains(currency) == true }
+    var isMonthOverflow: Bool { current?.overflowCurrencies.contains { $0.code == currency.code } == true }
 
     /// Различаем отсутствие курсов и переполнение в прошлых месяцах.
-    var hasHistoryOverflow: Bool { overflowHistory.contains(currency) }
+    var hasHistoryOverflow: Bool { overflowHistory.contains { $0.code == currency.code } }
 
     /// Не подменяем ошибку, ожидание данных или отсутствие всех курсов нулями.
     var totals: IncomeExpense? { current?.incomeExpense(in: currency) }
@@ -305,6 +308,9 @@ public struct AnalyticsScreen: View {
                 let history = model.unconvertedHistory.map(\.code).joined(separator: ", ")
                 Text("Итоги за прошлые месяцы неполные. Не хватает курсов \(history).")
             }
+            if model.summaries.contains(where: \.hasRoundedToZero) {
+                Text("При пересчёте некоторые суммы округлились до нуля. Чтобы увидеть исходные суммы, отключите пересчёт в настройках.")
+            }
             if model.isApproximate {
                 Text("≈ Итоги рассчитаны по неполным данным о курсах. Для части операций взят ближайший курс НБ РБ.")
             }
@@ -348,6 +354,8 @@ public struct AnalyticsScreen: View {
     private func categories(_ breakdown: ExpenseBreakdown) -> some View {
         if breakdown.slices.isEmpty && !model.unconvertedCurrencies.isEmpty {
             missingChartRates
+        } else if breakdown.slices.isEmpty && model.current?.hasRoundedToZero == true {
+            EmptyView()
         } else if breakdown.slices.isEmpty {
             Section {
                 FinanceEmptyState(

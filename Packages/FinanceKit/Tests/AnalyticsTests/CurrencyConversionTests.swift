@@ -28,6 +28,58 @@ struct CurrencyConversionTests {
         #expect(table.rate(for: .byn, on: "2026-10-05")?.rate == 1)
     }
 
+    @Test("Один код с разной точностью не требует курса ни в одном направлении",
+          arguments: ["BYN", "USD"])
+    func nativePrecision(code: String) {
+        let cents = Currency(code: code)
+        let mills = Currency(code: code, minorUnitDigits: 3)
+        for (from, to, units, expected) in [(mills, cents, Int64(1_000), Int64(100)), (cents, mills, 100, 1_000)] {
+            let item = CategoryTotal(categoryID: food, side: .income, amount: Money(minorUnits: units, currency: from))
+            for asDaily in [false, true] {
+                let report = CurrencyConversion.summary(
+                    interval: interval, base: to, totals: asDaily ? [] : [item],
+                    daily: asDaily ? [daily(units, currency: from)] : [], rates: RateTable([:])
+                )
+                #expect(report.currencies == [to] && !report.isIncomplete)
+                #expect(report.incomeExpense(in: to)?.income == Money(minorUnits: expected, currency: to))
+            }
+        }
+    }
+
+    @Test("Разные единицы одного кода складываются до округления, включая возврат больше покупки")
+    func mixedPrecisionRounding() {
+        let mills = Currency(code: "BYN", minorUnitDigits: 3)
+        let fine = Currency(code: "BYN", minorUnitDigits: 4)
+        for sign: Int64 in [1, -1] {
+            let native = CategoryTotal(categoryID: food, side: .income, amount: Money(minorUnits: sign, currency: .byn))
+            let rows = [daily(-sign * 6, currency: mills), daily(sign * 10, currency: fine, day: "2026-10-06")]
+            // 0,01 − 0,006 + 0,001 = 0,005. Округление до сложения дало бы ноль.
+            let result = CurrencyConversion.summary(
+                interval: interval, base: .byn, totals: [native], daily: rows, rates: RateTable([:])
+            )
+            #expect(!result.isIncomplete && result.totals == [native])
+            let foreign = CurrencyConversion.summary(
+                interval: interval, base: .usd, totals: [],
+                daily: [daily(sign, currency: .byn), daily(-sign * 5, currency: mills)],
+                rates: RateTable([key(.usd, "2026-10-05"): 1])
+            )
+            #expect(!foreign.isIncomplete && foreign.incomeExpense(in: .usd)?.income.minorUnits == sign)
+        }
+    }
+
+    @Test("Отличаем округление ненулевой суммы к нулю от полного возврата")
+    func roundedToZero() {
+        let mills = Currency(code: "BYN", minorUnitDigits: 3)
+        for units: Int64 in [-5, -4, 0, 4, 5] {
+            let result = CurrencyConversion.summary(
+                interval: interval, base: .byn, totals: [],
+                daily: [daily(10, currency: mills), daily(units - 10, currency: mills)], rates: RateTable([:])
+            )
+            #expect(result.hasRoundedToZero == (abs(units) == 4))
+            #expect(result.incomeExpense(in: .byn)?.income.minorUnits == (abs(units) == 5 ? units.signum() : 0))
+        }
+    }
+
     @Test("Расходы в долларах пересчитываются по курсу на день и складываются с рублёвыми")
     func convertsToBYN() {
         let summary = CurrencyConversion.summary(

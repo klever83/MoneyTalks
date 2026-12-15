@@ -118,6 +118,21 @@ struct ExpenseBreakdownTests {
         #expect(abs(slices.map(\.share).reduce(0, +) - 1) < 0.000_001)
     }
 
+    @Test("Диаграмма объединяет один код до вычета возврата и расчёта «Остального»")
+    func mixedPrecisionBreakdown() throws {
+        let mills = Currency(code: "BYN", minorUnitDigits: 3)
+        let payment = total(2)
+        var refund = payment
+        refund.amount = Money(minorUnits: -5, currency: mills)
+        let entries = [payment, refund, total(1)]
+        let chart = try #require(ExpenseBreakdown(entries, currency: .byn, limit: 1))
+        #expect(chart.total == Money(minorUnits: 25, currency: mills))
+        #expect(chart.slices.map(\.amount.minorUnits) == [15, 10])
+        #expect(chart.slices.map(\.share) == [0.6, 0.4])
+        #expect(chart.slices.last?.isOther == true)
+        #expect(ExpenseBreakdown([total(.max), refund], currency: .byn) == nil)
+    }
+
     @Test("Переполнение положительных категорий не портит чистые расходы после возврата")
     func wideChart() throws {
         let entries = [total(.max), total(1), total(-1)]

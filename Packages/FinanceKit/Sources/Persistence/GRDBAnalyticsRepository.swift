@@ -30,7 +30,7 @@ public struct GRDBAnalyticsRepository: AnalyticsRepository {
     static func summary(_ db: Database, interval: DateInterval, base: Currency? = nil) throws -> PeriodSummary {
         var arguments: StatementArguments = [interval.start, interval.end]
         if let base { arguments += [base.code] }
-        let totals = try sums(db, sql: totalsSQL(onlyCurrency: base != nil), arguments: arguments)
+        var totals = try sums(db, sql: totalsSQL(onlyCurrency: base != nil), arguments: arguments)
         guard let base else { return PeriodSummary(interval: interval, sums: totals) }
 
         let daily = try sums(db, sql: dailyTotalsSQL, arguments: arguments)
@@ -38,7 +38,8 @@ public struct GRDBAnalyticsRepository: AnalyticsRepository {
         if !daily.isEmpty { codes.insert(base.code) }
         codes.remove(Currency.byn.code)
         let rates = RateTable(try GRDBExchangeRateRepository.rates(db, currencies: codes))
-        return CurrencyConversion.summary(interval: interval, base: base, sums: totals, dailySums: daily, rates: rates)
+        totals.merge(daily, uniquingKeysWith: +)
+        return CurrencyConversion.summary(interval: interval, base: base, sums: totals, rates: rates)
     }
 
     /// Минское время круглый год UTC+3, а `bookedAt` хранится в UTC: день курса — дата со сдвигом.
@@ -82,12 +83,13 @@ public struct GRDBAnalyticsRepository: AnalyticsRepository {
         """
     }
 
-    /// Итоги по категориям в одной или во всех валютах.
+    /// Отбираем основную валюту по коду при любой точности. В SQL складываем
+    /// только одинаковые единицы, общий масштаб выбираем в CurrencyConversion.
     static func totalsSQL(onlyCurrency: Bool) -> String {
         query(byDay: false, condition: onlyCurrency ? "AND t.currencyCode = ?" : "")
     }
 
-    /// Итоги по дням в остальных валютах для пересчёта по курсу.
+    /// По дням группируем только другие коды, для которых действительно нужен курс.
     static let dailyTotalsSQL = query(byDay: true, condition: "AND t.currencyCode != ?")
 
     /// Соединяем части до пересчёта, чтобы округлять один раз за день и категорию.

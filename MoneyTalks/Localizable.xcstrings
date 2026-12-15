@@ -4538,6 +4538,16 @@
         }
       }
     },
+    "При пересчёте некоторые суммы округлились до нуля. Чтобы увидеть исходные суммы, отключите пересчёт в настройках.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some amounts rounded to zero during conversion. Turn off conversion in Settings to see the original amounts."
+          }
+        }
+      }
+    },
     "Итоги за месяц неполные. Суммы в %@ выходят за допустимый диапазон.": {
       "localizations": {
         "en": {

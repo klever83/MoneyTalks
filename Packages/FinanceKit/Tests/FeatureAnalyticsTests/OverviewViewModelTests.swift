@@ -90,6 +90,31 @@ struct OverviewViewModelTests {
         #expect(await requests.calls.isEmpty)
     }
 
+    @Test("В истории один пункт на код, доли и сравнение учитывают разный масштаб месяцев")
+    func mixedPrecisionHistory() async throws {
+        model.mode = .perCurrency
+        model.month = Date(timeIntervalSince1970: 1_792_065_600)
+        let mills = Currency(code: "BYN", minorUnitDigits: 3)
+        let cash = Account(name: "Наличные", kind: .cash, currency: mills)
+        for item in [account, cash] { try await GRDBAccountRepository(database: database).save(item) }
+        let previous = try #require(Calendar.current.date(byAdding: .month, value: -1, to: model.month))
+        try await transactions.save([
+            FinanceTransaction(
+                accountID: cash.id, bookedAt: previous, amount: Money(minorUnits: -1_000, currency: mills),
+                merchantRaw: "Тест", source: .manual
+            ),
+        ])
+        try await spend(125, .byn, at: model.month)
+        let observing = Task { await model.observeSummaries() }
+        defer { observing.cancel() }
+        try await waitUntil { model.current != nil }
+        #expect(model.currencies.map(\.code) == ["BYN"])
+        #expect(model.expenseChange == 0.25)
+        #expect(model.breakdown?.total == Money(minorUnits: 125, currency: .byn))
+        #expect(model.history?.suffix(2).map(\.expense.decimalValue) == [1, 1.25])
+        #expect(await requests.calls.isEmpty)
+    }
+
     @Test("Переполнение в разных категориях видно в одной валюте, возврат восстанавливает только итог")
     func perCurrencyOverflow() async throws {
         model.mode = .perCurrency

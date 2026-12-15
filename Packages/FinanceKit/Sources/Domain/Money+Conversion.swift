@@ -8,6 +8,9 @@ extension Money {
     package struct ConversionSum {
         private var columns: [Int128] = [0]
         private var valid = true
+        /// Хотя бы одна ненулевая сумма после объединения возвратов
+        /// оказалась меньше половины минимальной единицы целевой валюты.
+        package private(set) var hasRoundedToZero = false
 
         /// Начинает суммирование с нуля.
         package init() {}
@@ -32,9 +35,11 @@ extension Money {
             var (high, carry) = product.high.quotientAndRemainder(dividingBy: divisor)
             var (low, remainder) = divisor.dividingFullWidth((carry, product.low))
 
+            var hasWholeUnits = false
             // При сдвиге вправо часть дробных цифр становится целыми.
             for index in (0..<max(0, shift)).reversed() {
                 let digit = divisor.dividingFullWidth(remainder.multipliedFullWidth(by: 10))
+                if digit.quotient != 0 { hasWholeUnits = true }
                 addDigit(sign * Int128(digit.quotient), at: index)
                 remainder = digit.remainder
             }
@@ -47,10 +52,14 @@ extension Money {
                 (high, carry) = high.quotientAndRemainder(dividingBy: 10)
                 (low, remainder) = UInt128(10).dividingFullWidth((carry, low))
                 if index == -1 { roundUp = remainder >= 5 }
-                if index >= 0 { addDigit(sign * Int128(remainder), at: index) }
+                if index >= 0 {
+                    hasWholeUnits = true
+                    addDigit(sign * Int128(remainder), at: index)
+                }
                 index += 1
             }
             if roundUp { columns[0] += sign }
+            if units != 0 && !hasWholeUnits && !roundUp { hasRoundedToZero = true }
         }
 
         private mutating func addDigit(_ digit: Int128, at index: Int) {

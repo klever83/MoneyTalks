@@ -12,6 +12,25 @@ struct NBRBTests {
         #expect(rate == Decimal(string: "0.038512"))
     }
 
+    @Test("Длинный десятичный курс сохраняется при делении на масштаб, включая запись с порядком")
+    func preciseRate() throws {
+        for token in ["0.49999999999999999999999999999999999999", "49999999999999999999999999999999999999e-38"] {
+            let json = #"{"Cur_Scale":100,"Cur_OfficialRate": \#(token)}"#
+            let rate = try NBRBExchangeRateProvider.decodeRate(from: Data(json.utf8))
+            #expect(rate == Decimal(string: "0.0049999999999999999999999999999999999999"))
+        }
+    }
+
+    @Test("Неверный масштаб, усечение и выход за точность Decimal не дают курс", arguments: [
+        #"{"Cur_Scale":0,"Cur_OfficialRate":3.1}"#,
+        #"{"Cur_Scale":-1,"Cur_OfficialRate":3.1}"#,
+        #"{"Cur_Scale":1,"Cur_OfficialRate":0.50000000000000000000000000000000000000001}"#,
+        #"{"Cur_Scale":100,"Cur_OfficialRate":1e-128}"#,
+    ])
+    func invalidRate(json: String) {
+        #expect(throws: (any Error).self) { try NBRBExchangeRateProvider.decodeRate(from: Data(json.utf8)) }
+    }
+
     @Test("URL с датой по Минску")
     func url() {
         // 2026-11-05 22:30 UTC = 2026-11-06 01:30 в Минске.
@@ -50,6 +69,24 @@ struct ExchangeRateLoaderTests {
             ExchangeRateKey(currency: .usd, day: "2026-10-05"): 3.2,
             ExchangeRateKey(currency: .usd, day: "2026-10-06"): 3.3,
         ])
+    }
+
+    @Test("Число знаков платежа не меняет ключ курса и не требует загрузки для BYN")
+    func currencyPrecision() async {
+        let day = "2026-10-10"
+        let mills = Currency(code: "USD", minorUnitDigits: 3)
+        let byn = Currency(code: "BYN", minorUnitDigits: 4)
+        let keys: Set<ExchangeRateKey> = [
+            ExchangeRateKey(currency: .usd, day: day), ExchangeRateKey(currency: mills, day: day),
+            ExchangeRateKey(currency: byn, day: day),
+        ]
+        let repository = MemoryRateRepository()
+        let loader = ExchangeRateLoader(repository: repository, concurrency: 2) { currency, _ in
+            #expect(currency.code == "USD")
+            return 3
+        }
+        #expect(await loader.load(keys) == 1)
+        #expect(await repository.saved == [ExchangeRateKey(currency: .usd, day: day): 3])
     }
 
     @Test("День по Минску")

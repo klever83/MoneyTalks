@@ -25,11 +25,11 @@ public struct GRDBExchangeRateRepository: ExchangeRateRepository {
     }
 
     /// В кэше хранится положительное десятичное число с точкой или целое число.
-    /// Проверяем всю строку из копии, поскольку Decimal может разобрать только префикс.
+    /// Сверяем формат и значащие цифры. Усечённый курс считаем пропуском для дозагрузки.
     private static func cachedRate(_ text: String) -> Decimal? {
         guard text.wholeMatch(of: /[0-9]+(?:\.[0-9]+)?/) != nil,
               let rate = Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")),
-              rate > 0 else { return nil }
+              rate.hasExactRateDigits(text[...]) else { return nil }
         return rate
     }
 
