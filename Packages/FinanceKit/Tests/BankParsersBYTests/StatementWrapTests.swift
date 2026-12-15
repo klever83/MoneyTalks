@@ -402,6 +402,47 @@ struct StatementWrapTests {
         }
     }
 
+    @Test("Соседнее поручение канала не мешает проведению двух точно совпавших холдов",
+          arguments: [0, 60], [false, true])
+    func exactChannelTwins(seconds: Int, reverse: Bool) throws {
+        var file = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+        let bank = BankParsersBY.bnb
+        let account = ImportPlanner.proposedAccount(for: file, bank: bank)
+        file.rows[1].description = "EAST MINSK"
+        file.rows[2].description = "MOBILE BANK"
+        file.rows[2].previousPageDescription = "MINSK MOBILE BANK"
+        file.rows[2].mcc = 6011
+        file.rows[2].amount = Money(minorUnits: -3498, currency: .byn)
+        file.rows[2].originalAmount = Money(-10, currency: Currency(code: "EUR"))
+        file.rows[2].isPending = reverse
+        var neighbor = file.rows[2]
+        neighbor.previousPageDescription = nil
+        neighbor.previousPageBreaks = []
+        neighbor.bookedAt.addTimeInterval(TimeInterval(seconds))
+        file.rows.append(neighbor)
+        file.closingBalance = Money(minorUnits: 4237, currency: .byn)
+        var old = file.rows
+        for index in 2...3 { old[index].isPending.toggle() }
+        let keys = ImportDeduplicator.fingerprints(for: old, accountID: account.id)
+        let history = old.indices.map { index in
+            let row = old[index]
+            return FinanceTransaction(accountID: account.id, bookedAt: row.bookedAt, amount: row.amount,
+                                      originalAmount: row.originalAmount, merchantRaw: row.description,
+                                      mcc: row.mcc, note: "Запись \(index)",
+                                      source: .imported, fingerprint: keys[index], isPending: row.isPending)
+        }
+        let plan = ImportPlanner.plan(
+            statement: file, bank: bank, account: account, isNewAccount: false,
+            existingFingerprints: Set(keys), existingAccounts: [account],
+            earliestTransactionDate: history[0].bookedAt, recentTransactions: [], accountTransactions: history,
+            walletName: "Наличные"
+        )
+        #expect(plan.statement.warnings.isEmpty)
+        #expect(plan.newTransactions.map(\.note) == (reverse ? [] : ["Запись 2", "Запись 3"]))
+        #expect(plan.replacedHolds.count == (reverse ? 0 : 2))
+        #expect(plan.walletTransactions.map(\.amount) == (reverse ? [] : Array(repeating: Money(10, currency: Currency(code: "EUR")), count: 2)))
+    }
+
     @Test("Пропуск зачисления прежним парсером не мешает проведению соседнего холда",
           arguments: [false, true], [false, true])
     func previousSkippedCredit(_ comma: Bool, exchanged: Bool) throws {
@@ -1224,6 +1265,30 @@ struct StatementWrapTests {
         #expect(file.rows.map(\.description) == ["NORTH PART-NORTH", "WEST PART-WEST"])
         #expect(file.rows.map(\.amount.minorUnits) == [-1, -1])
         #expect(file.warnings.contains { !$0.isInformational && $0.reason == .unassignedAmount(page: 3) })
+    }
+
+    @Test("БНБ проверяет следующий разрыв копеек и после неполной страницы без шапки",
+          arguments: [false, true], [325, 379])
+    func repeatedSplitBNBAmount(finalHeader: Bool, column: Int) throws {
+        var pdf = fixture(.bnb, .pageWrap)
+        let next = pdf.pages[2]
+        let credit = try #require(pdf.pages[1].firstIndex { $0.x == 379 && $0.y == 769 })
+        pdf.pages[1][credit].text = "12.3"
+        pdf.pages[2].removeAll { $0.y < 90 }
+        pdf.text("4", x: 379, y: 94)
+        for var item in next where (120...130).contains(item.y) {
+            item.y += 649
+            item.text = item.text.replacingOccurrences(of: "SOUTH", with: "WEST")
+            if item.y == 769 && (item.x == 325 || item.x == 379) { item.text = "-12.3" }
+            pdf.pages[2].append(item)
+        }
+        pdf.pages.append(next.filter { finalHeader || $0.y >= 90 })
+        pdf.text("4", x: CGFloat(column), y: 94)
+        let file = try parse(pdf, bank: .bnb)
+        #expect(file.rows.map(\.description) == ["NORTH PART-NORTH"])
+        for page in [3, 4] {
+            #expect(file.warnings.contains { !$0.isInformational && $0.reason == .unassignedAmount(page: page) })
+        }
     }
 
     @Test("Первая дата листа БНБ между цифрами копеек относится к той же операции")

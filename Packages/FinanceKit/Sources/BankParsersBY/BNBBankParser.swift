@@ -105,7 +105,7 @@ public struct BNBBankParser: StatementParser {
                         pageIndex: index, page: page, boundaries: boundaries, previousIncludedPrefix: false
                     )
                 } else {
-                    table.appendPartial(continuation.rows)
+                    table.appendPartial(continuation.rows, pageIndex: index)
                     warnings.append(ParseWarning(reason: .missingHeader(page: index + 1)))
                 }
             }

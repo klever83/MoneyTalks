@@ -187,6 +187,18 @@ struct PageExchange {
             old.bookedAt = previousRows[index].bookedAt
             old.fingerprint = previous[index]
             let channel = atBreak && (HoldMatcher.isChannel(fresh.merchantRaw) || HoldMatcher.isChannel(old.merchantRaw))
+            // При двух похожих платежах канала слабый кандидат не должен затмить
+            // точное совпадение. Строку с тем же номером повтора проверяем по
+            // исходному ключу до перебора соседей, в обоих порядках импорта.
+            if channel {
+                let key = row.isPending ? String(current[index].dropFirst()) : "p" + current[index]
+                if let exact = saved[key], !shown.contains(key), existing.contains(key),
+                   exact.isPending != row.isPending,
+                   HoldMatcher.matches(hold: row.isPending ? fresh : exact, posted: row.isPending ? exact : fresh) {
+                    result.current.insert(index)
+                    continue
+                }
+            }
             for item in group where item.isPending != row.isPending {
                 try checkCancellation?()
                 guard let fingerprint = item.fingerprint else { continue }

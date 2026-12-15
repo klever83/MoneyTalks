@@ -25,10 +25,11 @@ struct PagedStatementTable {
         self.amountColumns = amountColumns
     }
 
-    /// При неполном разборе нельзя подтвердить соседство операций на стыке листов.
-    mutating func appendPartial(_ continuation: [[String]]) {
+    /// Неполная страница не подтверждает перенос описания. Если её последняя
+    /// прочитанная сумма прерывается, следующий лист всё равно проверяем.
+    mutating func appendPartial(_ continuation: [[String]], pageIndex: Int) {
         rows += continuation
-        previousRowPage = nil
+        previousRowPage = continuation.isEmpty ? nil : pageIndex
         pageEndingAtBottom = nil
     }
 
