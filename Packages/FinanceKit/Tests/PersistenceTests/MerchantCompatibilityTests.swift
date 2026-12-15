@@ -222,12 +222,13 @@ extension CategoryEvidenceTests {
     }
 
     @Test("Восстановленное правило LUNA не переносит исключение для MCC кафе в банк без кода",
-          arguments: [false, true])
-    func legacySourceMCC(scoped: Bool) async throws {
+          arguments: [false, true], [false, true])
+    func legacySourceMCC(scoped: Bool, pending: Bool) async throws {
         let source = try AppDatabase.inMemory()
         let other = Account(name: "Другой банк", kind: .card, currency: .byn, bankID: "test.b")
         var saved = purchase("LUNA", category: gifts, locked: true)
         saved.mcc = 5812
+        saved.isPending = pending
         let rule = CategoryRule(conditions: scoped ? [.merchantKey("luna"), .merchantSide(.expense)] : [.merchantKey("luna")],
                                 categoryID: gifts, origin: .user)
         try await GRDBImportRepository(database: source).commitImport(accounts: [card, other], transactions: [saved], links: [])
@@ -251,6 +252,54 @@ extension CategoryEvidenceTests {
         #expect(group.conflict?.categories == [gifts, FinanceCategory.systemID(for: "cafes")])
         #expect(try await CategoryBackfill.run(transactions: transactions, categorizer: engine) == 0)
         #expect(Set(try await transactions.transactions(TransactionQuery())) == Set(before))
+        #expect(try await rules.rules() == [rule])
+    }
+
+    @Test("Ответ за холд ограничивает перенос после удаления правила, автоматический сосед его не заменяет",
+          arguments: [false, true], [false, true])
+    func holdHistoryAfterDeletion(modern: Bool, reverse: Bool) async throws {
+        let db = try AppDatabase.inMemory()
+        let other = Account(name: "Другой банк", kind: .card, currency: .byn, bankID: "test.b")
+        let rules = GRDBCategoryRuleRepository(database: db)
+        let transactions = GRDBTransactionRepository(database: db)
+        let engine = RuleBasedTransactionCategorizer(repository: rules)
+        var source = purchase("LUNA")
+        source.accountID = reverse ? other.id : card.id
+        var target = purchase("LUNA")
+        target.accountID = reverse ? card.id : other.id
+        let rule = modern ? try #require(AlwaysRule.make(for: source, categoryID: gifts, existing: []))
+            : CategoryRule(conditions: [.merchantKey("luna")], categoryID: gifts, origin: .user)
+        var hold = source
+        hold.mcc = 5812
+        hold.isPending = true
+        let group = try #require(UncategorizedReview.groups([hold]).first)
+        let answer = UncategorizedReview.assign(group, to: gifts, always: true, rules: [rule])
+        let local = try #require(answer.rule)
+        let manual = try #require(answer.updated.first)
+        var copy = hold
+        copy.id = FinanceTransaction.ID()
+        let auto = try #require(RuleCategorizer(rules: [local]).apply(to: [copy]).first)
+        try #require(auto.categoryEvidence?.userConfirmed == false && manual.categoryEvidence?.userConfirmed == true)
+        try await GRDBImportRepository(database: db).commitImport(
+            accounts: [card, other], transactions: reverse ? [manual, auto] : [auto, manual], links: []
+        )
+        try await rules.save(local)
+        try await rules.delete(local.id)
+        #expect(try await engine.categorize([target]) == [target])
+        try await rules.save(rule)
+        #expect(try await engine.categorize([target]) == [target])
+        try await transactions.save([target])
+        #expect(try await CategoryBackfill.run(transactions: transactions, categorizer: engine) == 0)
+        let before = try await transactions.transactions(TransactionQuery())
+        let question = try #require(UncategorizedReview.groups(before, rules: [rule]).first)
+        #expect(question.conflict?.reason == .mcc && question.conflict?.conflictingMCC == 5812)
+        #expect(AlwaysRule.affected(by: rule, in: before).isEmpty)
+        try await transactions.delete(manual.id)
+        #expect(try await engine.categorize([target]).first?.categoryEvidence?.ruleID == rule.id)
+        #expect(try await CategoryBackfill.run(transactions: transactions, categorizer: engine) == 1)
+        let after = try await transactions.transactions(TransactionQuery())
+        #expect(after.first { $0.id == auto.id } == before.first { $0.id == auto.id })
+        #expect(after.first { $0.id == target.id }?.categoryEvidence?.userConfirmed == false)
         #expect(try await rules.rules() == [rule])
     }
 
@@ -394,8 +443,9 @@ extension CategoryEvidenceTests {
         #expect(try await engine.categorize([row]).first?.categoryEvidence?.ruleID == current.id)
     }
 
-    @Test("Импорт учитывает противоречивую историю. Раскладка не меняет ни одну прежнюю строку")
-    func conflictingHistory() async throws {
+    @Test("Импорт учитывает противоречивую историю. Раскладка не меняет ни одну прежнюю строку",
+          arguments: [false, true])
+    func conflictingHistory(hold: Bool) async throws {
         let db = try AppDatabase.inMemory()
         let rules = GRDBCategoryRuleRepository(database: db)
         let transactions = GRDBTransactionRepository(database: db)
@@ -405,6 +455,7 @@ extension CategoryEvidenceTests {
         let rule = try #require(AlwaysRule.make(for: first, categoryID: gifts, existing: []))
         var conflicting = purchase("LUNA 12", category: groceries, locked: true)
         conflicting.accountID = other.id
+        conflicting.isPending = hold
         let pending = purchase("LUNA 15", locked: true)
         try await GRDBImportRepository(database: db).commitImport(
             accounts: [card, other, targetAccount], transactions: [first, conflicting, pending], links: []

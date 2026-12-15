@@ -206,6 +206,7 @@ public struct MerchantHistory: Sendable {
     private struct Observations: Sendable {
         var categories = Set<FinanceCategory.ID>()
         var codes = Set<Int>()
+        var confirmedCodes = Set<Int>()
         var replacements = Set<String>()
     }
 
@@ -222,11 +223,15 @@ public struct MerchantHistory: Sendable {
     /// Общая проекция для базы, повторной раскладки и анкеты. Категорию и MCC
     /// учитываем только под текущим ключом. У прежних форм отмечаем смену смысла,
     /// даже когда у разных сервисов совпадают и категория, и код.
+    /// До проведения учитываем только личный выбор. Предварительное
+    /// автоназначение не доказывает ни совпадение, ни конфликт.
     package mutating func record(
-        _ item: FinanceTransaction, key: RuleMerchantKey, side: FinanceCategory.Kind,
+        _ item: FinanceTransaction, key: RuleMerchantKey?, side: FinanceCategory.Kind,
         matching requested: Set<String>? = nil
     ) {
-        guard let id = item.categoryID, !item.isPending, item.deletedAt == nil, item.kind != .transfer else { return }
+        guard let id = item.categoryID, item.deletedAt == nil, item.kind != .transfer,
+              item.transferPairID == nil, !item.isPending || item.hasUserCategoryDecision,
+              let key = key ?? Self.keyBeforeCashMCC(item) else { return }
         for form in key.lookupKeys where requested?.contains(form) != false {
             if form != key.current {
                 choices[form, default: [:]][side, default: Observations()].replacements.insert(key.current)
@@ -235,8 +240,22 @@ public struct MerchantHistory: Sendable {
             choices[form, default: [:]][side, default: Observations()].categories.insert(id)
             if let mcc = item.mcc {
                 choices[form, default: [:]][side, default: Observations()].codes.insert(mcc)
+                if item.hasUserCategoryDecision {
+                    choices[form, default: [:]][side, default: Observations()].confirmedCodes.insert(mcc)
+                }
             }
         }
+    }
+
+    /// MCC наличных при проведении исключает операцию из обучения. Для запрета
+    /// переноса проверяем, был ли у ручного решения надёжный ключ без этого MCC.
+    /// Сам код остаётся в истории. Каналы и явные снятия по описанию по-прежнему
+    /// не дают ключа, даже если банк не указал MCC.
+    private static func keyBeforeCashMCC(_ item: FinanceTransaction) -> RuleMerchantKey? {
+        guard item.hasUserCategoryDecision, let code = item.mcc, BankOperation.cashMCC.contains(code) else { return nil }
+        var original = item
+        original.mcc = nil
+        return RuleMerchantKey(original)
     }
 
     /// Переход «refund luna» → «luna» безопасен, пока он ведёт к тому же продавцу.
@@ -254,9 +273,11 @@ public struct MerchantHistory: Sendable {
         choices[key]?[side]?.categories ?? []
     }
 
-    /// Для старого правила без контекста проверяем известные коды из истории.
-    /// Даже закреплённая покупка не доказывает согласие переносить её MCC.
-    package func codes(for key: String, side: FinanceCategory.Kind) -> Set<Int> {
-        choices[key]?[side]?.codes ?? []
+    /// У старого правила без контекста проверяем все известные коды.
+    /// При наличии снимка учитываем дополнительно только личные решения,
+    /// в том числе если MCC появился при проведении уже разобранного холда.
+    package func codes(for key: String, side: FinanceCategory.Kind, onlyConfirmed: Bool) -> Set<Int> {
+        guard let observed = choices[key]?[side] else { return [] }
+        return onlyConfirmed ? observed.confirmedCodes : observed.codes
     }
 }

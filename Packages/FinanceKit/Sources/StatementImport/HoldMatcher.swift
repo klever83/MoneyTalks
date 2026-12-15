@@ -25,9 +25,10 @@ public enum HoldMatcher {
         /// Возможные проведения в неполном документе, включая неоднозначные пары.
         package var deferred: Set<FinanceTransaction.ID> = []
 
-        /// Переносит решения только на проведение, найденное при сопоставлении.
-        /// Автоматические правила не делают холд переводом. Перевод без пары у холда
-        /// означает явный выбор пользователя. Отказ от него тоже сохраняется.
+        /// Переносит решения только на сопоставленное проведение. У холда перевод
+        /// без пары и отказ от него всегда явные. Ответ анкеты остаётся со своим
+        /// снимком даже после удаления правила. Автоназначения проверятся заново
+        /// с учётом MCC проведения.
         func applyDecisions(to posted: inout FinanceTransaction) {
             guard let hold = replaced[posted.id] else { return }
             posted.note = hold.note
@@ -37,8 +38,21 @@ public enum HoldMatcher {
             } else if hold.categoryLocked {
                 posted.categoryID = hold.categoryID
                 posted.categoryLocked = true
+            } else if let evidence = hold.categoryEvidence, evidence.userConfirmed == true {
+                posted = posted.applying(evidence)
             }
         }
+    }
+
+    /// Распознаёт канал в исходной строке и после отделения заголовка.
+    /// Для перевода и снятия наличных ключ обучения пуст. Если ключ уже вычислен,
+    /// передаём именно результат MerchantNormalizer.key для исходного описания.
+    static func isChannel(_ item: FinanceTransaction, key: String? = nil) -> Bool {
+        let key = key ?? MerchantNormalizer.key(item.merchantRaw)
+        if MerchantNormalizer.channelKeys.contains(key) { return true }
+        let raw = RuleMerchantDescription(item).transaction.merchantRaw
+        let name = raw == item.merchantRaw ? key : MerchantNormalizer.key(raw)
+        return RuleMerchantKey.isChannel(name, raw: raw)
     }
 
     /// Проверяет счёт, знак, сумму в валюте счёта или покупки, дату в пределах окна
@@ -68,18 +82,9 @@ public enum HoldMatcher {
 
         // Разные пробелы могут дать разные ключи при одинаковом описании выше.
         // У канала MCC 6010/6011 не позволяет отличить два платежа на одну сумму.
-        // У перевода и снятия наличных нет ключа для обучения. Для сверки холда
-        // проверяем сам канал в исходной строке и после отделения заголовка.
-        func isChannel(_ item: FinanceTransaction, key: String) -> Bool {
-            if MerchantNormalizer.channelKeys.contains(key) { return true }
-            let raw = RuleMerchantDescription(item).transaction.merchantRaw
-            let name = raw == item.merchantRaw ? key : MerchantNormalizer.key(raw)
-            return RuleMerchantKey.isChannel(name, raw: raw)
-        }
         let key = MerchantNormalizer.key(hold.merchantRaw)
         guard !isChannel(hold, key: key) else { return false }
-        if hold.merchantRaw != posted.merchantRaw,
-           isChannel(posted, key: MerchantNormalizer.key(posted.merchantRaw)) { return false }
+        if hold.merchantRaw != posted.merchantRaw, isChannel(posted) { return false }
         return !key.isEmpty || CashWithdrawals.isCashOperation(hold)
     }
 

@@ -122,9 +122,8 @@ public extension RuleCategorizer {
         if rules.contains(where: { $0.merchantKey != nil }) {
             for item in transactions where item.categoryID != nil {
                 try checkCancellation?()
-                guard let side = sides.historySide(of: item, categoryKinds: categoryKinds),
-                      let key = RuleMerchantKey(item) else { continue }
-                engine.history.record(item, key: key, side: side)
+                guard let side = sides.historySide(of: item, categoryKinds: categoryKinds) else { continue }
+                engine.history.record(item, key: RuleMerchantKey(item), side: side)
             }
         }
         return try transactions.map { transaction in

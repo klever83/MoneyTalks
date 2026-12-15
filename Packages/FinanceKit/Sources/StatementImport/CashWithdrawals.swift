@@ -42,7 +42,8 @@ public enum CashWithdrawals {
     }
 
     /// Операции с наличными становятся переводом, а в кошельке появляется вторая сторона.
-    /// Явный отказ от перевода на холде действует и после его проведения.
+    /// Отказ от перевода или выбор категории на холде действует и после
+    /// проведения, даже если банк впервые прислал MCC наличных.
     /// - Parameter wallet: счёт-кошелёк для валюты снятых наличных.
     /// - Returns: все операции (с отмеченными переводами) и новые операции кошелька.
     public static func pair(
@@ -58,7 +59,7 @@ public enum CashWithdrawals {
                   transaction.transferPairID == nil,
                   transaction.kind != .transfer,
                   !transaction.transferDeclined,
-                  !transaction.categoryLocked,
+                  !transaction.hasUserCategoryDecision,
                   !transaction.amount.isZero,
                   isCashOperation(transaction)
             else { return transaction }

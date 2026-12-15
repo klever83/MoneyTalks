@@ -1,10 +1,13 @@
 import Domain
 
-/// Причина, по которой вместо автоматического назначения нужен выбор.
+/// Причина, по которой операция требует отдельного ответа.
 /// Варианты служат подсказкой и сами по себе не создают правила.
 public struct MerchantConflict: Sendable, Equatable {
     public enum Reason: Sendable {
         case mcc, categories, keyVersion, weakKey
+        /// Категории пока совпадают, но один ответ за разные счета или MCC
+        /// не переопределит прежнее правило для части операций.
+        case ruleScope
     }
 
     public let reason: Reason
@@ -68,9 +71,9 @@ extension CategoryRule {
         // Проверяем обе стороны переноса. Если в исходном банке «Подарки» выбраны
         // вопреки MCC кафе, банк без кода не должен перенимать это исключение.
         let sourceCodes = Set(confirmation?.contexts.compactMap(\.mcc) ?? [])
-        // У старого правила нет снимка исходного счёта. Наблюдавшиеся коды
-        // могут выявить исключение, но не подтверждают неизвестный MCC.
-        var codes = confirmation == nil ? history.codes(for: current, side: side) : sourceCodes
+        // История может запретить перенос. Разрешить неизвестный MCC может
+        // только исходное подтверждение правила, даже после проведения холда.
+        var codes = history.codes(for: current, side: side, onlyConfirmed: confirmation != nil).union(sourceCodes)
         if let mcc = transaction.mcc { codes.insert(mcc) }
         for code in codes.sorted() {
             if let byCode = BuiltInRules.category(forMCC: code) {

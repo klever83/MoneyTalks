@@ -120,6 +120,14 @@ struct HoldMatcherTests {
         #expect(result.replaced == [first.id: a, second.id: b])
     }
 
+    @Test("Название банка и заголовок оплаты картой сами по себе не означают платёжный канал",
+          arguments: ["LUNA BANK", "BANK CARD PAYMENT LUNA", "Retail KAZ ALMATY BANK CARD PAYMENT LUNA"])
+    func merchantIsNotChannel(_ name: String) {
+        let item = transaction(-700, name)
+        #expect(!HoldMatcher.isChannel(item))
+        #expect(!HoldMatcher.isChannel(item, key: MerchantNormalizer.key(name)))
+    }
+
     @Test("MCC наличных не заменяет точный отпечаток канала в обоих порядках импорта",
           arguments: [
               "MOBILE BANK", "INTERNET BANK", "SMS BANK", "Мобильный банк", MerchantNormalizer.bsbDescription,
@@ -131,9 +139,12 @@ struct HoldMatcherTests {
         var hold = transaction(-700, name, pending: true, fingerprint: "ph:hold")
         hold.mcc = mcc
         hold.confirmOwnTransfer()
+        #expect(HoldMatcher.isChannel(hold))
+        #expect(HoldMatcher.isChannel(hold, key: MerchantNormalizer.key(name)))
         var neighbor = transaction(-700, name, days: 1, fingerprint: "h:other")
         for code in [nil, mcc] {
             neighbor.mcc = code
+            #expect(HoldMatcher.isChannel(neighbor))
             let newer = HoldMatcher.resolve(
                 new: [neighbor], existing: [hold], statementFingerprints: ["h:other"], period: nil
             )

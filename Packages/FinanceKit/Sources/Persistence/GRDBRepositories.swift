@@ -417,25 +417,27 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
         }
     }
 
-    /// По одному образцу на описание, сторону, MCC и категорию. Отбор по ключам
-    /// выполняет общая проекция истории. Отбор только по текущему ключу потерял бы
-    /// строки другого сервиса, с которым продавец раньше делил один ключ.
+    /// При свёртке одинаковых строк разделяем холды, проведения и основания
+    /// назначения. Иначе автоматическая строка может скрыть личный ответ.
+    /// Проверку снимка категории и прежних ключей оставляем общей проекции истории.
     public func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory {
         guard !keys.isEmpty else { return MerchantHistory() }
         return try await database.writer.read { db in
             let rows = try Row.fetchCursor(db, sql: """
                 SELECT t.*, c.kind AS categoryKind FROM transactions t
                 JOIN categories c ON c.id = t.categoryID
-                WHERE t.deletedAt IS NULL AND t.isPending = 0
+                WHERE t.deletedAt IS NULL
+                  AND (t.isPending = 0 OR t.categoryLocked = 1 OR t.categoryEvidence IS NOT NULL)
                   AND t.kind != 'transfer' AND t.transferPairID IS NULL AND t.amountMinor != 0
-                GROUP BY t.merchantRaw, t.amountMinor < 0, t.mcc, t.categoryID
+                GROUP BY t.merchantRaw, t.amountMinor < 0, t.mcc, t.categoryID,
+                         t.isPending, t.categoryLocked, t.categoryEvidence
                 """)
             var history = MerchantHistory()
             while let row = try rows.next() {
                 let item = try TransactionRecord(row: row).domain
-                guard let key = RuleMerchantKey(item) else { continue }
                 let kind = FinanceCategory.Kind(rawValue: row["categoryKind"]) ?? .expense
-                history.record(item, key: key, side: MerchantHistory.side(of: item, categoryKind: kind), matching: keys)
+                let side = MerchantHistory.side(of: item, categoryKind: kind)
+                history.record(item, key: RuleMerchantKey(item), side: side, matching: keys)
             }
             return history
         }

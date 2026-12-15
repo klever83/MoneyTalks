@@ -90,8 +90,8 @@ public enum AlwaysRule {
         let index = QuickReview.SuggestionIndex(transactions, categoryKinds: categoryKinds)
         let engine = RuleCategorizer(rules: existing.filter { $0.id != rule.id } + [rule], history: index.history)
         return transactions.filter { transaction in
-            guard transaction.deletedAt == nil, !transaction.categoryLocked, transaction.categoryID != rule.categoryID,
-                  transaction.categoryEvidence?.userConfirmed != true else { return false }
+            guard transaction.deletedAt == nil, !transaction.hasUserCategoryDecision,
+                  transaction.categoryID != rule.categoryID else { return false }
             let side = index.sides.historySide(of: transaction, categoryKinds: categoryKinds)
             return engine.suggest(for: transaction, side: side)?.ruleID == rule.id
         }

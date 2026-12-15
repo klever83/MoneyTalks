@@ -76,8 +76,16 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
     public var kind: Kind {
         didSet { if kind == .transfer { categoryEvidence = nil } }
     }
-    /// Основание только для известного автоматического назначения.
+    /// Основание назначения по правилу, включая ответ в анкете.
     public private(set) var categoryEvidence: CategoryEvidence?
+
+    /// Разовый выбор (включая снятие категории) и прямой ответ «всегда так»
+    /// защищают саму операцию. Срабатывание того же правила на другой строке
+    /// не означает, что пользователь подтвердил и её.
+    package var hasUserCategoryDecision: Bool {
+        categoryLocked || categoryEvidence?.userConfirmed == true
+    }
+
     /// Общий идентификатор двух сторон перевода между своими счетами.
     public var transferPairID: UUID?
     /// Явный отказ от перевода сохраняется при проведении холда. Автоматический

@@ -82,6 +82,62 @@ extension TransactionsViewModelTests {
         #expect(try await rules.rules().count == 1)
     }
 
+    @Test("Откат одной или обеих выписок сохраняет отдельные ответы счетов в анкете и новом импорте",
+          arguments: [false, true], [false, true])
+    func choicesAfterRollback(partial: Bool, reverse: Bool) async throws {
+        let suite = "QuickReviewTests-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let review = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
+        let first = try await cardAccount()
+        let second = try await cardAccount()
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        let a = imported("LUNA", account: first, minor: reverse ? -1000 : -2000)
+        let b = imported("BANK CARD PAYMENT LUNA", account: second, minor: reverse ? -2000 : -1000)
+        // Эти покупки ждали разбора до создания правил по другим выпискам.
+        try await transactions.save([a, b])
+        for account in [first, second] {
+            try await importForReview([imported("LUNA", account: account)], account: account)
+        }
+        let sources = try await transactions.transactions(TransactionQuery()).filter { $0.importBatchID != nil }
+        try #require(sources.count == 2)
+        for row in sources {
+            let group = try #require(UncategorizedReview.groups([row]).first)
+            let answer = UncategorizedReview.assign(
+                group, to: row.accountID == first.id ? cafes : groceries, always: true, rules: []
+            )
+            try await transactions.saveReview(answer.updated, replacing: [row], rule: answer.rule)
+            if !partial || row.accountID == first.id {
+                try await GRDBImportRepository(database: database).rollback(try #require(row.importBatchID))
+            }
+        }
+
+        let session = try #require(await review.startSession())
+        try #require(session.questions.count == 2)
+        let categories = try await GRDBCategoryRepository(database: database).categories()
+        let original = reverse ? groceries : cafes
+        let remaining = reverse ? cafes : groceries
+        guard case .merchant(let selected) = session.current else { Issue.record("Нет первого вопроса"); return }
+        #expect(selected.transactions.map(\.id) == [reverse ? b.id : a.id])
+        #expect(review.suggestions(for: selected, categories: categories).first == original)
+        await session.answerMerchant(session.questions[0].id, categoryID: gifts)
+        guard case .merchant(let next) = session.current else { Issue.record("Потерян второй вопрос"); return }
+        #expect(next.transactions.map(\.id) == [reverse ? a.id : b.id])
+        #expect(next.conflict?.reason == .categories)
+        #expect(review.suggestions(for: next, categories: categories).first == remaining)
+        session.skip()
+        #expect(try await rules.rules().count == 2)
+        let laterA = imported("LUNA", account: first)
+        let laterB = imported("LUNA", account: second)
+        try await importForReview([laterA], account: first)
+        try await importForReview([laterB], account: second)
+        let rows = try await transactions.transactions(TransactionQuery())
+        #expect(rows.first { $0.id == laterA.id }?.categoryID == (reverse ? cafes : gifts))
+        #expect(rows.first { $0.id == laterB.id }?.categoryID == (reverse ? gifts : groceries))
+        let skipped = try #require(rows.first { $0.id == (reverse ? a.id : b.id) })
+        #expect(skipped.categoryID == nil && !skipped.categoryLocked)
+    }
+
     @Test("Без подписки новое правило разделяет магазин по счёту и MCC, «Не знаю» пропускает только один вопрос")
     func separateChoicesOnSessionStart() async throws {
         let suite = "QuickReviewTests-\(UUID())"

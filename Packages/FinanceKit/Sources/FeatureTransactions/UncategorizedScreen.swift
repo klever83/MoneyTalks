@@ -368,6 +368,9 @@ struct MerchantConflictNotice: View {
                 }
             case .categories:
                 Text("У этого продавца встречаются разные категории. Выбери подходящую для этого счёта.")
+            case .ruleScope:
+                // Категория у счетов одна. Различить прежние решения помогают счёт и MCC ниже.
+                Text("Нужен выбор категории")
             case .weakKey where !group.canCreateRule:
                 Text("По названию нельзя точно определить продавца. Выбор касается только этой операции.")
             case .weakKey, .keyVersion:

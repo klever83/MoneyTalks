@@ -10,7 +10,7 @@ public enum UncategorizedReview {
             case merchant(String)
             /// Поступления от той же организации разбираются отдельно.
             case income(String)
-            /// Спорный ответ ограничен одним счётом и кодом. Другие группы
+            /// Отдельный ответ ограничен одним счётом и кодом. Другие группы
             /// с таким названием могут требовать совершенно другой категории.
             case choice(String, FinanceCategory.Kind, CategoryRule.Context)
             /// Операция без мерчанта в описании: переводы, ЕРИП, платежи из приложения банка.
@@ -32,6 +32,8 @@ public enum UncategorizedReview {
         public let isExpense: Bool
         /// Основание для ручного выбора и варианты, включая категорию по MCC.
         public let conflict: MerchantConflict?
+        /// Подсказка по действующему правилу, пока пользователь не выбрал новый ответ.
+        let ruleCategoryID: FinanceCategory.ID?
 
         package var merchantKey: String? {
             switch id {
@@ -65,6 +67,8 @@ public enum UncategorizedReview {
     /// Совместимые операции разбираются вместе. При конфликте изолируем каждый
     /// счёт и MCC. Ненадёжные названия остаются разовыми операциями без обучения.
     /// У платёжных каналов и отдельных комиссий нет имени продавца для проверки.
+    /// Два успешных, но разных решения для отдельных счетов тоже требуют
+    /// отдельных вопросов. Учитываем приоритеты движка до объединения строк.
     public static func groups(
         _ transactions: [FinanceTransaction], rules: [CategoryRule] = [],
         index: QuickReview.SuggestionIndex? = nil
@@ -73,19 +77,26 @@ public enum UncategorizedReview {
         let sides = index.sides
         let engine = RuleCategorizer(rules: rules, history: index.history)
         let pending = transactions.filter(isPending).sorted { $0.bookedAt > $1.bookedAt }
+        var choices: [FinanceTransaction.ID: MerchantConflict] = [:]
+        let byID = Dictionary(rules.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var answers: [FinanceTransaction.ID: CategoryRule] = [:]
+        for item in pending where !rules.isEmpty {
+            switch engine.decision(for: item, side: sides.side(of: item)) {
+            case .choose(let choice): choices[item.id] = choice
+            case .assign(let suggestion) where suggestion.reason == .user:
+                answers[item.id] = suggestion.ruleID.flatMap { byID[$0] }
+            default: break
+            }
+        }
+        let sharedConflicts = index.conflicts(including: answers)
         var order: [Group.ID] = []
         var buckets: [Group.ID: [FinanceTransaction]] = [:]
         var conflicts: [Group.ID: MerchantConflict] = [:]
         for transaction in pending {
             var id = sides.groupID(for: transaction) ?? .single(transaction.id)
             if let side = sides.side(of: transaction) {
-                let conflict: MerchantConflict?
-                if case .choose(let choice) = engine.decision(for: transaction, side: side) {
-                    conflict = choice
-                } else {
-                    conflict = index.conflicts[id]
-                }
-                if let conflict, let key = AlwaysRule.merchantKey(for: transaction) {
+                if let conflict = choices[transaction.id] ?? sharedConflicts[id],
+                   let key = AlwaysRule.merchantKey(for: transaction) {
                     id = .choice(key, side, CategoryRule.Context(transaction))
                     conflicts[id] = conflict
                 } else if case .single = id {
@@ -102,6 +113,11 @@ public enum UncategorizedReview {
         }
         let groups = order.map { id in
             let items = buckets[id] ?? []
+            var conflict = conflicts[id]
+            let local = items.first.flatMap { answers[$0.id]?.categoryID }
+            if let issue = conflict, issue.reason == .categories, let local {
+                conflict = MerchantConflict(.categories, [local] + issue.categories)
+            }
             let isExpense: Bool = switch id {
             case .merchant: true
             case .income: false
@@ -117,7 +133,8 @@ public enum UncategorizedReview {
                     $0.minorUnits.magnitude > $1.minorUnits.magnitude
                 },
                 isExpense: isExpense,
-                conflict: conflicts[id]
+                conflict: conflict,
+                ruleCategoryID: local
             )
         }
         let merchants = groups.filter(\.canCreateRule).sorted { lhs, rhs in

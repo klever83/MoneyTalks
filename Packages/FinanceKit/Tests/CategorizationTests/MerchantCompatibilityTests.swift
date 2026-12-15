@@ -488,6 +488,9 @@ extension QuickReviewTests {
             #expect(engine.suggest(for: first)?.ruleID == a.id)
             #expect(engine.suggest(for: second)?.ruleID == b.id)
             #expect(engine.suggest(for: third) == nil)
+            let local = UncategorizedReview.groups([first, second], rules: rules)
+            #expect(local.count == 2 && local.allSatisfy { $0.transactions.count == 1 })
+            #expect(local.allSatisfy { $0.conflict?.reason == .categories })
             let fourth = transaction("LUNA", account: Account.ID(), mcc: 5812)
             let another = transaction("LUNA", account: fourth.accountID, mcc: 5411)
             let groups = UncategorizedReview.groups([third, fourth, another], rules: rules)
@@ -500,6 +503,68 @@ extension QuickReviewTests {
         }
     }
 
+    @Test("Ответы банков разделяют вопросы без исходных покупок и при неполной истории",
+          arguments: [nil, 5812, 5411] as [Int?], [false, true])
+    func confirmedChoicesWithPartialHistory(code: Int?, reverse: Bool) throws {
+        let a = transaction("LUNA", account: card, mcc: code)
+        let b = transaction("Retail KAZ ALMATY BANK CARD PAYMENT LUNA", account: otherBank, mcc: code)
+        let first = try #require(AlwaysRule.make(for: a, categoryID: cafes, existing: []))
+        let second = try #require(AlwaysRule.make(for: b, categoryID: groceries, existing: [first]))
+        let rules = reverse ? [second, first] : [first, second]
+        let rows = reverse ? [b, a] : [a, b]
+        let options = [category("cafes"), category("groceries"), category("taxi")]
+        var saved = transaction("LUNA", account: otherBank) { $0.categoryID = self.groceries }
+        let deleted = transaction("LUNA", account: card) {
+            $0.categoryID = self.taxi
+            $0.deletedAt = self.now
+        }
+        for history in [[deleted], [saved], [saved, deleted]] {
+            let items = rows + history
+            let groups = UncategorizedReview.groups(items, rules: rules)
+            try #require(groups.count == 2)
+            #expect(Set(QuickReview.queue(groups).compactMap(\.snoozeKey)).count == 2)
+            for (row, local) in [(a, first), (b, second)] {
+                let question = try #require(groups.first { $0.transactions == [row] })
+                #expect(question.conflict?.reason == .categories)
+                #expect(Set(question.conflict?.categories ?? []) == [cafes, groceries])
+                let hints = QuickReview.suggestions(for: question, transactions: items, categories: options)
+                #expect(hints.first == local.categoryID)
+                let choice = UncategorizedReview.assign(question, to: taxi, always: true, rules: rules)
+                let rule = try #require(choice.rule)
+                #expect(rule.id == local.id && rule.confirmation?.contexts == [CategoryRule.Context(row)])
+                let next = RuleCategorizer(rules: rules.filter { $0.id != rule.id } + [rule]).apply(to: [a, b])
+                #expect(next.map(\.categoryID) == (row.id == a.id ? [taxi, groceries] : [cafes, taxi]))
+            }
+        }
+        // Остался только ответ первого банка и покупка второго с другой категорией.
+        saved.categoryLocked = true
+        let partial = try #require(UncategorizedReview.groups([a, saved], rules: [first]).first)
+        #expect(partial.conflict?.reason == .categories)
+        #expect(QuickReview.suggestions(for: partial, transactions: [a, saved], categories: options).first == cafes)
+    }
+
+    @Test("Новый общий ответ не должен проиграть прежнему узкому правилу даже при совпадении категорий",
+          arguments: [false, true])
+    func sameCategorySeparateScopes(both: Bool) throws {
+        let a = transaction("LUNA")
+        let b = transaction("LUNA", account: otherBank)
+        let first = try #require(AlwaysRule.make(for: a, categoryID: cafes, existing: []))
+        let second = try #require(AlwaysRule.make(for: b, categoryID: cafes, existing: [first]))
+        let rules = both ? [first, second] : [first]
+        let groups = UncategorizedReview.groups([a, b], rules: rules)
+        let question = try #require(groups.first { $0.transactions.contains(a) })
+        let answer = UncategorizedReview.assign(question, to: taxi, always: true, rules: rules)
+        let updated = try #require(answer.rule)
+        let engine = RuleCategorizer(rules: rules.filter { $0.id != updated.id } + [updated])
+        #expect(engine.suggest(for: a)?.categoryID == taxi)
+        #expect(groups.count == 2 && question.transactions == [a])
+        #expect(groups.allSatisfy { $0.conflict?.reason == .ruleScope && $0.conflict?.categories == [cafes] })
+        #expect(Set(groups.compactMap(\.snoozeKey)).count == 2)
+        let common = try #require(AlwaysRule.make(for: [a, b], side: .expense, categoryID: cafes, existing: []))
+        let compatible = UncategorizedReview.groups([a, b], rules: [common])
+        #expect(compatible.count == 1 && compatible.first?.conflict == nil)
+    }
+
     @Test("Уточнение части группового ответа сохраняет остальные счета и не побеждает в новом банке")
     func narrowerAnswer() throws {
         let first = transaction("LUNA")
@@ -510,6 +575,8 @@ extension QuickReviewTests {
         let special = try #require(AlwaysRule.make(for: second, categoryID: taxi, existing: [common]))
         let engine = RuleCategorizer(rules: [common, special])
         #expect(engine.apply(to: [first, second, third]).map(\.categoryID) == [cafes, taxi, nil])
+        let split = UncategorizedReview.groups([first, second], rules: [common, special])
+        #expect(split.count == 2 && split.allSatisfy { $0.conflict?.reason == .categories })
     }
 }
 
