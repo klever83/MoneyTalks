@@ -132,8 +132,13 @@ public enum BuiltInRules {
                 rules.append(rule(entry.key, [.merchantContains(text)], priority: merchantPriority, name: "contains:\(text)"))
             }
             for word in entry.words {
-                let priority = ambiguous.contains(word) ? ambiguousPriority : merchantPriority
-                rules.append(rule(entry.key, [.merchantWord(word)], priority: priority, name: "word:\(word)"))
+                // В «Поступление от GREEN CAFE» оба слабых признака должны
+                // исключаться вместе, иначе оставшийся GREEN победит как магазин.
+                let weak = ambiguous.contains(word)
+                var conditions: [CategoryRule.Condition] = [.merchantWord(word)]
+                if weak { conditions.append(.merchantSide(.expense)) }
+                rules.append(rule(entry.key, conditions, priority: weak ? ambiguousPriority : merchantPriority,
+                                  name: "word:\(word)"))
             }
         }
         // 7997 охватывает разные клубы. Спорт выбираем только при явном признаке зала.

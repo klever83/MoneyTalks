@@ -30,7 +30,8 @@ extension BuiltInRulesCoverageTests {
 
     @Test("Название места в поступлении не означает, что это возврат", arguments: [
         "Поступление за аренду от ООО «Бистро»", "Перечисление от AVTOMOYKA NORD",
-        "TRANSPORT PAYBYCARD.BY", "STROYMARKET NOVA", "KAFE LIME", "AZS LIME"
+        "TRANSPORT PAYBYCARD.BY", "STROYMARKET NOVA", "KAFE LIME", "AZS LIME",
+        "Поступление от GREEN CAFE", "KAFE MILA", "Зачисление от SANTA BISTRO"
     ])
     func incomeIsNotRefund(_ raw: String) {
         #expect(key(raw, minor: 10_000) == nil)
@@ -40,12 +41,15 @@ extension BuiltInRulesCoverageTests {
     func refundWithType() throws {
         let home = FinanceCategory.systemID(for: "home")
         #expect(key("Возврат STROYMARKET NOVA", minor: 100) == home)
+        #expect(key("Возврат SHOP GREEN", minor: 100) == FinanceCategory.systemID(for: "groceries"))
+        #expect(key("Возврат GREEN CAFE", minor: 100) == nil)
         let account = Account.ID()
         let batch = UUID()
         let amounts: [Int64] = [-1_000, 500]
         let items: [FinanceTransaction] = amounts.map { minor in
             var payment = FinanceTransaction(
-                accountID: account, bookedAt: .now, amount: Money(minorUnits: minor, currency: .byn),
+                accountID: account, bookedAt: Date(timeIntervalSince1970: minor < 0 ? 1_800_000_000 : 1_800_086_400),
+                amount: Money(minorUnits: minor, currency: .byn),
                 merchantRaw: "STROYMARKET NOVA", source: .imported
             )
             payment.importBatchID = batch
