@@ -263,8 +263,8 @@ extension ImportModelTests {
     }
 
     @Test("Пересчёт после отката сохраняет более позднюю заметку и ответ пользователя",
-          arguments: [false, true])
-    func editDuringRollback(confirmed: Bool) async throws {
+          arguments: [false, true], [false, true])
+    func editDuringRollback(confirmed: Bool, changeSign: Bool) async throws {
         let own = Account(name: "Первый", kind: .card, currency: .byn)
         let other = Account(name: "Второй", kind: .card, currency: .byn)
         let value = Money(minorUnits: -700, currency: .byn)
@@ -281,31 +281,44 @@ extension ImportModelTests {
             batch: batch, accounts: [other], transactions: [credit],
             links: [TransferLink(transactionID: debit.id, pairID: pair)]
         )
-        let categorizer = EditDuringRollback(repository: transactions, session: database.session, confirmed: confirmed)
+        let categorizer = EditDuringRollback(repository: transactions, session: database.session,
+                                              confirmed: confirmed, changeSign: changeSign)
         let model = makeModel(categorizer: categorizer)
         await model.rollback(batch)
         #expect(model.errorMessage == nil)
         #expect(database.session.canRestore)
         let saved = try #require(try await transactions.transactions(TransactionQuery()).first)
         #expect(saved.note == "Новая заметка")
-        #expect(saved.categoryID == FinanceCategory.systemID(for: confirmed ? "gifts" : "groceries"))
-        #expect(saved.categoryEvidence?.userConfirmed == confirmed)
-        #expect(saved.kind == .expense && saved.transferPairID == nil)
+        if changeSign && !confirmed {
+            #expect(saved.categoryID == nil && saved.categoryEvidence == nil)
+        } else {
+            let expected = changeSign ? "salary" : (confirmed ? "gifts" : "groceries")
+            #expect(saved.categoryID == FinanceCategory.systemID(for: expected))
+            #expect(saved.categoryEvidence?.userConfirmed == confirmed)
+        }
+        let kind: FinanceTransaction.Kind = changeSign ? .income : .expense
+        #expect(saved.kind == kind && saved.transferPairID == nil)
     }
 
     private struct EditDuringRollback: TransactionCategorizer {
         let repository: GRDBTransactionRepository
         let session: DatabaseSession
         let confirmed: Bool
+        let changeSign: Bool
 
         func categorize(_ items: [FinanceTransaction]) async throws -> [FinanceTransaction] {
             // Допуск на откат действует и между двумя записями в базу.
             #expect(await !session.canRestore)
             var latest = try #require(items.first)
             latest.note = "Новая заметка"
+            if changeSign {
+                latest.amount = latest.amount.absolute
+                latest.kind = .income
+            }
             if confirmed {
+                let key = changeSign ? "salary" : "gifts"
                 latest = latest.applying(CategoryEvidence(
-                    categoryID: FinanceCategory.systemID(for: "gifts"), reason: .user,
+                    categoryID: FinanceCategory.systemID(for: key), reason: .user,
                     ruleID: CategoryRule.ID(), rulesVersion: nil, userConfirmed: true
                 ))
             }

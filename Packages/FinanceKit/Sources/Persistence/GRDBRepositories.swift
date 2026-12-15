@@ -226,18 +226,24 @@ public struct GRDBTransactionRepository: TransactionRepository {
     public func fillCategories(_ transactions: [FinanceTransaction]) async throws -> Int {
         guard !transactions.isEmpty else { return 0 }
         let now = Date.now
-        let stillPending = Column("categoryID") == nil
-            && Column("categoryLocked") == false
-            && Column("kind") != FinanceTransaction.Kind.transfer.rawValue
-            && deletedAt == nil
         return try await database.write { db in
             var count = 0
             for transaction in transactions {
-                guard let categoryID = transaction.categoryID else { continue }
+                guard let categoryID = transaction.categoryID, !transaction.hasUserCategoryDecision,
+                      transaction.kind != .transfer, transaction.transferPairID == nil, transaction.deletedAt == nil,
+                      let current = try TransactionRecord.fetchOne(db, key: transaction.id.rawValue)?.domain
+                else { continue }
+                // Категоризатор дополняет исходную строку только категорией и
+                // основанием. Сверяем её здесь же до UPDATE. Заметка и время её
+                // правки не участвуют ни в подборе правила, ни в распознавании возврата.
+                var original = transaction
+                original.categoryID = nil
+                original.note = current.note
+                original.updatedAt = current.updatedAt
+                guard current == original else { continue }
                 let evidence = TransactionRecord(transaction).categoryEvidence
                 count += try TransactionRecord
                     .filter(key: transaction.id.rawValue)
-                    .filter(stillPending)
                     .updateAll(
                         db,
                         Column("categoryID").set(to: categoryID.rawValue),
