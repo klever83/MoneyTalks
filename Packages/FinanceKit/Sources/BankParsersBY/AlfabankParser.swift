@@ -46,62 +46,67 @@ public struct AlfabankParser: StatementParser {
                let start = BYDate.date(String(match.1)), let end = BYDate.date(String(match.2)) {
                 period = DateInterval(start: start, end: end.addingTimeInterval(86_399))
             }
-            if opening == nil, let match = text.firstMatch(of: /^Баланс на начало периода (-?[\d ]*\d(?:\.\d+)?) [A-Z]{3}/) {
-                opening = AmountParser.decimal(from: String(match.1))
+            if opening == nil, let match = text.firstMatch(of: /^Баланс на начало периода ([-0-9., ]+) [A-Z]{3}\b/) {
+                opening = StatementAmount.decimal(String(match.1))
             }
-            if closing == nil, let match = text.firstMatch(of: /^Баланс на конец периода (-?[\d ]*\d(?:\.\d+)?) [A-Z]{3}/) {
-                closing = AmountParser.decimal(from: String(match.1))
+            if closing == nil, let match = text.firstMatch(of: /^Баланс на конец периода ([-0-9., ]+) [A-Z]{3}\b/) {
+                closing = StatementAmount.decimal(String(match.1))
             }
             if card == nil, text.hasPrefix("Привязанные карты"), let match = text.firstMatch(of: /\(\d\*+(\d{4})\)/) {
                 card = String(match.1)
             }
         }
         guard let accountCurrency else { throw .missingColumn("Валюта счета") }
-        let tableLines = TableExtractor.tableLines(
-            in: layout,
-            isHeader: Self.isHeaderTail,
-            isFooter: { $0.text.wholeMatch(of: /\d+ \/ \d+/) != nil }
-        ).map(Self.joiningAmounts)
-        guard let boundaries = Self.columnBoundaries(lines, table: tableLines) else { throw .missingTableHeader }
-        let table = TableExtractor.rows(tableLines, boundaries: boundaries) { cells in
-            cells[0].wholeMatch(of: /\d{2}\.\d{2}\.\d{4}/) != nil
+        let pages = layout.pages.map { page in
+            TableExtractor.tableLines(
+                in: TextLayout(pages: [page]),
+                isHeader: Self.isHeaderTail,
+                isFooter: { $0.text.wholeMatch(of: /\d+ \/ \d+/) != nil }
+            ).map(Self.joiningAmounts)
+        }
+        guard let boundaries = Self.columnBoundaries(lines, table: pages.flatMap({ $0 })) else {
+            throw .missingTableHeader
+        }
+        var table = PagedStatementTable(descriptionColumn: 1, centerColumn: 0)
+        for (index, page) in layout.pages.enumerated() {
+            table.append(pages[index], pageIndex: index, page: page, boundaries: boundaries) { cells in
+                cells[0].wholeMatch(of: /\d{2}\.\d{2}\.\d{4}/) != nil
+            }
         }
 
         var rows: [ParsedRow] = []
-        var warnings: [ParseWarning] = []
-        for (index, cells) in table.enumerated() {
+        var warnings = table.warnings
+        for (index, cells) in table.rows.enumerated() {
             guard let postedAt = BYDate.date(cells[0]),
-                  let amount = Self.money(cells[2]), amount.currency == accountCurrency
+                  let amount = StatementAmount.money(cells[2]), amount.currency == accountCurrency
             else {
                 warnings.append(ParseWarning(
                     reason: .unreadableTransaction(number: index + 1, details: cells.joined(separator: " | "))
                 ))
                 continue
             }
-            var note = cells[1]
-            var bookedAt = postedAt
-            // Карточная операция: «20261104 MINSK Покупка товара / …», дата совершения в начале.
-            // В пределах 60 дней год может отличаться максимум на один. Иначе это просто номер.
-            if let match = note.firstMatch(of: /^(\d{4})(\d{2})(\d{2})\s/),
-               note.lowercased().contains(/\b(?:покупка товара|получение услуг|выдача наличных|снятие наличных|возврат покупки)\b/),
-               let year = Int(match.1), abs(year - BYDate.calendar.component(.year, from: postedAt)) <= 1 {
-                if let date = BYDate.date(year: match.1, month: match.2, day: match.3) {
-                    if abs(date.timeIntervalSince(postedAt)) < 60 * 86_400 {
-                        bookedAt = date
-                        note = String(note[match.range.upperBound...])
-                    }
-                } else {
-                    warnings.append(ParseWarning(
-                        reason: .invalidDate(number: index + 1, value: "\(match.1)\(match.2)\(match.3)")
-                    ))
-                    continue
-                }
+            guard let (bookedAt, note) = Self.cardDetails(cells[1], postedAt: postedAt) else {
+                warnings.append(ParseWarning(
+                    reason: .invalidDate(number: index + 1, value: String(cells[1].prefix(8)))
+                ))
+                continue
             }
             var original: Money?
-            if let operation = Self.money(cells[3]), operation.currency != accountCurrency {
+            if let operation = StatementAmount.money(cells[3]), operation.currency != accountCurrency {
                 original = operation
             }
             rows.append(ParsedRow(bookedAt: bookedAt, amount: amount, originalAmount: original, description: note))
+            // Маркер «возврат покупки» мог быть разделён страницами. Старое описание
+            // могло распознаться с другой датой, поэтому разбираем обе версии независимо.
+            if let previous = table.previousCells[index], let last = rows.indices.last,
+               let prior = Self.cardDetails(previous.text, postedAt: postedAt) {
+                rows[last].previousPageBreaks = previous.boundaries
+                rows[last].previousPageDescription = prior.note
+                rows[last].previousPageDate = prior.date
+                // Прежний парсер принимал в сумме по счёту только точку.
+                // Разделитель в соседней колонке валюты покупки не влиял на импорт.
+                rows[last].previouslySkippedAmount = previous.values[2].contains(",")
+            }
         }
 
         if layout.uncertainWords > 0 {
@@ -112,6 +117,8 @@ public struct AlfabankParser: StatementParser {
             if total != closing {
                 warnings.append(ParseWarning(reason: .balanceMismatch(expected: closing, actual: total)))
             }
+        } else {
+            warnings.append(BankParsersBY.noCheckWarning)
         }
 
         return ParsedStatement(
@@ -122,6 +129,26 @@ public struct AlfabankParser: StatementParser {
             rows: rows,
             warnings: warnings
         )
+    }
+
+    private static func cardDetails(_ text: String, postedAt: Date) -> (date: Date, note: String)? {
+        var note = text
+        var bookedAt = postedAt
+        // Карточная операция: «20261104 MINSK Покупка товара / …», дата совершения в начале.
+        // В пределах 60 дней год может отличаться максимум на один. Иначе это просто номер.
+        if let match = note.firstMatch(of: /^(\d{4})(\d{2})(\d{2})\s/),
+           note.lowercased().contains(/\b(?:покупка товара|получение услуг|выдача наличных|снятие наличных|возврат покупки)\b/),
+           let year = Int(match.1), abs(year - BYDate.calendar.component(.year, from: postedAt)) <= 1 {
+            if let date = BYDate.date(year: match.1, month: match.2, day: match.3) {
+                if abs(date.timeIntervalSince(postedAt)) < 60 * 86_400 {
+                    bookedAt = date
+                    note = String(note[match.range.upperBound...])
+                }
+            } else {
+                return nil
+            }
+        }
+        return (bookedAt, note)
     }
 
     /// Последняя строка шапки таблицы: только слова заголовков сумм, заканчивается на «операции».
@@ -167,11 +194,11 @@ public struct AlfabankParser: StatementParser {
         while index < words.count {
             defer { index += 1 }
             guard words[index].text.wholeMatch(of: /[A-Z]{3}/) != nil,
-                  words[index - 1].text.wholeMatch(of: /-?\d+(?:\.\d+)?/) != nil
+                  words[index - 1].text.wholeMatch(of: /-?\d+(?:[.,]\d+)?/) != nil
             else { continue }
             var start = index - 1
             while start > 0,
-                  words[start].text.wholeMatch(of: /\d{3}(?:\.\d+)?/) != nil,
+                  words[start].text.wholeMatch(of: /\d{3}(?:[.,]\d+)?/) != nil,
                   words[start - 1].text.wholeMatch(of: /-?\d{1,3}/) != nil,
                   words[start].frame.minX - words[start - 1].frame.maxX < words[start].frame.height * 0.6 {
                 start -= 1
@@ -183,13 +210,5 @@ public struct AlfabankParser: StatementParser {
             index = start + 1
         }
         return TextLine(words: words)
-    }
-
-    /// `-21.3 BYN`, `1 250.00 USD`
-    private static func money(_ text: String) -> Money? {
-        guard let match = text.wholeMatch(of: /(-?[\d ]*\d(?:\.\d+)?) ([A-Z]{3})/),
-              let value = AmountParser.decimal(from: String(match.1))
-        else { return nil }
-        return Money(value, currency: Currency(code: String(match.2)))
     }
 }

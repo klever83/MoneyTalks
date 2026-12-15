@@ -49,11 +49,11 @@ public struct BelarusbankParser: StatementParser {
                let start = BYDate.date(String(match.1)), let end = BYDate.date(String(match.2)) {
                 period = DateInterval(start: start, end: end.addingTimeInterval(86_399))
             }
-            if let match = text.firstMatch(of: /^Остаток на начало периода: (-?[\d ]+\.\d{2})/) {
-                opening = AmountParser.decimal(from: String(match.1))
+            if let match = text.wholeMatch(of: /Остаток на начало периода: (-?[\d ]+[.,]\d{2})(?: [A-Z]{3})?/) {
+                opening = StatementAmount.decimal(String(match.1))
             }
-            if let match = text.firstMatch(of: /^Остаток на конец периода: (-?[\d ]+\.\d{2})/) {
-                closing = AmountParser.decimal(from: String(match.1))
+            if let match = text.wholeMatch(of: /Остаток на конец периода: (-?[\d ]+[.,]\d{2})(?: [A-Z]{3})?/) {
+                closing = StatementAmount.decimal(String(match.1))
             }
         }
         guard let accountCurrency else { throw .missingColumn("Валюта счета") }
@@ -69,33 +69,42 @@ public struct BelarusbankParser: StatementParser {
 
         // Колонтитулов и текста после таблицы в выписке нет (проверено на реальных выписках),
         // поэтому таблица идёт от шапки до конца каждой страницы.
-        let tableLines = TableExtractor.tableLines(
-            in: layout,
-            isHeader: { $0.text == "по счету" },
-            isFooter: { _ in false }
-        )
+        let pages = layout.pages.map { page in
+            TableExtractor.tableLines(
+                in: TextLayout(pages: [page]),
+                isHeader: { $0.text == "по счету" },
+                isFooter: { _ in false }
+            )
+        }
         // Шапка центрирована и уже данных: длинное «Место» может перейти середину просвета шапки
         // и уехать в «Валюту». Поэтому точные границы — по просветам в данных, если они дают те же
         // колонки, что и шапка (пустая во всей выписке колонка, например, их не даст); иначе по шапке.
         // Порог 3 pt: шире пробела в номере карты (~2 pt), уже самого узкого отступа колонок (~5 pt).
-        let fromData = TableExtractor.columnBoundaries(for: tableLines, minGap: 3)
+        let fromData = TableExtractor.columnBoundaries(for: pages.flatMap { $0 }, minGap: 3)
         // Граница из данных должна лежать между соседними границами шапки: тогда колонки те же.
         let sameColumns = fromData.count == headerBoundaries.count && fromData.indices.allSatisfy { index in
             (index == 0 || fromData[index] > headerBoundaries[index - 1])
                 && (index == fromData.count - 1 || fromData[index] < headerBoundaries[index + 1])
         }
         let boundaries = sameColumns ? fromData : headerBoundaries
-        let table = TableExtractor.rows(tableLines, boundaries: boundaries) { cells in
-            cells[Column.performedAt.rawValue].wholeMatch(of: /\d{2}\.\d{2}\.\d{4}.*/) != nil
+        var table = PagedStatementTable(
+            descriptionColumn: Column.place.rawValue, centerColumn: Column.direction.rawValue,
+            amountColumns: [Column.amount.rawValue, Column.accountAmount.rawValue]
+        )
+        for (index, page) in layout.pages.enumerated() {
+            table.append(pages[index], pageIndex: index, page: page, boundaries: boundaries) { cells in
+                cells[Column.performedAt.rawValue].wholeMatch(of: /\d{2}\.\d{2}\.\d{4}.*/) != nil
+            }
         }
 
         var rows: [ParsedRow] = []
-        var warnings: [ParseWarning] = []
+        var warnings = table.warnings
         var card: String?
-        for (index, cells) in table.enumerated() {
+        for (index, cells) in table.rows.enumerated() {
+            guard !table.uncertainAmountRows.contains(index) else { continue }
             func cell(_ column: Column) -> String { cells[column.rawValue] }
             guard let bookedAt = BYDate.dateTime(cell(.performedAt)),
-                  let magnitude = AmountParser.decimal(from: cell(.accountAmount)),
+                  let magnitude = StatementAmount.wrappedDecimal(cell(.accountAmount)),
                   cell(.direction) == "Приход" || cell(.direction) == "Расход"
             else {
                 warnings.append(ParseWarning(
@@ -112,7 +121,7 @@ public struct BelarusbankParser: StatementParser {
             var original: Money?
             let currencyCode = cell(.currency)
             if currencyCode.wholeMatch(of: /[A-Z]{3}/) != nil, currencyCode != accountCurrency.code,
-               let amount = AmountParser.decimal(from: cell(.amount)) {
+               let amount = StatementAmount.wrappedDecimal(cell(.amount)) {
                 original = Money(sign * abs(amount), currency: Currency(code: currencyCode))
             }
             if card == nil, let match = cell(.card).firstMatch(of: /(\d{4})$/) {
@@ -126,6 +135,11 @@ public struct BelarusbankParser: StatementParser {
                 description: description,
                 mcc: Int(cell(.mcc))
             ))
+            if let previous = table.previousCells[index], let last = rows.indices.last {
+                rows[last].previousPageBreaks = previous.boundaries
+                rows[last].previousPageDescription = [previous.values[Column.name.rawValue], previous.text]
+                    .filter { !$0.isEmpty }.joined(separator: " ")
+            }
         }
 
         if layout.uncertainWords > 0 {
@@ -136,6 +150,8 @@ public struct BelarusbankParser: StatementParser {
             if total != closing {
                 warnings.append(ParseWarning(reason: .balanceMismatch(expected: closing, actual: total)))
             }
+        } else {
+            warnings.append(BankParsersBY.noCheckWarning)
         }
 
         return ParsedStatement(

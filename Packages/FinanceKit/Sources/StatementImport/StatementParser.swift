@@ -86,6 +86,16 @@ public struct ParsedRow: Hashable, Sendable {
     /// Банк ещё не провёл операцию (холд): сумма при проведении может измениться.
     public var isPending: Bool
 
+    /// Только для чтения старых отпечатков при переносе между соседними страницами.
+    /// При новом импорте сохраняется исключительно актуальное описание.
+    package var previousPageDescription: String?
+    package var previousPageBreaks: [Int] = []
+    package var previousPageDate: Date?
+    /// Старая версия не принимала формат суммы в этой ячейке. Это позволяет
+    /// объяснить отсутствие соседа при повторном импорте. Само по себе
+    /// несовпадение описаний или отсутствие строки такого доказательства не даёт.
+    package var previouslySkippedAmount = false
+
     public init(
         bookedAt: Date,
         postedAt: Date? = nil,

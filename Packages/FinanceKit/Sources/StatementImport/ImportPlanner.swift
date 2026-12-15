@@ -202,6 +202,8 @@ public enum ImportPlanner {
                 of: &account, from: statement, earliestTransactionDate: earliestTransactionDate
             )
         }
+        // Исходные ключи нужны каждому банку для проверки точных повторов.
+        // Передаём тот же массив в сверку, не вычисляя хеши повторно.
         let ordered = try ImportDeduplicator.fingerprints(
             for: statement.rows, accountID: account.id, checkCancellation: checkCancellation
         )
@@ -221,8 +223,11 @@ public enum ImportPlanner {
                 existing.insert(fingerprint)
             }
         }
-        let split = try ImportDeduplicator.split(
-            statement.rows, accountID: account.id, existing: existing, checkCancellation: checkCancellation
+        let incomplete = statement.warnings.contains { !$0.isInformational }
+        let accountHistory = accountTransactions.filter { $0.accountID == account.id }
+        let split = try ImportDeduplicator.resolve(
+            statement.rows, accountID: account.id, existing: existing,
+            incomplete: incomplete, accountHistory: accountHistory, initial: ordered, checkCancellation: checkCancellation
         )
         var imported = try split.new.map { row, fingerprint in
             try checkCancellation?()
@@ -247,25 +252,32 @@ public enum ImportPlanner {
 
         // Холды: проведённые строки заменяют сохранённые холды, а холды старой выписки,
         // уже сохранённые проведёнными, не импортируются.
+        let exactOnly: Set<FinanceTransaction.ID> = split.previousStatus.isEmpty ? [] : Set(imported.compactMap { item in
+            guard let key = item.fingerprint, split.previousStatus[key]?.exactOnly == true else { return nil }
+            return item.id
+        })
         // Если строка могла пропасть, соседняя покупка на ту же сумму не доказывает
         // проведение холда. Не снимаем его ни по совпадению, ни по давности.
-        let complete = statement.warnings.allSatisfy(\.isInformational)
         let holds = try HoldMatcher.resolve(
-            new: imported,
-            existing: accountTransactions.filter { $0.accountID == account.id },
-            statementFingerprints: statementFingerprints,
+            new: split.previousStatus.isEmpty ? imported : imported.map(split.forHoldMatching),
+            existing: accountHistory,
+            statementFingerprints: split.fingerprints,
             period: statement.period,
-            incomplete: !complete,
-            checkCancellation: checkCancellation
+            incomplete: incomplete || split.deferredCount > 0,
+            exactOnly: exactOnly, checkCancellation: checkCancellation
         )
         try checkCancellation?()
         imported.removeAll { holds.alreadyPosted.contains($0.id) }
         var statement = statement
-        if !holds.deferred.isEmpty {
+        let deferredCount = holds.deferred.count + split.deferredCount
+        if deferredCount > 0 {
             // До полной выписки не списываем сумму второй раз и не удаляем старый холд.
             // Отложенные строки не получают отпечатка и доступны при повторном импорте.
             imported.removeAll { holds.deferred.contains($0.id) }
-            statement.warnings.append(ParseWarning(reason: .deferredHolds(count: holds.deferred.count)))
+            let reason: ParseWarning.Reason = split.deferredCount > 0
+                ? .deferredTransactions(count: deferredCount)
+                : .deferredHolds(count: deferredCount)
+            statement.warnings.append(ParseWarning(reason: reason))
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false
         }
@@ -383,7 +395,7 @@ public enum ImportPlanner {
             updatedTransactions: updatedTransactions,
             duplicates: split.duplicates.count + holds.alreadyPosted.count,
             postingCandidates: candidates,
-            statementFingerprints: bank.hasOverlappingFormats ? statementFingerprints : [],
+            statementFingerprints: statementFingerprints,
             excludedPostings: skipped,
             proposedOpeningBalance: proposedOpeningBalance,
             links: links.sorted { $0.outgoing.bookedAt > $1.outgoing.bookedAt },
