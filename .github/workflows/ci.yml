@@ -27,7 +27,7 @@ jobs:
         run: xcodebuild -version
       - name: Проверить фиксацию зависимостей и отсутствие выписок
         run: python3 Scripts/check_repository.py
-      - name: Тесты скрипта локализации
+      - name: Тесты скриптов проверки сборки
         run: python3 -B -m unittest discover -s Scripts
       - name: Тесты FinanceKit без замеров аналитики
         run: swift test --package-path Packages/FinanceKit --force-resolved-versions --skip "$BENCHMARK_SUITE"
@@ -59,3 +59,5 @@ jobs:
           CODE_SIGNING_ALLOWED=NO
       - name: Проверить строки приложения и модулей FinanceKit
         run: python3 Scripts/check_localization.py "$RUNNER_TEMP/MoneyTalksBuild"
+      - name: Проверить манифест конфиденциальности приложения
+        run: python3 -B Scripts/check_privacy.py "$RUNNER_TEMP/MoneyTalksBuild/Build/Products/Debug-iphonesimulator/MoneyTalks.app"
