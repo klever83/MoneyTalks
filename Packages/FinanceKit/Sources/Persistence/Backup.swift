@@ -115,6 +115,8 @@ extension AppDatabase {
     }
 
     /// Проверяем Swift-типы по одной записи и согласованность подсказки с партией.
+    /// Для каждого ключа допустима одна партия. Игнорируем регистр только у кода валюты,
+    /// сохраняя проверку точности, банка, получателя и формата исходной маски.
     /// Маска нового счёта обязана совпасть с исходной. У ранее созданного счёта
     /// карта и договор могут отличаться, если пользователь явно подтвердил связь.
     /// Для действующих счетов сверяем допустимость полного остатка тем же расчётом,
@@ -155,10 +157,17 @@ extension AppDatabase {
             SELECT 1 FROM importAccountHints h JOIN importBatches b ON b.id = h.batchID
             JOIN accounts a ON a.id = b.accountID
             WHERE b.rolledBackAt IS NOT NULL OR a.deletedAt IS NOT NULL OR a.kind = 'cash'
-                OR a.bankID IS NOT h.bankID OR a.currencyCode != h.currencyCode OR a.currencyDigits != 2
+                OR a.bankID IS NOT h.bankID OR a.currencyCode COLLATE NOCASE != h.currencyCode OR a.currencyDigits != 2
                 OR (b.createdAccount = 1 AND (b.createdAccountSource IS NOT h.source
                     OR a.maskedNumber IS NOT ('•• ' || h.digits)))
             LIMIT 1
+            """) == nil else { throw BackupError.notBackup }
+
+        // Первичный ключ v20 различает byn и BYN, а при выборе счёта это одна подсказка.
+        guard try Int.fetchOne(db, sql: """
+            SELECT 1 FROM importAccountHints
+            GROUP BY bankID, currencyCode COLLATE NOCASE, source, digits
+            HAVING COUNT(*) > 1 LIMIT 1
             """) == nil else { throw BackupError.notBackup }
     }
 }
