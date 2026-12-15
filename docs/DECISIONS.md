@@ -295,3 +295,17 @@ SQLite может вернуть `REAL` при сложении и прерва�
 [Границы сумм и восстановление](../Packages/FinanceKit/Tests/PersistenceTests/BackupTests.swift) ·
 [Запуск и проверка пар переводов](../Packages/FinanceKit/Tests/PersistenceTests/BackupRecoveryTests.swift) ·
 [Повтор PDF Беларусбанка и сверка стыков](../Packages/FinanceKit/Tests/BankParsersBYTests/StatementWrapTests.swift).
+
+## 2026-12-15 · Точность ручного ввода
+
+При вводе суммы или остатка проверяем точность валюты и допустимый диапазон до
+перевода в целые минимальные единицы. Вставка большого числа может дать сумму с другим
+знаком или потерять старшие цифры. Сохраняем только значения, для которых представим
+и противоположный знак. Это важно при смене расхода на доход и при редактировании.
+В формах операций сумма должна быть ненулевой. Пустое поле при создании счёта
+по-прежнему допустимо, а при редактировании сохраняет прежний остаток.
+
+Проверки [Money](../Packages/FinanceKit/Tests/DomainTests/MoneyTests.swift) и
+[ручного ввода](../Packages/FinanceKit/Tests/DesignSystemTests/AmountInputTests.swift)
+покрывают обе границы и разную точность валют. Округление при пересчёте по курсу
+выполняется отдельно. См. [#166](https://github.com/klever83/MoneyTalks/issues/166).

@@ -98,7 +98,11 @@ final class AccountsViewModel {
 
     /// У нового счёта введённый остаток становится начальным. Форма закрывается только после записи.
     func add(name: String, kind: Account.Kind, currency: Currency, balance: Decimal?) async -> Bool {
-        let opening = balance.map { Money($0, currency: currency) }
+        let opening = balance.flatMap { Money(exactly: $0, currency: currency) }
+        guard balance == nil || opening != nil else {
+            errorMessage = AmountInput.invalidMessage
+            return false
+        }
         do {
             try await repository.save(Account(name: name, kind: kind, currency: currency, openingBalance: opening))
             return true
@@ -125,6 +129,9 @@ final class AccountsViewModel {
             return true
         } catch AccountEditError.changed {
             errorMessage = String(localized: "Данные счёта изменились. Проверьте их перед сохранением.")
+            return false
+        } catch MoneyError.outOfRange {
+            errorMessage = String(localized: "Начальный остаток с учётом операций слишком велик. Проверьте сумму.")
             return false
         } catch MoneyError.currencyMismatch(let first, let second) {
             errorMessage = String(localized: "Валюты не совпадают (\(first.code) и \(second.code)). Проверьте остаток по счёту.")
@@ -433,7 +440,7 @@ package struct AddAccountForm: View {
     }
 
     private var balance: Decimal? {
-        AmountInput.parse(balanceText, allowsNegative: true)
+        AmountInput.parse(balanceText, allowsNegative: true, currency: currency)
     }
 
     private var canSave: Bool {
@@ -455,6 +462,9 @@ package struct AddAccountForm: View {
             }
             Section {
                 BalanceField(title: "Остаток", text: $balanceText)
+                if !balanceText.isEmpty && balance == nil {
+                    Text(AmountInput.invalidMessage).foregroundStyle(.red)
+                }
             } footer: {
                 Text("Сколько сейчас на счёте. Можно оставить пустым и задать позже.")
             }
@@ -470,12 +480,12 @@ package struct AddAccountForm: View {
             }
             ToolbarItem(placement: .confirmationAction) {
                 Button("Сохранить") {
-                    guard !isSaving else { return }
+                    guard !isSaving, canSave else { return }
+                    let submittedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
                     isSaving = true
-                    Task {
+                    Task { [kind, currency, balance] in
                         let saved = await model.add(
-                            name: name.trimmingCharacters(in: .whitespaces),
-                            kind: kind, currency: currency, balance: balance
+                            name: submittedName, kind: kind, currency: currency, balance: balance
                         )
                         isSaving = false
                         if saved { dismiss() }
@@ -534,6 +544,10 @@ private struct EditAccountForm: View {
                 Section {
                     BalanceField(title: "Текущий остаток", text: balanceText)
                         .disabled(knownBalance == nil)
+                    if let text = draft.enteredBalance, !text.isEmpty,
+                       AmountInput.money(text, currency: draft.original.currency, allowsNegative: true) == nil {
+                        Text(AmountInput.invalidMessage).foregroundStyle(.red)
+                    }
                     if model.accountState == .failed || model.balanceReadFailed {
                         AccountReadRetry(model: model)
                     } else if model.accountState == .ready && current == nil {

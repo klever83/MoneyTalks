@@ -42,6 +42,19 @@ public struct Money: Hashable, Codable, Sendable {
         self.currency = currency
     }
 
+    /// Точная сумма ручного ввода, без округления или усечения старших цифр.
+    ///
+    /// Проверяем диапазон до преобразования в Int64. В нём должны помещаться оба
+    /// знака, поскольку форма расхода меняет знак, а при правке нужен модуль.
+    /// Принимаем ту же точность валюты (0…4), что и проверка резервной копии.
+    package init?(exactly value: Decimal, currency: Currency) {
+        guard !value.isNaN, (0...4).contains(currency.minorUnitDigits) else { return nil }
+        let limit = Decimal(Int64.max) / Self.scale(for: currency)
+        guard value >= -limit, value <= limit else { return nil }
+        self.init(value, currency: currency)
+        guard decimalValue == value else { return nil }
+    }
+
     /// Создаёт начальное значение для суммирования в выбранной валюте.
     public static func zero(_ currency: Currency) -> Money {
         Money(minorUnits: 0, currency: currency)
