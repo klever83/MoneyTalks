@@ -92,6 +92,7 @@ extension ImportModelTests {
             (.pendingTransactions(count: 4, earliest: date), "pending: 4"),
             (.deferredHolds(count: 5), "deferred (5)"),
             (.unassignedFragment(page: 4), "Page 4."),
+            (.unassignedAmount(page: 2), "The adjacent rows were skipped."),
             (.deferredTransactions(count: 2), "deferred (2)"),
         ]
         for (reason, fragment) in cases {

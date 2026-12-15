@@ -309,6 +309,92 @@ struct StatementWrapTests {
         return (account, Set(previous), hold)
     }
 
+    @Test("Альфа восстанавливает остаток после пропуска суммы с запятой с обеих сторон стыка",
+          arguments: [1, 2])
+    func previousSkippedAlfa(_ missing: Int) throws {
+        var pdf = fixture(.alfabank, .pageWrap)
+        for i in pdf.pages[0].indices where pdf.pages[0][i].text.contains("периода") {
+            pdf.pages[0][i].text = pdf.pages[0][i].text.replacingOccurrences(of: ".", with: ",")
+        }
+        let page = missing - 1
+        let amount = try #require(pdf.pages[page].firstIndex { $0.x == 461 && $0.y == (page == 0 ? 720 : 110) })
+        pdf.pages[page][amount].text = pdf.pages[page][amount].text.replacingOccurrences(of: ".", with: ",")
+        let file = try parse(pdf, bank: .alfabank)
+        try #require(file.rows.count == 3 && file.warnings.isEmpty)
+        let bank = AlfabankParser().bank
+        var account = ImportPlanner.proposedAccount(for: file, bank: bank)
+        // Прежний парсер не прочитал ни начальный, ни конечный остаток.
+        account.openingBalance = .zero(.byn)
+        var old = file.rows
+        old[1].description = "EAST"
+        old[2].description = "PART-EAST SOUTH PART-SOUTH"
+        old.remove(at: missing)
+        let history = zip(old, ImportDeduplicator.fingerprints(for: old, accountID: account.id)).map { row, key in
+            FinanceTransaction(accountID: account.id, bookedAt: row.bookedAt, amount: row.amount,
+                               merchantRaw: row.description, source: .imported, fingerprint: key)
+        }
+        func plan(_ saved: [FinanceTransaction]) -> ImportPlan {
+            ImportPlanner.plan(
+                statement: file, bank: bank, account: account, isNewAccount: false,
+                existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: [account],
+                earliestTransactionDate: saved.map(\.bookedAt).min(), recentTransactions: [],
+                accountTransactions: saved, walletName: "Наличные"
+            )
+        }
+        let updated = plan(history)
+        #expect(updated.duplicates == 2 && updated.updatesOpeningBalance)
+        #expect(updated.statement.warnings.isEmpty)
+        #expect(updated.newTransactions.map(\.merchantRaw) == [file.rows[missing].description])
+        account = updated.account
+        let active = history + updated.transactionsToSave
+        #expect(active.reduce(account.openingBalance.minorUnits) { $0 + $1.amount.minorUnits } == 11_232)
+        let replay = plan(active)
+        #expect(!replay.hasChanges && replay.duplicates == 3 && replay.statement.warnings.isEmpty)
+    }
+
+    @Test("Старое описание на стыке страниц не заменяет точный отпечаток банковского канала",
+          arguments: [false, true], [false, true])
+    func previousChannel(incomingHold: Bool, exchanged: Bool) throws {
+        var pdf = fixture(.bnb, .pageWrap)
+        let amount = try #require(pdf.pages[1].firstIndex { $0.x == 379 && $0.y == 769 })
+        pdf.pages[1][amount].text = "12,34"
+        var file = try parse(pdf, bank: .bnb)
+        let bank = BankParsersBY.bnb
+        let account = ImportPlanner.proposedAccount(for: file, bank: bank)
+        file.rows[2].description = "MOBILE BANK"
+        file.rows[2].previousPageDescription = "PART-EAST MOBILE BANK"
+        file.rows[2].mcc = 6011
+        file.rows[2].isPending = incomingHold
+        file.rows[2].amount = Money(minorUnits: -3498, currency: .byn)
+        file.rows[2].originalAmount = Money(-10, currency: Currency(code: "EUR"))
+        file.closingBalance = Money(minorUnits: 7735, currency: .byn)
+        var old = file.rows[2]
+        old.description = try #require(old.previousPageDescription)
+        old.isPending.toggle()
+        if exchanged { old.amount = Money(minorUnits: -3510, currency: .byn) }
+        let rows = [file.rows[0], old]
+        let saved = zip(rows, ImportDeduplicator.fingerprints(for: rows, accountID: account.id)).map { row, key in
+            FinanceTransaction(accountID: account.id, bookedAt: row.bookedAt, amount: row.amount,
+                               originalAmount: row.originalAmount, merchantRaw: row.description, mcc: row.mcc,
+                               source: .imported, fingerprint: key, isPending: row.isPending)
+        }
+        var active = saved
+        active[1].note = "Заметка только к исходному платежу"
+        for attempt in 0...1 {
+            let plan = ImportPlanner.plan(
+                statement: file, bank: bank, account: account, isNewAccount: false,
+                existingFingerprints: Set(active.compactMap(\.fingerprint)), existingAccounts: [account],
+                earliestTransactionDate: active[0].bookedAt, recentTransactions: [], accountTransactions: active,
+                walletName: "Наличные"
+            )
+            #expect(plan.supersededHolds.isEmpty)
+            #expect(plan.newTransactions.map(\.merchantRaw) == (attempt == 0 ? ["EAST PART-EAST"] : []))
+            #expect(plan.statement.warnings.contains { $0.reason == .deferredTransactions(count: 1) })
+            #expect(plan.walletTransactions.isEmpty)
+            active += plan.transactionsToSave
+        }
+    }
+
     @Test("Пропуск зачисления прежним парсером не мешает проведению соседнего холда",
           arguments: [false, true], [false, true])
     func previousSkippedCredit(_ comma: Bool, exchanged: Bool) throws {
@@ -947,10 +1033,10 @@ struct StatementWrapTests {
     }
 
     @Test("Белинвестбанк не дублирует прежнее зачисление, когда старый импорт пропустил соседа",
-          arguments: [false, true], [false, true])
-    func previousSkippedNeighbor(_ noReference: Bool, blocked: Bool) throws {
+          arguments: [false, true], [0, 1, 2, 3])
+    func previousSkippedNeighbor(_ noReference: Bool, blocked: Int) throws {
         var pdf = fixture(.belinvestbank, .pageWrap)
-        if blocked {
+        if blocked == 1 {
             let first = BelinvestbankParserTests.card().pages[0].filter { $0.y >= 236 && $0.y < 279 }
             for var word in first {
                 word.y += 95
@@ -963,10 +1049,24 @@ struct StatementWrapTests {
         let amount = try #require(pdf.pages[1].firstIndex { $0.x == 390 && $0.y == 76 })
         pdf.pages[1][amount].text = "-0.01/"
         pdf.text("0.00 BYN", x: 390, y: 90)
+        if blocked >= 2 {
+            // До первого проведённого платежа на втором листе могут быть блокировки.
+            let count = blocked - 1
+            for i in pdf.pages[1].indices where (76..<160).contains(pdf.pages[1][i].y) {
+                pdf.pages[1][i].y += CGFloat(count) * 55
+            }
+            let first = BelinvestbankParserTests.card().pages[0].filter { $0.y >= 236 && $0.y < 279 }
+            for index in 0..<count {
+                for var word in first {
+                    word.y += CGFloat(index) * 55 - 160
+                    pdf.pages[1].append(word)
+                }
+            }
+        }
         let file = try parse(pdf, bank: .belinvestbank)
         try #require(file.rows.count == 3)
         #expect(file.rows[1].description == "EAST PART-EAST" && file.rows[1].bankReference == nil)
-        #expect(file.warnings.contains { !$0.isInformational } == blocked)
+        #expect(file.warnings.contains { !$0.isInformational } == (blocked != 0))
         let bank = BankParsersBY.belinvestbank
         // При пропуске строки прежняя версия не вычисляла остатки по цепочке.
         var old = file
@@ -1217,6 +1317,60 @@ struct StatementWrapTests {
         let statement = try parse(pdf, bank: .alfabank)
         #expect(statement.rows.first?.description == "MINSK Покупка товара / получение услуг SHOP TEST")
         #expect(statement.warnings.isEmpty)
+    }
+
+    @Test("У Беларусбанка фрагмент суммы на другом листе не становится частью соседнего платежа",
+          arguments: ["4", "34"])
+    func splitBelarusbankAmount(_ fragment: String) throws {
+        var pdf = fixture(.belarusbank, .pageWrap)
+        let amount = try #require(pdf.pages[0].firstIndex { $0.x == 512 && $0.y == 786 })
+        pdf.pages[0][amount].text = fragment == "4" ? "12.3" : "12."
+        pdf.text(fragment, x: 512, y: 94, .right)
+        let file = try parse(pdf, bank: .belarusbank)
+        #expect(file.rows.map(\.description) == ["Оплата NORTH PART-NORTH"])
+        #expect(file.warnings.contains { !$0.isInformational && $0.reason == .unassignedAmount(page: 2) })
+    }
+
+    @Test("БНБ без шапки раньше пропускал покупку с запятой в сумме операции или остатке",
+          arguments: [4, 6])
+    func previousSkippedBNB(_ column: Int) throws {
+        var pdf = fixture(.bnb, .pageWrap)
+        pdf.pages[2].removeAll { $0.y < 90 }
+        let closing = try #require(pdf.pages[0].firstIndex { $0.x == 249 && $0.y == 735 })
+        pdf.pages[0][closing].text = "124.67 BYN"
+        for i in pdf.pages[2].indices {
+            var word = pdf.pages[2][i]
+            word.text = word.text.replacingOccurrences(of: "03.10.2026", with: "02.10.2026")
+                .replacingOccurrences(of: "SOUTH", with: "EAST")
+            if word.x == 325 && word.y == 120 { word.text = column == 4 ? "12,34" : "12.34" }
+            if word.x == 379 && word.y == 120 { word.text = "12.34" }
+            if word.x == 416 && word.y == 120 { word.text = column == 6 ? "124,67 BYN" : "124.67" }
+            pdf.pages[2][i] = word
+        }
+        let file = try parse(pdf, bank: .bnb)
+        try #require(file.rows.count == 3 && file.warnings.isEmpty)
+        let bank = BankParsersBY.bnb
+        let account = ImportPlanner.proposedAccount(for: file, bank: bank)
+        var old = Array(file.rows.prefix(2))
+        old[1].description = "EAST"
+        let hashes = ImportDeduplicator.fingerprints(for: old, accountID: account.id)
+        let history = zip(old, hashes).map { row, key in
+            FinanceTransaction(accountID: account.id, bookedAt: row.bookedAt, amount: row.amount,
+                               merchantRaw: row.description, mcc: row.mcc, source: .imported, fingerprint: key)
+        }
+        func plan(_ saved: [FinanceTransaction]) -> ImportPlan {
+            ImportPlanner.plan(
+                statement: file, bank: bank, account: account, isNewAccount: false,
+                existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: [account],
+                earliestTransactionDate: saved[0].bookedAt, recentTransactions: [], accountTransactions: saved,
+                walletName: "Наличные"
+            )
+        }
+        let first = plan(history)
+        #expect(first.newTransactions.map(\.merchantRaw) == ["EAST PART-EAST"])
+        #expect(first.statement.warnings.isEmpty)
+        let replay = plan(history + first.transactionsToSave)
+        #expect(!replay.hasChanges && replay.duplicates == 3 && replay.statement.warnings.isEmpty)
     }
 
     @Test("БНБ сохраняет хвост описания и без повторной шапки")

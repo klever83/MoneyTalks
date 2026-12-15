@@ -41,6 +41,13 @@ public enum HoldMatcher {
         }
     }
 
+    /// У канала одна подпись обслуживает разных получателей. Когда разбор
+    /// переноса изменил имя или номер повтора, восстановленный ключ не является
+    /// доказательством того, что это одно и то же поручение.
+    static func isChannel(_ name: String, key: String? = nil) -> Bool {
+        MerchantNormalizer.channelKeys.contains(key ?? MerchantNormalizer.key(name))
+    }
+
     /// Проверяет счёт, знак, сумму в валюте счёта или покупки, дату в пределах окна
     /// и описание. Два известных MCC должны совпадать.
     /// Если хотя бы одна строка относится к банковскому каналу, нужен точный отпечаток
@@ -75,9 +82,8 @@ public enum HoldMatcher {
         // Разные пробелы могут дать разные ключи при одинаковом описании выше.
         // У канала MCC 6010/6011 не позволяет отличить два платежа на одну сумму.
         let key = MerchantNormalizer.key(hold.merchantRaw)
-        let postedKey = hold.merchantRaw == posted.merchantRaw ? key : MerchantNormalizer.key(posted.merchantRaw)
-        guard !MerchantNormalizer.channelKeys.contains(key),
-              !MerchantNormalizer.channelKeys.contains(postedKey) else { return false }
+        guard !isChannel(hold.merchantRaw, key: key),
+              hold.merchantRaw == posted.merchantRaw || !isChannel(posted.merchantRaw) else { return false }
         return !key.isEmpty || CashWithdrawals.isCashOperation(hold)
     }
 

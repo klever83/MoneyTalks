@@ -63,6 +63,7 @@ public struct BNBBankParser: StatementParser {
         guard let accountCurrency else { throw .missingColumn("Валюта счёта") }
 
         var table = PagedStatementTable(descriptionColumn: 3, amountColumns: [4, 5])
+        var withoutHeader = Set<Int>()
         var warnings: [ParseWarning] = []
         var lastBoundaries: [CGFloat]?
         for (index, page) in layout.pages.enumerated() {
@@ -91,6 +92,8 @@ public struct BNBBankParser: StatementParser {
                         let cells = TableExtractor.cells(of: line, boundaries: boundaries)
                         return !cells[3].isEmpty && cells.indices.allSatisfy { $0 == 3 || cells[$0].isEmpty }
                     }
+                    let start = table.rows.count
+                    withoutHeader.formUnion(start..<(start + continuation.rows.count))
                     table.appendPage(
                         continuation.rows, prefix: Array(prefix.reversed()), body: lines[above.startIndex..<body.endIndex],
                         pageIndex: index, page: page, boundaries: boundaries, previousIncludedPrefix: false
@@ -141,8 +144,11 @@ public struct BNBBankParser: StatementParser {
             if let previous = table.previousCells[index], let last = rows.indices.last {
                 rows[last].previousPageBreaks = previous.boundaries
                 rows[last].previousPageDescription = description(of: previous.values)
-                // Предыдущая версия распознавала в сумме по счёту только точку.
+                // Без шапки прежний парсер проверял сразу три денежные колонки.
+                // С шапкой запятая в сумме покупки не мешала прочитать списание.
+                let commaInDetails = previous.values[4].contains(",") || previous.values[6].contains(",")
                 rows[last].previouslySkippedAmount = previous.values[5].contains(",")
+                    || (withoutHeader.contains(index) && commaInDetails)
             }
         }
 

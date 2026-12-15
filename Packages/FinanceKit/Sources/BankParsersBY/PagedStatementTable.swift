@@ -10,6 +10,9 @@ struct PagedStatementTable {
     private var pageEndingAtBottom: (index: Int, number: PrintedNumber?)?
     /// Для сверки со старым импортом восстанавливаем обе ячейки на границе листов.
     private(set) var previousCells: [Int: (boundaries: [Int], text: String, values: [String])] = [:]
+    /// Нераспределённая часть суммы могла изменить обе соседние строки.
+    /// Пропускаем их до получения выписки с цельными суммами.
+    private(set) var uncertainAmountRows = Set<Int>()
     private(set) var rows: [[String]] = []
     private(set) var warnings: [ParseWarning] = []
 
@@ -83,7 +86,21 @@ struct PagedStatementTable {
                 }
             }
             if !attached {
-                warnings.append(ParseWarning(reason: .unassignedFragment(page: pageIndex + 1)))
+                let amountFragment = !amountColumns.isEmpty && prefix.contains { line in
+                    let cells = TableExtractor.cells(of: line, boundaries: boundaries)
+                    return amountColumns.contains { cells[$0].contains(/[0-9+−-]/) }
+                }
+                if amountFragment, centerColumn != nil {
+                    // Пример на стыке листов — «12.3», «4» и «0.01».
+                    // Ни 12.30, ни соседнее «4 0.01» нельзя принять за подтверждённую сумму.
+                    if let last = rows.indices.last, pageEndingAtBottom?.index == pageIndex - 1 {
+                        uncertainAmountRows.insert(last)
+                    }
+                    if !local.isEmpty { uncertainAmountRows.insert(rows.count) }
+                    warnings.append(ParseWarning(reason: .unassignedAmount(page: pageIndex + 1)))
+                } else {
+                    warnings.append(ParseWarning(reason: .unassignedFragment(page: pageIndex + 1)))
+                }
             }
         }
 

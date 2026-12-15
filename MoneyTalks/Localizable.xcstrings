@@ -2012,6 +2012,16 @@
         }
       }
     },
+    "Страница %lld. Часть суммы оказалась между двумя операциями. Соседние строки пропущены. Проверьте выписку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Page %lld. Part of an amount appeared between transactions. The adjacent rows were skipped. Check the statement."
+          }
+        }
+      }
+    },
     "Строка %lld: %@": {
       "localizations": {
         "en": {

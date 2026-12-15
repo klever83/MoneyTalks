@@ -103,6 +103,9 @@ public struct AlfabankParser: StatementParser {
                 rows[last].previousPageBreaks = previous.boundaries
                 rows[last].previousPageDescription = prior.note
                 rows[last].previousPageDate = prior.date
+                // Прежний парсер принимал в сумме по счёту только точку.
+                // Разделитель в соседней колонке валюты покупки не влиял на импорт.
+                rows[last].previouslySkippedAmount = previous.values[2].contains(",")
             }
         }
 

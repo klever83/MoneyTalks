@@ -101,6 +101,7 @@ public struct BelarusbankParser: StatementParser {
         var warnings = table.warnings
         var card: String?
         for (index, cells) in table.rows.enumerated() {
+            guard !table.uncertainAmountRows.contains(index) else { continue }
             func cell(_ column: Column) -> String { cells[column.rawValue] }
             guard let bookedAt = BYDate.dateTime(cell(.performedAt)),
                   let magnitude = StatementAmount.wrappedDecimal(cell(.accountAmount)),

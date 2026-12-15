@@ -92,11 +92,18 @@ public struct BelinvestbankParser: StatementParser {
         var skippedOperation = false
         /// Остаток после операции и её полная сумма (с комиссией), по порядку выписки.
         var chain: [(balance: Decimal, total: Decimal)] = []
+        // Обе версии пропускают блокировки. Если они стоят первыми на
+        // новом листе, парой для сверки остаётся ближайшая проведённая операция.
+        var afterBlocked: [Int] = []
         for (index, cells) in table.rows.enumerated() {
             if cells[10].replacingOccurrences(of: " ", with: "").hasPrefix("ЗАБЛОКИРОВ") {
+                if let before = table.previousCells[index - 1], let current = table.previousCells[index] {
+                    afterBlocked.append(contentsOf: current.boundaries.filter(before.boundaries.contains))
+                }
                 blocked += 1
                 continue
             }
+            defer { afterBlocked.removeAll() }
             guard let bookedAt = Self.dateTime(cells[0]),
                   let (amount, fee) = Self.amountAndFee(cells[8], currency: accountCurrency),
                   let balance = Self.balance(cells[9], currency: accountCurrency)
@@ -137,17 +144,20 @@ public struct BelinvestbankParser: StatementParser {
             }
             // При отсутствии кода авторизации отпечаток зависит от текста
             // места. Сопоставляем и отдельную комиссию той же операции.
-            if let previous = table.previousCells[index] {
-                let oldPlace = previous.text
+            let previous = table.previousCells[index]
+            let breaks = afterBlocked + (previous?.boundaries ?? [])
+            if !breaks.isEmpty {
+                let oldPlace = previous?.text ?? place
+                let values = previous?.values ?? cells
                 let old = type == "Покупка" ? oldPlace
                     : [type, oldPlace].filter { !$0.isEmpty }.joined(separator: " ")
                 // Перенос у разделителя, пробелы в числе и десятичная
                 // запятая не проходили проверку суммы в прежней версии.
-                let skipped = previous.values[8].wholeMatch(of: /-?\d+(?:\.\d+)?\/-?\d+(?:\.\d+)?(?: [A-Z]{3})?/) == nil
-                    || previous.values[9].wholeMatch(of: /-?\d+(?:\.\d+)?(?: [A-Z]{3})?/) == nil
+                let skipped = values[8].wholeMatch(of: /-?\d+(?:\.\d+)?\/-?\d+(?:\.\d+)?(?: [A-Z]{3})?/) == nil
+                    || values[9].wholeMatch(of: /-?\d+(?:\.\d+)?(?: [A-Z]{3})?/) == nil
                 for offset in first..<rows.count {
                     rows[offset].previouslySkippedAmount = skipped
-                    rows[offset].previousPageBreaks = previous.boundaries
+                    rows[offset].previousPageBreaks = breaks
                     rows[offset].previousPageDescription = offset == first ? old : "Комиссия: \(old)"
                 }
             }
