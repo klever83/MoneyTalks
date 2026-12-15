@@ -45,9 +45,17 @@ public struct ImportPlan: Sendable {
     package let statementFingerprints: Set<String>
     /// Явно исключённые строки. Их отпечатки сохраняются отдельно от платежей.
     package let excludedPostings: [FinanceTransaction]
-    /// Предложение при проверенном полном повторе или частичном пересечении форматов.
+    /// Предложение при проверенном полном повторе или частичном пересечении выписок.
     /// В запись попадает только с отдельного согласия на замену начального остатка.
-    package let proposedOpeningBalance: Money?
+    package private(set) var proposedOpeningBalance: Money?
+
+    /// Периоды могут пересекаться и до первого проведения. Когда история партий
+    /// подтвердила пересечение, автоматическая замена становится отдельным выбором.
+    package mutating func requireOpeningBalanceConsent() {
+        guard updatesOpeningBalance, proposedOpeningBalance == nil else { return }
+        proposedOpeningBalance = account.openingBalance
+        useProposedOpeningBalance(false)
+    }
 
     /// Начальный остаток и данные для отката меняются вместе, иначе отмена
     /// партии могла бы вернуть сумму, которой на счёте до импорта не было.
@@ -60,7 +68,8 @@ public struct ImportPlan: Sendable {
 
     public var links: [ImportLink]
     /// Начальный остаток меняется только для выписки, начинающейся не позже
-    /// первой операции счёта. При полном повторе нужно отдельное согласие.
+    /// начала учтённой истории. При полном повторе и частичном пересечении
+    /// по дате проведения нужно отдельное согласие.
     public var updatesOpeningBalance = false
     /// Начальный остаток счёта до замены: партия хранит его, чтобы откат импорта вернул прежний.
     public var previousOpeningBalance: Money?
@@ -170,8 +179,9 @@ public enum ImportPlanner {
     ///     Ограничение периодом выписки нарушит проверку снимка при сохранении.
     ///   - confirmedPostings: ранее подтверждённые описания тех же платежей из других выписок.
     ///   - existingAccounts: все счета приложения (для кошельков наличных).
-    ///   - earliestTransactionDate: дата самой ранней неудалённой операции выбранного счёта,
-    ///     `nil`, если операций нет. Нужна, чтобы взять начальный остаток из более ранней выписки.
+    ///   - earliestTransactionDate: начало всей действующей истории счёта или `nil`, если он пуст.
+    ///     Для банка с `usesPostingDatesForBalance` передайте минимум из `postingHistory`,
+    ///     для остальных банков используйте `earliestBookedAt`. Окно поиска пар его не ограничивает.
     ///   - deletedAccountIDs: удалённые счета: их идентификаторы новым кошелькам не достаются.
     ///   - recentTransactions: сохранённые операции всех счетов за период выписки с запасом
     ///     в окно поиска переводов: с ними ищутся пары для новых строк.
@@ -180,6 +190,8 @@ public enum ImportPlanner {
     ///     холды. При полном повторе состав выписки подтверждают только действующие операции.
     ///     На совпавшее проведение до поиска пар переносятся заметка, закреплённая
     ///     категория и явное решение пользователя о переводе с исходного холда.
+    ///   - postingPeriodRows: для полного повтора по проведению передайте строки
+    ///     из того же снимка `postingHistory`. Покупки могли быть раньше начала выписки.
     ///   - previousFileBatches: действующие партии по хешу этого файла, новые сверху.
     ///     Для счёта без банка и для пересекающихся форматов все операции должны
     ///     принадлежать одной исходной партии этого банка. Подсказка этого не доказывает.
@@ -200,6 +212,7 @@ public enum ImportPlanner {
         deletedAccountIDs: Set<Account.ID> = [],
         recentTransactions: [FinanceTransaction],
         accountTransactions: [FinanceTransaction] = [],
+        postingPeriodRows: [FinanceTransaction] = [],
         previousFileBatches: [ImportBatch] = [],
         walletName: String,
         excludedLinks: Set<UUID> = [],
@@ -215,7 +228,7 @@ public enum ImportPlanner {
         var updatesOpeningBalance = false
         if !isNewAccount {
             updatesOpeningBalance = updateOpeningBalance(
-                of: &account, from: statement, earliestTransactionDate: earliestTransactionDate
+                of: &account, from: statement, bank: bank, earliestTransactionDate: earliestTransactionDate
             )
         }
         // Исходные ключи нужны каждому банку для проверки точных повторов.
@@ -316,10 +329,14 @@ public enum ImportPlanner {
             imported.removeAll { ids.contains($0.id) }
         }
 
-        // Без новых строк нельзя менять остаток заодно с отменой холда или выбором повторов.
+        // Даже до выбора пары пересечение по проведению требует согласия на замену.
+        // У удалённой строки отпечаток остаётся, хотя минимум её уже не учитывает.
+        let firstInPeriod = earliestTransactionDate.flatMap { statement.period?.contains($0) } ?? false
+        let overlapsHistory = bank.usesPostingDatesForBalance && (firstInPeriod || !split.duplicates.isEmpty)
         var proposedOpeningBalance: Money?
         var openingBalanceRows: Set<FinanceTransaction>?
         if updatesOpeningBalance, imported.isEmpty {
+            // Без новых строк нельзя менять остаток заодно с отменой холда или выбором повторов.
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false
             if split.new.isEmpty, holds.cancelled.isEmpty, earliestTransactionDate != nil,
@@ -327,13 +344,13 @@ public enum ImportPlanner {
                statementFingerprints.count == ordered.count, statementFingerprints.isSubset(of: existingFingerprints) {
                 openingBalanceRows = try verifiedRepeat(
                     statement, fingerprints: ordered, bank: bank, account: account,
-                    transactions: accountHistory, previousFileBatches: previousFileBatches,
+                    transactions: bank.usesPostingDatesForBalance ? postingPeriodRows : accountHistory,
+                    previousFileBatches: previousFileBatches,
                     checkCancellation: checkCancellation
                 )
                 if openingBalanceRows != nil { proposedOpeningBalance = statement.openingBalance }
             }
-        } else if bank.hasOverlappingFormats, updatesOpeningBalance, !skipped.isEmpty || !usedPostingIDs.isEmpty {
-            // При частичном пересечении отдельное согласие нужно только для подтверждённой пары.
+        } else if updatesOpeningBalance, overlapsHistory || !skipped.isEmpty || !usedPostingIDs.isEmpty {
             proposedOpeningBalance = account.openingBalance
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false
@@ -416,7 +433,7 @@ public enum ImportPlanner {
                 }),
                 supersededHolds: Array(holds.replaced.values) + holds.cancelled,
                 confirmedPostings: confirmedPostings, usedPostingIDs: usedPostingIDs,
-                openingBalanceRows: openingBalanceRows
+                openingBalanceRows: openingBalanceRows, usesPostingDatesForBalance: bank.usesPostingDatesForBalance
             ),
             isNewAccount: isNewAccount,
             batchID: batchID,
@@ -444,7 +461,8 @@ public enum ImportPlanner {
     /// Отпечаток сохраняется при удалении и может содержать только номер банка.
     /// Сверяем дату, сумму в валюте счёта и исходную сумму, в том числе у переводов.
     /// Используем исходные отпечатки в порядке строк. Архивный холд не входит в снимок
-    /// и не заменяет отсутствующее проведение. Отдельная дата проведения не обязательна.
+    /// и не заменяет отсутствующее проведение. Для банка с оборотами по проведению
+    /// хранилище уже отобрало период. Сверяем обе даты, в отпечатке есть только покупка.
     /// Для счёта без банка и выписок с разными масками карты и договора проверяем
     /// источник по истории именно этого файла. Подбор по маске для таких выписок отключён.
     /// Обе суммы и операции должны допускать восстановление из резервной копии.
@@ -466,8 +484,9 @@ public enum ImportPlanner {
         else { return nil }
 
         var saved: [String: FinanceTransaction] = [:]
-        for transaction in transactions where transaction.accountID == account.id && period.contains(transaction.bookedAt) {
+        for transaction in transactions where transaction.accountID == account.id {
             try checkCancellation?()
+            if !bank.usesPostingDatesForBalance, !period.contains(transaction.bookedAt) { continue }
             if transaction.deletedAt != nil, transaction.isPending, transaction.supersededByBatchID != nil { continue }
             guard transaction.deletedAt == nil, !transaction.isPending, transaction.source == .imported,
                   let fingerprint = transaction.fingerprint, saved.updateValue(transaction, forKey: fingerprint) == nil
@@ -481,6 +500,7 @@ public enum ImportPlanner {
             guard !row.isPending, !row.amount.isZero, row.amount.currency == account.currency,
                   Money.canStore(row.amount.minorUnits), Money.canStore(row.originalAmount?.minorUnits),
                   let transaction = saved[fingerprint], transaction.bookedAt == row.bookedAt,
+                  !bank.usesPostingDatesForBalance || transaction.postedAt == row.postedAt,
                   transaction.amount == row.amount, transaction.originalAmount == row.originalAmount
             else { return nil }
             balance += Int128(row.amount.minorUnits)
@@ -493,15 +513,46 @@ public enum ImportPlanner {
         return rows
     }
 
-    /// Выписка за период, начинающийся не позже первой операции счёта, знает остаток на начало
-    /// всей истории счёта: её начальный остаток становится начальным остатком счёта.
-    /// Так более ранняя выписка, импортированная после поздней, не задваивает остаток.
-    /// При пересечении периодов дубли отсеивает дедупликация, и остаток по-прежнему сходится.
-    /// Если раньше периода есть операции (например, ручные), остаток не трогается.
-    static func updateOpeningBalance(
-        of account: inout Account, from statement: ParsedStatement, earliestTransactionDate: Date?
+    /// Проверяет полноту проведённых оборотов в валюте счёта отдельно от сверки холдов.
+    /// При предупреждениях допускаем только пояснения к учтённым суммам и разделам
+    /// вне оборотов счёта. Тогда оба остатка банка должны сойтись до копейки.
+    /// Пропуск строки или ошибка оборотов запрещают замену даже при совпадении остатков.
+    private static func hasCompletePostings(_ statement: ParsedStatement, currency: Currency) -> Bool {
+        guard let period = statement.period else { return false }
+        for warning in statement.warnings {
+            switch warning.reason {
+            case .settledOverdraft, .outstandingOverdraft, .principalRepayment,
+                 .commission, .blockedAmounts, .otherCurrencies:
+                continue
+            default:
+                return false
+            }
+        }
+        var turnover: Int128 = 0
+        for row in statement.rows {
+            guard !row.isPending, let postedAt = row.postedAt, period.contains(postedAt),
+                  row.amount.currency == currency else { return false }
+            turnover += Int128(row.amount.minorUnits)
+        }
+        guard let opening = statement.openingBalance, let closing = statement.closingBalance else {
+            return statement.warnings.isEmpty
+        }
+        return opening.currency == currency && closing.currency == currency
+            && Int128(opening.minorUnits) + turnover == Int128(closing.minorUnits)
+    }
+
+    /// Начальная сумма применима, только если период охватывает начало истории
+    /// либо полностью предшествует ему. Для оборотов по проведению требуем полный
+    /// набор проводок внутри явного периода. Дата покупки не доказывает период.
+    /// После сверки повторов план может оставить замену только как предложение.
+    private static func updateOpeningBalance(
+        of account: inout Account, from statement: ParsedStatement, bank: BankInfo, earliestTransactionDate: Date?
     ) -> Bool {
-        // Как у нового счёта: если банк дал только конечный остаток, начальный восстанавливается.
+        if bank.usesPostingDatesForBalance {
+            guard account.bankID == nil || account.bankID == bank.id,
+                  hasCompletePostings(statement, currency: account.currency)
+            else { return false }
+        }
         guard let opening = openingBalance(of: statement, currency: account.currency),
               let start = statement.period?.start ?? statement.rows.map(\.bookedAt).min(),
               opening != account.openingBalance
