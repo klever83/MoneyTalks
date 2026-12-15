@@ -216,8 +216,8 @@ package struct RuleMerchantKey: Equatable, Sendable {
 
 /// Категории и MCC, встречавшиеся у продавца на каждой стороне. История может
 /// запретить перенос противоречивого решения, но не разрешить его сама по себе.
-public struct MerchantHistory: Sendable {
-    private struct Observations: Sendable {
+public struct MerchantHistory: Equatable, Sendable {
+    private struct Observations: Equatable, Sendable {
         var categories = Set<FinanceCategory.ID>()
         var codes = Set<Int>()
         var confirmedCodes = Set<Int>()

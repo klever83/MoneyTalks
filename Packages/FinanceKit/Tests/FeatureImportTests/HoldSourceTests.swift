@@ -72,8 +72,30 @@ extension ImportModelTests {
         }
         let target = FinanceTransaction(accountID: Account.ID(), bookedAt: Self.day, amount: amount.negated,
                                         merchantRaw: "LUNA", source: .imported)
+        // Без действующего правила исходный MCC тоже ограничивает покупки.
+        // Варианты конфликта не должны включать вручную выбранную зарплату.
+        let groceries = FinanceCategory.systemID(for: "groceries")
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        var purchase = target
+        purchase.id = FinanceTransaction.ID()
+        purchase.categoryID = groceries
+        purchase.categoryLocked = true
+        let receipt = FinanceTransaction(accountID: target.accountID, bookedAt: Self.day, amount: amount,
+                                         merchantRaw: "LUNA", source: .imported)
+        let rows = [posted, purchase, target, receipt]
+        let review = QuickReview.SuggestionIndex(rows, categoryKinds: try await rules.categoryKinds())
+        let groups = UncategorizedReview.groups(rows, index: review)
+        let expense = try #require(groups.first { $0.isExpense })
+        let income = try #require(groups.first { !$0.isExpense })
+        #expect(income.transactions == [receipt] && income.conflict == nil)
+        #expect(expense.transactions == [target] && expense.conflict?.reason == .categories)
+        #expect(Set(expense.conflict?.categories ?? []) == [groceries, cafes])
+        let catalog = try await GRDBCategoryRepository(database: database).categories()
+        let choices = QuickReview.suggestions(for: expense, index: review, categories: catalog)
+        #expect(choices.prefix(2) == [groceries, cafes] && !choices.contains(salary))
+
         let rule = CategoryRule(conditions: [.merchantKey("luna"), .merchantSide(.expense)],
-                                categoryID: FinanceCategory.systemID(for: "groceries"), origin: .user)
+                                categoryID: groceries, origin: .user)
         try await rules.save(rule)
         let engine = RuleBasedTransactionCategorizer(repository: rules)
         #expect(try await engine.categorize([target]) == [target])
@@ -202,6 +224,48 @@ extension ImportModelTests {
         #expect(group.conflict?.reason == .mcc && group.conflict?.conflictingMCC == 5812)
     }
 
+    @Test("Значок и подпись VoiceOver отличают оба ручных решения от автоназначения", arguments: [false, true])
+    func postedCategoryIndicator(always: Bool) async throws {
+        let hold = try await answerHold("LUNA", code: 5812, always: always)
+        let plan = try await importRow(ParsedRow(bookedAt: Self.day, amount: hold.amount, description: "LU NA"),
+                                       name: "Проведение")
+        let posted = try #require(plan.newTransactions.first)
+        let confirmed = PreviewCategories.indicator(for: posted)
+        #expect(confirmed.symbol == "lock.fill")
+        #expect(confirmed.label == String(localized: "Категория выбрана вручную"))
+        let row = FinanceTransaction(accountID: hold.accountID, bookedAt: Self.day,
+                                     amount: hold.amount, merchantRaw: "LUNA", source: .imported)
+        let auto = row.applying(CategoryEvidence(categoryID: try #require(hold.categoryID), reason: .user,
+                                                 ruleID: CategoryRule.ID(), rulesVersion: nil, userConfirmed: false))
+        let applied = PreviewCategories.indicator(for: auto)
+        #expect(applied.symbol == nil)
+        #expect(applied.label == String(localized: "Категория"))
+    }
+
+    @Test("После удаления правила анкета видит конфликт под исходным именем холда",
+          arguments: ["LU NA", "l u n a", "lUna"])
+    func reviewSourceConflict(name: String) async throws {
+        let hold = try await answerHold("LUNA", code: 5812, always: true)
+        let row = ParsedRow(bookedAt: Self.day, amount: hold.amount, description: name)
+        _ = try await importRow(row, name: "Проведение")
+        let posted = try #require(try await transactions.transactions(TransactionQuery()).first)
+        let a = FinanceTransaction(accountID: Account.ID(), bookedAt: Self.day,
+                                   amount: hold.amount, merchantRaw: "LUNA", source: .imported)
+        var b = a
+        b.id = FinanceTransaction.ID()
+        b.accountID = Account.ID()
+        let expected = Set([FinanceCategory.systemID(for: "gifts"), FinanceCategory.systemID(for: "cafes")])
+        for rows in [[posted, a, b], [b, a, posted]] {
+            let groups = UncategorizedReview.groups(rows)
+            #expect(groups.count == 2)
+            for group in groups {
+                #expect(group.transactions.count == 1)
+                #expect(group.conflict?.reason == .categories)
+                #expect(Set(group.conflict?.categories ?? []) == expected)
+            }
+        }
+    }
+
     @Test("Ответ анкеты по холду не становится переводом при импорте встречной суммы",
           arguments: [false, true])
     func protectedPosting(otherFirst: Bool) async throws {
@@ -265,8 +329,8 @@ extension ImportModelTests {
     }
 
     @Test("Пересчёт после отката сохраняет более позднюю заметку и ответ пользователя",
-          arguments: [false, true])
-    func editDuringRollback(confirmed: Bool) async throws {
+          arguments: [false, true], [false, true])
+    func editDuringRollback(confirmed: Bool, changeSign: Bool) async throws {
         let own = Account(name: "Первый", kind: .card, currency: .byn)
         let other = Account(name: "Второй", kind: .card, currency: .byn)
         let value = Money(minorUnits: -700, currency: .byn)
@@ -283,31 +347,44 @@ extension ImportModelTests {
             batch: batch, accounts: [other], transactions: [credit],
             links: [TransferLink(transactionID: debit.id, pairID: pair)]
         )
-        let categorizer = EditDuringRollback(repository: transactions, session: database.session, confirmed: confirmed)
+        let categorizer = EditDuringRollback(repository: transactions, session: database.session,
+                                              confirmed: confirmed, changeSign: changeSign)
         let model = makeModel(categorizer: categorizer)
         await model.rollback(batch)
         #expect(model.errorMessage == nil)
         #expect(database.session.canRestore)
         let saved = try #require(try await transactions.transactions(TransactionQuery()).first)
         #expect(saved.note == "Новая заметка")
-        #expect(saved.categoryID == FinanceCategory.systemID(for: confirmed ? "gifts" : "groceries"))
-        #expect(saved.categoryEvidence?.userConfirmed == confirmed)
-        #expect(saved.kind == .expense && saved.transferPairID == nil)
+        if changeSign && !confirmed {
+            #expect(saved.categoryID == nil && saved.categoryEvidence == nil)
+        } else {
+            let expected = changeSign ? "salary" : (confirmed ? "gifts" : "groceries")
+            #expect(saved.categoryID == FinanceCategory.systemID(for: expected))
+            #expect(saved.categoryEvidence?.userConfirmed == confirmed)
+        }
+        let kind: FinanceTransaction.Kind = changeSign ? .income : .expense
+        #expect(saved.kind == kind && saved.transferPairID == nil)
     }
 
     private struct EditDuringRollback: TransactionCategorizer {
         let repository: GRDBTransactionRepository
         let session: DatabaseSession
         let confirmed: Bool
+        let changeSign: Bool
 
         func categorize(_ items: [FinanceTransaction]) async throws -> [FinanceTransaction] {
             // Допуск на откат действует и между двумя записями в базу.
             #expect(await !session.canRestore)
             var latest = try #require(items.first)
             latest.note = "Новая заметка"
+            if changeSign {
+                latest.amount = latest.amount.absolute
+                latest.kind = .income
+            }
             if confirmed {
+                let key = changeSign ? "salary" : "gifts"
                 latest = latest.applying(CategoryEvidence(
-                    categoryID: FinanceCategory.systemID(for: "gifts"), reason: .user,
+                    categoryID: FinanceCategory.systemID(for: key), reason: .user,
                     ruleID: CategoryRule.ID(), rulesVersion: nil, userConfirmed: true
                 ))
             }

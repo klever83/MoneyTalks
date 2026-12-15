@@ -72,6 +72,8 @@ public struct ParseWarning: Hashable, Sendable {
         case pendingTransactions(count: Int, earliest: Date)
         /// Количество операций, отложенных до получения полной выписки.
         case deferredHolds(count: Int)
+        /// Полная выписка всё ещё не позволяет безопасно связать строку с холдом.
+        case ambiguousHolds(count: Int)
         /// До первой даты страницы остался текст, связь которого с предыдущей строкой не доказана.
         case unassignedFragment(page: Int)
         /// Сумма разделилась между листами. Соседние строки исключены из импорта.
@@ -167,6 +169,8 @@ public struct ParseWarning: Hashable, Sendable {
             "Страница \(page). Непонятно, к какой операции относится фрагмент перед первой датой. Проверьте описания."
         case let .deferredTransactions(count):
             "Отложены операции с возможными дублями или холдами (\(count)). Импортируйте полную выписку без ошибок."
+        case let .ambiguousHolds(count):
+            "Отложены операции с неоднозначным совпадением (\(count)). Сверьте их с холдами на счёте перед повторным импортом."
         case let .deferredHolds(count):
             "Отложены операции, похожие на сохранённые холды (\(count)). Импортируйте полную выписку без ошибок."
         }

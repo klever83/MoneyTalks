@@ -131,6 +131,46 @@
         }
       }
     },
+    "Порядок платежей": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Payment order"
+          }
+        }
+      }
+    },
+    "Сначала новые": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Newest first"
+          }
+        }
+      }
+    },
+    "Сначала крупные": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Largest first"
+          }
+        }
+      }
+    },
+    "Платежи сгруппированы по валюте. В каждой валюте сначала крупные суммы.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Payments are grouped by currency, with the largest amounts first in each currency."
+          }
+        }
+      }
+    },
     "Отметить все": {
       "localizations": {
         "en": {
@@ -1222,6 +1262,16 @@
         }
       }
     },
+    "Категории в превью изменились. Проверьте операции и подтвердите импорт ещё раз.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Categories in the preview have changed. Review the transactions and confirm the import again."
+          }
+        }
+      }
+    },
     "Одну из категорий удалили. Проверьте операции и повторите импорт.": {
       "localizations": {
         "en": {
@@ -2132,6 +2182,16 @@
         }
       }
     },
+    "Отложены операции с неоднозначным совпадением (%lld). Сверьте их с холдами на счёте перед повторным импортом.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transactions with uncertain matches were deferred (%lld). Check them against pending transactions on the account before importing again."
+          }
+        }
+      }
+    },
     "Отложены операции, похожие на сохранённые холды (%lld). Импортируйте полную выписку без ошибок.": {
       "localizations": {
         "en": {
@@ -2472,12 +2532,112 @@
         }
       }
     },
-    "Не удалось сохранить операцию.": {
+    "Сумма в выписке слишком велика или содержит лишние знаки после запятой. Проверьте файл.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Could not save the transaction."
+            "value": "An amount in the statement is too large or has too many decimal places. Check the file."
+          }
+        }
+      }
+    },
+    "Категория недоступна": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Category unavailable"
+          }
+        }
+      }
+    },
+    "Эта категория больше недоступна. Выберите другую или «Без категории» и повторите попытку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This category is no longer available. Choose another category or “Uncategorized” and try again."
+          }
+        }
+      }
+    },
+    "После операции остаток на счёте выйдет за допустимые пределы. Исправьте сумму и повторите попытку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This transaction would put the account balance out of range. Adjust the amount and try again."
+          }
+        }
+      }
+    },
+    "Счёт изменился или удалён. Проверьте счёт перед повторной попыткой.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The account has changed or was deleted. Check the account before trying again."
+          }
+        }
+      }
+    },
+    "Операция изменилась или удалена. Вернитесь к списку и проверьте её.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The transaction has changed or was deleted. Go back to the list and check the transaction."
+          }
+        }
+      }
+    },
+    "Выберите счёт": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select an account"
+          }
+        }
+      }
+    },
+    "Счёт изменился или удалён. Выберите счёт заново.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The account has changed or was deleted. Select an account again."
+          }
+        }
+      }
+    },
+    "Счёт недоступен": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Account unavailable"
+          }
+        }
+      }
+    },
+    "Операция или счёт изменились. Вернитесь к списку и проверьте данные.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The transaction or account has changed. Go back to the list and check the details."
+          }
+        }
+      }
+    },
+    "Не удалось сохранить операцию. Проверьте данные и повторите попытку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save the transaction. Check the details and try again."
           }
         }
       }
@@ -2492,12 +2652,12 @@
         }
       }
     },
-    "Не удалось применить правило категории.": {
+    "Операция сохранена, но не удалось применить правило категории.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Could not apply the category rule."
+            "value": "The transaction was saved, but the category rule could not be applied."
           }
         }
       }
@@ -4714,6 +4874,166 @@
           "stringUnit": {
             "state": "translated",
             "value": "Included"
+          }
+        }
+      }
+    },
+    "%@ · создан %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · created %@"
+          }
+        }
+      }
+    },
+    "Карта в выписке": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Card on statement"
+          }
+        }
+      }
+    },
+    "Договор в выписке": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contract on statement"
+          }
+        }
+      }
+    },
+    "Раньше вы выбрали «%@».": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You previously chose “%@”."
+          }
+        }
+      }
+    },
+    "Для этого файла сохранён счёт «%@».": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The account saved for this file is “%@”."
+          }
+        }
+      }
+    },
+    "Забыть связь": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forget link"
+          }
+        }
+      }
+    },
+    "Запомнить счёт «%@»": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remember account “%@”"
+          }
+        }
+      }
+    },
+    "Заменить связь на «%@»": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change linked account to “%@”"
+          }
+        }
+      }
+    },
+    "Не удалось определить одну маску и валюту. Запоминание недоступно.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t identify a single number ending and currency. This choice can’t be remembered."
+          }
+        }
+      }
+    },
+    "Файл уже загружен, но прежний счёт недоступен. При выборе другого счёта платежи могут повториться.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This file was already imported, but the original account is unavailable. Choosing another account may duplicate payments."
+          }
+        }
+      }
+    },
+    "Выберите счёт из списка или создайте новый.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose an account from the list or create a new one."
+          }
+        }
+      }
+    },
+    "Подсказка для следующих выписок": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suggestion for future statements"
+          }
+        }
+      }
+    },
+    "Запоминаем счёт только с вашего согласия. В превью следующей выписки того же типа можно выбрать другой счёт и заменить связь или забыть её. История не изменится. Повторы проверяйте отдельно.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "We only remember an account with your consent. When previewing another statement of this type, you can choose a different account and update the link or forget it. Past transactions won’t change. Review duplicates separately."
+          }
+        }
+      }
+    },
+    "Забыть связь?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forget link?"
+          }
+        }
+      }
+    },
+    "Удалим подсказку сразу, даже если вы отмените импорт. Операции и выбор для уже загруженных файлов сохранятся.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The suggestion will be removed immediately, even if you cancel the import. Transactions and account choices for previously imported files will stay the same."
+          }
+        }
+      }
+    },
+    "Не удалось забыть связь со счётом. Повторите попытку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t forget the account link. Try again."
           }
         }
       }

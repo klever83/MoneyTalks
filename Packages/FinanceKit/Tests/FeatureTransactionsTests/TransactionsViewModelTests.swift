@@ -40,10 +40,20 @@ struct TransactionsViewModelTests {
         #expect(condition())
     }
 
-    func cardAccount() async throws -> Account {
-        let account = Account(name: "Карта", kind: .card, currency: .byn)
+    /// Как и форма, берём снимок после записи: репозиторий проставляет дату изменения сам.
+    func cardAccount(opening: Int64 = 0) async throws -> Account {
+        let account = Account(name: "Карта", kind: .card, currency: .byn,
+                              openingBalance: Money(minorUnits: opening, currency: .byn))
         try await accounts.save(account)
-        return account
+        var stream = accounts.observeAccounts().makeAsyncIterator()
+        let list = try await stream.next()
+        return try #require(list?.first { $0.id == account.id })
+    }
+
+    /// Исходная версия с точностью дат хранилища, которую получает открытая карточка.
+    func stored(_ item: FinanceTransaction) async throws -> FinanceTransaction {
+        let rows = try await transactions.transactions(TransactionQuery())
+        return try #require(rows.first { $0.id == item.id })
     }
 
     func imported(_ merchant: String, account: Account, minor: Int64 = -1000, categoryID: FinanceCategory.ID? = nil, locked: Bool = false) -> FinanceTransaction {
@@ -76,21 +86,20 @@ struct TransactionsViewModelTests {
         let text = "184467440737095516.17"
         let value = try #require(Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")))
         for isExpense in [true, false] {
-            model.errorMessage = nil
-            await model.addManual(ManualTransactionDraft(
-                accountID: account.id, isExpense: isExpense, amount: value, title: "Тест",
+            let invalid = ManualTransactionDraft(
+                account: account, isExpense: isExpense, amount: value, title: "Тест",
                 categoryID: nil, date: .now, note: ""
-            ))
-            #expect(model.errorMessage != nil)
+            )
+            await #expect(throws: InvalidTransactionAmount.self) { try await model.addManual(invalid) }
             let transaction = imported("Тест", account: account)
-            var draft = TransactionDetailView.Draft(transaction)
+            var draft = TransactionDetailView.Draft(transaction, account: account)
             draft.setExpense(isExpense, categories: model.categories)
             draft.amountText = "5,55"
-            #expect(draft.applied(to: transaction) != nil)
+            #expect(draft.applied() != nil)
             draft.amountText = text
-            #expect(draft.applied(to: transaction) == nil)
+            #expect(draft.applied() == nil)
             draft.amountText = "12,34"
-            #expect(draft.applied(to: transaction)?.amount.minorUnits == (isExpense ? -1_234 : 1_234))
+            #expect(draft.applied()?.amount.minorUnits == (isExpense ? -1_234 : 1_234))
         }
         let saved = try await transactions.transactions(TransactionQuery())
         #expect(saved.isEmpty)
@@ -103,16 +112,16 @@ struct TransactionsViewModelTests {
         let account = try await cardAccount()
         try await waitUntil { !model.accounts.isEmpty }
 
-        await model.addManual(ManualTransactionDraft(
-            accountID: account.id, isExpense: true, amount: 12.5, title: "Подарок",
+        try await model.addManual(ManualTransactionDraft(
+            account: account, isExpense: true, amount: 12.5, title: "Подарок",
             categoryID: gifts, date: .now, note: ""
         ))
-        await model.addManual(ManualTransactionDraft(
-            accountID: account.id, isExpense: true, amount: -3, title: "Евроопт",
+        try await model.addManual(ManualTransactionDraft(
+            account: account, isExpense: true, amount: -3, title: "Евроопт",
             categoryID: nil, date: .now, note: ""
         ))
-        await model.addManual(ManualTransactionDraft(
-            accountID: account.id, isExpense: false, amount: 100, title: "Долг вернули",
+        try await model.addManual(ManualTransactionDraft(
+            account: account, isExpense: false, amount: 100, title: "Долг вернули",
             categoryID: nil, date: .now, note: ""
         ))
 
@@ -144,9 +153,10 @@ struct TransactionsViewModelTests {
         try await transactions.save([current, pastAuto, pastLocked, other])
         try await waitUntil { model.transactions.count == 4 }
 
-        var edited = current
+        let currentSnapshot = try await stored(current)
+        var edited = currentSnapshot
         edited.categoryID = gifts
-        let offer = try #require(await model.save(edited, original: current))
+        let offer = try #require(try await model.save(edited, original: currentSnapshot, account: account))
         #expect(offer.past.map(\.id) == [pastAuto.id])
         #expect(offer.rule.conditions == [.merchantKey("evroopt"), .merchantSide(.expense)])
 
@@ -174,18 +184,20 @@ struct TransactionsViewModelTests {
         let refund = imported("Возврат LUNA", account: account, minor: 500)
         let income = imported("LUNA", account: account, minor: 500)
         try await transactions.save([purchase, refund, income])
-        var edited = refund
+        let refundSnapshot = try await stored(refund)
+        var edited = refundSnapshot
         edited.categoryID = gifts
-        let offer = try #require(await model.save(edited, original: refund))
+        let offer = try #require(try await model.save(edited, original: refundSnapshot, account: account))
         #expect(offer.side == .expense && offer.past.map(\.id) == [purchase.id])
         var locked = purchase
         locked.categoryLocked = true
         try await transactions.save([locked])
         await model.acceptAlways(offer, applyToPast: true)
 
-        var receipt = income
+        let incomeSnapshot = try await stored(income)
+        var receipt = incomeSnapshot
         receipt.categoryID = FinanceCategory.systemID(for: "salary")
-        let incoming = try #require(await model.save(receipt, original: income))
+        let incoming = try #require(try await model.save(receipt, original: incomeSnapshot, account: account))
         #expect(incoming.side == .income && incoming.past.isEmpty)
         await model.acceptAlways(incoming, applyToPast: false)
         let saved = try await transactions.transactions(TransactionQuery())
@@ -204,13 +216,16 @@ struct TransactionsViewModelTests {
         try await transactions.save([transaction])
         try await waitUntil { model.transactions.count == 1 }
 
-        var first = transaction
+        let transactionSnapshot = try await stored(transaction)
+        var first = transactionSnapshot
         first.categoryID = gifts
-        await model.acceptAlways(try #require(await model.save(first, original: transaction)), applyToPast: false)
+        let firstOffer = try #require(try await model.save(first, original: transactionSnapshot, account: account))
+        await model.acceptAlways(firstOffer, applyToPast: false)
         let saved = try #require(try await transactions.transactions(TransactionQuery()).first)
         var second = saved
         second.categoryID = groceries
-        await model.acceptAlways(try #require(await model.save(second, original: saved)), applyToPast: false)
+        let secondOffer = try #require(try await model.save(second, original: saved, account: account))
+        await model.acceptAlways(secondOffer, applyToPast: false)
 
         #expect(try await rules.rules().map(\.categoryID) == [groceries])
     }
@@ -225,9 +240,10 @@ struct TransactionsViewModelTests {
         let second = try #require(AlwaysRule.make(for: current, categoryID: gifts, existing: []))
         try await rules.save(first)
         try await rules.save(second)
-        var edited = current
+        let currentSnapshot = try await stored(current)
+        var edited = currentSnapshot
         edited.categoryID = gifts
-        let offer = try #require(await model.save(edited, original: current))
+        let offer = try #require(try await model.save(edited, original: currentSnapshot, account: account))
         #expect(offer.past.map(\.id) == [past.id])
         await model.acceptAlways(offer, applyToPast: true)
         let saved = try await rules.rules()
@@ -246,10 +262,11 @@ struct TransactionsViewModelTests {
         let transaction = imported("EVROOPT 12", account: account, categoryID: groceries)
         try await transactions.save([transaction])
 
-        var edited = transaction
+        let transactionSnapshot = try await stored(transaction)
+        var edited = transactionSnapshot
         edited.amount = Money(minorUnits: 1000, currency: .byn)
         edited.note = "возврат"
-        #expect(await model.save(edited, original: transaction) == nil)
+        #expect(try await model.save(edited, original: transactionSnapshot, account: account) == nil)
         let saved = try #require(try await transactions.transactions(TransactionQuery()).first)
         #expect(saved.kind == .income)
         #expect(saved.note == "возврат")

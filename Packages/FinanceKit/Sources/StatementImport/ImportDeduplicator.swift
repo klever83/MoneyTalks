@@ -252,9 +252,9 @@ public enum ImportDeduplicator {
             rows: rows, previousRows: previousRows, accountID: accountID, history: history,
             previous: previous, current: current, existing: existing, checkCancellation: checkCancellation
         )
-        // Подтверждённое соседство не разрешает заменить отпечаток канала.
-        // В resolve прямой дубль по-прежнему имеет приоритет над отсрочкой.
-        defer { result.uncertain.formUnion(exchange.unverifiedChannels) }
+        // Даже подтверждённое соседство не разрешает перенос по слабой паре
+        // или каналу. Прямой дубль по-прежнему имеет приоритет над отсрочкой.
+        defer { result.uncertain.formUnion(exchange.unverifiedHolds) }
         // Номер ожидающей операции мог поменяться ещё до текущей
         // выписки. Для проверки стыка нужен номер из исходной истории.
         for (index, group) in exchange.repeatKeys where rows[index].isPending {

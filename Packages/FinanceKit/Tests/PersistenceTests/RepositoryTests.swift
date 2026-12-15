@@ -277,14 +277,21 @@ struct RepositoryTests {
         let locked = transaction { $0.categoryLocked = true }
         let transfer = transaction { $0.kind = .transfer }
         try await transactions.save([pending, edited, chosen, locked, transfer])
+        let snapshot = try await transactions.transactions(TransactionQuery(accountID: card.id))
         // Пока шла раскладка, пользователь поправил заметку: она должна остаться.
         var noted = edited
         noted.note = "после правки"
         try await transactions.save([noted])
 
-        let all = [pending, edited, chosen, locked, transfer]
-        // Во время чтения все операции ещё ждали категорию.
-        let drafts = all.map { item in transaction { $0.id = item.id } }
+        // Во время чтения все операции ещё ждали категорию. Для каждой
+        // оставляем её реальную дату и остальные исходные данные из базы.
+        let drafts = snapshot.map { item in
+            var original = item
+            original.kind = .expense
+            original.categoryID = nil
+            original.categoryLocked = false
+            return original
+        }
         let rule = CategoryRule(conditions: [.merchantEquals("A")], categoryID: cafes, origin: .user)
         let count = try await transactions.fillCategories(RuleCategorizer(rules: [rule]).apply(to: drafts))
 

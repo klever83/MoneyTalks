@@ -62,7 +62,7 @@ public struct ImportBatch: Identifiable, Hashable, Sendable {
         self.rolledBackAt = rolledBackAt
     }
 
-    /// Для счёта без банка проверяем все действующие партии с хешем выбранного файла.
+    /// Для счёта без банка и пересекающихся форматов проверяем все действующие партии файла.
     /// Только одна из них должна содержать операции. Все строки периода должны
     /// принадлежать именно ей. Исправление остатка само источником операций не служит.
     package static func confirmsSource(
@@ -91,6 +91,36 @@ public struct ImportBatch: Identifiable, Hashable, Sendable {
                   let other = batch.period else { return false }
             return calendar.startOfDay(for: period.start) <= other.end
                 && calendar.startOfDay(for: other.start) <= period.end
+        }
+    }
+}
+
+/// Состояние одного файла при открытии превью. Для выбора счёта нужна только последняя
+/// видимая партия. Для записи нужна и история, иначе импорт с последующим откатом
+/// неотличим от отсутствия импорта, а удаление счёта скрывает новую партию.
+public struct ImportFileSnapshot: Equatable, Sendable {
+    public let fileHash: String
+    /// Все действующие партии на неудалённых счетах, от новой к старой. Для исправления
+    /// остатка нужна вся эта выборка, чтобы подтвердить единственную партию с операциями.
+    public let activeBatches: [ImportBatch]
+    /// Включает и недоступного получателя (наличные или другую валюту) для предупреждения.
+    public var latest: ImportBatch? { activeBatches.first }
+    private let history: Set<ImportBatch>
+    private let recipients: Set<Account>
+
+    /// Партии и их получатели должны быть прочитаны в одной транзакции.
+    /// Учитываем изменения получателей неотменённых партий, включая мягкое удаление.
+    /// После отката правки прежнего счёта больше не влияют на повторное открытие файла.
+    public init(fileHash: String, batches: [ImportBatch], accounts: [Account]) {
+        self.fileHash = fileHash
+        history = Set(batches.filter { $0.fileHash == fileHash })
+        let active = history.filter { $0.rolledBackAt == nil }
+        let ids = Set(active.map(\.accountID))
+        recipients = Set(accounts.filter { ids.contains($0.id) })
+        let visible = Set(recipients.filter { $0.deletedAt == nil }.map(\.id))
+        activeBatches = active.filter { visible.contains($0.accountID) }.sorted {
+            if $0.importedAt != $1.importedAt { return $0.importedAt > $1.importedAt }
+            return $0.id.uuidString > $1.id.uuidString
         }
     }
 }

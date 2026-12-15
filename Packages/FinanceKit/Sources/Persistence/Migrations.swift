@@ -292,6 +292,46 @@ extension AppDatabase {
             try db.drop(table: "previousPostingExclusions")
         }
 
+        migrator.registerMigration("v20-import-account-hints") { db in
+            // Вид исходной маски нужен для обычного повторного импорта. Старые маски
+            // могли относиться и к карте, и к договору. Не угадываем их происхождение.
+            try db.execute(sql: """
+                ALTER TABLE importBatches ADD COLUMN createdAccountSource TEXT
+                    CHECK (createdAccountSource IS NULL OR (createdAccount = 1 AND createdAccountSource IN ('card', 'account')))
+                """)
+
+            // Только явное согласие создаёт строку. Получателя берём из партии:
+            // второго, потенциально противоречивого accountID здесь нет.
+            try db.execute(sql: """
+                CREATE TABLE importAccountHints (
+                    bankID TEXT NOT NULL,
+                    currencyCode TEXT NOT NULL,
+                    source TEXT NOT NULL CHECK (source IN ('card', 'account')),
+                    digits TEXT NOT NULL CHECK (typeof(digits) = 'text' AND length(CAST(digits AS BLOB)) = 4
+                        AND digits GLOB '[0-9][0-9][0-9][0-9]'),
+                    batchID BLOB NOT NULL UNIQUE REFERENCES importBatches(id) ON DELETE CASCADE,
+                    PRIMARY KEY (bankID, currencyCode, source, digits)
+                )
+                """)
+
+            // Мягкое удаление не вызывает ON DELETE. Смена валюты и обратная смена
+            // тоже не должны оживить старую связь. Переименование счёта её сохраняет.
+            try db.execute(sql: """
+                CREATE TRIGGER accounts_clear_import_hints
+                AFTER UPDATE OF deletedAt, kind, bankID, currencyCode, currencyDigits, maskedNumber ON accounts
+                WHEN NEW.deletedAt IS NOT NULL OR NEW.kind = 'cash' OR NEW.bankID IS NOT OLD.bankID
+                    OR NEW.currencyCode != OLD.currencyCode OR NEW.currencyDigits != OLD.currencyDigits
+                    OR NEW.maskedNumber IS NOT OLD.maskedNumber
+                BEGIN
+                    DELETE FROM importAccountHints WHERE batchID IN (
+                        SELECT id FROM importBatches WHERE accountID = NEW.id
+                    );
+                    UPDATE importBatches SET createdAccountSource = NULL
+                        WHERE accountID = NEW.id AND createdAccountSource IS NOT NULL;
+                END
+                """)
+        }
+
         return migrator
     }
 

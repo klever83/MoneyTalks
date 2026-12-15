@@ -3,6 +3,43 @@ import DesignSystem
 import Domain
 import SwiftUI
 
+/// Состояние одной открытой формы. Успешная запись остаётся заблокированной
+/// до закрытия, в том числе во время предложения «Всегда так».
+struct TransactionSaveState {
+    private(set) var isSaving = false
+    var errorMessage: String?
+
+    /// Вызывается синхронно в кнопке до создания задачи, пока SwiftUI ещё может принять второе нажатие.
+    mutating func begin() -> Bool {
+        guard !isSaving, errorMessage == nil else { return false }
+        isSaving = true
+        return true
+    }
+
+    /// Разрешает повтор только при отказе записи. Недоступную категорию пользователь
+    /// снимает или заменяет сам. Ошибки правила после записи сюда не попадают.
+    mutating func fail(_ error: any Error) {
+        isSaving = false
+        errorMessage = switch error {
+        case is InvalidTransactionAmount:
+            AmountInput.invalidMessage
+        case MoneyError.outOfRange:
+            String(localized: "После операции остаток на счёте выйдет за допустимые пределы. Исправьте сумму и повторите попытку.")
+        case CategoryError.unavailable:
+            String(localized: "Эта категория больше недоступна. Выберите другую или «Без категории» и повторите попытку.")
+        case AccountEditError.changed:
+            String(localized: "Счёт изменился или удалён. Проверьте счёт перед повторной попыткой.")
+        case TransactionReviewError.changed:
+            String(localized: "Операция изменилась или удалена. Вернитесь к списку и проверьте её.")
+        default:
+            String(localized: "Не удалось сохранить операцию. Проверьте данные и повторите попытку.")
+        }
+    }
+}
+
+/// Отказ до обращения к базе. Введённую сумму нужно отличать от переполнения остатка при записи.
+struct InvalidTransactionAmount: Error {}
+
 @MainActor
 @Observable
 final class TransactionsViewModel {
@@ -50,8 +87,8 @@ final class TransactionsViewModel {
         pickerCategories(kind: isExpense ? .expense : .income)
     }
 
-    /// Без ограничения стороны доступны доходы и возвраты. Скрытая категория
-    /// остаётся в списке только при совместимом типе и пока она выбрана.
+    /// У зачисления доступны доходы и возвраты. Совместимый выбор черновика
+    /// показываем даже после скрытия категории. Удалённых категорий в списке нет.
     func pickerCategories(
         kind: FinanceCategory.Kind?, current: FinanceCategory.ID? = nil
     ) -> [(category: FinanceCategory, depth: Int)] {
@@ -100,16 +137,16 @@ final class TransactionsViewModel {
         }
     }
 
-    func addManual(_ draft: ManualTransactionDraft) async {
-        guard let account = accounts.first(where: { $0.id == draft.accountID }), let value = draft.amount else { return }
-        guard let magnitude = Money(exactly: value < 0 ? -value : value, currency: account.currency),
-              !magnitude.isZero else {
-            errorMessage = AmountInput.invalidMessage
-            return
-        }
+    /// Возвращается без ошибки только после записи. Счёт берём из формы до подбора категории,
+    /// чтобы за время ожидания сумма не оказалась в другой валюте или на удалённом счёте.
+    func addManual(_ draft: ManualTransactionDraft) async throws {
+        guard let value = draft.amount,
+              let magnitude = Money(exactly: value < 0 ? -value : value, currency: draft.account.currency),
+              !magnitude.isZero else { throw InvalidTransactionAmount() }
         let amount = draft.isExpense ? magnitude.negated : magnitude
         let transaction = FinanceTransaction(
-            accountID: account.id,
+            id: draft.id,
+            accountID: draft.account.id,
             bookedAt: draft.date,
             amount: amount,
             merchantRaw: draft.title,
@@ -118,12 +155,12 @@ final class TransactionsViewModel {
             note: draft.note,
             source: .manual
         )
-        do {
-            // Категорию, выбранную вручную, правила не трогают; без неё — подсказка по описанию.
-            try await transactionRepository.save(try await categorizer.categorize([transaction]))
-        } catch {
-            errorMessage = String(localized: "Не удалось сохранить операцию.")
+        // Категорию, выбранную вручную, правила не трогают; без неё — подсказка по описанию.
+        let categorized = try await categorizer.categorize([transaction])
+        guard let item = categorized.first, categorized.count == 1, item.id == transaction.id else {
+            throw TransactionReviewError.changed
         }
+        try await transactionRepository.saveFromForm(item, replacing: nil, in: draft.account)
     }
 
     func transaction(id: FinanceTransaction.ID) -> FinanceTransaction? {
@@ -135,34 +172,30 @@ final class TransactionsViewModel {
     }
 
     /// Черновик передаёт явный выбор, включая повторное назначение и снятие, через
-    /// `categoryLocked`. Пустую категорию защищает только переданное решение,
-    /// независимо от конечного знака. Если каталог выявил несовместимость только
-    /// при записи списания, вместе с категорией отбрасываем и её закрепление.
+    /// `categoryLocked`. При поздней проверке списания отбрасываем несовместимый
+    /// доход вместе с закреплением. Недоступный ID проверяет сама транзакция записи.
+    /// Ошибка оставляет черновик в форме. После записи сбой подбора правила
+    /// сообщаем отдельно, чтобы не предлагать повторную запись платежа.
     /// «Всегда так» предлагаем лишь при смене категории и совпадении сторон по
     /// выписке и по категории. Возврат без признаков в выписке остаётся разовым.
-    func save(_ edited: FinanceTransaction, original: FinanceTransaction) async -> AlwaysOffer? {
+    func save(
+        _ edited: FinanceTransaction, original: FinanceTransaction, account: Account
+    ) async throws -> AlwaysOffer? {
         var edited = edited
-        let signChanged = edited.amount.isNegative != original.amount.isNegative
-        let categoryChanged: Bool
-        do {
-            if edited.kind != .transfer {
-                if edited.amount.isNegative, let id = edited.categoryID,
-                   signChanged || id != original.categoryID {
-                    let category = try await categoryRepository.categories().first { $0.id == id }
-                    if category?.kind != .expense {
-                        edited.categoryID = nil
-                        edited.categoryLocked = false
-                    }
+        if edited.kind != .transfer {
+            if edited.amount.isNegative, let id = edited.categoryID,
+               !original.amount.isNegative || id != original.categoryID {
+                let category = try await categoryRepository.categories().first { $0.id == id }
+                if category?.kind == .income {
+                    edited.categoryID = nil
+                    edited.categoryLocked = false
                 }
-                edited.kind = edited.amount.isNegative ? .expense : .income
             }
-            categoryChanged = edited.categoryID != original.categoryID
-            if categoryChanged, edited.categoryID != nil { edited.categoryLocked = true }
-            try await transactionRepository.save([edited])
-        } catch {
-            errorMessage = String(localized: "Не удалось сохранить операцию.")
-            return nil
+            edited.kind = edited.amount.isNegative ? .expense : .income
         }
+        let categoryChanged = edited.categoryID != original.categoryID
+        if categoryChanged, edited.categoryID != nil { edited.categoryLocked = true }
+        try await transactionRepository.saveFromForm(edited, replacing: original, in: account)
         do {
             guard categoryChanged, let categoryID = edited.categoryID,
                   let key = AlwaysRule.merchantKey(for: edited) else { return nil }
@@ -193,6 +226,7 @@ final class TransactionsViewModel {
     /// «Всегда так»: сохраняет правило и, если попросили, меняет категорию прошлых операций мерчанта.
     /// Перед записью повторно проверяем прежние решения по актуальным типам категорий.
     /// На прошлых операциях сохраняем основание правила без ручного закрепления.
+    /// При отказе правила исходная ручная правка уже сохранена и не повторяется.
     func acceptAlways(_ offer: AlwaysOffer, applyToPast: Bool) async {
         do {
             guard applyToPast, !offer.past.isEmpty else {
@@ -211,7 +245,7 @@ final class TransactionsViewModel {
         } catch TransactionReviewError.changed {
             errorMessage = String(localized: "Операции изменились. Откройте список заново.")
         } catch {
-            errorMessage = String(localized: "Не удалось применить правило категории.")
+            errorMessage = String(localized: "Операция сохранена, но не удалось применить правило категории.")
         }
     }
 
@@ -333,9 +367,7 @@ public struct TransactionsScreen: View {
                 QuickReviewView(model: model)
             }
             .sheet(isPresented: $isAdding) {
-                AddTransactionForm(accounts: model.accounts, categories: model.categories) { draft in
-                    Task { await model.addManual(draft) }
-                }
+                AddTransactionForm(accounts: model.accounts, categories: model.categories, onSave: model.addManual)
             }
             .errorAlert($model.errorMessage)
             .task { await model.observe() }
