@@ -27,12 +27,13 @@ struct AccountRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
     /// Текущий остаток по всей истории счёта. SQLite переводит переполненное сложение
     /// в REAL, а SUM может переполниться ещё до компенсирующей операции. Читаем только
     /// целые суммы и проверяем диапазон один раз после точного сложения в Int128.
+    /// На восстановленном счёте byn новые операции BYN входят в тот же остаток.
     func currentBalance(in db: Database) throws -> Money {
         guard hasValidAmounts else { throw MoneyError.outOfRange }
         var total = Int128(openingBalanceMinor)
         let amounts = try DatabaseValue.fetchCursor(db, sql: """
             SELECT amountMinor FROM transactions
-            WHERE accountID = ? AND deletedAt IS NULL AND currencyCode = ?
+            WHERE accountID = ? AND deletedAt IS NULL AND currencyCode COLLATE NOCASE = ?
             """, arguments: [id, currencyCode])
         while let value = try amounts.next() {
             guard case let .int64(amount) = value.storage, Money.canStore(amount) else {

@@ -65,17 +65,35 @@ public struct NBRBExchangeRateProvider: ExchangeRateProvider {
             }
         }
         let response = try JSONDecoder().decode(Response.self, from: data)
-        // Декодер проверяет JSON и порядок числа. Значащие цифры сверяем
-        // с исходной записью до деления на количество единиц в котировке.
-        let quotes = String(decoding: data, as: UTF8.self)
-            .matches(of: /"Cur_OfficialRate"\s*:\s*([0-9]+(?:\.[0-9]+)?)/)
-        guard response.scale > 0, quotes.count == 1, let quote = quotes.first,
-              response.officialRate.hasExactRateDigits(quote.1) else { throw URLError(.cannotParseResponse) }
+        guard response.scale > 0, let digits = rootRateDigits(in: data),
+              response.officialRate.hasExactRateDigits(digits) else { throw URLError(.cannotParseResponse) }
         let scale = Decimal(response.scale)
         let rate = response.officialRate / scale
         guard rate.isFinite, rate > 0, rate * scale == response.officialRate else {
             throw URLError(.cannotParseResponse)
         }
         return rate
+    }
+
+    /// После проверки JSONDecoder нужны только исходные цифры корневой котировки.
+    /// Строки пропускаем целиком, чтобы кавычки и скобки в тексте не меняли
+    /// глубину объекта. Одноимённые поля вложенных объектов нас не интересуют.
+    private static func rootRateDigits(in data: Data) -> Substring? {
+        let json = String(decoding: data, as: UTF8.self)
+        let token = /"Cur_OfficialRate"\s*:\s*([0-9]+(?:\.[0-9]+)?)|"(?:\\.|[^"\\])*"|[{}]/
+        var depth = 0
+        var digits: Substring?
+        for match in json.matches(of: token) {
+            switch match.0 {
+            case "{": depth += 1
+            case "}": depth -= 1
+            default:
+                if depth == 1, let coefficient = match.1 {
+                    guard digits == nil else { return nil }
+                    digits = coefficient
+                }
+            }
+        }
+        return digits
     }
 }

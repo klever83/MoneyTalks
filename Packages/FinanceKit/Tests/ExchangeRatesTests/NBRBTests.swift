@@ -5,6 +5,20 @@ import Testing
 
 @Suite("Курсы НБ РБ")
 struct NBRBTests {
+    @Test("Сверяем цифры корневой котировки независимо от вложенных одноимённых полей", arguments: [
+        #"{"Cur_Scale":1,"Cur_OfficialRate":3.1,"previous":{"Cur_OfficialRate":3.0}}"#,
+        #"{"previous":[{"Cur_OfficialRate":3.0,"note":"} \" {"}],"Cur_OfficialRate":31e-1,"Cur_Scale":1}"#,
+    ])
+    func nestedQuote(json: String) throws {
+        #expect(try NBRBExchangeRateProvider.decodeRate(from: Data(json.utf8)) == 3.1)
+    }
+
+    @Test("Точная вложенная котировка не скрывает усечение корневой")
+    func nestedQuoteTruncation() {
+        let json = #"{"previous":{"Cur_OfficialRate":0.5},"Cur_Scale":1,"Cur_OfficialRate":0.50000000000000000000000000000000000000001}"#
+        #expect(throws: (any Error).self) { try NBRBExchangeRateProvider.decodeRate(from: Data(json.utf8)) }
+    }
+
     @Test("Курс делится на масштаб")
     func decodeWithScale() throws {
         let json = #"{"Cur_ID":456,"Date":"2026-11-06T00:00:00","Cur_Abbreviation":"RUB","Cur_Scale":100,"Cur_Name":"Российских рублей","Cur_OfficialRate":3.8512}"#
@@ -22,6 +36,8 @@ struct NBRBTests {
     }
 
     @Test("Неверный масштаб, усечение и выход за точность Decimal не дают курс", arguments: [
+        #"{"Cur_Scale":1,"previous":{"Cur_OfficialRate":3.1}}"#,
+        #"{"Cur_Scale":1,"Cur_OfficialRate":0,"previous":{"Cur_OfficialRate":3.1}}"#,
         #"{"Cur_Scale":0,"Cur_OfficialRate":3.1}"#,
         #"{"Cur_Scale":-1,"Cur_OfficialRate":3.1}"#,
         #"{"Cur_Scale":1,"Cur_OfficialRate":0.50000000000000000000000000000000000000001}"#,

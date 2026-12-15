@@ -304,6 +304,88 @@ struct AnalyticsRepositoryTests {
         #expect(recovered.incomeExpense(in: .usd)?.expense.minorUnits == 4_611_686_018_427_387_905)
     }
 
+    /// В копии может сохраниться исходный регистр, а конструктор Currency уже меняет его.
+    private func storedCode(_ code: String, on item: Account) async throws {
+        try await database.write { db in
+            try db.execute(sql: "UPDATE accounts SET currencyCode = ? WHERE id = ?", arguments: [code, item.id.rawValue])
+            try db.execute(sql: "UPDATE transactions SET currencyCode = ? WHERE accountID = ?", arguments: [code, item.id.rawValue])
+        }
+    }
+
+    @Test("В восстановленной копии оба дня одной категории входят в итог для byn и BYN",
+          arguments: ["byn", "BYN"])
+    func restoredCodeCase(code: String) async throws {
+        try await transactions.save([try tx(-100, category: groceries), try tx(-200, category: groceries, day: 11)])
+        try await storedCode(code, on: account)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try await GRDBBackupService(database: database).exportBackup(to: file)
+        let restored = try AppDatabase.inMemory()
+        try await GRDBBackupService(database: restored).restoreBackup(from: file)
+
+        let report = GRDBAnalyticsRepository(database: restored)
+        for base in [nil, Currency.byn] {
+            var stream = report.observeSummaries([month], convertingTo: base).makeAsyncIterator()
+            let result = try #require(try await stream.next()?.first)
+            #expect(result.currencies == [.byn] && !result.isIncomplete)
+            #expect(result.incomeExpense(in: .byn)?.expense.minorUnits == 300)
+            #expect(result.expenses(in: .byn)?.map(\.amount.minorUnits) == [300])
+        }
+
+        // После восстановления новая операция запишется как BYN даже на счёте byn.
+        let payments = GRDBTransactionRepository(database: restored)
+        try await payments.save([try tx(-25, category: groceries)])
+        var balances = GRDBAccountRepository(database: restored).observeBalances().makeAsyncIterator()
+        let current = try #require(try await balances.next()?[account.id])
+        #expect(current.minorUnits == -325)
+        let extra = try tx(-(Int64.max - 324), category: groceries)
+        await #expect(throws: MoneyError.outOfRange) { try await payments.save([extra]) }
+        #expect(try await payments.transactions(TransactionQuery()).count == 3)
+    }
+
+    @Test("Разный регистр и точность одной категории не меняют месяц и даты иностранных курсов")
+    func mixedCodeCase() async throws {
+        let cash = Account(name: "Наличные", kind: .cash, currency: .byn)
+        let mills = Account(name: "Кошелёк", kind: .cash, currency: Currency(code: "BYN", minorUnitDigits: 3))
+        let card = Account(name: "Карта", kind: .card, currency: .usd)
+        for item in [cash, mills, card] { try await GRDBAccountRepository(database: database).save(item) }
+        func entry(_ units: Int64, on item: Account, day: Int) throws -> FinanceTransaction {
+            try tx(units, category: groceries, currency: item.currency, day: day).with { $0.accountID = item.id }
+        }
+        try await transactions.save([
+            try entry(-100, on: cash, day: 10), try entry(-200, on: cash, day: 11),
+            try entry(-50, on: account, day: 10), try entry(25, on: account, day: 12),
+            try entry(-100, on: card, day: 10), try entry(25, on: card, day: 11),
+        ])
+        try await storedCode("byn", on: cash)
+        try await storedCode("usd", on: card)
+        let first = ExchangeRateKey(currency: .usd, day: "2026-10-10")
+        let second = ExchangeRateKey(currency: .usd, day: "2026-10-11")
+        let cache = GRDBExchangeRateRepository(database: database)
+        try await cache.save([first: 0])
+        var stream = analytics.observeSummaries([month], convertingTo: .byn).makeAsyncIterator()
+        let partial = try #require(try await stream.next()?.first)
+        #expect(partial.isIncomplete && partial.missingRates == [first, second])
+        #expect(partial.unconvertedCurrencies == [.usd])
+        #expect(partial.incomeExpense(in: .byn)?.expense.minorUnits == 325)
+
+        try await cache.save([first: 3, second: 4])
+        let complete = try #require(try await stream.next()?.first)
+        // 3,25 BYN + 1 USD × 3 − 0,25 USD × 4.
+        #expect(!complete.isIncomplete && complete.incomeExpense(in: .byn)?.expense.minorUnits == 525)
+
+        try await transactions.save([try entry(-4, on: mills, day: 10), try entry(-4, on: mills, day: 11)])
+        try await storedCode("bYn", on: mills)
+        // Две доли по 0,004 BYN вместе дают копейку. Округление по дням потеряло бы обе.
+        var updated = analytics.observeSummaries([month], convertingTo: .byn).makeAsyncIterator()
+        let rounded = try #require(try await updated.next()?.first)
+        #expect(!rounded.isIncomplete && !rounded.hasRoundedToZero)
+        #expect(rounded.expenses(in: .byn)?.map(\.amount.minorUnits) == [526])
+        let separate = try await summary()
+        #expect(separate.incomeExpense(in: .byn)?.expense == Money(minorUnits: 3_258, currency: mills.currency))
+        #expect(separate.incomeExpense(in: .usd)?.expense.minorUnits == 75)
+    }
+
     @Test("Другой масштаб BYN не скрывает расход, переполнение и последующий возврат")
     func nativePrecision() async throws {
         let mills = Currency(code: "BYN", minorUnitDigits: 3)

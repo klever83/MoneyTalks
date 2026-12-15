@@ -68,6 +68,10 @@ public struct GRDBAnalyticsRepository: AnalyticsRepository {
     /// на промежуточной сумме до компенсирующего возврата.
     private static let radix: Int64 = 1 << 32
 
+    /// Коды ISO в старой копии могут быть строчными. Сравниваем без учёта
+    /// регистра уже при выборе между месяцем и днём, до создания Currency.
+    private static let currencyCode = "t.currencyCode COLLATE NOCASE"
+
     /// Оба запроса используют одно разбиение на группы. План проверяет бенчмарк.
     private static func query(byDay: Bool, condition: String) -> String {
         """
@@ -79,18 +83,18 @@ public struct GRDBAnalyticsRepository: AnalyticsRepository {
                SUM(t.amountMinor % \(radix)) AS low
         \(filter)
         \(condition)
-        GROUP BY t.currencyCode, t.currencyDigits, COALESCE(p.id, c.id), side, day, t.rowid >> 31
+        GROUP BY \(currencyCode), t.currencyDigits, COALESCE(p.id, c.id), side, day, t.rowid >> 31
         """
     }
 
     /// Отбираем основную валюту по коду при любой точности. В SQL складываем
     /// только одинаковые единицы, общий масштаб выбираем в CurrencyConversion.
     static func totalsSQL(onlyCurrency: Bool) -> String {
-        query(byDay: false, condition: onlyCurrency ? "AND t.currencyCode = ?" : "")
+        query(byDay: false, condition: onlyCurrency ? "AND \(currencyCode) = ?" : "")
     }
 
     /// По дням группируем только другие коды, для которых действительно нужен курс.
-    static let dailyTotalsSQL = query(byDay: true, condition: "AND t.currencyCode != ?")
+    static let dailyTotalsSQL = query(byDay: true, condition: "AND \(currencyCode) != ?")
 
     /// Соединяем части до пересчёта, чтобы округлять один раз за день и категорию.
     private static func sums(
