@@ -106,6 +106,13 @@ swift test --package-path Packages/FinanceKit --force-resolved-versions --skip-b
 [Манифест приложения](MoneyTalks/PrivacyInfo.xcprivacy) указывает причину
 [CA92.1](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype) для собственных настроек MoneyTalks в
 `UserDefaults` и `@AppStorage`. Сюда входят валюта, внешний вид, блокировка и состояние разбора.
+
+При импорте [StatementInbox](Packages/FinanceKit/Sources/FeatureImport/StatementInbox.swift)
+использует `fstat` и `fstatat` для проверки типа и идентичности файла. Основание `C617.1`
+охватывает входящие копии в контейнере приложения, `3B52.1` — файлы, доступ к которым
+пользователь дал через системный диалог. При изменении способа доступа заново
+сверьте [основания для метаданных файлов](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype).
+
 По [правилам Apple](https://developer.apple.com/documentation/bundleresources/privacy-manifest-files)
 приложение и его зависимости описывают собственное использование API. CI проверяет файл в корне собранного приложения.
 

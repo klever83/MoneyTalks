@@ -24,9 +24,14 @@ struct AccountDraft {
         enteredBalance = text
     }
 
+    /// Проверка и запись используют одно имя даже при вставке из нескольких строк.
+    static func normalizedName(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Если имя не правили, сохраняем его исходное написание, включая возможные пробелы.
     private var editedName: String {
-        name == original.name ? name : name.trimmingCharacters(in: .whitespaces)
+        name == original.name ? name : Self.normalizedName(name)
     }
 
     /// Некорректный ввод блокирует всю правку. Пустое поле оставляет остаток без изменений.
@@ -34,8 +39,9 @@ struct AccountDraft {
         guard !editedName.isEmpty else { return nil }
         var balance: (from: Money, to: Money)?
         if let text = enteredBalance, !text.isEmpty {
-            guard let from = balanceAtInput, let value = AmountInput.parse(text, allowsNegative: true) else { return nil }
-            balance = (from, Money(value, currency: original.currency))
+            guard let from = balanceAtInput,
+                  let amount = AmountInput.money(text, currency: original.currency, allowsNegative: true) else { return nil }
+            balance = (from, amount)
         }
         return AccountEdit(original: original, name: editedName, kind: kind, balance: balance)
     }

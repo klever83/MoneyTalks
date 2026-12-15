@@ -408,6 +408,66 @@
         }
       }
     },
+    "Добро пожаловать в MoneyTalks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Welcome to MoneyTalks"
+          }
+        }
+      }
+    },
+    "Операции хранятся на этом устройстве.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your transactions are stored on this device."
+          }
+        }
+      }
+    },
+    "Импортировать выписку": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import a statement"
+          }
+        }
+      }
+    },
+    "Перед сохранением вы сможете проверить операции.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can review transactions before saving."
+          }
+        }
+      }
+    },
+    "Создать счёт вручную": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create an account manually"
+          }
+        }
+      }
+    },
+    "Не удалось загрузить обзор": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t load the overview"
+          }
+        }
+      }
+    },
     "Пропустить": {
       "localizations": {
         "en": {
@@ -2298,6 +2358,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Could not load the transactions."
+          }
+        }
+      }
+    },
+    "Начальный остаток с учётом операций слишком велик. Проверьте сумму.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The opening balance is out of range after accounting for transactions. Check the amount."
+          }
+        }
+      }
+    },
+    "Проверьте сумму и число знаков после запятой.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the amount and the number of decimal places."
           }
         }
       }

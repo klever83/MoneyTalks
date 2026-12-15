@@ -10,16 +10,25 @@ extension ImportModelTests {
         BankInfo(id: "by.priorbank", name: "Приорбанк", country: "BY", hasOverlappingFormats: true)
     }
 
+    /// Повторные запросы из очереди и после восстановления разбирают те же синтетические строки.
+    private func hintParser(
+        _ day: Int, digits: String? = "0042", source: ImportAccountKey.Source = .card,
+        currency: Currency = .byn, bank: BankInfo? = nil
+    ) -> FakeParser {
+        let row = ParsedRow(bookedAt: Self.day.addingTimeInterval(Double(day * 86_400)),
+                            amount: Money(minorUnits: -120, currency: currency), description: "Чай")
+        let hint = AccountHint(maskedNumber: digits, currency: currency, source: source)
+        return FakeParser(bank: bank ?? hintBank, rows: [row], hint: hint)
+    }
+
     /// Отдельный файл и непересекающийся день для каждой загрузки. Останавливаем
     /// подписки до подтверждения, чтобы проверить защиту от устаревшего превью в базе.
     private func hintPreview(
         _ day: Int, digits: String? = "0042", source: ImportAccountKey.Source = .card,
         currency: Currency = .byn, bank: BankInfo? = nil, categorizer: (any TransactionCategorizer)? = nil
     ) async throws -> ImportModel {
-        let row = ParsedRow(bookedAt: Self.day.addingTimeInterval(Double(day * 86_400)),
-                            amount: Money(minorUnits: -120, currency: currency), description: "Чай")
-        let hint = AccountHint(maskedNumber: digits, currency: currency, source: source)
-        let model = makeModel(FakeParser(bank: bank ?? hintBank, rows: [row], hint: hint), categorizer: categorizer)
+        let parser = hintParser(day, digits: digits, source: source, currency: currency, bank: bank)
+        let model = makeModel(parser, categorizer: categorizer)
         var accountStream = accounts.observeAccounts().makeAsyncIterator()
         var history = GRDBImportRepository(database: database).observeBatches().makeAsyncIterator()
         let live = try await accountStream.next() ?? []
@@ -43,6 +52,154 @@ extension ImportModelTests {
         await model.confirm()
         try #require(model.phase == .done(imported: 1))
         return id
+    }
+
+    /// У первой попытки уже есть согласие на замену связи, но очередь ещё не получила
+    /// подтверждение показа. Поздние команды не должны ни снять запрос, ни записать партию.
+    @Test("Отзыв доступа отменяет превью и согласие. После повтора из очереди точный файл важнее подсказки",
+          arguments: [false, true])
+    func incomingHintRevoked(restoring: Bool) async throws {
+        let first = Account(name: "Первый", kind: .card, currency: .byn, bankID: hintBank.id)
+        let second = Account(name: "Второй", kind: .card, currency: .byn, bankID: hintBank.id)
+        for account in [first, second] { try await accounts.save(account) }
+        let saved = try await remember(hintPreview(1), on: first)
+        let model = makeModel(hintParser(2))
+        let history = Task { await model.observeBatches() }
+        defer { history.cancel() }
+        try await waitUntil { model.batches.first?.id == saved }
+
+        let inbox = try makeInbox()
+        let access = ReadAccess()
+        let path = "Documents/Inbox/bank.csv"
+        let copy = inbox.reserve(try file(path, "Партия 2"))
+        var consumed = 0
+        await model.open(copy, source: .openIn, inbox: inbox, canRead: { access.unlocked }) { consumed += 1 }
+        let old = try #require(model.resultID)
+        let shown = try #require(model.accountSelection)
+        try #require(shown.hint?.accountID == first.id && model.target == .choose)
+        await model.setTarget(.existing(second.id))
+        model.setRememberAccount(true, for: second.id)
+        try #require(model.canConfirm && model.rememberAccount)
+
+        if restoring {
+            try #require(database.session.beginRestore())
+        } else {
+            access.unlocked = false
+        }
+        #expect(!model.canConfirm)
+        model.didPresent(old, visible: true)
+        await model.confirm()
+        if restoring {
+            // Отмена из очереди команд пришла уже после закрытия записи в прежнюю базу.
+            model.reset()
+            database.session.endRestore(replaced: false)
+        }
+        try await waitUntil { model.phase == .idle }
+        try #require(inbox.pending() == [copy] && consumed == 0)
+        #expect(model.plan == nil && model.accountSelection == nil && !model.rememberAccount)
+        #expect(try await transactions.transactions(TransactionQuery()).count == 1)
+
+        access.unlocked = true
+        await model.open(copy, source: .openIn, inbox: inbox, canRead: { access.unlocked }) { consumed += 1 }
+        let current = try #require(model.resultID)
+        model.didPresent(old, visible: true)
+        #expect(current != old && consumed == 0 && model.target == .choose)
+        model.didPresent(current, visible: true)
+        await model.setTarget(.existing(second.id))
+        try #require(model.canConfirm && !model.rememberAccount && model.accountSelection == shown)
+        await model.confirm()
+        try #require(model.phase == .done(imported: 1) && consumed == 1 && inbox.pending().isEmpty)
+
+        model.reset()
+        let repeated = inbox.reserve(try file(path, "Партия 2"))
+        await model.open(repeated, source: .openIn, inbox: inbox)
+        #expect(model.alreadyImported?.id == current && model.target == .existing(second.id))
+        #expect(model.suggestedAccount?.id == first.id && !model.rememberAccount)
+        #expect(model.plan?.duplicates == 1 && !model.canConfirm)
+        model.reset()
+        #expect(inbox.pending().isEmpty)
+        #expect(try await transactions.transactions(TransactionQuery()).count == 2)
+    }
+
+    @Test("Отзыв во время чтения подсказки позволяет заново открыть тот же запрос до ответа старой задачи")
+    func incomingHintInterrupted() async throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: hintBank.id)
+        try await accounts.save(card)
+        _ = try await remember(hintPreview(1), on: card)
+        let repository = DelayedHintRepository(database: database)
+        let model = makeModel(hintParser(1), imports: repository)
+        let inbox = try makeInbox()
+        let copy = inbox.reserve(try file("Documents/Inbox/bank.csv", "Партия 1"))
+        let access = ReadAccess()
+        repository.pause = true
+        let first = Task {
+            await model.open(copy, source: .openIn, inbox: inbox, canRead: { access.unlocked })
+        }
+        try await waitUntil { repository.waiting != nil }
+        access.unlocked = false
+        access.unlocked = true
+        try await waitUntil { model.phase == .idle }
+        #expect(model.alreadyImported == nil && inbox.pending() == [copy])
+        repository.pause = false
+        await model.open(copy, source: .openIn, inbox: inbox, canRead: { access.unlocked })
+        let current = model.resultID
+        repository.waiting?.resume()
+        await first.value
+        #expect(repository.cancelled && model.phase == .preview && model.resultID == current)
+        #expect(model.previousFileAccount?.id == card.id && model.suggestedAccount?.id == card.id)
+        #expect(model.plan?.duplicates == 1 && model.plan?.hasChanges == false)
+        model.didPresent(try #require(current), visible: true)
+        #expect(inbox.pending().isEmpty && !model.rememberAccount)
+    }
+
+    /// Совпадение всех полей подсказки в копии не даёт прежней вкладке доступа к новой базе.
+    @Test("Восстановление блокирует удаление подсказки и запись из старого превью")
+    func hintAfterRestore() async throws {
+        let account = Account(name: "Карта", kind: .card, currency: .byn, bankID: hintBank.id)
+        try await accounts.save(account)
+        _ = try await remember(hintPreview(1), on: account)
+        let preview = try await hintPreview(2)
+        let batch = try #require(preview.plan?.batchID)
+        let shown = try #require(preview.accountSelection)
+        try #require(preview.canConfirm && shown.hint?.accountID == account.id)
+        let old = GRDBImportRepository(database: database)
+        let service = GRDBBackupService(database: database)
+        let backup = folder.appendingPathComponent("prior.sqlite")
+        try await service.exportBackup(to: backup)
+        try #require(service.session.beginRestore())
+        await preview.forgetAccountHint(shown, for: batch)
+        #expect(preview.accountSelection == shown && preview.errorMessage == nil)
+        await #expect(throws: CancellationError.self) { try await old.forgetAccountHint(shown) }
+        #expect(try await old.accountSelection(for: shown.key) == shown)
+        try await service.restoreBackup(from: backup)
+        service.session.endRestore(replaced: true)
+
+        let restoredDatabase = database.afterRestore()
+        let restored = GRDBImportRepository(database: restoredDatabase)
+        await preview.confirm()
+        await preview.forgetAccountHint(shown, for: batch)
+        await #expect(throws: CancellationError.self) { try await old.forgetAccountHint(shown) }
+        #expect(try await restored.accountSelection(for: shown.key) == shown)
+        #expect(try await transactions.transactions(TransactionQuery()).count == 1)
+
+        // Пока новый экран ждёт завершения явного удаления, следующая замена запрещена.
+        let delayed = DelayedHintRepository(database: restoredDatabase)
+        let fresh = ImportModel(registry: ParserRegistry(parsers: [hintParser(1)]),
+                                accounts: GRDBAccountRepository(database: restoredDatabase),
+                                transactions: GRDBTransactionRepository(database: restoredDatabase), imports: delayed,
+                                categories: GRDBCategoryRepository(database: restoredDatabase), categorizer: PausedCategorizer())
+        await fresh.open(try file("Повтор.csv", "Партия 1"))
+        let current = try #require(fresh.plan?.batchID)
+        try #require(fresh.previousFileAccount?.id == account.id && fresh.accountSelection == shown)
+        #expect(fresh.plan?.duplicates == 1 && fresh.plan?.hasChanges == false)
+        delayed.pause = true
+        let removal = Task { await fresh.forgetAccountHint(shown, for: current) }
+        try await waitUntil { delayed.waiting != nil }
+        #expect(!restored.session.canRestore)
+        delayed.waiting?.resume()
+        await removal.value
+        #expect(restored.session.canRestore && fresh.suggestedAccount == nil)
+        #expect(try await restored.accountSelection(for: shown.key).hint == nil)
     }
 
     @Test("Смена карты, валюта и формат независимы. Отмена превью и смена счёта сбрасывают согласие")
@@ -417,11 +574,12 @@ extension ImportModelTests {
     }
 }
 
-/// Ошибка приходит после отмены, когда уже открыто новое превью или снова видна вкладка.
+/// Чтение можно задержать до отмены, удаление — до проверки запрета восстановления.
 /// Все остальные запросы идут в настоящую синтетическую базу.
 @MainActor
 private final class DelayedHintRepository: ImportRepository {
     private let base: GRDBImportRepository
+    nonisolated var session: DatabaseSession { base.session }
     var pause = false
     private(set) var waiting: CheckedContinuation<Void, Never>?
     private(set) var cancelled = false
@@ -441,7 +599,10 @@ private final class DelayedHintRepository: ImportRepository {
     func fileSnapshot(fileHash: String) async throws -> ImportFileSnapshot {
         try await base.fileSnapshot(fileHash: fileHash)
     }
-    func forgetAccountHint(_ selection: ImportAccountSelection) async throws { try await base.forgetAccountHint(selection) }
+    func forgetAccountHint(_ selection: ImportAccountSelection) async throws {
+        if pause { await withCheckedContinuation { waiting = $0 } }
+        try await base.forgetAccountHint(selection)
+    }
     func rollback(_ id: UUID) async throws -> [FinanceTransaction] { try await base.rollback(id) }
     func commitImport(
         batch: ImportBatch?, accounts: [Account], transactions: [FinanceTransaction], links: [TransferLink],

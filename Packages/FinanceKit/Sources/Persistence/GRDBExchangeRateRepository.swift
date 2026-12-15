@@ -14,7 +14,7 @@ public struct GRDBExchangeRateRepository: ExchangeRateRepository {
     public func save(_ rates: [ExchangeRateKey: Decimal]) async throws {
         guard !rates.isEmpty else { return }
         let rows = rates.map { key, rate in (key.currency.code, key.day, "\(rate)") }
-        try await database.writer.write { db in
+        try await database.write { db in
             for (code, day, rate) in rows {
                 try db.execute(
                     sql: "INSERT OR REPLACE INTO exchangeRates (currencyCode, day, bynRate) VALUES (?, ?, ?)",

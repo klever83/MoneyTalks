@@ -85,8 +85,10 @@ extension GRDBImportRepository {
 
     /// Отдельное подтверждение в превью убирает только показанную подсказку.
     /// Не создаём пустую партию и не меняем историю даже при повторе того же файла.
+    /// Сеанс проверяем до входа в транзакцию. В восстановленной копии могут совпасть
+    /// и маска, и получатель, и идентификатор партии из старого превью.
     public func forgetAccountHint(_ selection: ImportAccountSelection) async throws {
-        try await database.writer.write { db in
+        try await database.write { db in
             let live = try AccountRecord.filter(Column("deletedAt") == nil).fetchAll(db).map(\.domain)
             guard let hint = selection.hint,
                   try Self.accountSelection(for: selection.key, live: live, in: db) == selection
