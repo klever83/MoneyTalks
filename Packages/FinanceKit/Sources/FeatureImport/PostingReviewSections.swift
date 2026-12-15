@@ -4,10 +4,12 @@ import StatementImport
 import SwiftUI
 
 /// Предупреждение видно и для нового счёта. Выбор повторов появляется
-/// только после перехода на конкретный существующий счёт.
+/// только после перехода на конкретный существующий счёт. Подписи получателей
+/// не перенумеровываем по подмножеству счетов с пересечением периодов.
 struct PostingReviewSections: View {
     let model: ImportModel
     let plan: ImportPlan
+    let titles: PreviewAccountTitles
     @State private var bulkReview: PostingMatches?
 
     var body: some View {
@@ -25,8 +27,10 @@ struct PostingReviewSections: View {
                 .foregroundStyle(.secondary)
             if model.postingQuery != nil, review == nil { ProgressView("Сверяем платежи…") }
             ForEach(model.overlaps) { batch in
+                let recipient = titles.accounts.first { $0.id == batch.accountID }
+                let title = recipient.map { titles[$0] } ?? model.accountName(for: batch)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(model.accountName(for: batch)).fontWeight(.medium)
+                    Text(title).fontWeight(.medium)
                     Text(batch.fileName).foregroundStyle(.secondary)
                     if let period = batch.period {
                         Text(period.start, format: .dateTime.day().month().year())
@@ -36,8 +40,8 @@ struct PostingReviewSections: View {
                     if let count = review?.counts[batch.id] {
                         Text("Совпадений по сумме и дню проведения: \(count). Проверьте их перед импортом.")
                     }
-                    if batch.accountID != plan.account.id, model.targetAccounts.contains(where: { $0.id == batch.accountID }) {
-                        Button("Выбрать счёт «\(model.accountName(for: batch))»") {
+                    if batch.accountID != plan.account.id, recipient != nil {
+                        Button("Выбрать счёт «\(title)»") {
                             Task { await model.setTarget(.existing(batch.accountID)) }
                         }
                     }

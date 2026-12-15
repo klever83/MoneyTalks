@@ -60,9 +60,14 @@ public struct AccountHint: Hashable, Sendable {
     public var maskedNumber: String?
     public var currency: Currency?
 
-    public init(maskedNumber: String? = nil, currency: Currency? = nil) {
+    /// Формат шапки сообщает сам парсер, в том числе когда надёжной маски в ней нет.
+    public var source: ImportAccountKey.Source?
+
+    /// Для банков с одним форматом сохраняется обычное сопоставление по маске.
+    public init(maskedNumber: String? = nil, currency: Currency? = nil, source: ImportAccountKey.Source? = nil) {
         self.maskedNumber = maskedNumber
         self.currency = currency
+        self.source = source
     }
 }
 
@@ -113,6 +118,16 @@ public struct ParsedRow: Hashable, Sendable {
 }
 
 public struct ParsedStatement: Sendable {
+    /// Учитываем только одну явно указанную валюту счёта. Валюта исходной покупки может отличаться.
+    package func accountKey(for bank: BankInfo) -> ImportAccountKey? {
+        guard bank.hasOverlappingFormats, let source = accountHint.source,
+              let digits = accountHint.maskedNumber, let currency = accountHint.currency,
+              !rows.isEmpty, rows.allSatisfy({ $0.amount.currency == currency }),
+              [openingBalance, closingBalance].compactMap({ $0 }).allSatisfy({ $0.currency == currency })
+        else { return nil }
+        return ImportAccountKey(bankID: bank.id, bankName: bank.name, currency: currency, source: source, digits: digits)
+    }
+
     public var accountHint: AccountHint
     public var period: DateInterval?
     public var openingBalance: Money?
