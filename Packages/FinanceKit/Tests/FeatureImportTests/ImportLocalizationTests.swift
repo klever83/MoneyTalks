@@ -160,6 +160,7 @@ extension ImportModelTests {
             (ParseError.unsupportedFormat, "для этого банка", "match the bank"),
             (ParseError.missingTableHeader, "Шапка таблицы", "table header"),
             (ParseError.missingTableColumns, "Колонки таблицы", "table columns"),
+            (ParseError.amountOutOfRange, "Сумма в выписке", "An amount in the statement"),
             (ImportFileError.unsupported, "не поддерживается", "not supported"),
             (ImportFileError.unreadable, "Сохраните CSV", "Save the CSV"),
             (CocoaError(.fileReadNoPermission), "Нет доступа", "denied"),

@@ -63,16 +63,16 @@ enum PriorbankAccountStatement {
         for line in lines[headerIndex...] {
             let text = line.text
             if text.hasPrefix("Входящий остаток") {
-                opening = balance(in: text)
+                opening = try balance(in: text)
                 continue
             }
             if text.hasPrefix("Итого оборотов") {
-                let values = amounts(in: text)
-                if values.count >= 2 { totals = (values[values.count - 2], values[values.count - 1]) }
+                let values = try amounts(in: text)
+                if values.count == 2 { totals = (values[0], values[1]) }
                 continue
             }
             if text.hasPrefix("Исходящий остаток") {
-                closing = balance(in: text)
+                closing = try balance(in: text)
                 break
             }
             let cells = TableExtractor.cells(of: line, boundaries: boundaries)
@@ -107,7 +107,7 @@ enum PriorbankAccountStatement {
             let row = ParsedRow(
                 bookedAt: bookedAt,
                 postedAt: bookedAt,
-                amount: Money(credit - debit, currency: currency),
+                amount: try StatementAmount.checked(credit - debit, currency: currency),
                 description: draft.description
             )
             parsed.append((row, draft.isTechnicalOverdraft))
@@ -148,8 +148,8 @@ enum PriorbankAccountStatement {
         return ParsedStatement(
             accountHint: AccountHint(maskedNumber: account.map { maskedNumber(iban: $0, numericCode: numericCode) }, currency: currency),
             period: period,
-            openingBalance: opening.map { Money($0, currency: currency) },
-            closingBalance: closing.map { Money($0, currency: currency) },
+            openingBalance: try StatementAmount.balance(opening, currency: currency),
+            closingBalance: try StatementAmount.balance(closing, currency: currency),
             rows: rows,
             warnings: warnings
         )
@@ -285,14 +285,17 @@ enum PriorbankAccountStatement {
     }
 
     /// Остаток из строки «Входящий остаток | дебет | кредит»: положительный остаток стоит в кредите.
-    private static func balance(in text: String) -> Decimal? {
-        let values = amounts(in: text)
-        guard values.count >= 2 else { return nil }
-        return values[values.count - 1] - values[values.count - 2]
+    private static func balance(in text: String) throws(ParseError) -> Decimal? {
+        let values = try amounts(in: text)
+        guard values.count == 2 else { return nil }
+        return values[1] - values[0]
     }
 
-    /// Суммы вида `1,972.11` и `-12.30`.
-    private static func amounts(in text: String) -> [Decimal] {
-        text.matches(of: /-?\d{1,3}(?:,\d{3})*\.\d{2}/).compactMap { AmountParser.decimal(from: String($0.output)) }
+    /// Пропускаем два слова названия строки («Входящий остаток», «Исходящий
+    /// остаток» или «Итого оборотов»), оставляя все части обоих чисел.
+    private static func amounts(in text: String) throws(ParseError) -> [Decimal] {
+        let parts = text.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+        guard parts.count == 3 else { return [] }
+        return try StatementAmount.priorColumns(String(parts[2]))
     }
 }

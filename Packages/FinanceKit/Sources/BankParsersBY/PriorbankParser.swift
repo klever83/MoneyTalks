@@ -75,12 +75,15 @@ public struct PriorbankParser: StatementParser {
                let start = BYDate.date(String(match.1)), let end = BYDate.date(String(match.2)) {
                 period = DateInterval(start: start, end: end.addingTimeInterval(86_399))
             }
-            if opening == nil, !inOtherCurrency, let match = text.firstMatch(of: /Начальный баланс: (-?[\d ]+\.\d{2})/) {
-                opening = AmountParser.decimal(from: String(match.1))
+            if opening == nil, !inOtherCurrency, let caption = text.range(of: "Начальный баланс:") {
+                let amounts = try StatementAmount.priorColumns(String(text[caption.upperBound...]))
+                if amounts.count == 1 { opening = amounts[0] }
             }
             if text.hasPrefix("Всего в данной валюте"), !inOtherCurrency, closing == nil, index + 1 < lines.count {
                 // Строка под заголовком итогов: зачислено, списано, комиссия, конечный баланс.
-                closing = Self.amounts(in: lines[index + 1].text).last
+                let amounts = try StatementAmount.priorColumns(lines[index + 1].text)
+                // Без четвёртой колонки последнее число может оказаться комиссией.
+                if amounts.count == 4 { closing = amounts[3] }
             }
             if text.hasPrefix("Заблокированные суммы") {
                 inBlockedSection = true
@@ -143,12 +146,8 @@ public struct PriorbankParser: StatementParser {
         }
 
         var rows: [ParsedRow] = []
-        for (line, draft) in drafts {
-            guard let row = draft.row(accountCurrency: accountCurrency) else {
-                warnings.append(ParseWarning(line: line, reason: .unreadableAmount))
-                continue
-            }
-            rows.append(row)
+        for (_, draft) in drafts {
+            rows.append(try draft.row(accountCurrency: accountCurrency))
         }
 
         if layout.uncertainWords > 0 {
@@ -163,13 +162,15 @@ public struct PriorbankParser: StatementParser {
             if total != closing {
                 warnings.append(ParseWarning(reason: .balanceMismatch(expected: closing, actual: total)))
             }
+        } else {
+            warnings.append(BankParsersBY.noCheckWarning)
         }
 
         return ParsedStatement(
             accountHint: AccountHint(maskedNumber: cardNumber, currency: accountCurrency),
             period: period,
-            openingBalance: opening.map { Money($0, currency: accountCurrency) },
-            closingBalance: closing.map { Money($0, currency: accountCurrency) },
+            openingBalance: try StatementAmount.balance(opening, currency: accountCurrency),
+            closingBalance: try StatementAmount.balance(closing, currency: accountCurrency),
             rows: rows,
             warnings: warnings
         )
@@ -186,13 +187,13 @@ public struct PriorbankParser: StatementParser {
         var accountAmount: Decimal
         var commission: Decimal?
 
-        func row(accountCurrency: Currency) -> ParsedRow? {
-            let signed = Money(accountAmount, currency: accountCurrency)
+        func row(accountCurrency: Currency) throws(ParseError) -> ParsedRow {
+            let signed = try StatementAmount.checked(accountAmount, currency: accountCurrency)
             var original: Money?
             if currency != accountCurrency {
                 // Сумма операции в выписке бывает без знака (гашение долга), знак берём из оборотов.
                 let magnitude = abs(amount)
-                original = Money(signed.isNegative ? -magnitude : magnitude, currency: currency)
+                original = try StatementAmount.checked(signed.isNegative ? -magnitude : magnitude, currency: currency)
             }
             return ParsedRow(
                 bookedAt: bookedAt, postedAt: postedAt, amount: signed, originalAmount: original, description: description
@@ -227,11 +228,5 @@ public struct PriorbankParser: StatementParser {
         return gap >= -1 && gap < previous.height
             && frame.minX >= description.lowerBound - 2
             && frame.maxX <= description.upperBound
-    }
-
-    // MARK: - Числа и даты
-
-    private static func amounts(in text: String) -> [Decimal] {
-        text.matches(of: /-?\d+(?: \d{3})*\.\d{2}/).compactMap { AmountParser.decimal(from: String($0.output)) }
     }
 }
