@@ -550,12 +550,17 @@ public struct GRDBImportRepository: ImportRepository {
         } else if snapshot.rememberAccount {
             throw ImportCommitError.stalePreview
         }
-        if let hash = batch.fileHash, let previous = try latestBatch(fileHash: hash, in: db),
-           previous.bankName == batch.bankName, previous.accountID != batch.accountID,
-           live.contains(where: {
-               $0.id == previous.accountID && $0.kind != .cash && $0.currency == (snapshot.account ?? target)?.currency
-           }) {
-            throw ImportCommitError.stalePreview
+        // Сначала проверяем сам факт изменения истории, независимо от доступности счёта.
+        // Только неизменное предупреждение о недоступном счёте допускает ручной выбор.
+        guard snapshot.file?.fileHash == batch.fileHash else { throw ImportCommitError.stalePreview }
+        if let file = snapshot.file {
+            guard try fileSnapshot(fileHash: file.fileHash, in: db) == file else { throw ImportCommitError.stalePreview }
+            if let previous = file.latest, previous.bankName == batch.bankName, previous.accountID != batch.accountID,
+               live.contains(where: {
+                   $0.id == previous.accountID && $0.kind != .cash && $0.currency == (snapshot.account ?? target)?.currency
+               }) {
+                throw ImportCommitError.stalePreview
+            }
         }
         if let accepted = snapshot.acceptedOverlap {
             guard let period = batch.period, let currency = (snapshot.account ?? target)?.currency else {
@@ -636,20 +641,18 @@ public struct GRDBImportRepository: ImportRepository {
         })
     }
 
-    /// Точный файл учитываем и для партий, состоящих только из решений о повторах.
-    public func batch(fileHash: String) async throws -> ImportBatch? {
-        try await database.writer.read { db in try Self.latestBatch(fileHash: fileHash, in: db) }
+    /// Читаем историю точного файла и состояние его получателей до показа превью.
+    public func fileSnapshot(fileHash: String) async throws -> ImportFileSnapshot {
+        try await database.writer.read { db in try Self.fileSnapshot(fileHash: fileHash, in: db) }
     }
 
-    /// Превью и транзакция записи должны одинаково исключать откаты и удалённые счета.
-    /// При равном времени порядок однозначно задаёт идентификатор партии.
-    private static func latestBatch(fileHash: String, in db: Database) throws -> ImportBatch? {
-        try ImportBatchRecord
-            .filter(Column("fileHash") == fileHash && Column("rolledBackAt") == nil)
-            .filter(sql: liveAccountsFilter)
-            .order(Column("importedAt").desc, Column("id").desc)
-            .fetchOne(db)?
-            .domain
+    /// Повторяем это же чтение внутри транзакции записи. Не отбрасываем партии по типу,
+    /// валюте или удалению счёта. Даже отменённая партия отличает старое превью от нового.
+    private static func fileSnapshot(fileHash: String, in db: Database) throws -> ImportFileSnapshot {
+        let batches = try ImportBatchRecord.filter(Column("fileHash") == fileHash).fetchAll(db)
+        let recipients = Set(batches.lazy.filter { $0.rolledBackAt == nil }.map(\.accountID))
+        let accounts = try AccountRecord.filter(keys: recipients).fetchAll(db)
+        return ImportFileSnapshot(fileHash: fileHash, batches: batches.map(\.domain), accounts: accounts.map(\.domain))
     }
 
     /// Партии удалённых счетов не показываются и не считаются повтором: их операции удалены вместе со счётом.

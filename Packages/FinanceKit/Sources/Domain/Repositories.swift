@@ -222,6 +222,9 @@ public struct ImportSnapshot: Sendable {
     public let earliest: Date?
     public let relatedAccounts: Set<Account>
     public let supersededHolds: [FinanceTransaction]
+    /// Исходная история точного файла. Для партии с хешем обязателен даже пустой снимок.
+    /// Повторный выбор счёта и пересчёт превью не обновляют его перед записью.
+    public var file: ImportFileSnapshot?
     /// Снимок подсказки не даёт разрешения изменить её или пропустить платёж.
     package var accountSelection: ImportAccountSelection?
     /// Отдельное согласие привязано к получателю этой партии. По умолчанию ничего не меняем.
@@ -271,6 +274,8 @@ public protocol ImportRepository: Sendable {
     /// не трогается). Если такая операция за это время удалена, уже связана или пользователь
     /// закрепил её категорию, бросает
     /// `ImportCommitError.transactionChanged`, и не сохраняется ничего.
+    /// Если с момента открытия изменились партии файла или их получатели, возвращает
+    /// ImportCommitError.stalePreview до записи, в том числе при ручном выборе другого счёта.
     /// Подсказка создаётся или заменяется только при явном согласии в снимке и вместе с партией.
     /// Подтверждённые в снимке повторы сохраняются как дополнительные отпечатки,
     /// без второй операции. Откат любой из двух партий освобождает такую пару.
@@ -292,9 +297,9 @@ public protocol ImportRepository: Sendable {
     func forgetAccountHint(_ selection: ImportAccountSelection) async throws
     /// Неоткаченные партии, новые сверху.
     func observeBatches() -> AsyncThrowingStream<[ImportBatch], any Error>
-    /// Последняя действующая партия с тем же содержимым файла для любого банка.
-    /// Откат и мягкое удаление счёта исключают партию из выбора получателя.
-    func batch(fileHash: String) async throws -> ImportBatch?
+    /// Читает все партии точного файла и их получателей из одной версии базы.
+    /// Даже отсутствие истории фиксируется для проверки при подтверждении.
+    func fileSnapshot(fileHash: String) async throws -> ImportFileSnapshot
     /// Откатывает партию одной транзакцией базы. Её операции удаляются и перестают учитываться
     /// при дедупликации, поэтому выписку можно загрузить заново. Это касается и операций партии,
     /// удалённых пользователем вручную до отката: после повторной загрузки они вернутся.
@@ -310,6 +315,12 @@ public protocol ImportRepository: Sendable {
 }
 
 public extension ImportRepository {
+    /// Последняя действующая партия для предупреждения о повторе. Для подтверждения
+    /// превью нужен полный снимок, включая откаты и партии удалённых счетов.
+    func batch(fileHash: String) async throws -> ImportBatch? {
+        try await fileSnapshot(fileHash: fileHash).latest
+    }
+
     func commitImport(accounts: [Account], transactions: [FinanceTransaction], links: [TransferLink]) async throws {
         try await commitImport(batch: nil, accounts: accounts, transactions: transactions, links: links, supersededHolds: [])
     }

@@ -75,6 +75,33 @@ public struct ImportBatch: Identifiable, Hashable, Sendable {
     }
 }
 
+/// Состояние одного файла при открытии превью. Для выбора счёта нужна только последняя
+/// видимая партия. Для записи нужна и история, иначе импорт с последующим откатом
+/// неотличим от отсутствия импорта, а удаление счёта скрывает новую партию.
+public struct ImportFileSnapshot: Equatable, Sendable {
+    public let fileHash: String
+    /// Включает и недоступного получателя (наличные или другую валюту) для предупреждения.
+    public let latest: ImportBatch?
+    private let history: Set<ImportBatch>
+    private let recipients: Set<Account>
+
+    /// Партии и их получатели должны быть прочитаны в одной транзакции.
+    /// Учитываем изменения получателей неотменённых партий, включая мягкое удаление.
+    /// После отката правки прежнего счёта больше не влияют на повторное открытие файла.
+    public init(fileHash: String, batches: [ImportBatch], accounts: [Account]) {
+        self.fileHash = fileHash
+        history = Set(batches.filter { $0.fileHash == fileHash })
+        let active = history.filter { $0.rolledBackAt == nil }
+        let ids = Set(active.map(\.accountID))
+        recipients = Set(accounts.filter { ids.contains($0.id) })
+        let visible = Set(recipients.filter { $0.deletedAt == nil }.map(\.id))
+        latest = active.filter { visible.contains($0.accountID) }.max {
+            if $0.importedAt != $1.importedAt { return $0.importedAt < $1.importedAt }
+            return $0.id.uuidString < $1.id.uuidString
+        }
+    }
+}
+
 /// Признаки возможного повтора между форматами. Равенство ключей позволяет
 /// предложить пару, но исключать её можно только по решению пользователя.
 package struct PostingKey: Hashable, Sendable {

@@ -429,7 +429,9 @@ private final class DelayedHintRepository: ImportRepository {
     }
 
     nonisolated func observeBatches() -> AsyncThrowingStream<[ImportBatch], any Error> { base.observeBatches() }
-    func batch(fileHash: String) async throws -> ImportBatch? { try await base.batch(fileHash: fileHash) }
+    func fileSnapshot(fileHash: String) async throws -> ImportFileSnapshot {
+        try await base.fileSnapshot(fileHash: fileHash)
+    }
     func forgetAccountHint(_ selection: ImportAccountSelection) async throws { try await base.forgetAccountHint(selection) }
     func rollback(_ id: UUID) async throws -> [FinanceTransaction] { try await base.rollback(id) }
     func commitImport(

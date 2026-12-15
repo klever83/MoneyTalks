@@ -78,6 +78,24 @@ final class ExactFileAccountTests {
         #expect(saved.count == 5 && saved.allSatisfy { $0.accountID == selected.id })
     }
 
+    /// Меняем доступность прежнего получателя до открытия нового превью либо между
+    /// открытием и записью. Только во втором случае пользователь не видел изменения.
+    private func changeFirst(_ change: String, batch: UUID) async throws {
+        var changed = first
+        switch change {
+        case "delete": try await accounts.delete(first.id)
+        case "rollback": try await GRDBImportRepository(database: database).rollback(batch)
+        case "cash":
+            changed.kind = .cash
+            try await accounts.save(changed)
+        case "currency":
+            changed.currency = .usd
+            changed.openingBalance = .zero(.usd)
+            try await accounts.save(changed)
+        default: Issue.record("Неизвестная правка счёта")
+        }
+    }
+
     @Test("Удалённый счёт и откат не удерживают файл. Смена валюты или типа требует ручного выбора",
           arguments: ["delete", "rollback", "cash", "currency"])
     func exactFileUnavailable(change: String) async throws {
@@ -86,29 +104,140 @@ final class ExactFileAccountTests {
         let batch = try #require(initial.plan?.batchID)
         await initial.confirm()
         try #require(initial.phase == .done(imported: 5))
-        var changed = first
-        switch change {
-        case "delete": try await accounts.delete(first.id)
-        case "rollback": try await GRDBImportRepository(database: database).rollback(batch)
-        case "cash":
-            changed.kind = .cash
-            try await accounts.save(changed)
-        default:
-            changed.currency = .usd
-            changed.openingBalance = .zero(.usd)
-            try await accounts.save(changed)
-        }
+        try await changeFirst(change, batch: batch)
         let next = try await preview()
         #expect(next.previousFileAccount == nil)
         #expect(next.target == (change == "delete" ? .existing(second.id) : .choose))
         if change == "delete" || change == "rollback" {
             #expect(next.alreadyImported == nil)
-            await next.setTarget(.existing(second.id))
-            await next.confirm()
-            #expect(next.phase == .done(imported: 5))
         } else {
-            #expect(!next.canConfirm)
+            #expect(next.alreadyImported?.id == batch && !next.canConfirm)
+            await next.confirm()
+            #expect(next.phase == .preview)
         }
+        await next.setTarget(.existing(second.id))
+        try #require(next.canConfirm)
+        await next.confirm()
+        #expect(next.phase == .done(imported: 5))
+        #expect(try await transactions.transactions(TransactionQuery(accountID: second.id)).count == 5)
+    }
+
+    /// Проверяем отказ именно в транзакции. Подписки и повторная проверка вкладки
+    /// не должны успеть убрать кнопку до нажатия из старого превью.
+    private func expectStale(_ model: ImportModel) async throws {
+        try #require(model.canConfirm)
+        let before = try await transactions.transactions(TransactionQuery())
+        await model.confirm()
+        #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        #expect(model.plan == nil && !model.canConfirm)
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+    }
+
+    @Test("Вторая загрузка устаревает при появлении партии даже после удаления, отката или смены реквизитов",
+          arguments: ["cash", "currency", "delete", "rollback"])
+    func exactFileChangedAfterOpen(change: String) async throws {
+        let a = try await preview()
+        let b = try await preview()
+        await a.setTarget(.existing(first.id))
+        await b.setTarget(.existing(second.id))
+        try #require(b.alreadyImported == nil)
+        let batch = try #require(a.plan?.batchID)
+        await a.confirm()
+        try #require(a.phase == .done(imported: 5))
+        try await changeFirst(change, batch: batch)
+        try await expectStale(b)
+        if change == "rollback" {
+            // Отмена разрешает загрузить файл заново, когда превью уже видело откат.
+            let fresh = try await preview()
+            await fresh.setTarget(.existing(first.id))
+            await fresh.confirm()
+            #expect(fresh.phase == .done(imported: 5))
+        }
+    }
+
+    @Test("Ручной выбор после предупреждения устаревает при смене состояния прежнего счёта или партии",
+          arguments: ["currency", "delete", "rollback", "sameAccount", "sameKind"])
+    func exactFileManualChoiceBecameStale(change: String) async throws {
+        let a = try await preview()
+        await a.setTarget(.existing(first.id))
+        let batch = try #require(a.plan?.batchID)
+        await a.confirm()
+        try #require(a.phase == .done(imported: 5))
+        try await changeFirst("cash", batch: batch)
+
+        let b = try await preview()
+        try #require(b.alreadyImported?.id == batch && b.target == .choose)
+        await b.setTarget(.existing(second.id))
+        if change == "sameAccount" || change == "sameKind" {
+            try await accounts.save(first)
+            if change == "sameAccount" {
+                try await changeFirst("rollback", batch: batch)
+                let again = try await preview()
+                await again.setTarget(.existing(first.id))
+                await again.confirm()
+                try #require(again.phase == .done(imported: 5))
+            }
+            try await changeFirst("cash", batch: batch)
+        } else {
+            try await changeFirst(change, batch: batch)
+        }
+        // Пересчёт плана не обновляет историю, с которой пользователь открыл файл.
+        await b.setTarget(.new)
+        await b.setTarget(.existing(second.id))
+        try await expectStale(b)
+    }
+
+    @Test("Прежняя партия снова первая. Устаревает только превью изменившегося файла",
+          arguments: ["rollback", "delete", "otherFile"])
+    func exactFileBackToSameVisibleBatch(change: String) async throws {
+        let imports = GRDBImportRepository(database: database)
+        let a = try await preview()
+        await a.setTarget(.existing(first.id))
+        let original = try #require(a.plan?.batchID)
+        await a.confirm()
+        try #require(a.phase == .done(imported: 5))
+        try await changeFirst("cash", batch: original)
+
+        let b = try await preview()
+        let shown = try #require(b.alreadyImported)
+        let hash = try #require(shown.fileHash)
+        await b.setTarget(.existing(second.id))
+        if change == "otherFile" {
+            // То же имя и другие байты не меняют историю файла открытого превью.
+            try AlfabankParserTests.statement(closing: "85.74").data().write(to: url)
+        }
+        let c = try await preview()
+        await c.setTarget(.new)
+        let extra = try #require(c.plan)
+        await c.confirm()
+        try #require(c.phase == .done(imported: 5))
+        if change == "delete" { try await accounts.delete(extra.account.id) }
+        if change == "rollback" { try await imports.rollback(extra.batchID) }
+
+        try #require(try await imports.batch(fileHash: hash) == shown)
+        if change == "otherFile" {
+            await b.confirm()
+            #expect(b.phase == .done(imported: 5))
+        } else {
+            try await expectStale(b)
+        }
+    }
+
+    @Test("При возврате на вкладку обнаруживаем партию, которая успела появиться и исчезнуть",
+          arguments: ["delete", "rollback"])
+    func exactFileHistoryOnReturn(change: String) async throws {
+        let b = try await preview()
+        await b.setTarget(.existing(second.id))
+        let request = try #require(b.plan?.batchID)
+        let a = try await preview()
+        await a.setTarget(.existing(first.id))
+        let batch = try #require(a.plan?.batchID)
+        await a.confirm()
+        try #require(a.phase == .done(imported: 5))
+        try await changeFirst(change, batch: batch)
+        await b.checkAccountSelection(for: request)
+        #expect(b.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        #expect(!b.canConfirm && b.plan == nil)
     }
 
     @Test("Счёт точного файла важнее единственного совпадения маски другого счёта")

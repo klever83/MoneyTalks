@@ -51,10 +51,11 @@ final class ImportModel {
     var isPlanning: Bool { work != nil || accountCheck != nil }
     /// Прошлые импорты, новые сверху: их можно откатить.
     private(set) var batches: [ImportBatch] = []
-    /// Этот же файл уже импортирован: превью предупреждает.
-    private(set) var alreadyImported: ImportBatch?
+    /// Для предупреждения показываем только последнюю видимую партию файла.
+    var alreadyImported: ImportBatch? { fileSnapshot?.latest }
     var errorMessage: String?
-    private var fileHash: String?
+    /// Один снимок на всё превью, включая ручную смену счёта и повторные расчёты.
+    private var fileSnapshot: ImportFileSnapshot?
     /// Только текущая задача вправе менять превью. При её замене наблюдатель
     /// наследует признак того, что показанный план можно оставить после отмены.
     private var work: (id: UUID, keepPreviewOnCancel: Bool, cancel: () -> Void)?
@@ -265,12 +266,13 @@ final class ImportModel {
         return matches.isEmpty && selection.candidates.count < 2 ? .new : .choose
     }
 
-    /// При возврате на вкладку проверяем историю точного файла даже без надёжной маски.
+    /// При возврате на вкладку проверяем и скрытые изменения истории точного файла.
+    /// Пропавшая из списка партия могла быть добавлена и отменена за время отсутствия.
     /// Сохраняем ручной выбор и согласие, пока исходные данные прежние. Если данные изменились,
     /// не подставляем другой счёт под уже просмотренные операции. Восстановление категорий
     /// и сверка платежей могут выполняться одновременно с этой проверкой.
     func checkAccountSelection(for batch: UUID) async {
-        guard phase == .preview, batchID == batch, !Task.isCancelled, let fileHash else { return }
+        guard phase == .preview, batchID == batch, !Task.isCancelled, let fileSnapshot else { return }
         let check = UUID()
         accountCheck = check
         defer { if accountCheck == check { accountCheck = nil } }
@@ -280,9 +282,9 @@ final class ImportModel {
                 guard phase == .preview, accountCheck == check, !Task.isCancelled else { return }
                 guard current == shown else { invalidatePreview(); return }
             }
-            let previous = try await importRepository.batch(fileHash: fileHash)
+            let current = try await importRepository.fileSnapshot(fileHash: fileSnapshot.fileHash)
             guard phase == .preview, accountCheck == check, !Task.isCancelled else { return }
-            if previous != alreadyImported { invalidatePreview() }
+            if current != fileSnapshot { invalidatePreview() }
         } catch {
             guard phase == .preview, accountCheck == check, !Task.isCancelled else { return }
             invalidatePreview()
@@ -469,6 +471,7 @@ final class ImportModel {
     }
 
     /// Новый файл отменяет прежнее чтение, поиск счёта по истории и расчёт превью.
+    /// Фиксируем историю по содержимому до выбора банка и получателя.
     func open(_ url: URL, source: FileSource = .picker, inbox: Inbox = Inbox()) async {
         guard !Task.isCancelled else { return }
         reset()
@@ -489,15 +492,13 @@ final class ImportModel {
                 let document = try Self.readDocument(data, fileName: fileName)
                 try Task.checkCancellation()
                 let hash = Self.fileHash(data)
-                let previous = try await importRepository.batch(fileHash: hash)
+                let history = try await importRepository.fileSnapshot(fileHash: hash)
                 try Task.checkCancellation()
-                return (document, hash, previous, registry.bestMatch(for: document))
+                return (document, history, registry.bestMatch(for: document))
             }
-            guard let (document, hash, previous, parser) = try await perform(read) else { return }
+            guard let (document, history, parser) = try await perform(read) else { return }
             self.document = document
-            fileHash = hash
-            // Точный повтор имеет приоритет над предположением по сокращённому номеру.
-            alreadyImported = previous
+            fileSnapshot = history
             if let parser {
                 await parse(with: parser)
             } else {
@@ -583,12 +584,14 @@ final class ImportModel {
 
     /// Фиксируем именно показанные платежи до смены фазы и остановки наблюдения.
     /// В том числе разрешена партия только с решениями, без движения денег.
-    /// Согласие запомнить счёт передаётся явно вместе со снимком из превью.
+    /// Передаём исходный снимок файла и отдельное согласие запомнить счёт.
+    /// Ручной выбор разрешён только для той истории, которую видел пользователь.
     /// Результат записи относится только к той партии, которую подтвердили.
     /// Если категорию удалили, уход с вкладки сохраняет правки до обновления превью.
     func confirm() async {
-        guard !Task.isCancelled, canConfirm, let plan else { return }
+        guard !Task.isCancelled, canConfirm, let plan, let fileSnapshot else { return }
         var snapshot = plan.snapshot
+        snapshot.file = fileSnapshot
         guard !rememberAccount || canRememberAccount else { invalidatePreview(); return }
         snapshot.accountSelection = accountSelection
         snapshot.rememberAccount = rememberAccount
@@ -613,7 +616,7 @@ final class ImportModel {
             accountID: plan.account.id,
             bankName: plan.bank.name,
             fileName: fileName,
-            fileHash: fileHash,
+            fileHash: fileSnapshot.fileHash,
             period: Self.period(for: plan.statement),
             transactionCount: plan.newTransactions.count,
             duplicateCount: plan.duplicates + plan.excludedPostings.count,
@@ -668,8 +671,7 @@ final class ImportModel {
         target = .new
         accountSelection = nil
         rememberAccount = false
-        fileHash = nil
-        alreadyImported = nil
+        fileSnapshot = nil
         batchID = UUID()
     }
 
@@ -763,6 +765,7 @@ final class ImportModel {
     /// Останавливаем пересчёт и отзываем согласие, данное для устаревшего превью.
     private func invalidatePreview() {
         cancelWork()
+        fileSnapshot = nil
         accountSelection = nil
         rememberAccount = false
         acceptedOverlap = []
