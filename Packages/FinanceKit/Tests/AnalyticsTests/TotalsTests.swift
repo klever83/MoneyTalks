@@ -56,7 +56,7 @@ struct RefundTests {
         let minimum = tx(.min, category: groceries)
         let refund = tx(1, category: groceries)
         #expect(AnalyticsSide.contribution(amount: minimum.amount, side: .expense) == Int128(Int64.max) + 1)
-        #expect(throws: Totals.CalculationError.overflow(.byn)) {
+        #expect(throws: MoneyError.outOfRange) {
             try Totals.byCurrency([minimum], categoryKinds: [groceries: .expense])
         }
         let result = try Totals.byCurrency([minimum, refund], categoryKinds: [groceries: .expense])
@@ -69,7 +69,7 @@ struct RefundTests {
         let kinds: [FinanceCategory.ID: FinanceCategory.Kind] = [groceries: .expense, salary: .income]
         for (income, refund) in [(Int64.max, Int64(1)), (-Int64.max, -2)] {
             let entries = [tx(income, category: salary), tx(refund, category: groceries)]
-            #expect(throws: Totals.CalculationError.overflow(.byn)) {
+            #expect(throws: MoneyError.outOfRange) {
                 try Totals.byCurrency(entries, categoryKinds: kinds)
             }
         }

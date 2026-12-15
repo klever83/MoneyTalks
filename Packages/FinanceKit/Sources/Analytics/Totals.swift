@@ -16,7 +16,8 @@ public struct IncomeExpense: Hashable, Sendable {
         balance = .zero(currency)
     }
 
-    /// Проверяем диапазон только после всех возвратов.
+    /// Проверяем диапазон только после всех возвратов. Значение Int64.min
+    /// допустимо в отчёте. Ограничение Money.canStore относится к хранимым суммам.
     fileprivate init?(_ sums: SideTotals, currency: Currency) {
         guard let income = Int64(exactly: sums.income),
               let expense = Int64(exactly: sums.expense),
@@ -103,7 +104,7 @@ package struct CategoryGroup: Hashable, Sendable {
 /// или пересчитанные в основную валюту (`CurrencyConversion`).
 public struct PeriodSummary: Hashable, Sendable {
     public let interval: DateInterval
-    /// Только полностью представимые валюты. Список для выбора включает и ошибочные валюты.
+    /// Доступные категории. Перед показом проверьте полноту всего периода через isIncomplete.
     public let totals: [CategoryTotal]
     /// Валюты, в которых не помещается категория, доходы, расходы или баланс.
     public let overflowCurrencies: Set<Currency>
@@ -115,6 +116,13 @@ public struct PeriodSummary: Hashable, Sendable {
     public let unconvertedCurrencies: Set<Currency>
     /// Курсы, которых не хватило для точного пересчёта, в том числе при переполнении.
     public let missingRates: Set<ExchangeRateKey>
+
+    /// Для полного отчёта нужны все валюты и точные курсы на дни операций.
+    /// Выбор другой валюты не устраняет пропуск. Приблизительный пересчёт
+    /// с соседним курсом отличаем от пропуска операции по isApproximate.
+    public var isIncomplete: Bool {
+        !overflowCurrencies.isEmpty || !unconvertedCurrencies.isEmpty || !missingRates.isEmpty || isApproximate
+    }
 
     /// Собирает готовые итоги категорий, включая повторные строки и возвраты.
     public init(
@@ -177,8 +185,8 @@ public struct PeriodSummary: Hashable, Sendable {
     }
 
     /// При переполнении или отсутствии всех нужных курсов возвращает nil.
-    /// Без операций в выбранной валюте возвращает нули. Частичный пересчёт
-    /// показывают с предупреждением о валютах из unconvertedCurrencies.
+    /// Без операций в выбранной валюте возвращает нули. При isIncomplete
+    /// доступные суммы показывают с предупреждением о причине неполноты.
     public func incomeExpense(in currency: Currency) -> IncomeExpense? {
         guard !overflowCurrencies.contains(currency), !totals.isEmpty || unconvertedCurrencies.isEmpty else { return nil }
         return byCurrency[currency] ?? IncomeExpense(currency: currency)
@@ -210,18 +218,14 @@ public extension AnalyticsRepository {
 
 /// Чистые функции аналитики для уже загруженных операций. Агрегаты по базе считает `AnalyticsRepository` в SQL.
 public enum Totals {
-    /// Для запрошенной валюты нельзя представить хотя бы одну сторону или баланс.
-    public enum CalculationError: Error, Equatable, Sendable {
-        case overflow(Currency)
-    }
-
     /// Итоги по каждой валюте без пересчёта. Переводы между своими счетами не учитываются,
     /// сторона определяется по категории (`AnalyticsSide`).
-    /// - Throws: При переполнении сообщает валюту вместо выдачи части результата.
+    /// - Throws: MoneyError.outOfRange, если доход, расход или баланс любой валюты
+    ///   выходит за Int64. Для раздельной доступности итогов используйте PeriodSummary.
     public static func byCurrency(
         _ transactions: [FinanceTransaction],
         categoryKinds: [FinanceCategory.ID: FinanceCategory.Kind] = [:]
-    ) throws(CalculationError) -> [Currency: IncomeExpense] {
+    ) throws(MoneyError) -> [Currency: IncomeExpense] {
         var sums: [Currency: SideTotals] = [:]
         for transaction in transactions where transaction.kind != .transfer && transaction.deletedAt == nil {
             let currency = transaction.amount.currency
@@ -233,8 +237,8 @@ public enum Totals {
             sums[currency, default: SideTotals()].add(value, to: side)
         }
         var result: [Currency: IncomeExpense] = [:]
-        for (currency, sum) in sums.sorted(by: { $0.key.code < $1.key.code }) {
-            guard let value = IncomeExpense(sum, currency: currency) else { throw .overflow(currency) }
+        for (currency, sum) in sums {
+            guard let value = IncomeExpense(sum, currency: currency) else { throw .outOfRange }
             result[currency] = value
         }
         return result

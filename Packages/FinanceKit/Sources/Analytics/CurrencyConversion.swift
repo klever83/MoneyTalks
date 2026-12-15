@@ -97,7 +97,8 @@ public enum CurrencyConversion {
                 missing.insert(ExchangeRateKey(currency: base, day: day))
             }
             guard let source, let target else {
-                unconverted.insert(source == nil ? currency : base)
+                if source == nil { unconverted.insert(currency) }
+                if target == nil { unconverted.insert(base) }
                 continue
             }
             if !source.isExact || !target.isExact { isApproximate = true }

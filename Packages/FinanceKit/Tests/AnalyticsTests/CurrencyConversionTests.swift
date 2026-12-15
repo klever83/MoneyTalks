@@ -180,6 +180,20 @@ struct CurrencyConversionTests {
         #expect(result.incomeExpense(in: .byn)?.income.minorUnits == 1)
     }
 
+    @Test("При отсутствии обоих курсов остаётся только явно неполный итог основной валюты")
+    func bothRatesMissing() {
+        let native = CategoryTotal(categoryID: food, side: .income, amount: Money(minorUnits: 1, currency: .eur))
+        let day = "2026-10-05"
+        let result = CurrencyConversion.summary(
+            interval: interval, base: .eur, totals: [native], daily: [daily(500)],
+            rates: RateTable([key(.usd, day): .nan, key(.eur, day): -1])
+        )
+        #expect(result.isIncomplete && !result.isApproximate && result.overflowCurrencies.isEmpty)
+        #expect(result.unconvertedCurrencies == [.usd, .eur])
+        #expect(result.missingRates == [key(.usd, day), key(.eur, day)])
+        #expect(result.incomeExpense(in: .eur)?.income == native.amount)
+    }
+
     @Test("Ошибка суммы сохраняет запрос точного курса, неверный курс не превращается в нулевой итог")
     func rateRecovery() {
         let rates = RateTable([key(.usd, "2026-10-04"): 3, key(.eur, "2026-10-05"): 0])

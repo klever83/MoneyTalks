@@ -64,7 +64,18 @@ final class OverviewViewModel {
         Set(summaries.dropLast().flatMap(\.unconvertedCurrencies)).sorted { $0.code < $1.code }
     }
 
-    var isMonthIncomplete: Bool { current?.unconvertedCurrencies.isEmpty == false }
+    /// Неполнота относится ко всему месяцу, даже когда выбранная валюта доступна.
+    var isMonthIncomplete: Bool { current?.isIncomplete == true }
+
+    /// В режиме отдельных валют показываем коды недоступных итогов рядом с оставшимися.
+    var overflowCurrencies: [Currency] {
+        (current?.overflowCurrencies ?? []).sorted { $0.code < $1.code }
+    }
+
+    /// Пропуски в истории не влияют на полноту выбранного месяца.
+    var overflowHistory: [Currency] {
+        Set(summaries.dropLast().flatMap(\.overflowCurrencies)).sorted { $0.code < $1.code }
+    }
 
     var missingRates: Set<ExchangeRateKey> {
         guard base != nil else { return [] }
@@ -84,17 +95,14 @@ final class OverviewViewModel {
     var isMonthOverflow: Bool { current?.overflowCurrencies.contains(currency) == true }
 
     /// Различаем отсутствие курсов и переполнение в прошлых месяцах.
-    var hasHistoryOverflow: Bool {
-        let selected = currency
-        return summaries.dropLast().contains { $0.overflowCurrencies.contains(selected) }
-    }
+    var hasHistoryOverflow: Bool { overflowHistory.contains(currency) }
 
     /// Не подменяем ошибку, ожидание данных или отсутствие всех курсов нулями.
     var totals: IncomeExpense? { current?.incomeExpense(in: currency) }
 
     /// Сравниваем только два полных и представимых месяца.
     var expenseChange: Double? {
-        guard let totals, let previous, !isMonthIncomplete, previous.unconvertedCurrencies.isEmpty,
+        guard let totals, let previous, !isMonthIncomplete, !previous.isIncomplete,
               let prior = previous.incomeExpense(in: currency) else { return nil }
         return Totals.change(current: totals.expense, previous: prior.expense)
     }
@@ -225,9 +233,7 @@ public struct AnalyticsScreen: View {
                     } else if let totals = model.totals {
                         summary(totals)
                     }
-                    if !model.missingRates.isEmpty {
-                        rateNotice
-                    }
+                    reportNotices
                 }
 
                 if !model.isMonthOverflow {
@@ -237,7 +243,7 @@ public struct AnalyticsScreen: View {
                         Section {
                             Text("Диаграмма недоступна. Сумма расходов по категориям выходит за допустимый диапазон.")
                         }
-                    } else if model.isMonthIncomplete {
+                    } else if !model.unconvertedCurrencies.isEmpty {
                         missingChartRates
                     }
 
@@ -279,10 +285,20 @@ public struct AnalyticsScreen: View {
         .buttonStyle(.borderless)
     }
 
-    private var rateNotice: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            let codes = model.unconvertedCurrencies.map(\.code).joined(separator: ", ")
-            if model.isMonthIncomplete {
+    /// Предупреждения о неполных итогах не зависят от возможности запросить курс.
+    /// При переполнении выбранной валюты причина уже показана вместо суммы или графика.
+    private var reportNotices: some View {
+        Group {
+            if !model.isMonthOverflow && !model.overflowCurrencies.isEmpty {
+                let codes = model.overflowCurrencies.map(\.code).joined(separator: ", ")
+                Text("Итоги за месяц неполные. Суммы в \(codes) выходят за допустимый диапазон.")
+            }
+            if !model.hasHistoryOverflow && !model.overflowHistory.isEmpty {
+                let codes = model.overflowHistory.map(\.code).joined(separator: ", ")
+                Text("Итоги за прошлые месяцы неполные. Суммы в \(codes) выходят за допустимый диапазон.")
+            }
+            if !model.unconvertedCurrencies.isEmpty {
+                let codes = model.unconvertedCurrencies.map(\.code).joined(separator: ", ")
                 Text("Итоги за месяц неполные. Без курсов \(codes) часть операций не учтена.")
             }
             if !model.unconvertedHistory.isEmpty {
@@ -290,11 +306,11 @@ public struct AnalyticsScreen: View {
                 Text("Итоги за прошлые месяцы неполные. Не хватает курсов \(history).")
             }
             if model.isApproximate {
-                Text("≈ Для части операций использован ближайший известный курс НБ РБ.")
+                Text("≈ Итоги рассчитаны по неполным данным о курсах. Для части операций взят ближайший курс НБ РБ.")
             }
             if model.isLoadingRates {
                 ProgressView("Загрузка курсов…")
-            } else {
+            } else if !model.missingRates.isEmpty {
                 Button("Повторить загрузку курсов") { model.retryMissingRates() }
                     .buttonStyle(.borderless)
             }
@@ -330,7 +346,7 @@ public struct AnalyticsScreen: View {
 
     @ViewBuilder
     private func categories(_ breakdown: ExpenseBreakdown) -> some View {
-        if breakdown.slices.isEmpty && model.isMonthIncomplete {
+        if breakdown.slices.isEmpty && !model.unconvertedCurrencies.isEmpty {
             missingChartRates
         } else if breakdown.slices.isEmpty {
             Section {

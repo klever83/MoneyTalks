@@ -1,6 +1,7 @@
 import Analytics
 import Domain
 import Foundation
+import GRDB
 @testable import Persistence
 import Testing
 
@@ -165,6 +166,53 @@ struct AnalyticsRepositoryTests {
         try await transactions.save([try tx(-1000, category: groceries)])
         let updated = try #require(try await iterator.next())
         #expect(updated.first?.incomeExpense(in: .byn)?.expense.minorUnits == 1000)
+    }
+
+    @Test("После миграции Int64.min допустим для отчёта, но запрещён для остатка счёта",
+          arguments: ["v14-import-prior-transfers", "v18-import-posting-exclusions"])
+    func migratedBalanceLimits(version: String) async throws {
+        let queue = try DatabaseQueue()
+        try AppDatabase.migrator.migrate(queue, upTo: version)
+        let cash = Account(name: "Наличные", kind: .cash, currency: .byn)
+        let debit = try tx(-Int64.max, category: groceries)
+        let reversal = try tx(-1, category: salary).with { $0.accountID = cash.id }
+        try await queue.write { db in
+            try AccountRecord(account).insert(db)
+            try AccountRecord(cash).insert(db)
+            // Используем только столбцы старой схемы, до появления postedAt и categoryEvidence.
+            for row in [debit, reversal] {
+                try db.execute(sql: """
+                    INSERT INTO transactions (
+                        id, accountID, bookedAt, amountMinor, currencyCode, currencyDigits,
+                        merchantRaw, merchantNormalized, categoryID, kind, source, createdAt, updatedAt
+                    ) VALUES (?, ?, ?, ?, 'BYN', 2, 'Тест', 'тест', ?, 'expense', 'manual', ?, ?)
+                    """, arguments: [
+                        row.id.rawValue, row.accountID.rawValue, row.bookedAt, row.amount.minorUnits,
+                        row.categoryID?.rawValue, row.bookedAt, row.bookedAt
+                    ])
+            }
+        }
+
+        let migrated = try AppDatabase(queue)
+        let accounts = GRDBAccountRepository(database: migrated)
+        let report = GRDBAnalyticsRepository(database: migrated)
+        var months = report.observeSummaries([month]).makeAsyncIterator()
+        let initial = try #require(try await months.next()?.first)
+        #expect(initial.incomeExpense(in: .byn)?.balance.minorUnits == .min)
+        #expect(initial.overflowCurrencies.isEmpty)
+
+        // Одна лишняя копейка дала бы такой же остаток уже на первом счёте.
+        let payments = GRDBTransactionRepository(database: migrated)
+        let extra = try tx(-1, category: groceries)
+        await #expect(throws: MoneyError.outOfRange) { try await payments.save([extra]) }
+        var balances = accounts.observeBalances().makeAsyncIterator()
+        let stored = try #require(try await balances.next())
+        #expect(stored[account.id] == debit.amount && stored[cash.id] == reversal.amount)
+        #expect(try await payments.transactions(TransactionQuery()).count == 2)
+
+        try await payments.delete(reversal.id)
+        let restored = try #require(try await months.next()?.first)
+        #expect(restored.incomeExpense(in: .byn)?.balance.minorUnits == -Int64.max)
     }
 
     @Test("Два счёта дают Int64.min в SQL, исправление восстанавливает ту же подписку", arguments: [false, true])
