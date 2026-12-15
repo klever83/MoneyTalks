@@ -24,9 +24,14 @@ struct AccountDraft {
         enteredBalance = text
     }
 
+    /// Проверка и запись используют одно имя даже при вставке из нескольких строк.
+    static func normalizedName(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Если имя не правили, сохраняем его исходное написание, включая возможные пробелы.
     private var editedName: String {
-        name == original.name ? name : name.trimmingCharacters(in: .whitespaces)
+        name == original.name ? name : Self.normalizedName(name)
     }
 
     /// Некорректный ввод блокирует всю правку. Пустое поле оставляет остаток без изменений.

@@ -43,6 +43,10 @@ let package = Package(
             ]
         ),
 
+        .testTarget(
+            name: "AppCompositionTests",
+            dependencies: ["AppComposition", "DesignSystem", "Domain", "FeatureSettings", "Persistence"]
+        ),
         .testTarget(name: "DomainTests", dependencies: ["Domain"]),
         .testTarget(
             name: "PersistenceTests",
