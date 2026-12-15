@@ -11,6 +11,9 @@ struct PageExchange {
     var current: Set<Int> = []
     var previous: [Int: String] = [:]
     var uncertain: Set<Int> = []
+    /// У канала одинаковые суммы и подписи не доказывают, что платёж один.
+    /// Эти строки не участвуют в выборе холда и не блокируют соседнюю покупку.
+    private(set) var unverifiedChannels: Set<Int> = []
 
     /// Номера продолжающих действовать холдов и соответствующих им проведений.
     /// Принимаются только вместе с подтверждённым стыком в той же группе.
@@ -183,6 +186,7 @@ struct PageExchange {
             old.merchantRaw = previousRows[index].description
             old.bookedAt = previousRows[index].bookedAt
             old.fingerprint = previous[index]
+            let channel = atBreak && (HoldMatcher.isChannel(fresh.merchantRaw) || HoldMatcher.isChannel(old.merchantRaw))
             for item in group where item.isPending != row.isPending {
                 try checkCancellation?()
                 guard let fingerprint = item.fingerprint else { continue }
@@ -190,6 +194,18 @@ struct PageExchange {
                     HoldMatcher.matches(hold: row.isPending ? candidate : item, posted: row.isPending ? item : candidate)
                 }
                 let legacy = !matches(fresh)
+                // При переоценке в валюте счёта меняется отпечаток. Если старое
+                // или новое описание указывает на канал, недостаточно совпадения
+                // в исходной валюте. Оставляем платёж на проверку без второй записи.
+                if atBreak, legacy, channel || HoldMatcher.isChannel(item.merchantRaw) {
+                    func sameDetails(_ candidate: FinanceTransaction) -> Bool {
+                        HoldMatcher.sameDetails(
+                            hold: row.isPending ? candidate : item, posted: row.isPending ? item : candidate
+                        )
+                    }
+                    if sameDetails(old) || sameDetails(fresh) { result.unverifiedChannels.insert(index) }
+                    continue
+                }
                 guard !legacy || (atBreak && matches(old)) else { continue }
                 // Без подтверждения исходной валютной суммы меняется только
                 // номер повтора. Соседний платёж с другой датой не подходит.

@@ -7,6 +7,9 @@ struct PagedStatementTable {
     private let descriptionColumn: Int
     private let centerColumn: Int?
     private let amountColumns: [Int]
+    /// Ненадёжные координаты запрещают склеивать описание, но не исключают,
+    /// что цифра со следующего листа относится к последнему платежу.
+    private var previousRowPage: Int?
     private var pageEndingAtBottom: (index: Int, number: PrintedNumber?)?
     /// Для сверки со старым импортом восстанавливаем обе ячейки на границе листов.
     private(set) var previousCells: [Int: (boundaries: [Int], text: String, values: [String])] = [:]
@@ -25,7 +28,27 @@ struct PagedStatementTable {
     /// При неполном разборе нельзя подтвердить соседство операций на стыке листов.
     mutating func appendPartial(_ continuation: [[String]]) {
         rows += continuation
+        previousRowPage = nil
         pageEndingAtBottom = nil
+    }
+
+    /// В БНБ знак или начало суммы следующей покупки может быть выше первой даты.
+    /// Отдельные цифры после неполной дробной части на прошлом листе неоднозначны.
+    /// При отсутствии шапки читающий продолжение парсер сам исключает первую строку.
+    mutating func interruptedCents(
+        beforeFirstDate prefix: ArraySlice<TextLine>, pageIndex: Int, boundaries: [CGFloat],
+        skipNextInTable: Bool
+    ) -> Bool {
+        guard previousRowPage == pageIndex - 1, let last = rows.indices.last, !prefix.isEmpty else { return false }
+        let incomplete = amountColumns.filter { rows[last][$0].contains(/[0-9][.,][0-9]?(?: ?[A-Z]{3})?$/) }
+        guard !incomplete.isEmpty, prefix.contains(where: { line in
+            let cells = TableExtractor.cells(of: line, boundaries: boundaries)
+            return incomplete.contains { cells[$0].wholeMatch(of: /[0-9]{1,2}(?: ?[A-Z]{3})?/) != nil }
+        }) else { return false }
+        uncertainAmountRows.insert(last)
+        if skipNextInTable { uncertainAmountRows.insert(rows.count) }
+        warnings.append(ParseWarning(reason: .unassignedAmount(page: pageIndex + 1)))
+        return true
     }
 
     mutating func append(
@@ -36,6 +59,12 @@ struct PagedStatementTable {
             TableExtractor.cells(of: lines[index], boundaries: boundaries)
         }
         let first = lines.indices.first { isAnchor(cells($0)) } ?? lines.endIndex
+        if centerColumn == nil, !amountColumns.isEmpty {
+            _ = interruptedCents(
+                beforeFirstDate: lines[..<first], pageIndex: pageIndex, boundaries: boundaries,
+                skipNextInTable: first < lines.endIndex
+            )
+        }
         let start = firstRowStart(in: lines, pageIndex: pageIndex, first: first, cells: cells, isAnchor: isAnchor)
         let body = joiningCents(Array(lines[start...]), boundaries: boundaries, isAnchor: isAnchor)
         let local = TableExtractor.rows(body, boundaries: boundaries, isAnchor: isAnchor)
@@ -93,7 +122,7 @@ struct PagedStatementTable {
                 if amountFragment, centerColumn != nil {
                     // Пример на стыке листов — «12.3», «4» и «0.01».
                     // Ни 12.30, ни соседнее «4 0.01» нельзя принять за подтверждённую сумму.
-                    if let last = rows.indices.last, pageEndingAtBottom?.index == pageIndex - 1 {
+                    if let last = rows.indices.last, previousRowPage == pageIndex - 1 {
                         uncertainAmountRows.insert(last)
                     }
                     if !local.isEmpty { uncertainAmountRows.insert(rows.count) }
@@ -105,6 +134,7 @@ struct PagedStatementTable {
         }
 
         rows += local
+        previousRowPage = local.isEmpty ? nil : pageIndex
         if !local.isEmpty, page.uncertainWords == 0, let bottom = body.last?.frame.maxY,
            bottom >= page.size.height * 0.85 {
             pageEndingAtBottom = (pageIndex, PrintedNumber(page))

@@ -193,10 +193,11 @@ public enum ImportPlanner {
                 of: &account, from: statement, earliestTransactionDate: earliestTransactionDate
             )
         }
-        let ordered = bank.hasOverlappingFormats
-            ? try ImportDeduplicator.fingerprints(
-                for: statement.rows, accountID: account.id, checkCancellation: checkCancellation
-            ) : []
+        // Исходные ключи нужны каждому банку для проверки точных повторов.
+        // Передаём тот же массив в сверку, не вычисляя хеши повторно.
+        let ordered = try ImportDeduplicator.fingerprints(
+            for: statement.rows, accountID: account.id, checkCancellation: checkCancellation
+        )
         let statementFingerprints = Set(ordered)
         // Сначала учитываем прямое совпадение, даже если исходная строка в конце файла.
         // Из разных подтверждённых описаний одного платежа зачесть можно только одно.
@@ -217,7 +218,7 @@ public enum ImportPlanner {
         let accountHistory = accountTransactions.filter { $0.accountID == account.id }
         let split = try ImportDeduplicator.resolve(
             statement.rows, accountID: account.id, existing: existing,
-            incomplete: incomplete, accountHistory: accountHistory, checkCancellation: checkCancellation
+            incomplete: incomplete, accountHistory: accountHistory, initial: ordered, checkCancellation: checkCancellation
         )
         var imported = try split.new.map { row, fingerprint in
             try checkCancellation?()

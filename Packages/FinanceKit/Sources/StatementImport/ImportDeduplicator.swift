@@ -78,15 +78,18 @@ public enum ImportDeduplicator {
     }
 
     /// Отпечатки, по которым нашли дубли, нужны также для сверки сохранённых холдов.
+    /// `initial` содержит исходные отпечатки тех же строк в том же порядке и для того же счёта.
+    /// При отсутствии предварительного расчёта вычисляем их один раз перед сверкой.
     static func resolve(
         _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, incomplete: Bool = false,
-        accountHistory: [FinanceTransaction]? = nil,
+        accountHistory: [FinanceTransaction]? = nil, initial: [String]? = nil,
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> Match {
+        let keys = try initial ?? fingerprints(for: rows, accountID: accountID, checkCancellation: checkCancellation)
         var result = Match()
         let matched = try matchingFingerprints(
             rows, accountID: accountID, existing: existing, incomplete: incomplete,
-            accountHistory: accountHistory, result: &result, checkCancellation: checkCancellation
+            accountHistory: accountHistory, initial: keys, result: &result, checkCancellation: checkCancellation
         )
         if !result.uncertain.isEmpty {
             for group in try repeatGroups(
@@ -218,10 +221,9 @@ public enum ImportDeduplicator {
     /// описаний, иначе следующая идентичная покупка займёт чужой порядковый номер.
     private static func matchingFingerprints(
         _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, incomplete: Bool,
-        accountHistory: [FinanceTransaction]?, result: inout Match,
+        accountHistory: [FinanceTransaction]?, initial: [String], result: inout Match,
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [String] {
-        let initial = try fingerprints(for: rows, accountID: accountID, checkCancellation: checkCancellation)
         guard !existing.isEmpty, rows.contains(where: { $0.previousPageDescription != nil }),
               !initial.allSatisfy(existing.contains) else { return initial }
         let history = PageExchange.History(accountHistory ?? [], accountID: accountID, existing: existing)
@@ -248,6 +250,9 @@ public enum ImportDeduplicator {
             rows: rows, previousRows: previousRows, accountID: accountID, history: history,
             previous: previous, current: current, existing: existing, checkCancellation: checkCancellation
         )
+        // Подтверждённое соседство не разрешает заменить отпечаток канала.
+        // В resolve прямой дубль по-прежнему имеет приоритет над отсрочкой.
+        defer { result.uncertain.formUnion(exchange.unverifiedChannels) }
         // Номер ожидающей операции мог поменяться ещё до текущей
         // выписки. Для проверки стыка нужен номер из исходной истории.
         for (index, group) in exchange.repeatKeys where rows[index].isPending {

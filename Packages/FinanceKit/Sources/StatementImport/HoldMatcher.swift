@@ -48,14 +48,9 @@ public enum HoldMatcher {
         MerchantNormalizer.channelKeys.contains(key ?? MerchantNormalizer.key(name))
     }
 
-    /// Проверяет счёт, знак, сумму в валюте счёта или покупки, дату в пределах окна
-    /// и описание. Два известных MCC должны совпадать.
-    /// Если хотя бы одна строка относится к банковскому каналу, нужен точный отпечаток
-    /// без префикса холда. Это требование действует и при MCC наличных, и без кода.
-    /// Для строк из `exactOnly` после переноса между страницами также нужен точный отпечаток.
-    static func matches(
-        hold: FinanceTransaction, posted: FinanceTransaction, exactOnly: Set<FinanceTransaction.ID> = []
-    ) -> Bool {
+    /// Эти признаки достаточны, чтобы отложить возможный дубль.
+    /// Для замены холда дополнительно нужен положительный результат `matches`.
+    static func sameDetails(hold: FinanceTransaction, posted: FinanceTransaction) -> Bool {
         guard hold.accountID == posted.accountID,
               hold.amount.isNegative == posted.amount.isNegative
         else { return false }
@@ -72,7 +67,18 @@ public enum HoldMatcher {
             row.merchantRaw.lowercased().filter { !$0.isWhitespace }
         }
         let merchant = description(hold)
-        guard !merchant.isEmpty, merchant == description(posted) else { return false }
+        return !merchant.isEmpty && merchant == description(posted)
+    }
+
+    /// Проверяет счёт, знак, сумму в валюте счёта или покупки, дату в пределах окна
+    /// и описание. Два известных MCC должны совпадать.
+    /// Если хотя бы одна строка относится к банковскому каналу, нужен точный отпечаток
+    /// без префикса холда. Это требование действует и при MCC наличных, и без кода.
+    /// Для строк из `exactOnly` после переноса между страницами также нужен точный отпечаток.
+    static func matches(
+        hold: FinanceTransaction, posted: FinanceTransaction, exactOnly: Set<FinanceTransaction.ID> = []
+    ) -> Bool {
+        guard sameDetails(hold: hold, posted: posted) else { return false }
         // Отпечаток учитывает номер повтора даже у канала или числового названия.
         if let fingerprint = posted.fingerprint, hold.fingerprint == "p" + fingerprint { return true }
         // Для прежнего описания на стыке листов соседний холд не подходит

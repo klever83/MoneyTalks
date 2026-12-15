@@ -82,8 +82,14 @@ public struct BNBBankParser: StatementParser {
                 }
             } else if let start {
                 let above = Self.linesAbove(start, in: lines, boundaries: lastBoundaries)
+                let interrupted = lastBoundaries.map {
+                    table.interruptedCents(
+                        beforeFirstDate: lines[..<start], pageIndex: index, boundaries: $0, skipNextInTable: false
+                    )
+                } ?? false
                 let continuation = Self.continuation(
-                    in: body, above: above, boundaries: lastBoundaries, currency: accountCurrency, table: table
+                    in: body, above: above, boundaries: lastBoundaries, currency: accountCurrency,
+                    table: table, interrupted: interrupted
                 )
                 if let boundaries = lastBoundaries, !continuation.incomplete {
                     // Ближние строки со знаками и названием уже вошли в проверенные операции.
@@ -109,6 +115,7 @@ public struct BNBBankParser: StatementParser {
         warnings += table.warnings
         var pendingDates: [Date] = []
         for (index, cells) in table.rows.enumerated() {
+            guard !table.uncertainAmountRows.contains(index) else { continue }
             guard let bookedAt = BYDate.dateTime(cells[1]),
                   let amount = Self.money(cells[5]), amount.currency == accountCurrency
             else {
@@ -228,7 +235,7 @@ public struct BNBBankParser: StatementParser {
     /// колонок нужно предупредить о пропуске, даже если итоговый остаток сошёлся.
     private static func continuation(
         in lines: ArraySlice<TextLine>, above: ArraySlice<TextLine>, boundaries: [CGFloat]?, currency: Currency,
-        table: PagedStatementTable
+        table: PagedStatementTable, interrupted: Bool
     ) -> (rows: [[String]], incomplete: Bool) {
         guard let boundaries else { return ([], true) }
         // Знаки и начало описания могут занимать разные строки. Цифры с отдельной
@@ -238,7 +245,8 @@ public struct BNBBankParser: StatementParser {
         let distantSign = zip(above, above.dropFirst() + lines.prefix(1)).contains { upper, lower in
             lower.frame.minY - upper.frame.maxY > 2 * lower.frame.height
         }
-        let skipFirst = hasAmount && (distantSign || !amounts.allSatisfy { ["", "-", "−", "+"].contains($0) })
+        let skipFirst = interrupted
+            || (hasAmount && (distantSign || !amounts.allSatisfy { ["", "-", "−", "+"].contains($0) }))
         let onlyPlace = !above.isEmpty && above.allSatisfy { line in
             let cells = TableExtractor.cells(of: line, boundaries: boundaries)
             return !cells[3].isEmpty && cells.indices.allSatisfy { $0 == 3 || cells[$0].isEmpty }

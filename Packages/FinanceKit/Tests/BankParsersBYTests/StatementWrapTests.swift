@@ -353,16 +353,23 @@ struct StatementWrapTests {
     }
 
     @Test("Старое описание на стыке страниц не заменяет точный отпечаток банковского канала",
-          arguments: [false, true], [false, true])
-    func previousChannel(incomingHold: Bool, exchanged: Bool) throws {
+          arguments: ["PART-EAST", "MINSK"], [false, true])
+    func previousChannel(_ prefix: String, exchanged: Bool) throws {
+        for incomingHold in [false, true] {
+            try checkChannel(prefix: prefix, incomingHold: incomingHold, exchanged: exchanged)
+        }
+    }
+
+    private func checkChannel(prefix: String, incomingHold: Bool, exchanged: Bool) throws {
         var pdf = fixture(.bnb, .pageWrap)
         let amount = try #require(pdf.pages[1].firstIndex { $0.x == 379 && $0.y == 769 })
         pdf.pages[1][amount].text = "12,34"
         var file = try parse(pdf, bank: .bnb)
         let bank = BankParsersBY.bnb
         let account = ImportPlanner.proposedAccount(for: file, bank: bank)
+        file.rows[1].description = "EAST " + prefix
         file.rows[2].description = "MOBILE BANK"
-        file.rows[2].previousPageDescription = "PART-EAST MOBILE BANK"
+        file.rows[2].previousPageDescription = prefix + " MOBILE BANK"
         file.rows[2].mcc = 6011
         file.rows[2].isPending = incomingHold
         file.rows[2].amount = Money(minorUnits: -3498, currency: .byn)
@@ -388,7 +395,7 @@ struct StatementWrapTests {
                 walletName: "Наличные"
             )
             #expect(plan.supersededHolds.isEmpty)
-            #expect(plan.newTransactions.map(\.merchantRaw) == (attempt == 0 ? ["EAST PART-EAST"] : []))
+            #expect(plan.newTransactions.map(\.merchantRaw) == (attempt == 0 ? ["EAST " + prefix] : []))
             #expect(plan.statement.warnings.contains { $0.reason == .deferredTransactions(count: 1) })
             #expect(plan.walletTransactions.isEmpty)
             active += plan.transactionsToSave
@@ -1198,6 +1205,27 @@ struct StatementWrapTests {
         #expect(statement.warnings.isEmpty, "\(statement.warnings)")
     }
 
+    @Test("БНБ откладывает строки по сторонам разрыва суммы и сохраняет следующий платёж",
+          arguments: [false, true], [325, 379])
+    func splitBNBAmount(withoutHeader: Bool, column: Int) throws {
+        var pdf = fixture(.bnb, .pageWrap)
+        if withoutHeader { pdf.pages[2].removeAll { $0.y < 90 } }
+        let amount = try #require(pdf.pages[1].firstIndex { $0.x == CGFloat(column) && $0.y == 769 })
+        pdf.pages[1][amount].text = "12.3"
+        pdf.text("4", x: CGFloat(column), y: 94)
+        // После двух повреждённых сумм идёт ещё одна, отдельная покупка.
+        let fourth = pdf.pages[2].filter { (120...130).contains($0.y) }
+        for var item in fourth {
+            item.y += 52
+            item.text = item.text.replacingOccurrences(of: "SOUTH", with: "WEST")
+            pdf.pages[2].append(item)
+        }
+        let file = try parse(pdf, bank: .bnb)
+        #expect(file.rows.map(\.description) == ["NORTH PART-NORTH", "WEST PART-WEST"])
+        #expect(file.rows.map(\.amount.minorUnits) == [-1, -1])
+        #expect(file.warnings.contains { !$0.isInformational && $0.reason == .unassignedAmount(page: 3) })
+    }
+
     @Test("Первая дата листа БНБ между цифрами копеек относится к той же операции")
     func fractionAcrossFirstDate() throws {
         var pdf = fixture(.bnb, .amountWrap)
@@ -1320,13 +1348,20 @@ struct StatementWrapTests {
     }
 
     @Test("У Беларусбанка фрагмент суммы на другом листе не становится частью соседнего платежа",
-          arguments: ["4", "34"])
-    func splitBelarusbankAmount(_ fragment: String) throws {
+          arguments: ["4", "34"], [0, 1])
+    func splitBelarusbankAmount(_ fragment: String, uncertain: Int) throws {
         var pdf = fixture(.belarusbank, .pageWrap)
         let amount = try #require(pdf.pages[0].firstIndex { $0.x == 512 && $0.y == 786 })
         pdf.pages[0][amount].text = fragment == "4" ? "12.3" : "12."
         pdf.text(fragment, x: 512, y: 94, .right)
-        let file = try parse(pdf, bank: .belarusbank)
+        var document = try PDFStatementReader.document(from: pdf.data(), fileName: "test.pdf")
+        guard case var .layout(layout) = document.content else {
+            Issue.record("Ожидался PDF")
+            return
+        }
+        layout.pages[0].uncertainWords = uncertain
+        document.content = .layout(layout)
+        let file = try BelarusbankParser().parse(document)
         #expect(file.rows.map(\.description) == ["Оплата NORTH PART-NORTH"])
         #expect(file.warnings.contains { !$0.isInformational && $0.reason == .unassignedAmount(page: 2) })
     }
