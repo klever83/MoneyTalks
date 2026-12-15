@@ -245,7 +245,9 @@ public enum BuiltInRules {
 
     private static let keywordRules: [CategoryRule] = keywords.flatMap { entry in
         entry.words.map { word in
-            rule(entry.key, [.merchantWord(word)], priority: keywordPriority, name: "keyword:\(word)")
+            // Вид места не определяет назначение поступления. Сторона расхода
+            // включает явный возврат и зачисление, сопоставленное с покупкой.
+            rule(entry.key, [.merchantWord(word), .merchantSide(.expense)], priority: keywordPriority, name: "keyword:\(word)")
         }
     }
 

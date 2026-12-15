@@ -28,6 +28,34 @@ extension BuiltInRulesCoverageTests {
         #expect(key(raw) == nil)
     }
 
+    @Test("Название места в поступлении не означает, что это возврат", arguments: [
+        "Поступление за аренду от ООО «Бистро»", "Перечисление от AVTOMOYKA NORD",
+        "TRANSPORT PAYBYCARD.BY", "STROYMARKET NOVA", "KAFE LIME", "AZS LIME"
+    ])
+    func incomeIsNotRefund(_ raw: String) {
+        #expect(key(raw, minor: 10_000) == nil)
+    }
+
+    @Test("Явный возврат и зачисление с парной покупкой сохраняют расходную категорию")
+    func refundWithType() throws {
+        let home = FinanceCategory.systemID(for: "home")
+        #expect(key("Возврат STROYMARKET NOVA", minor: 100) == home)
+        let account = Account.ID()
+        let batch = UUID()
+        let amounts: [Int64] = [-1_000, 500]
+        let items: [FinanceTransaction] = amounts.map { minor in
+            var payment = FinanceTransaction(
+                accountID: account, bookedAt: .now, amount: Money(minorUnits: minor, currency: .byn),
+                merchantRaw: "STROYMARKET NOVA", source: .imported
+            )
+            payment.importBatchID = batch
+            return payment
+        }
+        let assigned = categorizer.apply(to: items)
+        #expect(assigned.count == 2)
+        #expect(assigned.allSatisfy { $0.categoryID == home })
+    }
+
     @Test("Код продавца и комиссия важнее общего признака")
     func strongerEvidence() {
         let store = FinanceCategory.systemID(for: "groceries")
@@ -48,7 +76,11 @@ extension CategoryBackfillTests {
             $0.categoryLocked = true
         }
         let unknown = transaction("PAYBYCARD.BY")
-        let store = Store([trip, fixed, unknown])
+        let income = transaction("Поступление за аренду от ООО «Бистро»") {
+            $0.amount.minorUnits = 10_000
+            $0.kind = .income
+        }
+        let store = Store([trip, fixed, unknown, income])
         let engine = RuleBasedTransactionCategorizer(repository: NoRules())
         #expect(try await CategoryBackfill.run(transactions: store, categorizer: engine) == 1)
         #expect(try await CategoryBackfill.run(transactions: store, categorizer: engine) == 0)
@@ -57,6 +89,7 @@ extension CategoryBackfillTests {
         #expect(saved[trip.id]?.categoryEvidence?.rulesVersion == BuiltInRules.version)
         #expect(saved[fixed.id] == fixed)
         #expect(saved[unknown.id] == unknown)
+        #expect(saved[income.id] == income)
         let rule = try #require(AlwaysRule.make(for: trip, categoryID: manual, existing: []))
         let custom = RuleCategorizer(rules: [rule] + BuiltInRules.all)
         #expect(custom.suggest(for: trip)?.categoryID == manual)
