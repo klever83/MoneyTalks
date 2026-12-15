@@ -74,6 +74,9 @@ struct TabNavigationTests {
         await lock.unlock()
         navigation.selectImportIfNeeded(canOpen: lock.canInteract)
         #expect(navigation.selectedTab == .accounts && incoming.wrappedValue == other)
+        #expect(!navigation.showsImport)
+        navigation.selectedTab = .import
+        #expect(navigation.showsImport && incoming.wrappedValue == other)
         incoming.wrappedValue = nil
         #expect(incoming.wrappedValue == file)
         incoming.wrappedValue = nil
@@ -93,7 +96,7 @@ struct TabNavigationTests {
         defer { try? files.removeItem(at: folder) }
         let path = inbox.appendingPathComponent("bank.csv")
         func launch() -> TabNavigation {
-            TabNavigation(inbox: .init(documents: docs, pendingRoot: folder.appendingPathComponent("Pending")))
+            TabNavigation(inbox: .init(documents: docs, temporary: folder, pendingRoot: folder.appendingPathComponent("Pending")))
         }
 
         var first = launch()
@@ -105,6 +108,8 @@ struct TabNavigationTests {
         var resumed = launch()
         resumed.selectImportIfNeeded(canOpen: true)
         #expect(resumed.selectedTab == .import && resumed.incomingFiles == first.incomingFiles)
+        resumed.receive(try #require(first.incomingFiles.first))
+        #expect(resumed.incomingFiles.count == 1 && !resumed.importRequested)
 
         var next = launch()
         try Data("B".utf8).write(to: path)

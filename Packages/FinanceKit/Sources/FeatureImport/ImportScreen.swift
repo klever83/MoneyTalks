@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 public struct ImportScreen: View {
     @State private var model: ImportModel
     @State private var isPickingFile = false
+    @State private var isVisible = false
     /// Диалог выбора может завершиться после ухода в фон.
     @State private var pickedFile: URL?
     private let canReadFiles: @MainActor () -> Bool
@@ -17,8 +18,8 @@ public struct ImportScreen: View {
     /// «Разложить по категориям» после импорта: открывает анкету разбора трат.
     private let onReviewCategories: (() -> Void)?
 
-    /// Оба способа открытия ждут доступности сцены и базы. Входящая очередь отдаёт
-    /// один запрос при записи nil, ручной выбор сохраняет приоритет над ней.
+    /// Оба способа открытия ждут видимой вкладки и доступной базы.
+    /// Запись nil подтверждает показ результата или явное закрытие запроса.
     public init(
         registry: ParserRegistry,
         banks: [BankInfo],
@@ -56,6 +57,7 @@ public struct ImportScreen: View {
                 ) { result in
                     switch result {
                     case let .success(url):
+                        model.filePickerSucceeded()
                         pickedFile = url
                     case let .failure(error):
                         model.filePickerFailed(error)
@@ -63,32 +65,40 @@ public struct ImportScreen: View {
                 }
         }
         .errorAlert($model.errorMessage)
-        .onChange(of: nextFile, initial: true) { openNextFile() }
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
+        .onChange(of: nextRequest, initial: true) { _, id in
+            if let id { openNextFile(id) }
+        }
+        .task(id: visibleResult) { [id = visibleResult] in
+            guard let id else { return }
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            model.didPresent(id, visible: ready)
+        }
         .task { await model.observeAccounts() }
         .task { await model.observeBatches() }
     }
 
-    /// Явный выбор может заменить результат. Внешний запрос ждёт свободного экрана.
-    private var nextFile: URL? {
-        guard canReadFiles(), !isPickingFile, model.phase != .working else { return nil }
-        return pickedFile ?? (model.phase == .idle ? incomingFile : nil)
+    /// Одной готовности модели мало. Пользователь должен видеть активную вкладку.
+    private var ready: Bool { isVisible && !isPickingFile && canReadFiles() }
+    /// Для скрытого экрана подтверждение показа не создаётся.
+    private var visibleResult: UUID? { ready ? model.resultID : nil }
+
+    /// После возврата или разблокировки прерванное чтение начинается с того же запроса.
+    private var nextRequest: UUID? {
+        guard ready, pickedFile != nil || incomingFile != nil else { return nil }
+        return model.idleID
     }
 
-    /// Между постановкой задачи и чтением сцена может уйти в фон или начаться восстановление.
-    private func openNextFile() {
+    /// Сброс и показ потребляют только голову очереди. Новое поступление не заменяет её.
+    private func openNextFile(_ id: UUID) {
         Task {
-            guard let url = nextFile else { return }
+            guard nextRequest == id, let url = pickedFile ?? incomingFile else { return }
             let source: ImportModel.FileSource = pickedFile == nil ? .openIn : .picker
-            await model.open(url, source: source) {
-                guard canReadFiles(), !isPickingFile else { return false }
-                if source == .picker {
-                    guard pickedFile == url else { return false }
-                    pickedFile = nil
-                } else {
-                    guard pickedFile == nil, incomingFile == url else { return false }
-                    incomingFile = nil
-                }
-                return true
+            let file = source == .picker ? $pickedFile : $incomingFile
+            await model.open(url, source: source, canRead: { ready }) {
+                if file.wrappedValue == url { file.wrappedValue = nil }
             }
         }
     }

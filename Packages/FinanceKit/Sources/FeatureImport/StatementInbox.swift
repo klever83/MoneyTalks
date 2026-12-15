@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 /// iOS передаёт копию через Documents/Inbox или tmp/<bundle id>-Inbox.
 /// У разных выписок может совпасть путь, пока пользователь проверяет первую.
@@ -9,7 +10,7 @@ package struct StatementInbox: Sendable {
     private let bundleID: String?
     private let pendingRoot: URL?
 
-    /// Без собственного каталога очереди передаём URL как есть.
+    /// Без каталога очереди не присваиваем себе системные файлы по их имени.
     package init(
         documents: URL? = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
         temporary: URL = FileManager.default.temporaryDirectory, bundleID: String? = Bundle.main.bundleIdentifier,
@@ -31,87 +32,219 @@ package struct StatementInbox: Sendable {
     package static let app = Self()
     #endif
 
-    /// До проверки пути не обращаемся к файловой системе по переданному URL.
-    /// При блокировке допустимо лишь переименовать собственную копию без чтения байтов.
-    /// При отказе системы оставляем исходный URL для обычного открытия после разблокировки.
+    /// Если кэш недоступен, пробуем выделить отдельный путь в tmp этого же приложения.
+    /// На общих для Mac путях очередь не создаём и не ищем.
+    private var roots: [URL] {
+        guard let pendingRoot else { return [] }
+        return [pendingRoot, temporary.appendingPathComponent("MoneyTalks-Incoming", isDirectory: true)]
+    }
+
+    /// Проверяем только метаданные собственной копии. Переименование не читает байтов,
+    /// не следует по ссылкам и никогда не заменяет файл другого запроса.
     package func reserve(_ url: URL) -> URL {
-        guard let root = pendingRoot, containsCopy(url) else { return url }
-        let files = FileManager.default
+        guard isInboxPath(url), let original = identity(at: path(url)) else { return url }
         let stamp = Int64(Date.now.timeIntervalSince1970 * 1_000_000)
-        let folder = root.appendingPathComponent("\(stamp)-\(UUID())", isDirectory: true)
-        let target = folder.appendingPathComponent(url.lastPathComponent, isDirectory: false)
-        do {
-            try files.createDirectory(at: root, withIntermediateDirectories: true)
-            guard type(root) == .typeDirectory else { return url }
-            try files.createDirectory(at: folder, withIntermediateDirectories: false)
-            // rename не переходит к копированию при разных томах и не читает содержимое.
-            guard rename(url.path, target.path) == 0 else {
-                _ = rmdir(folder.path)
-                return url
-            }
-            return target
-        } catch {
-            return url
-        }
-    }
-
-    /// После перезапуска подбираем ожидающие и прерванные до показа результата запросы.
-    /// Вызывается после разблокировки. Внешние URL не сохраняются между запусками.
-    package func pending() -> [URL] {
-        guard let root = pendingRoot, type(root) == .typeDirectory else { return [] }
-        let files = FileManager.default
-        let names = (try? files.contentsOfDirectory(atPath: root.path)) ?? []
-        return names.sorted().compactMap { name in
+        let name = "\(stamp)_\(UUID())_\(original)"
+        for root in roots {
             let folder = root.appendingPathComponent(name, isDirectory: true)
-            guard isRequestFolder(folder), let items = try? files.contentsOfDirectory(atPath: folder.path),
-                  items.count == 1, let item = items.first else { return nil }
-            let file = folder.appendingPathComponent(item, isDirectory: false)
-            return type(file) == .typeRegular ? file : nil
+            let target = folder.appendingPathComponent(url.lastPathComponent, isDirectory: false)
+            guard createDirectory(root, existing: true), createDirectory(folder, existing: false) else { continue }
+            if identity(at: path(url)) == original, moveItem(path(url), path(target)) {
+                guard identity(at: path(target)) == original else {
+                    // Смена имени между проверкой и переносом. Никогда не затираем следующее поступление.
+                    if moveItem(path(target), path(url)) { removeEmptyFolder(folder) }
+                    return url
+                }
+                return target
+            }
+            removeEmptyFolder(folder)
+        }
+        // Не читаем и не удаляем по общему имени, если его не удалось закрепить.
+        return url
+    }
+
+    /// Вызывается после разблокировки. Завершённые запросы только дочищаем.
+    package func pending() -> [URL] {
+        var pending: [URL] = []
+        for root in roots {
+            for name in names(in: root) {
+                let folder = root.appendingPathComponent(name, isDirectory: true)
+                guard let expected = expectedIdentity(in: folder) else { continue }
+                let items = names(in: folder)
+                guard items.count == 1, let item = items.first else { continue }
+                let url = folder.appendingPathComponent(item, isDirectory: false)
+                guard identity(at: path(url)) == expected else { continue }
+                if name.hasPrefix("done-") {
+                    removeCopy(url, expected: expected)
+                } else {
+                    pending.append(url)
+                }
+            }
+        }
+        return pending.sorted {
+            $0.deletingLastPathComponent().lastPathComponent < $1.deletingLastPathComponent().lastPathComponent
         }
     }
 
-    /// В режиме без очереди удаляем системную копию сразу после успешного чтения.
-    /// При неудачном переносе в очередь исходный путь уже мог занять новый файл.
-    func removeReadCopy(_ url: URL) {
-        guard pendingRoot == nil, containsCopy(url) else { return }
-        _ = unlink(url.path)
+    /// Каждая операция открытия и чтения выполняется под тем же замком, что и отзыв
+    /// допуска. При блокировке может закончиться только уже начатая порция.
+    func read(_ url: URL, fromInbox: Bool, access: borrowing Mutex<Bool>) throws -> Data {
+        func checked<T: Sendable>(_ operation: () throws -> T) throws -> T {
+            try access.withLock { allowed in
+                guard allowed, !Task.isCancelled else { throw CancellationError() }
+                return try operation()
+            }
+        }
+
+        guard url.isFileURL, !url.path.contains("\0"), !fromInbox || !isInboxPath(url) else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        let scoped = try checked { url.startAccessingSecurityScopedResource() }
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let fd = try checked {
+            let fd = Darwin.open(path(url), O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
+            guard fd >= 0 else {
+                switch errno {
+                case ENOENT, ENOTDIR: throw CocoaError(.fileReadNoSuchFile)
+                case EPERM, EACCES, ELOOP: throw CocoaError(.fileReadNoPermission)
+                default: throw CocoaError(.fileReadUnknown)
+                }
+            }
+            return fd
+        }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let expected = expectedIdentity(in: url.deletingLastPathComponent())
+        if isPrivatePath(url) {
+            guard fromInbox, let expected, identity(info) == expected else { throw CocoaError(.fileReadUnknown) }
+        }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        var data = Data()
+        while let part = try checked({ try file.read(upToCount: 64 * 1024) }), !part.isEmpty {
+            data.append(part)
+        }
+        if let expected, fstat(fd, &info) != 0 || identity(info) != expected {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return try checked { data }
     }
 
-    /// После показа результата или отмены удаляем исключительно копию этого запроса.
+    /// Сначала выводим запрос из очереди. Даже если unlink не удался, после перезапуска
+    /// повторяем только удаление проверенной копии, без нового предпросмотра.
     func discardReservation(_ url: URL) {
         let folder = url.deletingLastPathComponent()
-        guard isRequestFolder(folder), type(url) == .typeRegular else { return }
-        if unlink(url.path) == 0 { _ = rmdir(folder.path) }
+        guard let expected = expectedIdentity(in: folder),
+              identity(at: path(url)) == expected, names(in: folder) == [url.lastPathComponent] else { return }
+        let done = folder.deletingLastPathComponent()
+            .appendingPathComponent("done-" + folder.lastPathComponent, isDirectory: true)
+        if moveItem(path(folder), path(done)) {
+            removeCopy(done.appendingPathComponent(url.lastPathComponent, isDirectory: false), expected: expected)
+        } else {
+            removeCopy(url, expected: expected)
+        }
     }
 
-    /// Симлинки вместо файла, Inbox или каталога запроса не дают права на перенос и удаление.
-    private func containsCopy(_ url: URL) -> Bool {
-        guard url.isFileURL, !url.path.contains("\0") else { return false }
+    /// Операции подменяем в тестах отказов, не меняя права контейнера.
+    /// Перенос в рамках тома не копирует файл и не заменяет существующее имя.
+    var moveItem: @Sendable (String, String) -> Bool = {
+        renamex_np($0, $1, UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY)) == 0
+    }
+    /// Удаляем одно имя относительно уже проверенного дескриптора папки.
+    var removeFile: @Sendable (Int32, String) -> Bool = { unlinkat($0, $1, 0) == 0 }
+
+    /// Удаление относительно открытого каталога защищает от подмены его симлинком.
+    private func removeCopy(_ url: URL, expected: String) {
         let folder = url.deletingLastPathComponent()
-        let documentInbox = documents.map { containerPath($0) + "/Inbox" }
-        let temporaryInbox = bundleID.flatMap { $0.isEmpty ? nil : containerPath(temporary) + "/" + $0 + "-Inbox" }
-        guard containerPath(folder) == documentInbox || containerPath(folder) == temporaryInbox else { return false }
-        return type(folder) == .typeDirectory && type(url) == .typeRegular
+        let fd = directory(folder)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        let name = url.lastPathComponent
+        guard identity(at: name, relativeTo: fd) == expected, removeFile(fd, name) else { return }
+        removeEmptyFolder(folder)
     }
 
-    /// iOS использует и /var, и /private/var. Не разрешаем симлинки по входящему URL.
-    private func containerPath(_ url: URL) -> String {
-        let path = url.path
-        return path.hasPrefix("/private/var/") ? String(path.dropFirst("/private".count)) : path
+    /// Только эти два пути считаем системными, без обращения к внешним URL.
+    private func isInboxPath(_ url: URL) -> Bool {
+        guard url.isFileURL, !url.path.contains("\0") else { return false }
+        let folder = path(url.deletingLastPathComponent())
+        let documentInbox = documents.map { path($0) + "/Inbox" }
+        let temporaryInbox = bundleID.flatMap { $0.isEmpty ? nil : path(temporary) + "/" + $0 + "-Inbox" }
+        return folder == documentInbox || folder == temporaryInbox
     }
 
-    /// Проверяем структуру и принадлежность каталога перед восстановлением или удалением.
-    private func isRequestFolder(_ folder: URL) -> Bool {
+    /// Прямую ссылку извне на чужой запрос не принимаем за новое обращение.
+    package func isPrivatePath(_ url: URL) -> Bool {
+        roots.contains { path(url).hasPrefix(path($0) + "/") }
+    }
+
+    /// Имя папки сохраняет исходную идентичность файла между запусками.
+    private func expectedIdentity(in folder: URL) -> String? {
+        guard roots.contains(where: { path($0) == path(folder.deletingLastPathComponent()) }) else { return nil }
         let name = folder.lastPathComponent
-        guard let root = pendingRoot, folder.deletingLastPathComponent().path == root.path,
-              let separator = name.firstIndex(of: "-"), Int64(name[..<separator]) != nil,
-              UUID(uuidString: String(name[separator...].dropFirst())) != nil
-        else { return false }
-        return type(root) == .typeDirectory && type(folder) == .typeDirectory
+        let parts = name.dropFirst(name.hasPrefix("done-") ? 5 : 0).split(separator: "_")
+        guard parts.count == 3, Int64(parts[0]) != nil, UUID(uuidString: String(parts[1])) != nil else { return nil }
+        return String(parts[2])
     }
 
-    /// Проверяем сам объект, в том числе если он является символической ссылкой.
-    private func type(_ url: URL) -> FileAttributeType? {
-        try? FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType
+    /// Идентичность копии в контейнере, включая перезапись на том же inode.
+    /// Для проверки повторного импорта по-прежнему используется SHA-256 содержимого.
+    private func identity(_ info: stat) -> String? {
+        guard (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1 else { return nil }
+        let birth = info.st_birthtimespec
+        let modified = info.st_mtimespec
+        return "\(info.st_dev).\(info.st_ino).\(birth.tv_sec).\(birth.tv_nsec).\(modified.tv_sec).\(modified.tv_nsec).\(info.st_size)"
+    }
+
+    /// Проверка относительно открытого каталога либо по полному пути без переходов по ссылкам.
+    private func identity(at name: String, relativeTo directory: Int32 = AT_FDCWD) -> String? {
+        var info = stat()
+        guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW_ANY) == 0 else { return nil }
+        return identity(info)
+    }
+
+    /// Системные сокращения раскрываем без обхода пользовательских ссылок.
+    private func path(_ url: URL) -> String {
+        let path = url.path
+        return path.hasPrefix("/var/") || path.hasPrefix("/tmp/") ? "/private" + path : path
+    }
+
+    /// Вызывающий код закрывает дескриптор сам либо передаёт его в fdopendir.
+    private func directory(_ url: URL) -> Int32 {
+        Darwin.open(path(url), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+    }
+
+    /// Повторное использование разрешено для корня, папку запроса создаём заново.
+    private func createDirectory(_ url: URL, existing: Bool) -> Bool {
+        let parent = directory(url.deletingLastPathComponent())
+        guard parent >= 0 else { return false }
+        defer { close(parent) }
+        return mkdirat(parent, url.lastPathComponent, 0o700) == 0 || (existing && errno == EEXIST)
+    }
+
+    /// Никогда не выполняем рекурсивную очистку входящих файлов.
+    private func removeEmptyFolder(_ url: URL) {
+        let parent = directory(url.deletingLastPathComponent())
+        guard parent >= 0 else { return }
+        defer { close(parent) }
+        _ = unlinkat(parent, url.lastPathComponent, AT_REMOVEDIR)
+    }
+
+    /// Перечисляем открытый каталог, не разрешая симлинки в пути к нему.
+    private func names(in url: URL) -> [String] {
+        let fd = directory(url)
+        guard fd >= 0 else { return [] }
+        guard let entries = fdopendir(fd) else { close(fd); return [] }
+        defer { closedir(entries) }
+        var names: [String] = []
+        while let entry = readdir(entries) {
+            let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+            }
+            if name != "." && name != ".." { names.append(name) }
+        }
+        return names
     }
 }

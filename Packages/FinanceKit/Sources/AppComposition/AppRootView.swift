@@ -31,9 +31,12 @@ struct TabNavigation {
         self.inbox = inbox
     }
 
+    /// Даже готовый результат не показан, пока пользователь на другой вкладке.
+    var showsImport: Bool { didResume && selectedTab == .import }
+
     /// Во время запуска и блокировки сохраняем место в очереди без чтения содержимого.
     mutating func receive(_ url: URL) {
-        guard url.isFileURL else { return }
+        guard url.isFileURL, !inbox.isPrivatePath(url) else { return }
         incomingFiles.append(inbox.reserve(url))
         importRequested = true
     }
@@ -179,7 +182,7 @@ public struct AppRootView: View {
                     imports: dependencies.imports,
                     categories: dependencies.categories,
                     categorizer: dependencies.categorizer,
-                    canReadFiles: { canOpen },
+                    canReadFiles: { canOpen && navigation.showsImport },
                     incomingFile: lock.nextFile(in: $navigation.incomingFiles) {
                         navigation.didResume && !firstLaunch.isRestoring
                     },
