@@ -22,7 +22,8 @@ public enum HoldMatcher {
         public var cancelled: [FinanceTransaction] = []
         /// Новые холды, которые уже сохранены проведёнными (выписка старше уже загруженной).
         public var alreadyPosted: Set<FinanceTransaction.ID> = []
-        /// Возможные проведения в неполном документе, включая неоднозначные пары.
+        /// Новые строки для сверки. Они не влияют на остаток и не получают
+        /// отметку дубля, чтобы следующая выписка могла уточнить соответствие.
         package var deferred: Set<FinanceTransaction.ID> = []
 
         /// Переносит решения только на сопоставленное проведение. У холда перевод
@@ -59,8 +60,8 @@ public enum HoldMatcher {
         return false
     }
 
-    /// Эти признаки достаточны, чтобы отложить возможный дубль.
-    /// Для замены холда дополнительно нужен положительный результат `matches`.
+    /// Общие реквизиты ограничивают круг кандидатов. У канала этих данных
+    /// недостаточно даже для отсрочки соседнего платежа на ту же сумму.
     static func sameDetails(hold: FinanceTransaction, posted: FinanceTransaction) -> Bool {
         guard hold.accountID == posted.accountID,
               hold.amount.isNegative == posted.amount.isNegative
@@ -81,24 +82,32 @@ public enum HoldMatcher {
         return !merchant.isEmpty && merchant == description(posted)
     }
 
-    /// Проверяет счёт, знак, сумму в валюте счёта или покупки, дату в пределах окна
-    /// и описание. Два известных MCC должны совпадать.
-    /// Если хотя бы одна строка относится к банковскому каналу, нужен точный отпечаток
-    /// без префикса холда. Это требование действует и при MCC наличных, и без кода.
-    /// Личный выбор нельзя переносить по близости дат, если при удалении пробелов
-    /// совпали разные слова или изменились признаки перевода и снятия наличных.
-    /// Для строк из `exactOnly` после переноса между страницами также нужен точный отпечаток.
+    /// Сходство без права автоматической замены остаётся поводом для сверки.
+    /// Независимые платежи не участвуют ни в подборе пар, ни в отсрочке.
+    private enum Relation {
+        case independent, review, compatible, exact
+
+        var canReplace: Bool { self == .exact || self == .compatible }
+    }
+
+    /// Проверка автоматической пары для сверки разных версий строки на стыке страниц.
     static func matches(
         hold: FinanceTransaction, posted: FinanceTransaction, exactOnly: Set<FinanceTransaction.ID> = []
     ) -> Bool {
-        guard sameDetails(hold: hold, posted: posted) else { return false }
+        relation(hold: hold, posted: posted, exactOnly: exactOnly).canReplace
+    }
+
+    private static func relation(
+        hold: FinanceTransaction, posted: FinanceTransaction, exactOnly: Set<FinanceTransaction.ID>
+    ) -> Relation {
+        guard sameDetails(hold: hold, posted: posted) else { return .independent }
         // Отпечаток учитывает номер повтора даже у канала или числового названия.
         if let fingerprint = posted.fingerprint, !fingerprint.isEmpty, hold.fingerprint == "p" + fingerprint {
-            return true
+            return .exact
         }
         // Для прежнего описания на стыке листов соседний холд не подходит
         // ни для замены, ни для отсрочки проведения в неполной выписке.
-        guard !exactOnly.contains(hold.id), !exactOnly.contains(posted.id) else { return false }
+        guard !exactOnly.contains(hold.id), !exactOnly.contains(posted.id) else { return .independent }
 
         // Разные пробелы могут дать разные ключи при одинаковом описании выше.
         // У канала MCC 6010/6011 не позволяет отличить два платежа на одну сумму.
@@ -106,15 +115,22 @@ public enum HoldMatcher {
         // Даже при одинаковом тексте у сохранённого проведения может быть
         // собственный снимок исходного канала. Переиспользуем только ключ.
         let postedKey = hold.merchantRaw == posted.merchantRaw ? key : nil
-        guard !isChannel(hold, key: key), !isChannel(posted, key: postedKey) else { return false }
-        if hold.hasUserCategoryDecision || posted.hasUserCategoryDecision || hold.kind == .transfer
-            || hold.transferDeclined || !hold.note.isEmpty {
+        let holdChannel = isChannel(hold, key: key)
+        let postedChannel = isChannel(posted, key: postedKey)
+        if holdChannel || postedChannel {
+            // Два платежа одного канала часто равны. Изменение самого признака
+            // канала или переоценка той же валютной суммы требуют сверки.
+            return holdChannel != postedChannel || hold.amount != posted.amount ? .review : .independent
+        }
+        let protectsDecision = hold.hasUserCategoryDecision || posted.hasUserCategoryDecision
+            || hold.kind == .transfer || hold.transferDeclined || !hold.note.isEmpty
+        if protectsDecision || !key.isEmpty {
             let words = hold.merchantRaw.lowercased().split(whereSeparator: \.isWhitespace)
             guard words == posted.merchantRaw.lowercased().split(whereSeparator: \.isWhitespace),
                   CashWithdrawals.isCashOperation(hold) == CashWithdrawals.isCashOperation(posted),
-                  OwnTransfers.matches(hold) == OwnTransfers.matches(posted) else { return false }
+                  OwnTransfers.matches(hold) == OwnTransfers.matches(posted) else { return .review }
         }
-        return !key.isEmpty || CashWithdrawals.isCashOperation(hold)
+        return !key.isEmpty || CashWithdrawals.isCashOperation(hold) ? .compatible : .independent
     }
 
     /// В обоих порядках импорта и при отложенной сверке неполной выписки
@@ -145,26 +161,20 @@ public enum HoldMatcher {
         }
         let holds = existing.filter { $0.isPending && $0.deletedAt == nil && !inStatement($0) }
         let posted = new.filter { !$0.isPending }
-        if incomplete {
-            // Отсутствующая строка может изменить выбор ближайшей пары.
-            // Отложим все возможные проведения, не выбирая победителя.
-            for item in posted {
-                let possible = try holds.contains { hold in
-                    try checkCancellation?()
-                    return matches(hold: hold, posted: item, exactOnly: exactOnly)
-                }
-                if possible { resolution.deferred.insert(item.id) }
-            }
-        } else {
-            for (hold, transaction) in try pairs(holds, posted, exactOnly: exactOnly, checkCancellation: checkCancellation) {
-                resolution.replaced[transaction.id] = hold
-            }
-        }
+        var unresolved = Set<FinanceTransaction.ID>()
+        let selected = try pairs(
+            holds, posted, exactOnly: exactOnly, incomplete: incomplete,
+            onReview: { hold, posting in
+                unresolved.insert(hold.id)
+                resolution.deferred.insert(posting.id)
+            }, checkCancellation: checkCancellation
+        )
+        for (hold, transaction) in selected { resolution.replaced[transaction.id] = hold }
 
         let replacedIDs = Set(resolution.replaced.values.map(\.id))
         if !incomplete, let period {
             resolution.cancelled = holds.filter { hold in
-                !replacedIDs.contains(hold.id)
+                !replacedIDs.contains(hold.id) && !unresolved.contains(hold.id)
                     && period.contains(hold.bookedAt)
                     && period.end.timeIntervalSince(hold.bookedAt) >= expiry
             }
@@ -176,7 +186,11 @@ public enum HoldMatcher {
             !$0.isPending && $0.deletedAt == nil && $0.source == .imported && !inStatement($0)
         }
         let newHolds = new.filter(\.isPending)
-        let prior = try pairs(newHolds, savedPosted, exactOnly: exactOnly, checkCancellation: checkCancellation)
+        let prior = try pairs(
+            newHolds, savedPosted, exactOnly: exactOnly,
+            onReview: { hold, _ in resolution.deferred.insert(hold.id) },
+            checkCancellation: checkCancellation
+        )
         resolution.alreadyPosted = Set(prior.map(\.hold.id))
         return resolution
     }
@@ -184,25 +198,29 @@ public enum HoldMatcher {
     /// Точное совпадение отпечатков (без признака холда) учитывает кратность
     /// одинаковых покупок. Затем берём ближайшие по времени пары. При равном
     /// расстоянии не переносим данные на произвольно выбранную строку.
+    /// Уже занятый точной парой холд не задерживает другие покупки той же суммы.
+    /// При пропусках в документе даже точное проведение откладываем до сверки.
     /// Отмену проверяем и для неподходящих кандидатов, пока список пар ещё пуст.
     static func pairs(
         _ holds: [FinanceTransaction], _ posted: [FinanceTransaction],
-        exactOnly: Set<FinanceTransaction.ID> = [],
+        exactOnly: Set<FinanceTransaction.ID> = [], incomplete: Bool = false,
+        onReview: (FinanceTransaction, FinanceTransaction) -> Void = { _, _ in },
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [(hold: FinanceTransaction, posted: FinanceTransaction)] {
         struct Edge {
             var hold: Int
             var posted: Int
             var distance: TimeInterval
+            var relation: Relation
         }
         var edges: [Edge] = []
         for (h, hold) in holds.enumerated() {
             for (p, transaction) in posted.enumerated() {
                 if p.isMultiple(of: 64) { try checkCancellation?() }
-                guard matches(hold: hold, posted: transaction, exactOnly: exactOnly) else { continue }
-                let exact = transaction.fingerprint.map { hold.fingerprint == "p" + $0 } ?? false
-                let distance = exact ? -1 : abs(transaction.bookedAt.timeIntervalSince(hold.bookedAt))
-                edges.append(Edge(hold: h, posted: p, distance: distance))
+                let match = relation(hold: hold, posted: transaction, exactOnly: exactOnly)
+                guard match != .independent else { continue }
+                let distance = match == .exact ? -1 : abs(transaction.bookedAt.timeIntervalSince(hold.bookedAt))
+                edges.append(Edge(hold: h, posted: p, distance: distance, relation: match))
             }
         }
         var usedHolds = Set<Int>()
@@ -220,8 +238,13 @@ public enum HoldMatcher {
             for edge in available {
                 usedHolds.insert(edge.hold)
                 usedPosted.insert(edge.posted)
-                if left[edge.hold]?.count == 1, right[edge.posted]?.count == 1 {
-                    result.append((holds[edge.hold], posted[edge.posted]))
+                let hold = holds[edge.hold]
+                let posting = posted[edge.posted]
+                if !incomplete, edge.relation.canReplace,
+                   left[edge.hold]?.count == 1, right[edge.posted]?.count == 1 {
+                    result.append((hold, posting))
+                } else {
+                    onReview(hold, posting)
                 }
             }
         }

@@ -2102,6 +2102,16 @@
         }
       }
     },
+    "Отложены операции с неоднозначным совпадением (%lld). Сверьте их с холдами на счёте перед повторным импортом.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transactions with uncertain matches were deferred (%lld). Check them against pending transactions on the account before importing again."
+          }
+        }
+      }
+    },
     "Отложены операции, похожие на сохранённые холды (%lld). Импортируйте полную выписку без ошибок.": {
       "localizations": {
         "en": {

@@ -277,12 +277,17 @@ public enum ImportPlanner {
         var statement = statement
         let deferredCount = holds.deferred.count + split.deferredCount
         if deferredCount > 0 {
-            // До полной выписки не списываем сумму второй раз и не удаляем старый холд.
-            // Отложенные строки не получают отпечатка и доступны при повторном импорте.
+            // До сверки не списываем сумму второй раз. Отложенные строки
+            // не получают отпечатка, категории, пары перевода или кошелька.
             imported.removeAll { holds.deferred.contains($0.id) }
-            let reason: ParseWarning.Reason = split.deferredCount > 0
-                ? .deferredTransactions(count: deferredCount)
-                : .deferredHolds(count: deferredCount)
+            let reason: ParseWarning.Reason
+            if split.deferredCount > 0 {
+                reason = .deferredTransactions(count: deferredCount)
+            } else if incomplete {
+                reason = .deferredHolds(count: deferredCount)
+            } else {
+                reason = .ambiguousHolds(count: deferredCount)
+            }
             statement.warnings.append(ParseWarning(reason: reason))
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false
