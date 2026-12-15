@@ -114,9 +114,11 @@ extension AppDatabase {
         }
     }
 
-    /// Проверка SQLite не проверяет Swift-типы. Декодируем по одной записи,
-    /// чтобы не держать в памяти всю историю операций. Для действующих счетов дополнительно
-    /// сверяем допустимость полного остатка тем же расчётом, что при записи и чтении.
+    /// Проверяем Swift-типы по одной записи и согласованность подсказки с партией.
+    /// Маска нового счёта обязана совпасть с исходной. У ранее созданного счёта
+    /// карта и договор могут отличаться, если пользователь явно подтвердил связь.
+    /// Для действующих счетов сверяем допустимость полного остатка тем же расчётом,
+    /// что при записи и чтении.
     private static func validateRecords(_ db: Database) throws {
         func decode<T: FetchableRecord & TableRecord>(_ type: T.Type) throws {
             let cursor = try T.fetchCursor(db)
@@ -146,6 +148,18 @@ extension AppDatabase {
             let bynRate: String
         }
         try decode(Rate.self)
+
+        // Внешний ключ сам по себе допускает откаченную партию либо чужую валюту.
+        // Такую копию нельзя подставить вместо действующей базы.
+        guard try Int.fetchOne(db, sql: """
+            SELECT 1 FROM importAccountHints h JOIN importBatches b ON b.id = h.batchID
+            JOIN accounts a ON a.id = b.accountID
+            WHERE b.rolledBackAt IS NOT NULL OR a.deletedAt IS NOT NULL OR a.kind = 'cash'
+                OR a.bankID IS NOT h.bankID OR a.currencyCode != h.currencyCode OR a.currencyDigits != 2
+                OR (b.createdAccount = 1 AND (b.createdAccountSource IS NOT h.source
+                    OR a.maskedNumber IS NOT ('•• ' || h.digits)))
+            LIMIT 1
+            """) == nil else { throw BackupError.notBackup }
     }
 }
 

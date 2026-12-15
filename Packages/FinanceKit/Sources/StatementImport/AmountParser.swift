@@ -18,19 +18,31 @@ public enum AmountParser {
         let lastDot = text.lastIndex(of: ".")
         if let lastComma, let lastDot {
             // Десятичный разделитель — тот, что правее; второй разделяет тысячи.
+            // Не удаляем разделитель из повреждённой «1,23.45». Иначе
+            // получится другой платёж на «123.45» без единого предупреждения.
             if lastComma > lastDot {
+                guard text.wholeMatch(of: /[+-]?[0-9]{1,3}(?:\.[0-9]{3})+,[0-9]+/) != nil else { return nil }
                 text.removeAll { $0 == "." }
                 text = text.replacingOccurrences(of: ",", with: ".")
             } else {
+                guard text.wholeMatch(of: /[+-]?[0-9]{1,3}(?:,[0-9]{3})+\.[0-9]+/) != nil else { return nil }
                 text.removeAll { $0 == "," }
             }
         } else if lastComma != nil {
             text = text.replacingOccurrences(of: ",", with: ".")
         }
+        // Decimal читает префикс. Unicode-класс \d принимает и «12٢», а Decimal
+        // остановится после «12». Проверяем все символы, включая единственный знак.
+        guard text.wholeMatch(of: /[+-]?[0-9]+(?:\.[0-9]+)?/) != nil else { return nil }
         if text.hasPrefix("+") { text.removeFirst() }
-        // `Decimal(string:)` разбирает числовой префикс и молча отбрасывает хвост
-        // (`1.234.567` → 1.234, `12-30` → 12), поэтому форму проверяем сами.
-        guard text.wholeMatch(of: /-?\d+(?:\.\d+)?/) != nil else { return nil }
+
+        // У Decimal гарантированы 38 значащих цифр. Более длинная мантисса может
+        // округлиться ещё до проверки точности в денежных единицах.
+        if text.utf8.count > 38 {
+            let digits = text.filter(\.isNumber)
+            let significant = digits.drop(while: { $0 == "0" }).reversed().drop(while: { $0 == "0" })
+            guard significant.count <= 38 else { return nil }
+        }
         return Decimal(string: text, locale: Locale(identifier: "en_US_POSIX"))
     }
 

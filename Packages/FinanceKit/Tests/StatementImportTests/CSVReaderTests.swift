@@ -67,7 +67,9 @@ struct CSVReaderTests {
     }
 
     @Test("Мусор после числа не превращается в сумму", arguments: [
-        "1.234.567", "12-30", "12,30 BYN", "abc", "-", "1,234,567", "12..5", "--5",
+        "1.234.567", "12-30", "12,30 BYN", "abc", "-", "1,234,567", "12..5",
+        "1,23.45", "1.23,45", "1,23,456.78", "1.23.456,78",
+        "--5", "+-5", "12٢.34", "0.12３", "1.23" + String(repeating: "0", count: 40) + "1",
     ])
     func rejectsPartialMatches(input: String) {
         #expect(AmountParser.decimal(from: input) == nil)

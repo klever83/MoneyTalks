@@ -36,24 +36,28 @@ enum PriorbankAccountStatement {
         !text.contains("Выписка по контракту") && text.contains("Входящий остаток") && confidence(text: text) >= 0.7
     }
 
+    /// Валюту и IBAN берём только до таблицы. Если в шапке нельзя надёжно отделить
+    /// код валюты от номера договора, оставляем операции без маски для ручного выбора.
     static func parse(_ layout: TextLayout) throws(ParseError) -> ParsedStatement {
         let lines = layout.lines
         let text = layout.text
 
-        guard let found = Self.currency(in: text) else { throw .missingColumn("Код валюты") }
-        let (currency, numericCode) = found
         var period: DateInterval?
         if let match = text.firstMatch(of: /Выписка по сч[её]ту с (\d{2}\.\d{2}\.\d{4}) по (\d{2}\.\d{2}\.\d{4})/),
            let start = BYDate.date(String(match.1)), let end = BYDate.date(String(match.2)) {
             period = DateInterval(start: start, end: end.addingTimeInterval(86_399))
         }
-        let account = lines
-            .first { $0.text.contains("IBAN") }?
-            .text.firstMatch(of: /BY\d{2}PJCB[0-9A-Z]+/)
-            .map { String($0.output) }
-
         guard let headerIndex = lines.firstIndex(where: { line in line.words.contains { $0.text == "Детализация" } })
         else { throw .missingTableHeader }
+        let header = lines[..<headerIndex]
+        guard let (currency, numericCode) = Self.currency(in: header.map(\.text).joined(separator: "\n")) else {
+            throw .missingColumn("Код валюты")
+        }
+        let accounts = header.filter { $0.text.contains("IBAN") }
+            .flatMap { $0.text.matches(of: /BY[0-9]{2}PJCB[0-9A-Z]{7,}\b/) }
+        let mask = accounts.count == 1
+            ? maskedNumber(iban: String(accounts[0].output), numericCode: numericCode)
+            : nil
         let boundaries = try columnBoundaries(header: lines[headerIndex], following: lines[(headerIndex + 1)...])
 
         var opening: Decimal?
@@ -63,16 +67,16 @@ enum PriorbankAccountStatement {
         for line in lines[headerIndex...] {
             let text = line.text
             if text.hasPrefix("Входящий остаток") {
-                opening = balance(in: text)
+                opening = try balance(in: text)
                 continue
             }
             if text.hasPrefix("Итого оборотов") {
-                let values = amounts(in: text)
-                if values.count >= 2 { totals = (values[values.count - 2], values[values.count - 1]) }
+                let values = try amounts(in: text)
+                if values.count == 2 { totals = (values[0], values[1]) }
                 continue
             }
             if text.hasPrefix("Исходящий остаток") {
-                closing = balance(in: text)
+                closing = try balance(in: text)
                 break
             }
             let cells = TableExtractor.cells(of: line, boundaries: boundaries)
@@ -107,7 +111,7 @@ enum PriorbankAccountStatement {
             let row = ParsedRow(
                 bookedAt: bookedAt,
                 postedAt: bookedAt,
-                amount: Money(credit - debit, currency: currency),
+                amount: try StatementAmount.checked(credit - debit, currency: currency),
                 description: draft.description
             )
             parsed.append((row, draft.isTechnicalOverdraft))
@@ -146,10 +150,10 @@ enum PriorbankAccountStatement {
         }
 
         return ParsedStatement(
-            accountHint: AccountHint(maskedNumber: account.map { maskedNumber(iban: $0, numericCode: numericCode) }, currency: currency),
+            accountHint: AccountHint(maskedNumber: mask, currency: currency, source: .account),
             period: period,
-            openingBalance: opening.map { Money($0, currency: currency) },
-            closingBalance: closing.map { Money($0, currency: currency) },
+            openingBalance: try StatementAmount.balance(opening, currency: currency),
+            closingBalance: try StatementAmount.balance(closing, currency: currency),
             rows: rows,
             warnings: warnings
         )
@@ -261,38 +265,44 @@ enum PriorbankAccountStatement {
 
     // MARK: - Числа
 
-    /// «Код валюты - 933 (Белорусский рубль)» или «… счета в BYN …» в типе договора.
-    /// Вместе с валютой — её цифровой код, если он есть в шапке.
-    private static func currency(in text: String) -> (Currency, numericCode: String?)? {
-        let numeric = text.firstMatch(of: /Код валюты - (\d{3})/).map { String($0.1) }
-        if let numeric, let code = currencyCodes[numeric] {
-            return (Currency(code: code), numeric)
-        }
-        if let match = text.firstMatch(of: /Тип договора[^\n]*? в ([A-Z]{3})\b/) {
-            return (Currency(code: String(match.1)), numeric)
-        }
-        return nil
+    /// Явный известный код задаёт валюту операций. Если строки кода нет, для единственной
+    /// валюты в типе договора восстанавливаем код по справочнику Приорбанка. При противоречии
+    /// или повреждённой строке кода сохраняем прежний разбор сумм, но маске не доверяем.
+    private static func currency(in header: String) -> (Currency, numericCode: String?)? {
+        let numbers = header.matches(of: /Код валюты - ([0-9]{3})(?=\s|\(|$)/).map { String($0.1) }
+        let names = header.split(separator: "\n").filter { $0.contains("Тип договора") }
+            .flatMap { $0.matches(of: /\bв ([A-Z]{3})\b/) }.map { String($0.1) }
+        let explicit = numbers.first.flatMap { currencyCodes[$0] }
+        guard let code = explicit ?? names.first else { return nil }
+        let currency = Currency(code: code)
+        let labels = header.matches(of: /Код валюты/).count
+        guard labels == numbers.count, labels <= 1, names.count <= 1,
+              names.allSatisfy({ $0 == code }), labels == 0 || explicit != nil
+        else { return (currency, nil) }
+        return (currency, numbers.first ?? currencyCodes.first(where: { $0.value == code })?.key)
     }
 
-    /// Последние 4 цифры счёта для сопоставления со счётом приложения. IBAN Приорбанка кончается
-    /// цифровым кодом валюты («…933»), а перед ним идёт номер договора: берём 4 цифры перед кодом,
-    /// иначе у двух рублёвых счетов маски почти всегда совпадали бы.
-    static func maskedNumber(iban: String, numericCode: String?) -> String {
-        if let numericCode, iban.hasSuffix(numericCode) {
-            return String(iban.dropLast(numericCode.count).suffix(4))
-        }
-        return String(iban.suffix(4))
+    /// Последние четыре цифры номера договора идут непосредственно перед кодом валюты.
+    /// Сам код и произвольные четыре знака конца IBAN никогда не становятся маской.
+    private static func maskedNumber(iban: String, numericCode: String?) -> String? {
+        guard let numericCode, iban.hasSuffix(numericCode) else { return nil }
+        let digits = iban.dropLast(numericCode.count).suffix(4)
+        guard digits.wholeMatch(of: /[0-9]{4}/) != nil else { return nil }
+        return String(digits)
     }
 
     /// Остаток из строки «Входящий остаток | дебет | кредит»: положительный остаток стоит в кредите.
-    private static func balance(in text: String) -> Decimal? {
-        let values = amounts(in: text)
-        guard values.count >= 2 else { return nil }
-        return values[values.count - 1] - values[values.count - 2]
+    private static func balance(in text: String) throws(ParseError) -> Decimal? {
+        let values = try amounts(in: text)
+        guard values.count == 2 else { return nil }
+        return values[1] - values[0]
     }
 
-    /// Суммы вида `1,972.11` и `-12.30`.
-    private static func amounts(in text: String) -> [Decimal] {
-        text.matches(of: /-?\d{1,3}(?:,\d{3})*\.\d{2}/).compactMap { AmountParser.decimal(from: String($0.output)) }
+    /// Пропускаем два слова названия строки («Входящий остаток», «Исходящий
+    /// остаток» или «Итого оборотов»), оставляя все части обоих чисел.
+    private static func amounts(in text: String) throws(ParseError) -> [Decimal] {
+        let parts = text.split(maxSplits: 2, whereSeparator: \.isWhitespace)
+        guard parts.count == 3 else { return [] }
+        return try StatementAmount.priorColumns(String(parts[2]))
     }
 }

@@ -130,6 +130,20 @@ public protocol TransactionRepository: Sendable {
     /// Недопустимая сумма в любой из валют или итоговый остаток затронутого счёта
     /// отклоняет весь набор с `MoneyError.outOfRange`. При переносе проверяются оба счёта.
     func save(_ transactions: [FinanceTransaction]) async throws
+    /// Записывает одну операцию из формы в валюте выбранного счёта.
+    /// В той же транзакции сверяет исходный счёт и, при правке, исходную операцию.
+    /// Проверяет только итоговую категорию. Устаревшую ссылку в исходной строке
+    /// можно заменить действующей категорией или снять, передав `nil`.
+    /// Для добавления передайте `nil` вместо `original`. Идентификатор должен быть свободен.
+    /// - Throws: `AccountEditError.changed` при смене или удалении счёта,
+    ///   `TransactionReviewError.changed` при конфликте операций, `MoneyError.outOfRange`
+    ///   при недопустимой сумме или остатке, `CategoryError.unavailable` при удалённой
+    ///   или отсутствующей категории. Во время восстановления и после замены базы
+    ///   прежний репозиторий отклоняет запись с `CancellationError`, даже при совпадении снимков.
+    ///   При ошибке запись целиком отменяется.
+    func saveFromForm(
+        _ transaction: FinanceTransaction, replacing original: FinanceTransaction?, in account: Account
+    ) async throws
     /// Применяет ответ по мерчанту и сохраняет правило одной транзакцией базы.
     /// При `MoneyError.outOfRange` операция и правило остаются без изменений.
     func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws
@@ -195,6 +209,8 @@ public protocol CategoryRepository: Sendable {
 }
 
 public enum CategoryError: Error, Equatable, Sendable {
+    /// Выбранной категории нет в базе или она удалена. Скрытая категория остаётся действующей.
+    case unavailable
     case systemCategoryCannotBeDeleted
     /// Подкатегорий только два уровня: родитель должен быть верхнего уровня и того же типа.
     case invalidParent
@@ -244,6 +260,13 @@ public struct ImportSnapshot: Sendable {
     public let earliest: Date?
     public let relatedAccounts: Set<Account>
     public let supersededHolds: [FinanceTransaction]
+    /// Исходная история точного файла. Для партии с хешем обязателен даже пустой снимок.
+    /// Повторный выбор счёта и пересчёт превью не обновляют его перед записью.
+    public var file: ImportFileSnapshot?
+    /// Снимок подсказки не даёт разрешения изменить её или пропустить платёж.
+    package var accountSelection: ImportAccountSelection?
+    /// Отдельное согласие привязано к получателю этой партии. По умолчанию ничего не меняем.
+    package var rememberAccount = false
     /// Только для отдельного исправления остатка. Все действующие операции счёта
     /// за закрытый период выписки сверяются повторно в транзакции записи.
     package let openingBalanceRows: Set<FinanceTransaction>?
@@ -299,8 +322,12 @@ public protocol ImportRepository: Sendable {
     /// не трогается). Если такая операция за это время удалена, уже связана или пользователь
     /// закрепил её категорию, бросает
     /// `ImportCommitError.transactionChanged`, и не сохраняется ничего.
+    /// Если с момента открытия изменились партии файла или их получатели, возвращает
+    /// ImportCommitError.stalePreview до записи, в том числе при ручном выборе другого счёта.
+    /// Подсказка создаётся или заменяется только при явном согласии в снимке и вместе с партией.
     /// При отдельном исправлении остатка сверяет весь период с `openingBalanceRows`.
-    /// Для счёта без банка повторно проверяет единственную исходную партию файла.
+    /// Для счёта без банка и пересекающихся форматов повторно проверяет
+    /// единственную исходную партию файла с операциями.
     /// Изменение даже одной операции отменяет запись вместе с партией.
     /// Подтверждённые в снимке повторы сохраняются как дополнительные отпечатки,
     /// без второй операции. Откат любой из двух партий освобождает такую пару.
@@ -319,11 +346,17 @@ public protocol ImportRepository: Sendable {
         supersededHolds: [FinanceTransaction.ID],
         snapshot: ImportSnapshot?
     ) async throws
+    /// Счета подходящего банка и валюты, происхождение их масок и добровольный выбор для выписки.
+    func accountSelection(for key: ImportAccountKey) async throws -> ImportAccountSelection
+    /// Удаляет только показанную связь, даже когда в выписке нет новых операций.
+    /// Изменение выбора из другого превью требует обновить снимок. Во время восстановления
+    /// и после замены базы прежний сеанс отклоняет удаление с ошибкой отмены.
+    func forgetAccountHint(_ selection: ImportAccountSelection) async throws
     /// Неоткаченные партии, новые сверху.
     func observeBatches() -> AsyncThrowingStream<[ImportBatch], any Error>
-    /// Все действующие партии этого файла на неудалённых счетах, новые сверху.
-    /// Для счёта без банка выбор последней партии не доказывает однозначность источника.
-    func batches(fileHash: String) async throws -> [ImportBatch]
+    /// Читает все партии точного файла и их получателей из одной версии базы.
+    /// Даже отсутствие истории фиксируется для проверки при подтверждении.
+    func fileSnapshot(fileHash: String) async throws -> ImportFileSnapshot
     /// Откатывает партию одной транзакцией базы. Её операции удаляются и перестают учитываться
     /// при дедупликации, поэтому выписку можно загрузить заново. Это касается и операций партии,
     /// удалённых пользователем вручную до отката: после повторной загрузки они вернутся.
@@ -333,6 +366,7 @@ public protocol ImportRepository: Sendable {
     /// даже если позже вручную вернуть прежнее значение.
     /// Холды, которые удалил импорт, возвращаются. Решения о повторах,
     /// связанные с платежами партии или принятые при её импорте, снимаются.
+    /// Подсказка этой партии удаляется. Более новый выбор не меняется, забытый не восстанавливается.
     /// Если после всех изменений остаток нельзя сохранить в точности счёта без округления
     /// или он выходит за диапазон, бросает `MoneyError.outOfRange`.
     /// В этом случае партия и операции сохраняются в прежнем состоянии.
@@ -343,9 +377,16 @@ public protocol ImportRepository: Sendable {
 }
 
 public extension ImportRepository {
-    /// Последний действующий импорт этого файла для предупреждения о повторной загрузке.
+    /// Действующие партии файла на неудалённых счетах, от новой к старой.
+    /// Для проверки источника используем тот же снимок, что и для выбора получателя.
+    func batches(fileHash: String) async throws -> [ImportBatch] {
+        try await fileSnapshot(fileHash: fileHash).activeBatches
+    }
+
+    /// Последняя действующая партия для предупреждения о повторе. Для подтверждения
+    /// превью нужен полный снимок, включая откаты и партии удалённых счетов.
     func batch(fileHash: String) async throws -> ImportBatch? {
-        try await batches(fileHash: fileHash).first
+        try await fileSnapshot(fileHash: fileHash).latest
     }
 
     func commitImport(accounts: [Account], transactions: [FinanceTransaction], links: [TransferLink]) async throws {

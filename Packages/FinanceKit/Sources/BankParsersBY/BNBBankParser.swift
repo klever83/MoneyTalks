@@ -91,7 +91,7 @@ public struct BNBBankParser: StatementParser {
                 } ?? false
                 guard let start else { continue }
                 let above = Self.linesAbove(start, in: lines, boundaries: lastBoundaries)
-                let continuation = Self.continuation(
+                let continuation = try Self.continuation(
                     in: body, above: above, boundaries: lastBoundaries, currency: accountCurrency,
                     table: table, interrupted: interrupted
                 )
@@ -121,7 +121,7 @@ public struct BNBBankParser: StatementParser {
         for (index, cells) in table.rows.enumerated() {
             guard !table.uncertainAmountRows.contains(index) else { continue }
             guard let bookedAt = BYDate.dateTime(cells[1]),
-                  let amount = Self.money(cells[5]), amount.currency == accountCurrency
+                  let amount = try Self.money(cells[5]), amount.currency == accountCurrency
             else {
                 warnings.append(ParseWarning(
                     reason: .unreadableTransaction(number: index + 1, details: cells.joined(separator: " | "))
@@ -140,10 +140,7 @@ public struct BNBBankParser: StatementParser {
                 if type == "Безналичная оплата" && !details.isEmpty { return details }
                 return [type, details].filter { !$0.isEmpty }.joined(separator: " ")
             }
-            var original: Money?
-            if let operation = Self.money(cells[4]), operation.currency != accountCurrency {
-                original = operation
-            }
+            let original = try StatementAmount.money(cells[4], wrapped: true, originalFor: accountCurrency)
             rows.append(ParsedRow(
                 bookedAt: bookedAt,
                 amount: amount,
@@ -185,8 +182,8 @@ public struct BNBBankParser: StatementParser {
         return ParsedStatement(
             accountHint: AccountHint(maskedNumber: card, currency: accountCurrency),
             period: period,
-            openingBalance: opening.map { Money($0, currency: accountCurrency) },
-            closingBalance: closing.map { Money($0, currency: accountCurrency) },
+            openingBalance: try StatementAmount.balance(opening, currency: accountCurrency),
+            closingBalance: try StatementAmount.balance(closing, currency: accountCurrency),
             rows: rows,
             warnings: warnings
         )
@@ -240,7 +237,7 @@ public struct BNBBankParser: StatementParser {
     private static func continuation(
         in lines: ArraySlice<TextLine>, above: ArraySlice<TextLine>, boundaries: [CGFloat]?, currency: Currency,
         table: PagedStatementTable, interrupted: Bool
-    ) -> (rows: [[String]], incomplete: Bool) {
+    ) throws(ParseError) -> (rows: [[String]], incomplete: Bool) {
         guard let boundaries else { return ([], true) }
         // Знаки и начало описания могут занимать разные строки. Цифры с отдельной
         // строки склеивать опасно: «1» и «0.01» дадут «10.01».
@@ -263,13 +260,13 @@ public struct BNBBankParser: StatementParser {
         let joined = table.joiningCents(body, boundaries: boundaries, isAnchor: isAnchor)
         let candidates = TableExtractor.rows(joined, boundaries: boundaries, isAnchor: isAnchor)
         // Импортируем только строки, совпадающие с разметкой последней шапки.
-        let rows = candidates.dropFirst(skipFirst ? 1 : 0).filter { cells in
+        func valid(_ cells: [String]) throws(ParseError) -> Bool {
             // При сдвиге страницы сумма может попасть в соседнюю колонку, а на её
             // место — остаток. Проверяем три денежных поля независимо друг от друга.
-            guard let operation = money(cells[4]), let account = money(cells[5]),
+            guard let operation = try money(cells[4]), let account = try money(cells[5]),
                   account.currency == currency else { return false }
             let balance = cells[6].filter { !$0.isWhitespace }
-            guard money(balance)?.currency == currency || balance.wholeMatch(of: /[+-]?\d+\.\d{2}/) != nil else {
+            guard try money(balance)?.currency == currency || balance.wholeMatch(of: /[+-]?\d+\.\d{2}/) != nil else {
                 return false
             }
             if cells[2] == "Безналичная оплата", operation.currency == currency, operation != account {
@@ -277,6 +274,10 @@ public struct BNBBankParser: StatementParser {
             }
             return (cells[0].hasPrefix("В обработке") || cells[0].contains(/^\d{2}\.\d{2}\.\d{4}/))
                 && BYDate.dateTime(cells[1]) != nil && !cells[2].isEmpty
+        }
+        var rows: [[String]] = []
+        for cells in candidates.dropFirst(skipFirst ? 1 : 0) where try valid(cells) {
+            rows.append(cells)
         }
         return (rows, rows.isEmpty || rows.count != candidates.count)
     }
@@ -290,10 +291,7 @@ public struct BNBBankParser: StatementParser {
     }
 
     /// `- 11.45 BYN`, `100.00 BYN`, `- 1 250.00 USD`
-    private static func money(_ text: String) -> Money? {
-        guard let match = text.wholeMatch(of: /(.+?) ?([A-Z]{3})/),
-              let value = StatementAmount.wrappedDecimal(String(match.1))
-        else { return nil }
-        return Money(value, currency: Currency(code: String(match.2)))
+    private static func money(_ text: String) throws(ParseError) -> Money? {
+        try StatementAmount.money(text, wrapped: true)
     }
 }

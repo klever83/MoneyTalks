@@ -24,10 +24,14 @@ struct TransactionDetailView: View {
     @State private var draft: Draft?
     @State private var offer: AlwaysOffer?
     @State private var isConfirmingDelete = false
-    @State private var isSaving = false
+    @State private var save = TransactionSaveState()
 
     /// Редактируемые поля. Сумма — строка без знака, знак задаёт `isExpense`.
+    /// С первого изменения сохраняем показанные строки. Подписка не должна подменять
+    /// основание правки или убирать форму, если операция исчезла из списка.
     struct Draft: Equatable {
+        let original: FinanceTransaction
+        let account: Account
         var amountText: String
         var isExpense: Bool
         var title: String
@@ -35,7 +39,10 @@ struct TransactionDetailView: View {
         var date: Date
         var note: String
 
-        init(_ transaction: FinanceTransaction) {
+        /// Снимки берём с экрана до ввода правок.
+        init(_ transaction: FinanceTransaction, account: Account) {
+            original = transaction
+            self.account = account
             amountText = AmountInput.text(for: transaction.amount.decimalValue)
             isExpense = transaction.amount.isNegative
             title = transaction.merchantNormalized
@@ -45,12 +52,12 @@ struct TransactionDetailView: View {
         }
 
         /// Операция с правками или `nil`, если сумма не разбирается или название пустое.
-        func applied(to transaction: FinanceTransaction) -> FinanceTransaction? {
-            guard let magnitude = AmountInput.money(amountText, currency: transaction.amount.currency),
+        func applied() -> FinanceTransaction? {
+            guard let magnitude = AmountInput.money(amountText, currency: original.amount.currency),
                   !magnitude.isZero else { return nil }
             let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
-            var result = transaction
+            var result = original
             result.amount = isExpense ? magnitude.negated : magnitude
             result.merchantNormalized = trimmed
             result.categoryID = categoryID
@@ -62,8 +69,12 @@ struct TransactionDetailView: View {
 
     var body: some View {
         Group {
-            if let transaction = model.transaction(id: transactionID) {
-                form(for: transaction)
+            if let transaction = draft?.original ?? model.transaction(id: transactionID) {
+                if let account = draft?.account ?? model.account(for: transaction) {
+                    form(for: transaction, account: account)
+                } else {
+                    ContentUnavailableView("Счёт недоступен", systemImage: "creditcard")
+                }
             } else {
                 ContentUnavailableView("Операция удалена", systemImage: "trash")
             }
@@ -71,22 +82,27 @@ struct TransactionDetailView: View {
         .navigationTitle("Операция")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(save.isSaving)
         #endif
     }
 
     @ViewBuilder
-    private func form(for transaction: FinanceTransaction) -> some View {
+    private func form(for transaction: FinanceTransaction, account: Account) -> some View {
         let binding = Binding<Draft>(
-            get: { draft ?? Draft(transaction) },
+            get: { draft ?? Draft(transaction, account: account) },
             set: { draft = $0 }
         )
-        let edited = binding.wrappedValue.applied(to: transaction)
+        let edited = binding.wrappedValue.applied()
+        let stale = model.transaction(id: transactionID) != transaction || model.account(for: transaction) != account
         let isTransfer = transaction.kind == .transfer
         let item = edited ?? transaction
         let side = model.review.side(of: item)
         let isRefund = !item.amount.isNegative && side == .expense
 
         Form {
+            if stale && !save.isSaving {
+                Text("Операция или счёт изменились. Вернитесь к списку и проверьте данные.").foregroundStyle(.red)
+            }
             Section {
                 if isTransfer {
                     LabeledContent("Сумма") { MoneyText(transaction.amount) }
@@ -130,12 +146,7 @@ struct TransactionDetailView: View {
                 if isTransfer {
                     LabeledContent("Категория", value: String(localized: "Перевод между счетами"))
                 } else {
-                    Picker("Категория", selection: binding.categoryID) {
-                        Text("Без категории").tag(FinanceCategory.ID?.none)
-                        ForEach(model.pickerCategories(kind: side, current: transaction.categoryID), id: \.category.id) { item in
-                            CategoryPickerLabel(category: item.category, depth: item.depth).tag(Optional(item.category.id))
-                        }
-                    }
+                    categoryPicker(for: binding, side: side)
                 }
                 DatePicker("Дата", selection: binding.date)
                 TextField("Заметка", text: binding.note, axis: .vertical)
@@ -153,9 +164,7 @@ struct TransactionDetailView: View {
             }
 
             Section {
-                if let account = model.account(for: transaction) {
-                    LabeledContent("Счёт", value: account.name)
-                }
+                LabeledContent("Счёт", value: account.name)
                 if transaction.source == .imported, transaction.merchantRaw != binding.wrappedValue.title {
                     LabeledContent("В выписке", value: transaction.merchantRaw)
                 }
@@ -168,23 +177,29 @@ struct TransactionDetailView: View {
                 Button("Удалить операцию", role: .destructive) { isConfirmingDelete = true }
             }
         }
+        .disabled(save.isSaving || stale)
+        .errorAlert($save.errorMessage)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Сохранить") {
                     // SwiftUI может ещё показывать разрешённую кнопку от прошлого ввода.
                     // Для записи проверяем актуальную привязку повторно.
-                    guard !isSaving,
-                          let edited = binding.wrappedValue.applied(to: transaction),
-                          edited != transaction else { return }
-                    isSaving = true
+                    let current = binding.wrappedValue
+                    guard !stale, let edited = current.applied(), edited != current.original,
+                          save.begin() else { return }
                     Task {
-                        let result = await model.save(edited, original: transaction)
-                        isSaving = false
-                        draft = nil
-                        if let result { offer = result } else { dismiss() }
+                        do {
+                            if let result = try await model.save(edited, original: current.original, account: current.account) {
+                                offer = result
+                            } else {
+                                dismiss()
+                            }
+                        } catch {
+                            save.fail(error)
+                        }
                     }
                 }
-                .disabled(edited == nil || edited == transaction || isSaving)
+                .disabled(edited == nil || edited == transaction || save.isSaving || stale)
             }
         }
         .confirmationDialog(
@@ -213,6 +228,15 @@ struct TransactionDetailView: View {
         } message: { offer in
             Text(offer.side.ruleScope(offer.past.count))
         }
+    }
+
+    /// Привязка и список используют один выбор черновика. При смене стороны
+    /// действующая категория сохраняет своё название, а удалённая требует замены или снятия.
+    func categoryPicker(for binding: Binding<Draft>, side: FinanceCategory.Kind?) -> TransactionCategoryPicker {
+        TransactionCategoryPicker(
+            selection: binding.categoryID,
+            items: model.pickerCategories(kind: side, current: binding.categoryID.wrappedValue)
+        )
     }
 
     private var alwaysTitle: String {
