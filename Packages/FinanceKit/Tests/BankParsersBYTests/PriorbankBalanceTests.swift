@@ -24,7 +24,8 @@ final class PriorbankBalanceTests {
     deinit { try? FileManager.default.removeItem(at: folder) }
 
     /// Покупка до начала периода входит в обороты 10 октября. Время нужно для отпечатка.
-    private static func contractPDF() -> PDFFixture {
+    /// Итоги можно изменить независимо от строки, как при потере двух встречных проводок.
+    private static func contractPDF(totals: String = "0.00 5.00 0.00 75.00") -> PDFFixture {
         var pdf = PDFFixture()
         pdf.text("Выписка по контракту Период выписки 10.10.2026 - 10.10.2026", x: 56, y: 76)
         pdf.text("Карта: ........4321", x: 56, y: 99)
@@ -40,7 +41,7 @@ final class PriorbankBalanceTests {
         pdf.text("0.00", x: 653, y: 264, .right)
         pdf.text("-5.00", x: 735, y: 264, .right)
         pdf.text("Всего в данной валюте Зачислено Списано Комиссия Конечный баланс", x: 56, y: 320)
-        pdf.text("0.00 5.00 0.00 75.00", x: 56, y: 332)
+        pdf.text(totals, x: 56, y: 332)
         pdf.text("prior.by", x: 56, y: 370)
         return pdf
     }
@@ -357,6 +358,45 @@ final class PriorbankBalanceTests {
         #expect(try await transactions.earliestBookedAt(accountID: id) == old)
         let retry = try await compare(account, in: db, id: id, history: 3)
         #expect(retry.plan?.snapshot.earliest == day && retry.plan?.proposedOpeningBalance?.minorUnits == 10_000)
+    }
+
+    @Test("Потеря встречных проводок запрещает замену остатка при импорте и полном повторе контракта")
+    func incompleteContractTurnovers() async throws {
+        try Self.contractPDF(totals: "10.00 15.00 0.00 75.00").data().write(to: contract)
+        let db = try AppDatabase.open(at: databaseURL)
+        var card = Account(name: "Карта", kind: .card, currency: .byn, bankID: BankParsersBY.priorbank.id)
+        let accounts = GRDBAccountRepository(database: db)
+        try await accounts.save(card)
+        let model = try await openPDF(contract, in: db, history: 0)
+        await model.setTarget(.existing(card.id))
+        let plan = try #require(model.plan)
+        let shop = try #require(plan.newTransactions.first)
+        let day = try #require(shop.postedAt)
+        let mismatch = ParseWarning(reason: .creditsMismatch(credited: 10, debited: 15, actualCredit: 0, actualDebit: 5))
+        try #require(plan.statement.openingBalance?.minorUnits == 8_000 && plan.statement.closingBalance?.minorUnits == 7_500)
+        #expect(plan.statement.warnings == [mismatch])
+        #expect(!plan.updatesOpeningBalance && plan.proposedOpeningBalance == nil && plan.accountsToSave.isEmpty)
+        await model.confirm()
+        try #require(model.phase == .done(imported: 1))
+        #expect(try await balance(in: db, id: card.id) == -500)
+
+        // В периоде осталась ровно одна покупка из этого файла. Даже после
+        // ручной правки остатка полное совпадение строк не доказывает полноту PDF.
+        card.openingBalance = Money(minorUnits: 6_000, currency: .byn)
+        try await accounts.save(card)
+        try await addPayment(in: db, id: card.id, bought: day, posted: day.addingTimeInterval(86_400))
+        let reopened = try AppDatabase.open(at: databaseURL)
+        let repeatFile = try await openPDF(contract, in: reopened, history: 2)
+        let repeatPlan = try #require(repeatFile.plan)
+        try #require(repeatFile.alreadyImported?.id == plan.batchID && repeatPlan.duplicates == 1)
+        #expect(repeatPlan.statement.warnings == [mismatch])
+        #expect(repeatPlan.proposedOpeningBalance == nil && !repeatPlan.onlyOpeningBalance)
+        repeatFile.setOpeningBalanceFromStatement(true)
+        repeatFile.overlapAccepted = true
+        #expect(!repeatFile.canConfirm)
+        await repeatFile.confirm()
+        #expect(repeatFile.phase == .preview)
+        #expect(try await balance(in: reopened, id: card.id) == 5_400)
     }
 
     @Test("Полный повтор проверяет проведение за 10-е, включая покупки до начала периода")
