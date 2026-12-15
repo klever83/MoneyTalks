@@ -53,14 +53,17 @@ final class ImportModelTests {
         try? FileManager.default.removeItem(at: folder)
     }
 
-    func makeModel(_ parser: FakeParser = FakeParser(rows: rows)) -> ImportModel {
+    /// В тестах чередования задач можно приостановить категоризацию после поиска пар.
+    func makeModel(
+        _ parser: FakeParser = FakeParser(rows: rows), categorizer: (any TransactionCategorizer)? = nil
+    ) -> ImportModel {
         ImportModel(
             registry: ParserRegistry(parsers: [parser]),
             accounts: accounts,
             transactions: transactions,
             imports: GRDBImportRepository(database: database),
             categories: GRDBCategoryRepository(database: database),
-            categorizer: RuleBasedTransactionCategorizer(repository: GRDBCategoryRuleRepository(database: database))
+            categorizer: categorizer ?? RuleBasedTransactionCategorizer(repository: GRDBCategoryRuleRepository(database: database))
         )
     }
 
@@ -367,6 +370,31 @@ final class ImportModelTests {
         #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
         await model.open(url, source: .openIn)
         #expect(model.phase == .preview)
+        await model.confirm()
+        #expect(model.phase == .done(imported: 2) && !model.isOpening(url))
+    }
+
+    @Test("После отмены расчёта тот же URL открывается заново, поздний результат не заменяет новое превью")
+    func reopenIncomingFileDuringCancellation() async throws {
+        let gate = PausedCategorizer()
+        let model = makeModel(categorizer: gate)
+        let url = try file()
+        gate.pause = true
+        let first = Task { await model.open(url, source: .openIn) }
+        defer { gate.resume() }
+        try await waitUntil { gate.waiting.count == 1 }
+        #expect(model.isOpening(url) && model.isPlanning && !model.canConfirm)
+        model.reset()
+        #expect(!model.isOpening(url) && model.phase == .idle)
+
+        gate.pause = false
+        await model.open(url, source: .openIn)
+        let batch = try #require(model.plan?.batchID)
+        gate.resume()
+        await first.value
+        #expect(gate.cancellations == [true])
+        #expect(model.isOpening(url) && model.canConfirm && model.plan?.batchID == batch)
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
         await model.confirm()
         #expect(model.phase == .done(imported: 2) && !model.isOpening(url))
     }

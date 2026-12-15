@@ -17,6 +17,21 @@ struct PostingMatchesTests {
         )
     }
 
+    @Test("Отмена во время просмотра истории прерывает сверку до выдачи групп")
+    func interruptPostingMatches() {
+        let saved = (0..<128).map { _ in row() }
+        var checks = 0
+        #expect(throws: CancellationError.self) {
+            _ = try PostingMatches(
+                incoming: [row()], saved: saved, accounts: [batch: account.id],
+                target: account.id, statementFingerprints: []
+            ) {
+                checks += 1
+                if checks == 16 { throw CancellationError() }
+            }
+        }
+    }
+
     @Test("Суммы сравниваются по одной на каждую выписку с учётом знака, валюты и дня Минска")
     func datesAndAmounts() {
         var calendar = Calendar(identifier: .gregorian)

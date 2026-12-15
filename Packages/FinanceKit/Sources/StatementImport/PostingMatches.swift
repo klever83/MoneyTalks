@@ -28,14 +28,16 @@ package struct PostingMatches: Sendable, Identifiable {
     /// Строка, уже зачтённая в текущем файле по точному или подтверждённому
     /// отпечатку, не покрывает ещё одну покупку той же суммы. В следующем
     /// файле платёж можно предложить заново, если его описание изменилось.
+    /// - Parameter checkCancellation: останавливает сверку без публикации неполных групп.
     package init(
         incoming: [FinanceTransaction], saved: [FinanceTransaction], accounts: [UUID: Account.ID],
-        target: Account.ID?, statementFingerprints: Set<String>, usedPostingIDs: Set<FinanceTransaction.ID> = []
-    ) {
-        reviewed = Set(saved)
+        target: Account.ID?, statementFingerprints: Set<String>, usedPostingIDs: Set<FinanceTransaction.ID> = [],
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows {
         var rows: [PostingKey: [FinanceTransaction]] = [:]
         var order: [PostingKey] = []
         for row in incoming {
+            try checkCancellation?()
             guard let key = PostingKey(row) else { continue }
             if rows[key] == nil { order.append(key) }
             rows[key, default: []].append(row)
@@ -43,7 +45,11 @@ package struct PostingMatches: Sendable, Identifiable {
         var used: [UUID: [PostingKey: Int]] = [:]
         var counts: [UUID: Int] = [:]
         var history: [PostingKey: [FinanceTransaction]] = [:]
+        var reviewed = Set<FinanceTransaction>()
+        reviewed.reserveCapacity(saved.count)
         for row in saved {
+            try checkCancellation?()
+            reviewed.insert(row)
             guard let id = row.importBatchID, accounts[id] == row.accountID,
                   let key = PostingKey(row), let limit = rows[key]?.count else { continue }
             if row.accountID == target {
@@ -56,10 +62,13 @@ package struct PostingMatches: Sendable, Identifiable {
                 counts[id, default: 0] += 1
             }
         }
+        self.reviewed = reviewed
         self.counts = counts
-        groups = order.compactMap { key in
+        groups = try order.compactMap { key in
+            try checkCancellation?()
             guard let incoming = rows[key], let saved = history[key] else { return nil }
-            return Group(id: key, incoming: incoming, saved: saved.sorted {
+            return Group(id: key, incoming: incoming, saved: try saved.sorted {
+                try checkCancellation?()
                 if $0.bookedAt != $1.bookedAt { return $0.bookedAt > $1.bookedAt }
                 return $0.id.description < $1.id.description
             })

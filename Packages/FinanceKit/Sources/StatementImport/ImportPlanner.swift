@@ -163,6 +163,7 @@ public enum ImportPlanner {
     ///   - excludedLinks: связи, которые пользователь снял в превью.
     ///   - excludedPostingIDs: только подтверждённые повторы на существующем счёте.
     ///     Снимок пар проверяется отдельно при записи. Холды и их проведения недоступны для выбора.
+    ///   - checkCancellation: проверка отмены для фонового превью. При ошибке план не выдаётся.
     public static func plan(
         statement: ParsedStatement,
         bank: BankInfo,
@@ -179,8 +180,10 @@ public enum ImportPlanner {
         excludedLinks: Set<UUID> = [],
         excludedPostingIDs: Set<FinanceTransaction.ID> = [],
         batchID: UUID = UUID(),
-        now: Date = .now
-    ) -> ImportPlan {
+        now: Date = .now,
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> ImportPlan {
+        try checkCancellation?()
         let existingAccount = isNewAccount ? nil : account
         var account = account
         let originalOpeningBalance = account.openingBalance
@@ -190,7 +193,9 @@ public enum ImportPlanner {
                 of: &account, from: statement, earliestTransactionDate: earliestTransactionDate
             )
         }
-        let ordered = ImportDeduplicator.fingerprints(for: statement.rows, accountID: account.id)
+        let ordered = try ImportDeduplicator.fingerprints(
+            for: statement.rows, accountID: account.id, checkCancellation: checkCancellation
+        )
         let statementFingerprints = Set(ordered)
         // Сначала учитываем прямое совпадение, даже если исходная строка в конце файла.
         // Из разных подтверждённых описаний одного платежа зачесть можно только одно.
@@ -200,15 +205,19 @@ public enum ImportPlanner {
             existing.formUnion(confirmedPostings.keys)
         } else if !confirmedPostings.isEmpty {
             for fingerprint in ordered {
+                try checkCancellation?()
                 guard let prior = confirmedPostings[fingerprint], !existing.contains(fingerprint),
                       prior.originalFingerprint.map(statementFingerprints.contains) != true,
                       usedPostingIDs.insert(prior.transactionID).inserted else { continue }
                 existing.insert(fingerprint)
             }
         }
-        let split = ImportDeduplicator.split(statement.rows, accountID: account.id, existing: existing)
-        var imported = split.new.map { row, fingerprint in
-            FinanceTransaction(
+        let split = try ImportDeduplicator.split(
+            statement.rows, accountID: account.id, existing: existing, checkCancellation: checkCancellation
+        )
+        var imported = try split.new.map { row, fingerprint in
+            try checkCancellation?()
+            return FinanceTransaction(
                 // Постоянный идентификатор: превью можно пересчитать, а снятые связи останутся теми же.
                 id: FinanceTransaction.ID(UUID(v5: "\(account.id.rawValue.uuidString)|\(fingerprint)", namespace: namespace)),
                 accountID: account.id,
@@ -232,13 +241,15 @@ public enum ImportPlanner {
         // Если строка могла пропасть, соседняя покупка на ту же сумму не доказывает
         // проведение холда. Не снимаем его ни по совпадению, ни по давности.
         let complete = statement.warnings.allSatisfy(\.isInformational)
-        let holds = HoldMatcher.resolve(
+        let holds = try HoldMatcher.resolve(
             new: imported,
             existing: accountTransactions.filter { $0.accountID == account.id },
             statementFingerprints: statementFingerprints,
             period: statement.period,
-            incomplete: !complete
+            incomplete: !complete,
+            checkCancellation: checkCancellation
         )
+        try checkCancellation?()
         imported.removeAll { holds.alreadyPosted.contains($0.id) }
         var statement = statement
         if !holds.deferred.isEmpty {
@@ -291,6 +302,7 @@ public enum ImportPlanner {
         var newTransactions = cash.transactions
         var walletTransactions: [FinanceTransaction] = []
         for side in cash.walletTransactions {
+            try checkCancellation?()
             guard let pairID = side.transferPairID,
                   let index = newTransactions.firstIndex(where: { $0.transferPairID == pairID })
             else { continue }
@@ -320,8 +332,9 @@ public enum ImportPlanner {
         let saved = recentTransactions.filter { !importedIDs.contains($0.id) }
         let pool = newTransactions + saved
         // Пары только с участием новых строк: старые операции между собой этот импорт не трогает.
-        let pairs = TransferMatcher.pairs(in: pool)
+        let pairs = try TransferMatcher.pairs(in: pool, checkCancellation: checkCancellation)
             .filter { importedIDs.contains($0.outgoing) || importedIDs.contains($0.incoming) }
+        try checkCancellation?()
         let byID = Dictionary(pool.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for pair in pairs {
             guard let outgoing = byID[pair.outgoing], let incoming = byID[pair.incoming] else { continue }
