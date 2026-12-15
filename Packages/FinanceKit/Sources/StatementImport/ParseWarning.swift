@@ -72,6 +72,12 @@ public struct ParseWarning: Hashable, Sendable {
         case pendingTransactions(count: Int, earliest: Date)
         /// Количество операций, отложенных до получения полной выписки.
         case deferredHolds(count: Int)
+        /// До первой даты страницы остался текст, связь которого с предыдущей строкой не доказана.
+        case unassignedFragment(page: Int)
+        /// Сумма разделилась между листами. Соседние строки исключены из импорта.
+        case unassignedAmount(page: Int)
+        /// Сколько строк откладываем, включая возможные дубли на стыке страниц и холды.
+        case deferredTransactions(count: Int)
     }
 
     /// Исходная русская диагностика парсера без префикса строки и региональных разделителей сумм.
@@ -155,6 +161,12 @@ public struct ParseWarning: Hashable, Sendable {
             "Заблокированные суммы не импортированы (\(count)): они появятся после проведения"
         case let .pendingTransactions(count, earliest):
             "Операции в обработке (\(count)) импортированы с отметкой. Следующую выписку выгрузите начиная с \(day(earliest)), тогда они заменятся проведёнными"
+        case let .unassignedAmount(page):
+            "Страница \(page). Часть суммы оказалась между двумя операциями. Соседние строки пропущены. Проверьте выписку."
+        case let .unassignedFragment(page):
+            "Страница \(page). Непонятно, к какой операции относится фрагмент перед первой датой. Проверьте описания."
+        case let .deferredTransactions(count):
+            "Отложены операции с возможными дублями или холдами (\(count)). Импортируйте полную выписку без ошибок."
         case let .deferredHolds(count):
             "Отложены операции, похожие на сохранённые холды (\(count)). Импортируйте полную выписку без ошибок."
         }

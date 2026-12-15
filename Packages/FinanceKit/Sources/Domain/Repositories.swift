@@ -11,6 +11,10 @@ public struct TransactionQuery: Hashable, Sendable {
     /// nil — без ограничения, пустое множество — ни одной партии.
     package var importBatchIDs: Set<UUID>?
 
+    /// Только при сверке старой разметки листов. Возвращает также снятые
+    /// импортом холды с deletedAt. Обычная история по-прежнему их не видит.
+    package var includeSupersededHolds = false
+
     /// Подтверждение в другом файле не исключает платёж из сверки.
     /// Занятые в текущей выписке платежи определяет план по её отпечаткам.
     package static func postings(in batchIDs: Set<UUID>) -> Self {

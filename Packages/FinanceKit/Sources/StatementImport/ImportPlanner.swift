@@ -40,7 +40,8 @@ public struct ImportPlan: Sendable {
     public var duplicates: Int
     /// Строки для сверки до применения решений и поиска переводов.
     package let postingCandidates: [FinanceTransaction]
-    /// Все отпечатки документа с учётом номера повтора, включая точные дубли.
+    /// Исходные отпечатки всех строк документа с учётом номера повтора для любого банка.
+    /// При сверке с прежней разметкой страниц их не заменяем восстановленными ключами.
     package let statementFingerprints: Set<String>
     /// Явно исключённые строки. Их отпечатки сохраняются отдельно от платежей.
     package let excludedPostings: [FinanceTransaction]
@@ -165,8 +166,9 @@ public enum ImportPlanner {
     ///   - deletedAccountIDs: удалённые счета: их идентификаторы новым кошелькам не достаются.
     ///   - recentTransactions: сохранённые операции всех счетов за период выписки с запасом
     ///     в окно поиска переводов: с ними ищутся пары для новых строк.
-    ///   - accountTransactions: все действующие операции счёта за период с запасом `HoldMatcher.window`.
-    ///     При полном повторе именно они подтверждают состав выписки и суммы на счёте.
+    ///   - accountTransactions: действующие операции счёта за период с запасом `HoldMatcher.window`.
+    ///     Для сверки переноса между страницами выборка может также содержать снятые импортом
+    ///     холды. При полном повторе состав выписки подтверждают только действующие операции.
     ///     На совпавшее проведение до поиска пар переносятся заметка, закреплённая
     ///     категория и явное решение пользователя о переводе с исходного холда.
     ///   - previousFileBatches: действующие партии по хешу этого файла, новые сверху.
@@ -206,6 +208,8 @@ public enum ImportPlanner {
                 of: &account, from: statement, earliestTransactionDate: earliestTransactionDate
             )
         }
+        // Исходные ключи нужны каждому банку для проверки точных повторов.
+        // Передаём тот же массив в сверку, не вычисляя хеши повторно.
         let ordered = try ImportDeduplicator.fingerprints(
             for: statement.rows, accountID: account.id, checkCancellation: checkCancellation
         )
@@ -225,8 +229,11 @@ public enum ImportPlanner {
                 existing.insert(fingerprint)
             }
         }
-        let split = try ImportDeduplicator.split(
-            statement.rows, accountID: account.id, existing: existing, checkCancellation: checkCancellation
+        let incomplete = statement.warnings.contains { !$0.isInformational }
+        let accountHistory = accountTransactions.filter { $0.accountID == account.id }
+        let split = try ImportDeduplicator.resolve(
+            statement.rows, accountID: account.id, existing: existing,
+            incomplete: incomplete, accountHistory: accountHistory, initial: ordered, checkCancellation: checkCancellation
         )
         var imported = try split.new.map { row, fingerprint in
             try checkCancellation?()
@@ -251,25 +258,32 @@ public enum ImportPlanner {
 
         // Холды: проведённые строки заменяют сохранённые холды, а холды старой выписки,
         // уже сохранённые проведёнными, не импортируются.
+        let exactOnly: Set<FinanceTransaction.ID> = split.previousStatus.isEmpty ? [] : Set(imported.compactMap { item in
+            guard let key = item.fingerprint, split.previousStatus[key]?.exactOnly == true else { return nil }
+            return item.id
+        })
         // Если строка могла пропасть, соседняя покупка на ту же сумму не доказывает
         // проведение холда. Не снимаем его ни по совпадению, ни по давности.
-        let complete = statement.warnings.allSatisfy(\.isInformational)
         let holds = try HoldMatcher.resolve(
-            new: imported,
-            existing: accountTransactions.filter { $0.accountID == account.id },
-            statementFingerprints: statementFingerprints,
+            new: split.previousStatus.isEmpty ? imported : imported.map(split.forHoldMatching),
+            existing: accountHistory,
+            statementFingerprints: split.fingerprints,
             period: statement.period,
-            incomplete: !complete,
-            checkCancellation: checkCancellation
+            incomplete: incomplete || split.deferredCount > 0,
+            exactOnly: exactOnly, checkCancellation: checkCancellation
         )
         try checkCancellation?()
         imported.removeAll { holds.alreadyPosted.contains($0.id) }
         var statement = statement
-        if !holds.deferred.isEmpty {
+        let deferredCount = holds.deferred.count + split.deferredCount
+        if deferredCount > 0 {
             // До полной выписки не списываем сумму второй раз и не удаляем старый холд.
             // Отложенные строки не получают отпечатка и доступны при повторном импорте.
             imported.removeAll { holds.deferred.contains($0.id) }
-            statement.warnings.append(ParseWarning(reason: .deferredHolds(count: holds.deferred.count)))
+            let reason: ParseWarning.Reason = split.deferredCount > 0
+                ? .deferredTransactions(count: deferredCount)
+                : .deferredHolds(count: deferredCount)
+            statement.warnings.append(ParseWarning(reason: reason))
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false
         }
@@ -303,7 +317,7 @@ public enum ImportPlanner {
                statementFingerprints.count == ordered.count, statementFingerprints.isSubset(of: existingFingerprints) {
                 openingBalanceRows = try verifiedRepeat(
                     statement, fingerprints: ordered, bank: bank, account: account,
-                    transactions: accountTransactions, previousFileBatches: previousFileBatches,
+                    transactions: accountHistory, previousFileBatches: previousFileBatches,
                     checkCancellation: checkCancellation
                 )
                 if openingBalanceRows != nil { proposedOpeningBalance = statement.openingBalance }
@@ -402,7 +416,7 @@ public enum ImportPlanner {
             updatedTransactions: updatedTransactions,
             duplicates: split.duplicates.count + holds.alreadyPosted.count,
             postingCandidates: candidates,
-            statementFingerprints: bank.hasOverlappingFormats ? statementFingerprints : [],
+            statementFingerprints: statementFingerprints,
             excludedPostings: skipped,
             proposedOpeningBalance: proposedOpeningBalance,
             links: links.sorted { $0.outgoing.bookedAt > $1.outgoing.bookedAt },
@@ -419,7 +433,8 @@ public enum ImportPlanner {
     /// Сверяет обе суммы банка и все проведённые операции периода один к одному.
     /// Отпечаток сохраняется при удалении и может содержать только номер банка.
     /// Сверяем дату, сумму в валюте счёта и исходную сумму, в том числе у переводов.
-    /// Отдельная дата проведения не обязательна, в том числе у Беларусбанка.
+    /// Используем исходные отпечатки в порядке строк. Архивный холд не входит в снимок
+    /// и не заменяет отсутствующее проведение. Отдельная дата проведения не обязательна.
     /// У ручного счёта без банка проверяем источник строк по истории именно этого файла.
     /// Обе суммы и операции должны допускать восстановление из резервной копии.
     private static func verifiedRepeat(
@@ -427,7 +442,8 @@ public enum ImportPlanner {
         transactions: [FinanceTransaction], previousFileBatches: [ImportBatch],
         checkCancellation: (() throws -> Void)?
     ) rethrows -> Set<FinanceTransaction>? {
-        guard !statement.rows.isEmpty, statement.warnings.isEmpty, let period = statement.period,
+        guard !statement.rows.isEmpty, fingerprints.count == statement.rows.count,
+              statement.warnings.isEmpty, let period = statement.period,
               account.kind != .cash, account.deletedAt == nil,
               statement.accountHint.currency == nil || statement.accountHint.currency == account.currency,
               account.bankID == nil || matchAccount(for: statement.accountHint, bank: bank, among: [account]) != nil,
@@ -439,6 +455,7 @@ public enum ImportPlanner {
         var saved: [String: FinanceTransaction] = [:]
         for transaction in transactions where transaction.accountID == account.id && period.contains(transaction.bookedAt) {
             try checkCancellation?()
+            if transaction.deletedAt != nil, transaction.isPending, transaction.supersededByBatchID != nil { continue }
             guard transaction.deletedAt == nil, !transaction.isPending, transaction.source == .imported,
                   let fingerprint = transaction.fingerprint, saved.updateValue(transaction, forKey: fingerprint) == nil
             else { return nil }

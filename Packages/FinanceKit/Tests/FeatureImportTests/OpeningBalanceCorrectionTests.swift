@@ -261,6 +261,53 @@ extension ImportModelTests {
         #expect(try await balance(in: database) == byn(amount + later))
     }
 
+    @Test("Архивный холд при сверке страниц не мешает точному повтору и не заменяет живую операцию")
+    func openingWithArchivedHold() async throws {
+        var file = completeStatement
+        var hold = file.rows[0]
+        hold.isPending = true
+        let pending = makeModel(FakeParser(rows: [hold]))
+        await pending.open(try self.file("Холд.csv", "Старая выписка с холдом"))
+        await pending.confirm()
+        try #require(pending.phase == .done(imported: 1))
+
+        var old = file
+        old.openingBalance = nil
+        old.closingBalance = nil
+        let original = try await previewOnCard(old)
+        try #require(original.plan?.replacedHolds.count == 1)
+        await original.confirm()
+        try #require(original.phase == .done(imported: 3))
+        var query = TransactionQuery()
+        query.includeSupersededHolds = true
+        let history = try await transactions.transactions(query)
+        let archived = try #require(history.first { $0.deletedAt != nil })
+        #expect(archived.isPending && archived.supersededByBatchID == original.plan?.batchID)
+        let active = try await transactions.transactions(TransactionQuery())
+        try #require(active.count == 3)
+
+        // При переносе из предыдущей разметки модель запрашивает также архив.
+        file.rows[0].previousPageDescription = "Зачисление TEST"
+        file.rows[1].previousPageDescription = "TEST Кофе"
+        file.rows[0].previousPageBreaks = [1]
+        file.rows[1].previousPageBreaks = [1]
+        let model = try await previewOnCard(file)
+        try #require(model.plan?.snapshot.openingBalanceRows == Set(active))
+        #expect(!model.canConfirm && model.plan?.supersededHolds.isEmpty == true)
+        model.setOpeningBalanceFromStatement(true)
+        await model.confirm()
+        try #require(model.phase == .done(imported: 0))
+        #expect(try await balance(in: database) == byn(11_232))
+        #expect(try await transactions.transactions(query) == history)
+
+        let correction = try #require(model.plan?.batchID)
+        try await GRDBImportRepository(database: database).rollback(correction)
+        let posted = try #require(active.first { $0.amount == hold.amount })
+        try await transactions.delete(posted.id)
+        let missing = try await previewOnCard(file)
+        #expect(missing.plan?.duplicates == 3 && missing.plan?.proposedOpeningBalance == nil)
+    }
+
     @Test("При точном повторе подтверждение пересечения и замена остатка требуют разных решений")
     func overlapAndOpeningCorrection() async throws {
         _ = try await repeatWithoutOldBalances()

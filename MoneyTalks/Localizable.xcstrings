@@ -1992,6 +1992,36 @@
         }
       }
     },
+    "Страница %lld. Непонятно, к какой операции относится фрагмент перед первой датой. Проверьте описания.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Page %lld. It is unclear which transaction the text before the first date belongs to. Check the descriptions."
+          }
+        }
+      }
+    },
+    "Отложены операции с возможными дублями или холдами (%lld). Импортируйте полную выписку без ошибок.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Possible duplicates or matches for existing holds were deferred (%lld). Import a complete statement without errors."
+          }
+        }
+      }
+    },
+    "Страница %lld. Часть суммы оказалась между двумя операциями. Соседние строки пропущены. Проверьте выписку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Page %lld. Part of an amount appeared between transactions. The adjacent rows were skipped. Check the statement."
+          }
+        }
+      }
+    },
     "Строка %lld: %@": {
       "localizations": {
         "en": {
