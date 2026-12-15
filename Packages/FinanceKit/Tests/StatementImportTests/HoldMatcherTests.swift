@@ -147,16 +147,18 @@ struct HoldMatcherTests {
         #expect(posted.categoryID == hold.categoryID && posted.note == original.note)
     }
 
-    @Test("Утрата разделителя в проведении не разрешает обучение на канале")
-    func holdWasChannel() throws {
+    @Test("Утрата разделителя в проведении не разрешает обучение на канале", arguments: [false, true])
+    func holdWasChannel(confirmed: Bool) throws {
         var hold = transaction(-700, "Оплата картой INTERNET 123", pending: true, fingerprint: "ph:exact")
-        hold.categoryID = FinanceCategory.ID()
-        hold.categoryLocked = true
+        if confirmed {
+            hold.categoryID = FinanceCategory.ID()
+            hold.categoryLocked = true
+        }
         var posted = transaction(-700, "Оплатакартой INTERNET 123", fingerprint: "h:exact")
         try #require(HoldMatcher.isChannel(hold) && !HoldMatcher.isChannel(posted))
         let plan = HoldMatcher.resolve(new: [posted], existing: [hold], statementFingerprints: [], period: nil)
         plan.applyDecisions(to: &posted)
-        #expect(posted.categoryID == hold.categoryID && posted.categoryLocked)
+        #expect(posted.categoryID == hold.categoryID && posted.categoryLocked == confirmed)
         #expect(HoldMatcher.isChannel(posted) && RuleMerchantKey(posted) == nil)
         // В старой выписке буквальное имя совпадает уже с проведением.
         // Подтверждённое исходное описание всё ещё запрещает неточную пару.
@@ -164,7 +166,8 @@ struct HoldMatcherTests {
         let older = HoldMatcher.resolve(new: [other], existing: [posted], statementFingerprints: [], period: nil)
         #expect(older.alreadyPosted.isEmpty)
         posted.categoryID = nil
-        #expect(posted.holdDecisionSource == nil && !HoldMatcher.isChannel(posted))
+        #expect(posted.holdDecisionSource == nil && HoldMatcher.isChannel(posted))
+        #expect(RuleMerchantKey(posted) == nil)
     }
 
     @Test("Равнозначные кандидаты не зависят от порядка строк")

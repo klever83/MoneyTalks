@@ -49,6 +49,45 @@ struct CategoryEvidenceTests {
         #expect(record.domain.holdDecisionSource == nil)
     }
 
+    @Test("Запоздалая раскладка сверяет исходную операцию и оставляет независимую заметку",
+          arguments: ["знак", "тип", "сумма", "дата", "имя", "описание", "MCC", "холд", "отказ", "заметка", "отмена правки"])
+    func fillSnapshot(change: String) async throws {
+        let db = try AppDatabase.inMemory()
+        let transactions = GRDBTransactionRepository(database: db)
+        try await GRDBAccountRepository(database: db).save(card)
+        try await transactions.save([purchase("LUNA")])
+        let source = try #require(try await transactions.transactions(TransactionQuery()).first)
+        let suggested = source.applying(CategoryEvidence(categoryID: gifts, reason: .user, ruleID: CategoryRule.ID(),
+                                                         rulesVersion: nil, userConfirmed: false))
+        var actual = source
+        switch change {
+        case "знак": actual.amount = actual.amount.absolute
+        case "тип": actual.kind = .income
+        case "сумма": actual.amount.minorUnits -= 1
+        case "дата": actual.bookedAt.addTimeInterval(60)
+        case "имя": actual.merchantNormalized = "NOVA"
+        case "описание": actual.merchantRaw = "NOVA"
+        case "MCC": actual.mcc = 5812
+        case "холд": actual.isPending = true
+        case "отказ": actual.transferDeclined = true
+        case "отмена правки":
+            actual.merchantNormalized = "NOVA"
+            try await transactions.save([actual])
+            actual = source
+        default: break
+        }
+        actual.note = "Поздняя заметка"
+        try await transactions.save([actual])
+        let unchanged = change == "заметка" || change == "отмена правки"
+        let count = try await transactions.fillCategories([suggested])
+        let after = try #require(try await transactions.transactions(TransactionQuery()).first)
+        let expected = unchanged ? suggested.categoryEvidence : nil
+        #expect(count == (unchanged ? 1 : 0))
+        #expect(after.categoryEvidence == expected)
+        #expect(after.categoryID == expected?.categoryID && after.note == actual.note)
+        #expect(after.amount == actual.amount && after.kind == actual.kind)
+    }
+
     @Test("Старое превью не заменяет решённую операцию новой строкой с тем же ID")
     func protectedImportID() async throws {
         let db = try AppDatabase.inMemory()

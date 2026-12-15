@@ -128,6 +128,7 @@ public struct ImportScreen: View {
             if let plan = model.plan {
                 ImportPreviewView(model: model, plan: plan, fileName: model.fileName)
                     .task { await model.observePreviewCategories() }
+                    .task(id: plan.batchID) { await model.checkAccountSelection(for: plan.batchID) }
             }
         case let .done(imported):
             ContentUnavailableView {
@@ -344,8 +345,13 @@ struct ImportPreviewView: View {
     let model: ImportModel
     let plan: ImportPlan
     let fileName: String
+    @Environment(\.locale) private var locale
 
     var body: some View {
+        let titles = PreviewAccountTitles(
+            model.targetAccounts, proposed: model.proposedAccount, allAccounts: model.accounts,
+            plan: model.target == .choose ? nil : plan, locale: locale
+        )
         List {
             Section {
                 LabeledContent("Банк", value: plan.bank.displayName)
@@ -364,7 +370,11 @@ struct ImportPreviewView: View {
                 }
                 if let batch = model.alreadyImported {
                     Label {
-                        Text("Этот файл уже импортирован \(batch.importedAt, format: .dateTime.day().month().year()). Повторные операции отсеются как дубли.")
+                        if model.previousFileAccount == nil {
+                            Text("Файл уже загружен, но прежний счёт недоступен. При выборе другого счёта платежи могут повториться.")
+                        } else {
+                            Text("Этот файл уже импортирован \(batch.importedAt, format: .dateTime.day().month().year()). Повторные операции отсеются как дубли.")
+                        }
                     } icon: {
                         Image(systemName: "exclamationmark.triangle")
                     }
@@ -388,26 +398,48 @@ struct ImportPreviewView: View {
                     get: { model.target },
                     set: { target in Task { await model.setTarget(target) } }
                 )) {
-                    if let proposed = model.proposedAccount {
-                        Text("Новый: \(proposed.name)").tag(ImportModel.Target.new)
+                    if model.target == .choose {
+                        Text("Выберите счёт").tag(ImportModel.Target.choose).disabled(true)
                     }
-                    ForEach(model.targetAccounts) { account in
-                        Text(account.name).tag(ImportModel.Target.existing(account.id))
+                    if let proposed = model.proposedAccount {
+                        Text(titles[proposed]).tag(ImportModel.Target.new)
+                    }
+                    ForEach(titles.accounts) { account in
+                        Text(titles[account]).tag(ImportModel.Target.existing(account.id))
                     }
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
+                if model.target == .choose {
+                    Label("Выберите счёт из списка или создайте новый.", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
             }
 
+            if plan.statement.accountHint.source != nil {
+                AccountHintSection(model: model, plan: plan, titles: titles)
+            }
+
+            if model.target != .choose { review(titles: titles) }
+            ImportWarnings(warnings: plan.statement.warnings)
+            if model.target != .choose { operations(titles: titles) }
+        }
+        .task(id: model.postingQuery) { await model.observePostingMatches() }
+    }
+
+    /// Пропуски и итоги имеют смысл только после выбора получателя.
+    /// Для прошлого файла и подтверждения берём те же подписи, что и в списке.
+    @ViewBuilder private func review(titles: PreviewAccountTitles) -> some View {
+        Group {
             if let previous = model.previousFileAccount, model.target != .existing(previous.id) {
                 Section {
-                    Text("Этот файл уже загружен на счёт «\(previous.name)». Выберите его для повторного импорта.")
-                    Button("Выбрать счёт «\(previous.name)»") {
+                    Text("Этот файл уже загружен на счёт «\(titles[previous])». Выберите его для повторного импорта.")
+                    Button("Выбрать счёт «\(titles[previous])»") {
                         Task { await model.setTarget(.existing(previous.id)) }
                     }
                 }
             } else if !model.overlaps.isEmpty {
-                PostingReviewSections(model: model, plan: plan)
+                PostingReviewSections(model: model, plan: plan, titles: titles)
             }
 
             Section("Итог") {
@@ -469,15 +501,19 @@ struct ImportPreviewView: View {
                         if plan.isNewAccount {
                             Text("Это другой счёт. Создать новый счёт «\(plan.account.name)»")
                         } else {
-                            Text("Я проверил платежи и подтверждаю итог для счёта «\(plan.account.name)»")
+                            Text("Я проверил платежи и подтверждаю итог для счёта «\(titles[plan.account])»")
                         }
                     }
                     .disabled(model.isPlanning || (model.postingQuery != nil && model.postingMatches == nil))
                 }
             }
+        }
+    }
 
-            ImportWarnings(warnings: plan.statement.warnings)
-
+    /// До явного выбора счёта не показываем временный расчёт для нового счёта.
+    /// Для переводов используем те же подписи, что и при выборе получателя.
+    @ViewBuilder private func operations(titles: PreviewAccountTitles) -> some View {
+        Group {
             if !plan.links.isEmpty {
                 Section {
                     ForEach(plan.links) { link in
@@ -485,7 +521,7 @@ struct ImportPreviewView: View {
                             get: { !link.isExcluded },
                             set: { included in Task { await model.setIncluded(included, link: link) } }
                         )) {
-                            LinkRow(link: link, accounts: model.accounts, newAccount: plan.account, newWallets: plan.newWallets)
+                            LinkRow(link: link, titles: titles)
                         }
                     }
                 } header: {
@@ -503,25 +539,18 @@ struct ImportPreviewView: View {
                 }
             }
         }
-        .task(id: model.postingQuery) { await model.observePostingMatches() }
     }
 }
 
 private struct LinkRow: View {
     let link: ImportLink
-    let accounts: [Account]
-    let newAccount: Account
-    let newWallets: [Account]
-
-    private func name(_ id: Account.ID) -> String {
-        (accounts + [newAccount] + newWallets).first { $0.id == id }?.name ?? String(localized: "Наличные")
-    }
+    let titles: PreviewAccountTitles
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             (link.kind == .cash ? Text("Снятие наличных") : Text("Перевод"))
                 .font(.subheadline.weight(.semibold))
-            Text("\(name(link.outgoing.accountID)) → \(name(link.incoming.accountID))")
+            Text(titles.title(for: link))
                 .font(.caption)
             HStack {
                 Text(link.outgoing.bookedAt, format: .dateTime.day().month())
@@ -562,6 +591,7 @@ private struct PreviewRow: View {
 
     private var categoryMenu: some View {
         let name = model.categories.category(for: transaction)?.displayName ?? String(localized: "Без категории")
+        let indicator = PreviewCategories.indicator(for: transaction)
         return Menu {
             Button("Без категории") { model.setCategory(nil, for: transaction.id) }
             ForEach(model.categories.options(for: transaction.kind), id: \.category.id) { item in
@@ -573,8 +603,8 @@ private struct PreviewRow: View {
             }
         } label: {
             HStack(spacing: 4) {
-                if transaction.categoryLocked {
-                    Image(systemName: "lock.fill")
+                if let symbol = indicator.symbol {
+                    Image(systemName: symbol)
                 }
                 Text(name)
                 Image(systemName: "chevron.up.chevron.down")
@@ -584,7 +614,7 @@ private struct PreviewRow: View {
             .contentShape(Rectangle())
         }
         .font(.subheadline)
-        .accessibilityLabel(transaction.categoryLocked ? Text("Категория выбрана вручную") : Text("Категория"))
+        .accessibilityLabel(Text(indicator.label))
         .accessibilityValue(Text(name))
     }
 }

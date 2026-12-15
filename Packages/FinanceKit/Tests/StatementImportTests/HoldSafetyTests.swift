@@ -1,0 +1,153 @@
+import Domain
+import Foundation
+@testable import StatementImport
+import Testing
+
+extension ImportPlannerTests {
+    @Test("Сходство с холдом только по старой разбивке страниц не удваивает списание",
+          arguments: [false, true], [false, true])
+    func weakPageHold(incomingHold: Bool, repriced: Bool) throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let eur = Money(minorUnits: -1000, currency: .eur)
+        var saved = row(-3510, "LUNA", mcc: 5812)
+        saved.isPending = !incomingHold
+        saved.originalAmount = repriced ? eur : nil
+        let key = ImportDeduplicator.fingerprint(for: saved, accountID: card.id, occurrence: 0)
+        var existing = saved.holdCandidate(accountID: card.id, fingerprint: key)
+        existing.note = "Сохранённая строка"
+
+        var neighbor = row(-300, "NOVA LU")
+        neighbor.previousPageDescription = "NOVA"
+        neighbor.previousPageBreaks = [2]
+        var candidate = row(repriced ? -3498 : -3510, "NA", hours: incomingHold ? -12 : 12)
+        candidate.originalAmount = saved.originalAmount
+        candidate.isPending = incomingHold
+        candidate.previousPageDescription = "LU NA"
+        candidate.previousPageBreaks = [2]
+        func plan(_ rows: [ParsedRow]) -> ImportPlan {
+            let input = ParsedStatement(accountHint: AccountHint(currency: .byn), rows: rows)
+            return ImportPlanner.plan(
+                statement: input, bank: bank, account: card, isNewAccount: false,
+                existingFingerprints: [key], existingAccounts: [card], earliestTransactionDate: start,
+                recentTransactions: [existing], accountTransactions: [existing], walletName: "Наличные"
+            )
+        }
+        let pending = plan([neighbor, candidate])
+        #expect(pending.newTransactions.map(\.merchantRaw) == [neighbor.description])
+        #expect(pending.statement.warnings.last?.reason == .deferredTransactions(count: 1))
+        #expect(pending.duplicates == 0 && pending.supersededHolds.isEmpty)
+
+        // Отдельное точное проведение занимает соответствующий холд.
+        // Та же старая разбивка уже не повод пропускать соседнюю покупку.
+        var exact = saved
+        exact.isPending = incomingHold
+        let resolved = plan([neighbor, candidate, exact])
+        #expect(resolved.statement.warnings.isEmpty)
+        #expect(resolved.newTransactions.contains { $0.merchantRaw == candidate.description })
+        #expect(resolved.newTransactions.contains { $0.merchantRaw == neighbor.description })
+    }
+
+    @Test("Спорное проведение не удваивает списание и не создаёт кошелёк",
+          arguments: [("ATM LUNA", "ATM LUNA"), ("LUNA", "LU NA")], [false, true])
+    func repricedHold(names: (String, String), incomplete: Bool) throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let eur = Money(minorUnits: -1000, currency: .eur)
+        var pending = row(-3510, names.0, mcc: 5812)
+        pending.originalAmount = eur
+        pending.isPending = true
+        let key = ImportDeduplicator.fingerprint(for: pending, accountID: card.id, occurrence: 0)
+        var hold = pending.holdCandidate(accountID: card.id, fingerprint: key)
+        hold.categoryLocked = true
+        hold.categoryID = FinanceCategory.ID()
+        hold.note = "За подарок"
+        var posted = row(-3498, names.1, hours: 24)
+        posted.originalAmount = eur
+        let other = row(-300, "NOVA", hours: 25)
+        let warnings: [ParseWarning] = incomplete ? [ParseWarning(line: 3, reason: .unreadableAmount)] : []
+        let later = DateInterval(start: posted.bookedAt, duration: 40 * 86_400)
+        for rows in [[posted, other], [other, posted]] {
+            let input = ParsedStatement(accountHint: AccountHint(currency: .byn), period: later,
+                                        openingBalance: Money(minorUnits: 1200, currency: .byn),
+                                        rows: rows, warnings: warnings)
+            let plan = ImportPlanner.plan(
+                statement: input, bank: bank, account: card, isNewAccount: false,
+                existingFingerprints: [key], existingAccounts: [card], earliestTransactionDate: start,
+                recentTransactions: [hold], accountTransactions: [hold], walletName: "Наличные"
+            )
+            #expect(plan.newTransactions.map(\.merchantRaw) == ["NOVA"])
+            #expect(plan.supersededHolds.isEmpty && plan.duplicates == 0)
+            #expect(plan.walletTransactions.isEmpty && plan.newWallets.isEmpty)
+            #expect(!plan.updatesOpeningBalance && plan.links.isEmpty)
+            let expected: ParseWarning.Reason = incomplete ? .deferredHolds(count: 1) : .ambiguousHolds(count: 1)
+            #expect(plan.statement.warnings.last?.reason == expected)
+        }
+    }
+}
+
+extension HoldMatcherTests {
+    @Test("В одной валюте проверяем смену признака наличных даже без ручного ответа",
+          arguments: [5812, 9999], [false, true])
+    func cashSignalAtSameAmount(code: Int, codeOnHold: Bool) {
+        var hold = transaction(-700, "ATM LUNA", pending: true, fingerprint: "ph:one")
+        var next = transaction(-700, "ATM LUNA", days: 1, fingerprint: "h:next")
+        if codeOnHold { hold.mcc = code } else { next.mcc = code }
+        let period = DateInterval(start: hold.bookedAt, duration: 40 * 86_400)
+        for incomplete in [false, true] {
+            let result = HoldMatcher.resolve(new: [next], existing: [hold], statementFingerprints: [],
+                                             period: period, incomplete: incomplete)
+            #expect(result.replaced.isEmpty && result.cancelled.isEmpty)
+            #expect(result.deferred == [next.id])
+        }
+        let older = HoldMatcher.resolve(new: [hold], existing: [next], statementFingerprints: [], period: nil)
+        #expect(older.alreadyPosted.isEmpty && older.deferred == [hold.id])
+        var exact = next
+        exact.bookedAt = hold.bookedAt
+        exact.fingerprint = "h:one"
+        #expect(HoldMatcher.matches(hold: hold, posted: exact))
+        // С одинаковым кодом в обеих выписках причина отсрочки исчезает.
+        hold.mcc = code
+        next.mcc = code
+        #expect(HoldMatcher.matches(hold: hold, posted: next))
+    }
+
+    @Test("Слабая связь откладывается в обоих порядках. Точная пара освобождает соседнюю покупку",
+          arguments: [false, true])
+    func doubtfulHold(reverse: Bool) {
+        var hold = transaction(-700, "LUNA", pending: true, fingerprint: "ph:one")
+        hold.categoryLocked = true
+        hold.categoryID = FinanceCategory.ID()
+        hold.mcc = 5812
+        let exact = transaction(-700, "LU NA", fingerprint: "h:one")
+        var other = transaction(-700, "l uNa", days: 1, fingerprint: "h:other")
+        func resolve(_ new: [FinanceTransaction], _ saved: [FinanceTransaction]) -> HoldMatcher.Resolution {
+            HoldMatcher.resolve(new: new, existing: saved, statementFingerprints: [], period: nil)
+        }
+        let unmatched = resolve([other], [hold])
+        #expect(unmatched.replaced.isEmpty && unmatched.deferred == [other.id])
+        let older = resolve([hold], [other])
+        #expect(older.alreadyPosted.isEmpty && older.deferred == [hold.id])
+        let rows = reverse ? [exact, other] : [other, exact]
+        let result = resolve(rows, [hold])
+        #expect(result.replaced == [exact.id: hold])
+        #expect(result.deferred.isEmpty)
+        let back = resolve([hold], rows)
+        #expect(back.alreadyPosted == [hold.id] && back.deferred.isEmpty)
+        other.mcc = 5411
+        #expect(resolve([other], [hold]).deferred.isEmpty)
+        other.mcc = 5812
+        #expect(resolve([other], [hold]).deferred == [other.id])
+        let explicit = HoldMatcher.resolve(new: [other], existing: [hold], statementFingerprints: ["ph:one"], period: nil)
+        #expect(explicit.deferred.isEmpty)
+    }
+
+    @Test("Две равноценные версии не переносят решение на произвольное проведение")
+    func tiedHolds() {
+        let one = transaction(-700, "LUNA", pending: true)
+        let two = transaction(-700, "LUNA", pending: true)
+        let posted = transaction(-700, "LUNA", days: 1)
+        for holds in [[one, two], [two, one]] {
+            let result = HoldMatcher.resolve(new: [posted], existing: holds, statementFingerprints: [], period: nil)
+            #expect(result.replaced.isEmpty && result.deferred == [posted.id])
+        }
+    }
+}

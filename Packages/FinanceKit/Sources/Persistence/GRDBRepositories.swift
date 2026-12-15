@@ -183,6 +183,17 @@ public struct GRDBTransactionRepository: TransactionRepository {
         try await persist(transactions, rule: nil)
     }
 
+    /// Для правки используем ту же сверку полных строк, что и при разборе операций.
+    /// Счёт и выбранную категорию проверяем при записи. После отдельного чтения
+    /// категорию могут удалить, а её строка по-прежнему удовлетворит внешнему ключу.
+    public func saveFromForm(
+        _ transaction: FinanceTransaction, replacing original: FinanceTransaction?, in account: Account
+    ) async throws {
+        guard transaction.accountID == account.id, transaction.amount.currency == account.currency,
+              original == nil || original?.accountID == account.id else { throw AccountEditError.changed }
+        try await persist([transaction], rule: nil, replacing: original.map { [$0] }, account: account)
+    }
+
     public func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws {
         try await persist(transactions, rule: rule)
     }
@@ -195,9 +206,12 @@ public struct GRDBTransactionRepository: TransactionRepository {
     }
 
     /// Обе суммы и итоговые остатки должны пройти ту же проверку, что и при восстановлении копии.
+    /// Допуск проверяет `database.write` для всех путей, включая черновики из очереди.
+    /// Снимки счёта и операции могут полностью совпасть с восстановленными строками.
     private func persist(
         _ transactions: [FinanceTransaction], rule: CategoryRule?,
-        replacing originals: [FinanceTransaction]? = nil, checking dependencies: [FinanceTransaction] = []
+        replacing originals: [FinanceTransaction]? = nil, checking dependencies: [FinanceTransaction] = [],
+        account: Account? = nil
     ) async throws {
         let now = Date.now
         let records = transactions.map { transaction in
@@ -207,6 +221,14 @@ public struct GRDBTransactionRepository: TransactionRepository {
         }
         guard records.allSatisfy(\.hasValidAmounts) else { throw MoneyError.outOfRange }
         try await database.write { db in
+            if let account {
+                guard account.deletedAt == nil,
+                      try AccountRecord.fetchOne(db, key: account.id.rawValue)?.domain == account
+                else { throw AccountEditError.changed }
+                if originals == nil, let record = records.first, try TransactionRecord.exists(db, key: record.id) {
+                    throw TransactionReviewError.changed
+                }
+            }
             if let originals {
                 guard originals.elementsEqual(transactions, by: { $0.id == $1.id }) else {
                     throw TransactionReviewError.changed
@@ -217,6 +239,12 @@ public struct GRDBTransactionRepository: TransactionRepository {
                     else { throw TransactionReviewError.changed }
                 }
             }
+            // У старой операции уже может быть ссылка на удалённую категорию.
+            // Проверяем выбор формы после правки, чтобы можно было исправить такую строку.
+            if account != nil, let categoryID = records.first?.categoryID,
+               try CategoryRecord.filter(key: categoryID).filter(deletedAt == nil).isEmpty(db) {
+                throw CategoryError.unavailable
+            }
             if let rule { try saveCategoryRule(rule, at: now, in: db) }
             let affected = try saveTransactions(records, in: db)
             try AccountRecord.validateBalances(affected, in: db)
@@ -226,21 +254,24 @@ public struct GRDBTransactionRepository: TransactionRepository {
     public func fillCategories(_ transactions: [FinanceTransaction]) async throws -> Int {
         guard !transactions.isEmpty else { return 0 }
         let now = Date.now
-        let stillPending = Column("categoryID") == nil
-            && Column("categoryLocked") == false
-            && Column("kind") != FinanceTransaction.Kind.transfer.rawValue
-            && deletedAt == nil
         return try await database.write { db in
             var count = 0
-            let encoder = TransactionRecord.databaseJSONEncoder(for: "categoryEvidence")
             for transaction in transactions {
-                guard let categoryID = transaction.categoryID else { continue }
-                let evidence = try transaction.categoryEvidence.map {
-                    String(decoding: try encoder.encode($0), as: UTF8.self)
-                }
+                guard let categoryID = transaction.categoryID, !transaction.hasUserCategoryDecision,
+                      transaction.kind != .transfer, transaction.transferPairID == nil, transaction.deletedAt == nil,
+                      let current = try TransactionRecord.fetchOne(db, key: transaction.id.rawValue)?.domain
+                else { continue }
+                // Категоризатор дополняет исходную строку только категорией и
+                // основанием. Сверяем её здесь же до UPDATE. Заметка и время её
+                // правки не участвуют ни в подборе правила, ни в распознавании возврата.
+                var original = transaction
+                original.categoryID = nil
+                original.note = current.note
+                original.updatedAt = current.updatedAt
+                guard current == original else { continue }
+                let evidence = TransactionRecord(transaction).categoryEvidence
                 count += try TransactionRecord
                     .filter(key: transaction.id.rawValue)
-                    .filter(stillPending)
                     .updateAll(
                         db,
                         Column("categoryID").set(to: categoryID.rawValue),
@@ -266,7 +297,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
                 .filter(uncategorized)
                 .filter(notTransfer)
                 .filter(notDeclined)
-                .updateAll(
+                .clearingDecisions(
                     db,
                     Column("kind").set(to: FinanceTransaction.Kind.transfer.rawValue),
                     Column("updatedAt").set(to: now)
@@ -394,7 +425,7 @@ public struct GRDBCategoryRepository: CategoryRepository {
             // Операции остаются без категории и без закрепления: правила смогут подобрать новую.
             _ = try TransactionRecord
                 .filter(ids.contains(Column("categoryID")))
-                .updateAll(
+                .clearingDecisions(
                     db,
                     Column("categoryID").set(to: nil),
                     Column("categoryLocked").set(to: false),
@@ -406,7 +437,7 @@ public struct GRDBCategoryRepository: CategoryRepository {
         }
     }
 
-    private static var request: QueryInterfaceRequest<CategoryRecord> {
+    fileprivate static var request: QueryInterfaceRequest<CategoryRecord> {
         CategoryRecord
             .filter(deletedAt == nil)
             .order(Column("kind"), Column("sortOrder"))
@@ -428,13 +459,15 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
     }
 
     public func rules() async throws -> [CategoryRule] {
-        try await database.writer.read { db in
-            try CategoryRuleRecord
-                .filter(deletedAt == nil)
-                .order(Column("createdAt"))
-                .fetchAll(db)
-                .compactMap(\.domain)
-        }
+        try await database.writer.read { db in try Self.rules(in: db) }
+    }
+
+    fileprivate static func rules(in db: Database) throws -> [CategoryRule] {
+        try CategoryRuleRecord
+            .filter(deletedAt == nil)
+            .order(Column("createdAt"))
+            .fetchAll(db)
+            .compactMap(\.domain)
     }
 
     /// Для готового снимка операций достаточно двух полей каталога.
@@ -455,25 +488,27 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
     /// Проверку снимка категории и прежних ключей оставляем общей проекции истории.
     public func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory {
         guard !keys.isEmpty else { return MerchantHistory() }
-        return try await database.writer.read { db in
-            let rows = try Row.fetchCursor(db, sql: """
-                SELECT t.*, c.kind AS categoryKind FROM transactions t
-                JOIN categories c ON c.id = t.categoryID
-                WHERE t.deletedAt IS NULL
-                  AND (t.isPending = 0 OR t.categoryLocked = 1 OR t.categoryEvidence IS NOT NULL)
-                  AND t.kind != 'transfer' AND t.transferPairID IS NULL AND t.amountMinor != 0
-                GROUP BY t.merchantRaw, t.amountMinor < 0, t.mcc, t.categoryID,
-                         t.isPending, t.categoryLocked, t.categoryEvidence
-                """)
-            var history = MerchantHistory()
-            while let row = try rows.next() {
-                let item = try TransactionRecord(row: row).domain
-                let kind = FinanceCategory.Kind(rawValue: row["categoryKind"]) ?? .expense
-                let side = MerchantHistory.side(of: item, categoryKind: kind)
-                history.record(item, key: RuleMerchantKey(item), side: side, matching: keys)
-            }
-            return history
+        return try await database.writer.read { db in try Self.merchantHistory(for: keys, in: db) }
+    }
+
+    fileprivate static func merchantHistory(for keys: Set<String>, in db: Database) throws -> MerchantHistory {
+        let rows = try Row.fetchCursor(db, sql: """
+            SELECT t.*, c.kind AS categoryKind FROM transactions t
+            JOIN categories c ON c.id = t.categoryID
+            WHERE t.deletedAt IS NULL
+              AND (t.isPending = 0 OR t.categoryLocked = 1 OR t.categoryEvidence IS NOT NULL)
+              AND t.kind != 'transfer' AND t.transferPairID IS NULL AND t.amountMinor != 0
+            GROUP BY t.merchantRaw, t.amountMinor < 0, t.mcc, t.categoryID,
+                     t.isPending, t.categoryLocked, t.categoryEvidence
+            """)
+        var history = MerchantHistory()
+        while let row = try rows.next() {
+            let item = try TransactionRecord(row: row).domain
+            let kind = FinanceCategory.Kind(rawValue: row["categoryKind"]) ?? .expense
+            let side = MerchantHistory.side(of: item, categoryKind: kind)
+            history.record(item, key: RuleMerchantKey(item), side: side, matching: keys)
         }
+        return history
     }
 
     public func save(_ rule: CategoryRule) async throws {
@@ -497,13 +532,13 @@ public struct GRDBImportRepository: ImportRepository {
     /// Превью и транзакция импорта привязаны к одному сеансу.
     public var session: DatabaseSession { database.session }
 
-    private let database: AppDatabase
+    let database: AppDatabase
 
     public init(database: AppDatabase) {
         self.database = database
     }
 
-    /// Сохраняет решения о повторах в той же транзакции, что и партию.
+    /// Сохраняет решения о повторах и добровольную подсказку в той же транзакции, что и партию.
     /// Ошибка записи любого платежа или перевода отменяет и новые отпечатки.
     /// Даже без снимка до записи проверяет суммы счёта, операций и истории отката.
     /// Текущий остаток проверяет после последнего изменения, до фиксации транзакции.
@@ -541,6 +576,16 @@ public struct GRDBImportRepository: ImportRepository {
                 let activeCount = try CategoryRecord.filter(keys: categoryIDs).filter(deletedAt == nil).fetchCount(db)
                 guard activeCount == categoryIDs.count else { throw ImportCommitError.categoryDeleted }
             }
+            // Наблюдение за справочником не видит решения на другом счёте.
+            // Проверяем правила и историю в той же транзакции до первой записи.
+            if let check = snapshot?.categoryCheck {
+                let rules = try GRDBCategoryRuleRepository.rules(in: db)
+                let catalog = try GRDBCategoryRepository.request.fetchAll(db).map(\.domain)
+                let valid = try check(transactions, rules, catalog) { keys in
+                    try GRDBCategoryRuleRepository.merchantHistory(for: keys, in: db)
+                }
+                guard valid else { throw ImportCommitError.categoriesChanged }
+            }
             // Существующий счёт, которому выписка меняет остаток, обновляем точечно
             // после вставки партии: владелец остатка ссылается на неё внешним ключом.
             let balanceBatch = batchRecord?.previousOpeningBalanceMinor == nil ? nil : batchRecord
@@ -550,6 +595,9 @@ public struct GRDBImportRepository: ImportRepository {
             // После счетов: у партии внешний ключ на счёт, а счёт может быть новым.
             try batchRecord?.insert(db)
             if let batch, let snapshot {
+                if let selection = snapshot.accountSelection {
+                    try Self.saveAccountSelection(selection, remember: snapshot.rememberAccount, batch: batch, in: db)
+                }
                 for (id, row) in snapshot.excludedPostings {
                     try db.execute(sql: """
                         INSERT INTO importPostingExclusions (batchID, accountID, fingerprint, transactionID)
@@ -584,6 +632,7 @@ public struct GRDBImportRepository: ImportRepository {
                         Column("updatedAt").set(to: now)
                     )
                 guard changed == 1 else { throw ImportCommitError.transactionChanged }
+                try current.restoreChannel(in: db)
             }
             for id in supersededHolds {
                 let hold = TransactionRecord.filter(key: id.rawValue)
@@ -615,8 +664,8 @@ public struct GRDBImportRepository: ImportRepository {
         }
     }
 
-    /// Повторяем проверки в той же транзакции, что и запись, до возможного upsert счёта.
-    /// Для исправления остатка проверяем обе границы периода включительно, как в превью.
+    /// В транзакции до записи счёта сверяем всю историю файла с исходным снимком.
+    /// Для исправления остатка дополнительно проверяем обе границы периода включительно.
     /// Мягкое удаление или правка суммы могут не менять отпечатки и первую дату.
     private static func validate(
         _ snapshot: ImportSnapshot, batch: ImportBatch, accounts: [Account],
@@ -630,6 +679,24 @@ public struct GRDBImportRepository: ImportRepository {
             walletIDs.contains($0.id) || (batch.createdAccount && $0.bankID == target?.bankID && $0.currency == target?.currency)
         }
         guard Set(related) == snapshot.relatedAccounts else { throw ImportCommitError.stalePreview }
+        if let selection = snapshot.accountSelection {
+            try validateAccountSelection(selection, snapshot: snapshot, batch: batch,
+                                         accounts: accounts, transactions: transactions, live: live, in: db)
+        } else if snapshot.rememberAccount {
+            throw ImportCommitError.stalePreview
+        }
+        // Сначала проверяем сам факт изменения истории, независимо от доступности счёта.
+        // Только неизменное предупреждение о недоступном счёте допускает ручной выбор.
+        guard snapshot.file?.fileHash == batch.fileHash else { throw ImportCommitError.stalePreview }
+        if let file = snapshot.file {
+            guard try fileSnapshot(fileHash: file.fileHash, in: db) == file else { throw ImportCommitError.stalePreview }
+            if let previous = file.latest, previous.bankName == batch.bankName, previous.accountID != batch.accountID,
+               live.contains(where: {
+                   $0.id == previous.accountID && $0.kind != .cash && $0.currency == (snapshot.account ?? target)?.currency
+               }) {
+                throw ImportCommitError.stalePreview
+            }
+        }
         if let accepted = snapshot.acceptedOverlap {
             guard let period = batch.period, let currency = (snapshot.account ?? target)?.currency else {
                 throw ImportCommitError.stalePreview
@@ -637,14 +704,6 @@ public struct GRDBImportRepository: ImportRepository {
             let batches = try ImportBatchRecord
                 .filter(Column("rolledBackAt") == nil && Column("bankName") == batch.bankName)
                 .fetchAll(db).map(\.domain)
-            // Партия из одних решений не входит в пересечения по периоду.
-            // Если другое превью успело сохранить тот же файл, проверяем и его счёт.
-            if let hash = batch.fileHash,
-               let previous = batches.filter({ $0.fileHash == hash }).max(by: { $0.importedAt < $1.importedAt }),
-               previous.accountID != batch.accountID,
-               live.contains(where: { $0.id == previous.accountID && $0.kind != .cash && $0.currency == currency }) {
-                throw ImportCommitError.stalePreview
-            }
             let current = ImportBatch.overlaps(in: batches, accounts: live, bankName: batch.bankName,
                                                currency: currency, period: period)
             guard Set(current.map(\.id)) == accepted else { throw ImportCommitError.stalePreview }
@@ -668,9 +727,11 @@ public struct GRDBImportRepository: ImportRepository {
                 .filter(Column("bookedAt") >= period.start && Column("bookedAt") <= period.end)
                 .fetchAll(db).map(\.domain)
             guard Set(current) == rows else { throw ImportCommitError.stalePreview }
-            if original.bankID == nil {
-                guard let hash = batch.fileHash, try ImportBatch.confirmsSource(
-                    in: batches(fileHash: hash, in: db), bankName: batch.bankName, accountID: batch.accountID, rows: rows
+            // Для пересекающихся форматов acceptedOverlap задан даже при пустом списке.
+            // Снимок файла уже сверен в этой транзакции, включая скрытые изменения истории.
+            if original.bankID == nil || snapshot.acceptedOverlap != nil {
+                guard let file = snapshot.file, ImportBatch.confirmsSource(
+                    in: file.activeBatches, bankName: batch.bankName, accountID: batch.accountID, rows: rows
                 ) else { throw ImportCommitError.stalePreview }
             }
         }
@@ -730,24 +791,25 @@ public struct GRDBImportRepository: ImportRepository {
         })
     }
 
-    /// Возвращает все партии файла для проверки однозначности источника на ручном счёте.
-    public func batches(fileHash: String) async throws -> [ImportBatch] {
-        try await database.writer.read { db in try Self.batches(fileHash: fileHash, in: db) }
+    /// Читаем историю точного файла и состояние его получателей до показа превью.
+    public func fileSnapshot(fileHash: String) async throws -> ImportFileSnapshot {
+        try await database.writer.read { db in try Self.fileSnapshot(fileHash: fileHash, in: db) }
     }
 
-    /// Одинаковый запрос при открытии файла и в транзакции перед исправлением остатка.
-    private static func batches(fileHash: String, in db: Database) throws -> [ImportBatch] {
-        try ImportBatchRecord
-            .filter(Column("fileHash") == fileHash && Column("rolledBackAt") == nil)
-            .filter(sql: liveAccountsFilter)
-            .order(Column("importedAt").desc)
-            .fetchAll(db).map(\.domain)
+    /// Повторяем это же чтение внутри транзакции записи. Не отбрасываем партии по типу,
+    /// валюте или удалению счёта. Даже отменённая партия отличает старое превью от нового.
+    private static func fileSnapshot(fileHash: String, in db: Database) throws -> ImportFileSnapshot {
+        let batches = try ImportBatchRecord.filter(Column("fileHash") == fileHash).fetchAll(db)
+        let recipients = Set(batches.lazy.filter { $0.rolledBackAt == nil }.map(\.accountID))
+        let accounts = try AccountRecord.filter(keys: recipients).fetchAll(db)
+        return ImportFileSnapshot(fileHash: fileHash, batches: batches.map(\.domain), accounts: accounts.map(\.domain))
     }
 
     /// Партии удалённых счетов не показываются и не считаются повтором: их операции удалены вместе со счётом.
     private static let liveAccountsFilter = "accountID IN (SELECT id FROM accounts WHERE deletedAt IS NULL)"
 
-    /// Убирает обе разновидности связей с партией до снятия отпечатков операций.
+    /// Убирает связи с партией до снятия отпечатков операций. Подсказка, которую
+    /// пользователь позднее переназначил в другом импорте, остаётся у новой партии.
     /// Удаление платежа пользователем отдельно от отката сохраняет защиту от повторов.
     /// Проверка полного остатка выполняется только после возврата холдов и начальной суммы.
     @discardableResult
@@ -755,6 +817,7 @@ public struct GRDBImportRepository: ImportRepository {
         let now = Date.now
         return try await database.write { db -> [FinanceTransaction] in
             guard let batch = try ImportBatchRecord.fetchOne(db, key: batchID), batch.rolledBackAt == nil else { return [] }
+            try db.execute(sql: "DELETE FROM importAccountHints WHERE batchID = ?", arguments: [batchID])
             // Освобождаем и отпечатки этой выписки, и ссылки на её платежи из других выписок.
             try db.execute(sql: """
                 DELETE FROM importPostingExclusions WHERE batchID = ?

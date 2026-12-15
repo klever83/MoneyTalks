@@ -11,9 +11,9 @@ struct PageExchange {
     var current: Set<Int> = []
     var previous: [Int: String] = [:]
     var uncertain: Set<Int> = []
-    /// У канала одинаковые суммы и подписи не доказывают, что платёж один.
-    /// Эти строки не участвуют в выборе холда и не блокируют соседнюю покупку.
-    private(set) var unverifiedChannels: Set<Int> = []
+    /// Откладываем только саму строку с недостаточным подтверждением.
+    /// Сходство с холдом не должно заблокировать соседнюю покупку на стыке.
+    private(set) var unverifiedHolds: Set<Int> = []
 
     /// Номера продолжающих действовать холдов и соответствующих им проведений.
     /// Принимаются только вместе с подтверждённым стыком в той же группе.
@@ -124,6 +124,7 @@ struct PageExchange {
                 && row.originalAmount != item.originalAmount
             if wrongCode || wrongAmount { reordered.insert(groupKey(index)) }
         }
+        var reviewOnly = Set<Int>()
         let boundaries = rows.indices.filter { index in
             guard rows[index].previousPageDescription != nil, result.repeatKeys[index] == nil else { return false }
             let key = previous[index]
@@ -158,11 +159,17 @@ struct PageExchange {
             }) == true {
                 result.current.insert(index)
             }
-            return row.originalAmount != nil || result.current.contains(index) || saved[opposite] != nil
+            // Без исходной валютной суммы не расширяем подбор по времени.
+            // Проверку риска дубля выполняем и для обычных платежей в валюте счёта.
+            if row.originalAmount == nil, !result.current.contains(index), saved[opposite] == nil {
+                if !saved.isEmpty { reviewOnly.insert(index) }
+                return false
+            }
+            return true
         }
-        guard !boundaries.isEmpty else { return result }
+        guard !boundaries.isEmpty || !reviewOnly.isEmpty else { return result }
         let originals = Set(boundaries.compactMap { rows[$0].originalAmount })
-        let amounts = Set(boundaries.map { rows[$0].amount })
+        let amounts = Set(boundaries.map { rows[$0].amount }).union(reviewOnly.map { rows[$0].amount })
         let targets = saved.values.filter { item in
             guard let key = item.fingerprint, existing.contains(key), !shown.contains(key) else { return false }
             return amounts.contains(item.amount) || item.originalAmount.map(originals.contains) == true
@@ -171,10 +178,13 @@ struct PageExchange {
         let byAmount = Dictionary(grouping: targets, by: \.amount)
         let boundary = Set(boundaries)
         var options: [Int: [Option]] = [:]
+        var doubtful: [Int: Set<String>] = [:]
         for (index, row) in rows.enumerated() {
             try checkCancellation?()
             let atBreak = boundary.contains(index)
-            guard atBreak || (row.previousPageDescription == nil && !existing.contains(current[index])) else { continue }
+            let onlyReview = reviewOnly.contains(index)
+            guard atBreak || onlyReview || (row.previousPageDescription == nil && !existing.contains(current[index]))
+            else { continue }
             var group = byAmount[row.amount] ?? []
             if let amount = row.originalAmount {
                 group += (byOriginal[amount] ?? []).filter { $0.amount != row.amount }
@@ -198,9 +208,10 @@ struct PageExchange {
             for item in group where item.isPending != row.isPending {
                 try checkCancellation?()
                 guard let fingerprint = item.fingerprint else { continue }
-                func matches(_ candidate: FinanceTransaction) -> Bool {
-                    HoldMatcher.matches(hold: row.isPending ? candidate : item, posted: row.isPending ? item : candidate)
+                func relation(_ candidate: FinanceTransaction) -> HoldMatcher.Relation {
+                    HoldMatcher.relation(hold: row.isPending ? candidate : item, posted: row.isPending ? item : candidate)
                 }
+                let key = row.isPending ? "p" + fingerprint : String(fingerprint.dropFirst())
                 // При переоценке в валюте счёта меняется отпечаток. Если старое
                 // или новое описание указывает на канал, недостаточно совпадения
                 // в исходной валюте. Оставляем платёж на проверку без второй записи.
@@ -210,17 +221,22 @@ struct PageExchange {
                             hold: row.isPending ? candidate : item, posted: row.isPending ? item : candidate
                         )
                     }
-                    if sameDetails(old) || sameDetails(fresh) { result.unverifiedChannels.insert(index) }
+                    if sameDetails(old) || sameDetails(fresh) { result.unverifiedHolds.insert(index) }
                     continue
                 }
-                let legacy = !matches(fresh)
-                guard !legacy || (atBreak && matches(old)) else { continue }
+                let legacy = !relation(fresh).canReplace
+                if legacy {
+                    guard atBreak || onlyReview else { continue }
+                    let prior = relation(old)
+                    if prior == .review { doubtful[index, default: []].insert(key) }
+                    guard prior.canReplace else { continue }
+                }
+                guard !onlyReview else { continue }
                 // Без подтверждения исходной валютной суммы меняется только
                 // номер повтора. Соседний платёж с другой датой не подходит.
                 if legacy, row.originalAmount == nil || item.originalAmount == nil {
                     guard item.bookedAt == old.bookedAt else { continue }
                 }
-                let key = row.isPending ? "p" + fingerprint : String(fingerprint.dropFirst())
                 let candidate = legacy ? old : fresh
                 options[index, default: []].append(Option(
                     key: key, legacy: legacy, exact: key == candidate.fingerprint,
@@ -230,6 +246,12 @@ struct PageExchange {
         }
         result.candidates = options.mapValues { $0.map(\.key) }
         result.assigned = try assign(&options, checkCancellation: checkCancellation)
+        // Если прямой отпечаток уже занял холд, похожая строка с прежней
+        // разбивкой слов — другая покупка. Само сходство холд не занимает.
+        let exact = Set(result.assigned.values.filter { $0.exact && !$0.legacy }.map(\.key))
+        for (index, candidates) in doubtful where result.assigned[index] == nil && !candidates.isSubset(of: exact) {
+            result.unverifiedHolds.insert(index)
+        }
         for index in boundaries {
             if let choice = result.assigned[index] {
                 if choice.legacy {

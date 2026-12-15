@@ -94,6 +94,24 @@ struct ImportPlannerTests {
         #expect(ImportPlanner.matchAccount(for: AccountHint(currency: .byn), bank: bank, among: [card, other]) == nil)
     }
 
+    @Test("Совпадение последних цифр не выбирает первый счёт и не смешивает форматы")
+    func ambiguousAccountHint() {
+        let a = Account(name: "А", kind: .card, currency: .byn, bankID: bank.id, maskedNumber: "•• 4321")
+        let b = Account(name: "Б", kind: .current, currency: .byn, bankID: bank.id, maskedNumber: "4321")
+        var hint = AccountHint(maskedNumber: "4321", currency: .byn)
+        #expect(ImportPlanner.matchAccount(for: hint, bank: bank, among: [a, b]) == nil)
+        #expect(ImportPlanner.matchAccount(for: hint, bank: bank, among: [b, a]) == nil)
+        hint.source = .account
+        #expect(ImportPlanner.matchAccount(for: hint, bank: bank, among: [a]) == nil)
+        let statement = ParsedStatement(accountHint: hint, rows: [row(-100, "Чай")])
+        #expect(statement.accountKey(for: bank) == nil)
+        let overlapping = BankInfo(id: bank.id, name: bank.name, country: "BY", hasOverlappingFormats: true)
+        #expect(statement.accountKey(for: overlapping)?.source == .account)
+        let mixed = ParsedStatement(accountHint: hint, rows: [row(-100, "Чай"),
+            ParsedRow(bookedAt: .now, amount: .zero(.usd), description: "Другая валюта")])
+        #expect(mixed.accountKey(for: overlapping) == nil)
+    }
+
     @Test("Новый счёт по выписке: банк и последние цифры карты")
     func proposesAccount() {
         let account = ImportPlanner.proposedAccount(for: statement, bank: bank)

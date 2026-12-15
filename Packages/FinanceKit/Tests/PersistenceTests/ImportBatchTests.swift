@@ -149,6 +149,23 @@ struct ImportBatchTests {
         #expect(try await firstValue(accounts.observeBalances())?[card.id] == money(10_000))
     }
 
+    @Test("Партия с хешем требует снимка именно этого файла, даже если история пуста",
+          arguments: [nil, "другой файл"] as [String?])
+    func missingOrWrongFileSnapshot(hash: String?) async throws {
+        let account = Account(name: "Карта", kind: .card, currency: .byn)
+        let batch = ImportBatch(id: UUID(), accountID: account.id, bankName: "Банк", fileName: "file.pdf",
+                                fileHash: "файл", transactionCount: 0, createdAccount: true)
+        var snapshot = ImportSnapshot(account: nil, fingerprints: [], earliest: nil,
+                                      relatedAccounts: [], supersededHolds: [])
+        if let hash { snapshot.file = try await imports.fileSnapshot(fileHash: hash) }
+        await #expect(throws: ImportCommitError.stalePreview) {
+            try await imports.commitImport(batch: batch, accounts: [account], transactions: [],
+                                           links: [], supersededHolds: [], snapshot: snapshot)
+        }
+        #expect(try await firstValue(imports.observeBatches())?.isEmpty == true)
+        #expect(try await firstValue(accounts.observeAccounts())?.isEmpty == true)
+    }
+
     @Test("Партии удалённого счёта не показываются")
     func deletedAccountBatches() async throws {
         let card = Account(name: "Карта", kind: .card, currency: .byn)

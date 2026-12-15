@@ -21,12 +21,14 @@ struct FakeParser: StatementParser {
     var period: DateInterval? = nil
     /// Заданные тестом предупреждения, в том числе для выписки без распознанных операций.
     var warnings: [ParseWarning] = []
+    /// Позволяет менять формат, валюту и окончание независимо от операций.
+    var hint = AccountHint(maskedNumber: "1234", currency: .byn)
 
     func confidence(for document: StatementDocument) -> Double { score }
 
     func parse(_ document: StatementDocument) throws(ParseError) -> ParsedStatement {
         ParsedStatement(
-            accountHint: AccountHint(maskedNumber: "1234", currency: .byn), period: period,
+            accountHint: hint, period: period,
             openingBalance: openingBalance, closingBalance: closingBalance, rows: rows, warnings: warnings
         )
     }
@@ -155,7 +157,7 @@ final class ImportModelTests {
     }
 
     /// Позволяет запросить восстановление, пока подтверждение ожидает ответа репозитория.
-    private struct PausedImport: ImportRepository {
+    struct PausedImport: ImportRepository {
         let base: GRDBImportRepository
         let release: AsyncStream<Void>
         var session: DatabaseSession { base.session }
@@ -172,7 +174,15 @@ final class ImportModelTests {
         }
 
         func observeBatches() -> AsyncThrowingStream<[ImportBatch], any Error> { base.observeBatches() }
-        func batches(fileHash: String) async throws -> [ImportBatch] { try await base.batches(fileHash: fileHash) }
+        func fileSnapshot(fileHash: String) async throws -> ImportFileSnapshot {
+            try await base.fileSnapshot(fileHash: fileHash)
+        }
+        func accountSelection(for key: ImportAccountKey) async throws -> ImportAccountSelection {
+            try await base.accountSelection(for: key)
+        }
+        func forgetAccountHint(_ selection: ImportAccountSelection) async throws {
+            try await base.forgetAccountHint(selection)
+        }
         func rollback(_ id: UUID) async throws -> [FinanceTransaction] { try await base.rollback(id) }
     }
 
@@ -490,7 +500,7 @@ final class ImportModelTests {
     }
 
     /// Имитируем выдачу копий iOS в каталоге конкретного теста.
-    private func makeInbox() throws -> StatementInbox {
+    func makeInbox() throws -> StatementInbox {
         let docs = folder.appendingPathComponent("Documents")
         try FileManager.default.createDirectory(at: docs.appendingPathComponent("Inbox"), withIntermediateDirectories: true)
         return StatementInbox(documents: docs, temporary: folder, pendingRoot: folder.appendingPathComponent("Pending"))
@@ -649,7 +659,7 @@ final class ImportModelTests {
         #expect(try Data(contentsOf: replacement) == Data("B".utf8))
     }
 
-    @MainActor @Observable fileprivate final class ReadAccess {
+    @MainActor @Observable final class ReadAccess {
         var unlocked = true
     }
 

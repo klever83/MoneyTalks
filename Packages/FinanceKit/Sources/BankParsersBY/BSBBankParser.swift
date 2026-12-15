@@ -131,11 +131,11 @@ public struct BSBBankParser: StatementParser {
                     warnings.append(ParseWarning(reason: .unreadableOriginalAmount(number: index + 1)))
                     continue
                 }
-                original = Money(isCredit ? value : -value, currency: Currency(code: cells[5]))
+                original = try StatementAmount.checked(isCredit ? value : -value, currency: Currency(code: cells[5]))
             }
             rows.append(ParsedRow(
                 bookedAt: bookedAt,
-                amount: Money(isCredit ? amount : -amount, currency: currency),
+                amount: try StatementAmount.checked(isCredit ? amount : -amount, currency: currency),
                 originalAmount: original,
                 description: [title, cells[4]].filter { !$0.isEmpty }.joined(separator: " ")
             ))
@@ -167,8 +167,8 @@ public struct BSBBankParser: StatementParser {
         return ParsedStatement(
             accountHint: AccountHint(maskedNumber: card, currency: currency),
             period: period,
-            openingBalance: opening.map { Money($0, currency: currency) },
-            closingBalance: closing.map { Money($0, currency: currency) },
+            openingBalance: try StatementAmount.balance(opening, currency: currency),
+            closingBalance: try StatementAmount.balance(closing, currency: currency),
             rows: rows,
             warnings: warnings
         )

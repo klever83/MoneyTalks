@@ -15,6 +15,7 @@ struct QuickReviewChannelCard: View {
     let questionID: String
 
     @State private var mixed = false
+    @State private var order: QuickReview.ChannelGroup.PaymentOrder = .newest
     @State private var selected: Set<FinanceTransaction.ID> = []
     @State private var answers: Answers = [:]
     @State private var pickingCategory = false
@@ -46,15 +47,26 @@ struct QuickReviewChannelCard: View {
                             Text("Разные").tag(true)
                         }
                         .pickerStyle(.segmented)
-                        if !mixed {
-                            if selected.count == channel.transactions.count {
-                                Button("Снять отметки") { selected.removeAll() }
-                            } else {
-                                Button("Отметить все") { selected = Set(channel.transactions.map(\.id)) }
+                        ViewThatFits(in: .horizontal) {
+                            HStack {
+                                sortPicker
+                                Spacer()
+                                selectionButton
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                            VStack(alignment: .leading, spacing: 10) {
+                                sortPicker
+                                selectionButton
                             }
                         }
+                        .font(.subheadline)
+                        if order == .largest, channel.currencyTotals.count > 1 {
+                            Text("Платежи сгруппированы по валюте. В каждой валюте сначала крупные суммы.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    ForEach(channel.transactions) { item in
+                    ForEach(channel.payments(in: order)) { item in
                         Divider()
                         if mixed {
                             paymentRow(item)
@@ -136,6 +148,25 @@ struct QuickReviewChannelCard: View {
             Button("Отмена", role: .cancel) {}
         } message: { choice in
             Text(session.review.transfersSummary(choice.own))
+        }
+    }
+
+    private var sortPicker: some View {
+        Picker("Порядок платежей", selection: $order) {
+            Text("Сначала новые").tag(QuickReview.ChannelGroup.PaymentOrder.newest)
+            Text("Сначала крупные").tag(QuickReview.ChannelGroup.PaymentOrder.largest)
+        }
+        .pickerStyle(.menu)
+    }
+
+    @ViewBuilder
+    private var selectionButton: some View {
+        if !mixed {
+            if selected.count == channel.transactions.count {
+                Button("Снять отметки") { selected.removeAll() }
+            } else {
+                Button("Отметить все") { selected = Set(channel.transactions.map(\.id)) }
+            }
         }
     }
 
