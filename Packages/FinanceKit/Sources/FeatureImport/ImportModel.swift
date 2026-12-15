@@ -218,8 +218,8 @@ final class ImportModel {
         await replan()
     }
 
-    /// При частичном пересечении начальный остаток может относиться к другому
-    /// периоду. По умолчанию сохраняем прежний, замену включают явно.
+    /// Отдельное согласие на замену остатка в текущем превью. При полном повторе
+    /// выключенный переключатель блокирует запись, при частичном сохраняет прежнюю сумму.
     func setOpeningBalanceFromStatement(_ enabled: Bool) {
         guard phase == .preview, !isPlanning, var plan, plan.proposedOpeningBalance != nil else { return }
         plan.useProposedOpeningBalance(enabled)
@@ -475,7 +475,8 @@ final class ImportModel {
     }
 
     /// Фиксируем именно показанные платежи до смены фазы и остановки наблюдения.
-    /// В том числе разрешена партия только с решениями, без движения денег.
+    /// Партия без новых строк может сохранять решения, снимать холды или отдельно
+    /// исправлять начальный остаток по подтверждённому полному повтору.
     /// Результат записи относится только к той партии, которую подтвердили.
     /// Если категорию удалили, уход с вкладки сохраняет правки до обновления превью.
     func confirm() async {
@@ -669,7 +670,8 @@ final class ImportModel {
         }
         let build = { @Sendable [
             transactionRepository, accountRepository, categorizer, categoryRepository,
-            excluded, postingSelection, acceptedOverlap, batchID, categoryEdits, previous = plan
+            excluded, postingSelection, acceptedOverlap, batchID, categoryEdits, previous = plan,
+            previousFileAccountID = alreadyImported?.accountID
         ] in
             let fingerprints = isNew ? ImportFingerprints()
                 : try await transactionRepository.importFingerprints(accountID: account.id)
@@ -707,6 +709,7 @@ final class ImportModel {
                 deletedAccountIDs: deletedAccounts,
                 recentTransactions: recent,
                 accountTransactions: accountTransactions,
+                previousFileAccountID: previousFileAccountID,
                 walletName: String(localized: "Наличные"),
                 excludedLinks: excluded,
                 excludedPostingIDs: Set(postingSelection.keys),
@@ -723,9 +726,10 @@ final class ImportModel {
             let categories = PreviewCategories(try await categoryRepository.categories())
             try Task.checkCancellation()
             // Пересчёт из-за изменения справочника не должен незаметно
-            // заменить исходный снимок отменяемых или проводимых холдов.
+            // заменить снимок проверенных операций или отменяемых и проводимых холдов.
             if let previous, previous.batchID == plan.batchID, previous.account.id == plan.account.id,
-               Set(previous.cancelledHolds) != Set(plan.cancelledHolds)
+               previous.snapshot.openingBalanceRows != plan.snapshot.openingBalanceRows
+                   || Set(previous.cancelledHolds) != Set(plan.cancelledHolds)
                    || previous.replacedHoldByTransactionID != plan.replacedHoldByTransactionID {
                 throw ImportCommitError.stalePreview
             }

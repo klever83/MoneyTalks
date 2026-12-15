@@ -528,6 +528,8 @@ public struct GRDBImportRepository: ImportRepository {
     }
 
     /// Повторяем проверки в той же транзакции, что и запись, до возможного upsert счёта.
+    /// Для исправления остатка проверяем обе границы периода включительно, как в превью.
+    /// Мягкое удаление или правка суммы могут не менять отпечатки и первую дату.
     private static func validate(
         _ snapshot: ImportSnapshot, batch: ImportBatch, accounts: [Account],
         transactions: [FinanceTransaction], in db: Database
@@ -571,6 +573,14 @@ public struct GRDBImportRepository: ImportRepository {
         }
         guard let original = snapshot.account,
               live.first(where: { $0.id == batch.accountID }) == original else { throw ImportCommitError.stalePreview }
+        if let rows = snapshot.openingBalanceRows {
+            guard batch.isOpeningBalanceCorrection, let period = batch.period, !rows.isEmpty,
+                  transactions.isEmpty, batch.duplicateCount == rows.count else { throw ImportCommitError.stalePreview }
+            let current = try TransactionRecord.filter(Column("accountID") == id && deletedAt == nil)
+                .filter(Column("bookedAt") >= period.start && Column("bookedAt") <= period.end)
+                .fetchAll(db).map(\.domain)
+            guard Set(current) == rows else { throw ImportCommitError.stalePreview }
+        }
         for hold in snapshot.supersededHolds {
             guard try TransactionRecord.fetchOne(db, key: hold.id.rawValue)?.domain == hold else {
                 throw ImportCommitError.stalePreview

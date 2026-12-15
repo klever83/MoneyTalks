@@ -222,6 +222,9 @@ public struct ImportSnapshot: Sendable {
     public let earliest: Date?
     public let relatedAccounts: Set<Account>
     public let supersededHolds: [FinanceTransaction]
+    /// Только для отдельного исправления остатка. Все действующие операции счёта
+    /// за закрытый период выписки сверяются повторно в транзакции записи.
+    package let openingBalanceRows: Set<FinanceTransaction>?
     /// nil — форматы банка не пересекаются. Пустое множество — пересечений в превью не было.
     package var acceptedOverlap: Set<UUID>?
     /// Исходные операции всех показанных партий. Сверяем и невыбранные строки:
@@ -230,11 +233,14 @@ public struct ImportSnapshot: Sendable {
     /// ID сохранённого платежа → пропущенная строка второй выписки, до построения связей.
     package var excludedPostings: [FinanceTransaction.ID: FinanceTransaction] = [:]
 
+    /// Для полного повтора передайте проверенные операции периода в `openingBalanceRows`.
+    /// У обычного импорта и решений по пересечению этот снимок отсутствует.
     public init(
         account: Account?, fingerprints: Set<String>, earliest: Date?,
         relatedAccounts: Set<Account>, supersededHolds: [FinanceTransaction],
         confirmedPostings: [String: ImportFingerprints.Confirmation] = [:],
-        usedPostingIDs: Set<FinanceTransaction.ID> = []
+        usedPostingIDs: Set<FinanceTransaction.ID> = [],
+        openingBalanceRows: Set<FinanceTransaction>? = nil
     ) {
         self.account = account
         self.fingerprints = fingerprints
@@ -243,6 +249,7 @@ public struct ImportSnapshot: Sendable {
         self.earliest = earliest
         self.relatedAccounts = relatedAccounts
         self.supersededHolds = supersededHolds
+        self.openingBalanceRows = openingBalanceRows
     }
 }
 
@@ -267,6 +274,8 @@ public protocol ImportRepository: Sendable {
     /// не трогается). Если такая операция за это время удалена, уже связана или пользователь
     /// закрепил её категорию, бросает
     /// `ImportCommitError.transactionChanged`, и не сохраняется ничего.
+    /// При отдельном исправлении остатка сверяет весь период с `openingBalanceRows`.
+    /// Изменение даже одной операции отменяет запись вместе с партией.
     /// Подтверждённые в снимке повторы сохраняются как дополнительные отпечатки,
     /// без второй операции. Откат любой из двух партий освобождает такую пару.
     /// Холды из `supersededHolds` (проведённые или отменённые банком) удаляются; если какой-то

@@ -15,12 +15,19 @@ public struct ImportBatch: Identifiable, Hashable, Sendable {
     public var transactionCount: Int
     /// Точные повторы и строки, которые пользователь признал уже учтёнными.
     public var duplicateCount: Int
-    /// Начальный остаток счёта в минимальных единицах его валюты до импорта, если импорт
-    /// его заменил (более ранняя выписка): откат возвращает прежний.
+    /// Начальный остаток до замены, в минимальных единицах валюты счёта.
+    /// При откате предшествующей партии сюда переходит её прежняя сумма.
     public var previousOpeningBalanceMinor: Int64?
     /// Начальный остаток, который поставил импорт. Откат возвращает прежний, только если остаток
     /// с тех пор не менялся: иначе его поменял более поздний импорт или пользователь, и это значение новее.
     public var appliedOpeningBalanceMinor: Int64?
+
+    /// В истории отличаем замену остатка без новых строк от партии с выбором повторов.
+    /// Оба значения уже входят в резервную копию вместе с данными отката.
+    package var isOpeningBalanceCorrection: Bool {
+        transactionCount == 0 && previousOpeningBalanceMinor != nil && appliedOpeningBalanceMinor != nil
+    }
+
     /// Импорт создал счёт: при откате можно предложить удалить и его.
     public var createdAccount: Bool
     public var rolledBackAt: Date?

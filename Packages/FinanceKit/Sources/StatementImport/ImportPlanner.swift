@@ -44,8 +44,8 @@ public struct ImportPlan: Sendable {
     package let statementFingerprints: Set<String>
     /// Явно исключённые строки. Их отпечатки сохраняются отдельно от платежей.
     package let excludedPostings: [FinanceTransaction]
-    /// Альтернативный остаток для частичного пересечения. В запись он попадает
-    /// только вместе с явным согласием на замену текущего начального остатка.
+    /// Предложение при проверенном полном повторе или частичном пересечении форматов.
+    /// В запись попадает только с отдельного согласия на замену начального остатка.
     package let proposedOpeningBalance: Money?
 
     /// Начальный остаток и данные для отката меняются вместе, иначе отмена
@@ -58,8 +58,8 @@ public struct ImportPlan: Sendable {
     }
 
     public var links: [ImportLink]
-    /// Начальный остаток существующего счёта заменяется остатком из выписки
-    /// (выписка начинается не позже первой операции счёта).
+    /// Начальный остаток меняется только для выписки, начинающейся не позже
+    /// первой операции счёта. При полном повторе нужно отдельное согласие.
     public var updatesOpeningBalance = false
     /// Начальный остаток счёта до замены: партия хранит его, чтобы откат импорта вернул прежний.
     public var previousOpeningBalance: Money?
@@ -77,9 +77,14 @@ public struct ImportPlan: Sendable {
     /// Холды, которые удаляет импорт: откат партии их вернёт.
     public var supersededHolds: [FinanceTransaction.ID] { (replacedHolds + cancelledHolds).map(\.id) }
 
-    /// Даже без новых платежей партия может запомнить решение или снять старый холд.
+    /// Все строки уже на счёте. Единственный доступный выбор — исправить начальный остаток.
+    package var onlyOpeningBalance: Bool { snapshot.openingBalanceRows != nil }
+
+    /// Показ предложения без согласия не создаёт партию. Снятие холда и выбор
+    /// повторов по-прежнему можно сохранить отдельно от новых операций.
     public var hasChanges: Bool {
         !newTransactions.isEmpty || !cancelledHolds.isEmpty || !excludedPostings.isEmpty
+            || (onlyOpeningBalance && updatesOpeningBalance)
     }
 
     /// История запомнит пары даже при полном пересечении. Денежных изменений нет.
@@ -156,9 +161,12 @@ public enum ImportPlanner {
     ///   - deletedAccountIDs: удалённые счета: их идентификаторы новым кошелькам не достаются.
     ///   - recentTransactions: сохранённые операции всех счетов за период выписки с запасом
     ///     в окно поиска переводов: с ними ищутся пары для новых строк.
-    ///   - accountTransactions: сохранённые операции счёта с запасом `HoldMatcher.window`.
+    ///   - accountTransactions: все действующие операции счёта за период с запасом `HoldMatcher.window`.
+    ///     При полном повторе именно они подтверждают состав выписки и суммы на счёте.
     ///     На совпавшее проведение до поиска пар переносятся заметка, закреплённая
     ///     категория и явное решение пользователя о переводе с исходного холда.
+    ///   - previousFileAccountID: счёт прошлого импорта этого файла, если он известен.
+    ///     На другом счёте отдельное исправление остатка недоступно.
     ///   - walletName: имя для нового кошелька наличных (локализованное).
     ///   - excludedLinks: связи, которые пользователь снял в превью.
     ///   - excludedPostingIDs: только подтверждённые повторы на существующем счёте.
@@ -176,6 +184,7 @@ public enum ImportPlanner {
         deletedAccountIDs: Set<Account.ID> = [],
         recentTransactions: [FinanceTransaction],
         accountTransactions: [FinanceTransaction] = [],
+        previousFileAccountID: Account.ID? = nil,
         walletName: String,
         excludedLinks: Set<UUID> = [],
         excludedPostingIDs: Set<FinanceTransaction.ID> = [],
@@ -279,11 +288,24 @@ public enum ImportPlanner {
             imported.removeAll { ids.contains($0.id) }
         }
 
-        // Только подтверждённая пара в этой выписке требует отдельного согласия.
-        // Обычная более ранняя выписка с точным дублем должна обновить остаток.
+        // Без новых строк нельзя менять остаток заодно с отменой холда или выбором повторов.
         var proposedOpeningBalance: Money?
-        if bank.hasOverlappingFormats, updatesOpeningBalance, !skipped.isEmpty || !usedPostingIDs.isEmpty {
-            if !imported.isEmpty { proposedOpeningBalance = account.openingBalance }
+        var openingBalanceRows: Set<FinanceTransaction>?
+        if updatesOpeningBalance, imported.isEmpty {
+            account.openingBalance = originalOpeningBalance
+            updatesOpeningBalance = false
+            if split.new.isEmpty, holds.cancelled.isEmpty, earliestTransactionDate != nil,
+               previousFileAccountID == nil || previousFileAccountID == account.id,
+               statementFingerprints.count == ordered.count, statementFingerprints.isSubset(of: existingFingerprints) {
+                openingBalanceRows = try verifiedRepeat(
+                    statement, fingerprints: ordered, bank: bank, account: account,
+                    transactions: accountTransactions, checkCancellation: checkCancellation
+                )
+                if openingBalanceRows != nil { proposedOpeningBalance = statement.openingBalance }
+            }
+        } else if bank.hasOverlappingFormats, updatesOpeningBalance, !skipped.isEmpty || !usedPostingIDs.isEmpty {
+            // При частичном пересечении отдельное согласие нужно только для подтверждённой пары.
+            proposedOpeningBalance = account.openingBalance
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false
         }
@@ -364,7 +386,8 @@ public enum ImportPlanner {
                     usedWallets.contains($0.id) || (isNewAccount && $0.bankID == account.bankID && $0.currency == account.currency)
                 }),
                 supersededHolds: Array(holds.replaced.values) + holds.cancelled,
-                confirmedPostings: confirmedPostings, usedPostingIDs: usedPostingIDs
+                confirmedPostings: confirmedPostings, usedPostingIDs: usedPostingIDs,
+                openingBalanceRows: openingBalanceRows
             ),
             isNewAccount: isNewAccount,
             batchID: batchID,
@@ -386,6 +409,41 @@ public enum ImportPlanner {
             replacedHoldByTransactionID: holds.replaced,
             cancelledHolds: holds.cancelled
         )
+    }
+
+    /// Сверяет обе суммы банка и все проведённые операции периода один к одному.
+    /// Отпечаток сохраняется при удалении и может содержать только номер банка.
+    /// Сверяем дату, сумму в валюте счёта и исходную сумму, в том числе у переводов.
+    /// Отдельная дата проведения не обязательна, в том числе у Беларусбанка.
+    private static func verifiedRepeat(
+        _ statement: ParsedStatement, fingerprints: [String], bank: BankInfo, account: Account,
+        transactions: [FinanceTransaction], checkCancellation: (() throws -> Void)?
+    ) rethrows -> Set<FinanceTransaction>? {
+        guard !statement.rows.isEmpty, statement.warnings.isEmpty, let period = statement.period,
+              account.kind != .cash, matchAccount(for: statement.accountHint, bank: bank, among: [account]) != nil,
+              let opening = statement.openingBalance, opening.currency == account.currency,
+              let closing = statement.closingBalance, closing.currency == account.currency
+        else { return nil }
+
+        var saved: [String: FinanceTransaction] = [:]
+        for transaction in transactions where transaction.accountID == account.id && period.contains(transaction.bookedAt) {
+            try checkCancellation?()
+            guard transaction.deletedAt == nil, !transaction.isPending, transaction.source == .imported,
+                  let fingerprint = transaction.fingerprint, saved.updateValue(transaction, forKey: fingerprint) == nil
+            else { return nil }
+        }
+        guard saved.count == statement.rows.count else { return nil }
+
+        var balance = Int128(opening.minorUnits)
+        for (row, fingerprint) in zip(statement.rows, fingerprints) {
+            try checkCancellation?()
+            guard !row.isPending, !row.amount.isZero, row.amount.currency == account.currency,
+                  let transaction = saved[fingerprint], transaction.bookedAt == row.bookedAt,
+                  transaction.amount == row.amount, transaction.originalAmount == row.originalAmount
+            else { return nil }
+            balance += Int128(row.amount.minorUnits)
+        }
+        return balance == Int128(closing.minorUnits) ? Set(saved.values) : nil
     }
 
     /// Выписка за период, начинающийся не позже первой операции счёта, знает остаток на начало

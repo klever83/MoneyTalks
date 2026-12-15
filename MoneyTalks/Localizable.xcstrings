@@ -3898,12 +3898,12 @@
         }
       }
     },
-    "Смахните, чтобы отменить импорт: его операции удалятся, и выписку можно будет загрузить заново.": {
+    "Смахните запись влево, чтобы отменить изменения этого импорта.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Swipe to undo an import. This deletes the imported transactions so you can import the statement again."
+            "value": "Swipe left on an entry to undo the changes from that import."
           }
         }
       }
@@ -4174,6 +4174,46 @@
           "stringUnit": {
             "state": "translated",
             "value": "If this is the same account, select it below to avoid counting the money twice."
+          }
+        }
+      }
+    },
+    "Исправить остаток": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Correct balance"
+          }
+        }
+      }
+    },
+    "Начальный остаток изменён": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opening balance updated"
+          }
+        }
+      }
+    },
+    "Все операции уже на счёте. Можно исправить только начальный остаток.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All transactions are already on this account. You can update just the opening balance."
+          }
+        }
+      }
+    },
+    "Если после этого импорта начальный остаток не меняли, вернётся прежняя сумма. Операции останутся на счёте.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If the opening balance hasn’t changed since this import, the previous amount will be restored. Transactions will stay on the account."
           }
         }
       }
