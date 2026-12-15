@@ -28,13 +28,15 @@ public enum HoldMatcher {
         /// Переносит решения только на сопоставленное проведение. У холда перевод
         /// без пары и отказ от него всегда явные. Ответ анкеты остаётся со своим
         /// снимком даже после удаления правила. Автоназначения проверятся заново
-        /// с учётом MCC проведения. Если банк не повторил код, он остаётся
-        /// только в ограничениях личного решения, без подмены данных выписки.
+        /// с учётом MCC проведения. Исходные описание и код ограничивают
+        /// перенос под именем холда, даже если проведение сменило границы слов.
+        /// Собственный ответ и заметка проведения имеют приоритет.
         func applyDecisions(to posted: inout FinanceTransaction) {
-            guard let hold = replaced[posted.id] else { return }
-            posted.note = hold.note
-            posted.transferDeclined = hold.transferDeclined
-            if hold.kind == .transfer, hold.transferPairID == nil, !hold.transferDeclined {
+            guard let hold = replaced[posted.id], !posted.hasUserCategoryDecision,
+                  posted.kind != .transfer, posted.transferPairID == nil else { return }
+            if posted.note.isEmpty { posted.note = hold.note }
+            posted.transferDeclined = posted.transferDeclined || hold.transferDeclined
+            if hold.kind == .transfer, hold.transferPairID == nil, !posted.transferDeclined {
                 posted.confirmOwnTransfer()
             } else if hold.categoryLocked {
                 posted.categoryID = hold.categoryID
@@ -42,7 +44,9 @@ public enum HoldMatcher {
             } else if let evidence = hold.categoryEvidence, evidence.userConfirmed == true {
                 posted = posted.applying(evidence)
             }
-            if hold.hasUserCategoryDecision { posted.retainHoldMCC(hold.mcc) }
+            if hold.hasUserCategoryDecision {
+                posted.retainHoldMCC(hold.mcc, merchantRaw: hold.merchantRaw)
+            }
         }
     }
 
@@ -81,13 +85,17 @@ public enum HoldMatcher {
     /// и описание. Два известных MCC должны совпадать.
     /// Если хотя бы одна строка относится к банковскому каналу, нужен точный отпечаток
     /// без префикса холда. Это требование действует и при MCC наличных, и без кода.
+    /// Личный выбор нельзя переносить по близости дат, если при удалении пробелов
+    /// совпали разные слова или изменились признаки перевода и снятия наличных.
     /// Для строк из `exactOnly` после переноса между страницами также нужен точный отпечаток.
     static func matches(
         hold: FinanceTransaction, posted: FinanceTransaction, exactOnly: Set<FinanceTransaction.ID> = []
     ) -> Bool {
         guard sameDetails(hold: hold, posted: posted) else { return false }
         // Отпечаток учитывает номер повтора даже у канала или числового названия.
-        if let fingerprint = posted.fingerprint, hold.fingerprint == "p" + fingerprint { return true }
+        if let fingerprint = posted.fingerprint, !fingerprint.isEmpty, hold.fingerprint == "p" + fingerprint {
+            return true
+        }
         // Для прежнего описания на стыке листов соседний холд не подходит
         // ни для замены, ни для отсрочки проведения в неполной выписке.
         guard !exactOnly.contains(hold.id), !exactOnly.contains(posted.id) else { return false }
@@ -95,8 +103,17 @@ public enum HoldMatcher {
         // Разные пробелы могут дать разные ключи при одинаковом описании выше.
         // У канала MCC 6010/6011 не позволяет отличить два платежа на одну сумму.
         let key = MerchantNormalizer.key(hold.merchantRaw)
-        guard !isChannel(hold, key: key) else { return false }
-        if hold.merchantRaw != posted.merchantRaw, isChannel(posted) { return false }
+        // Даже при одинаковом тексте у сохранённого проведения может быть
+        // собственный снимок исходного канала. Переиспользуем только ключ.
+        let postedKey = hold.merchantRaw == posted.merchantRaw ? key : nil
+        guard !isChannel(hold, key: key), !isChannel(posted, key: postedKey) else { return false }
+        if hold.hasUserCategoryDecision || posted.hasUserCategoryDecision || hold.kind == .transfer
+            || hold.transferDeclined || !hold.note.isEmpty {
+            let words = hold.merchantRaw.lowercased().split(whereSeparator: \.isWhitespace)
+            guard words == posted.merchantRaw.lowercased().split(whereSeparator: \.isWhitespace),
+                  CashWithdrawals.isCashOperation(hold) == CashWithdrawals.isCashOperation(posted),
+                  OwnTransfers.matches(hold) == OwnTransfers.matches(posted) else { return false }
+        }
         return !key.isEmpty || CashWithdrawals.isCashOperation(hold)
     }
 

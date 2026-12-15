@@ -278,7 +278,8 @@ final class ImportModel {
     }
 
     /// Откат импорта целиком (см. `ImportRepository.rollback`). Операциям других выписок, с которых
-    /// снят перевод, категория проставляется заново по правилам: при связи она была стёрта.
+    /// снят перевод, возвращаем категорию только пока она свободна. Во время
+    /// пересчёта пользователь мог уже изменить заметку или ответить в анкете.
     /// - Parameter deleteAccount: удалить и счёт, созданный этим импортом.
     func rollback(_ batch: ImportBatch, deleteAccount: Bool = false) async {
         var action = Action.rollback
@@ -288,7 +289,7 @@ final class ImportModel {
             let categorized = try await categorizer.categorize(released)
             let changed = zip(released, categorized).filter { $0.categoryID != $1.categoryID }.map(\.1)
             if !changed.isEmpty {
-                try await transactionRepository.save(changed)
+                _ = try await transactionRepository.fillCategories(changed)
             }
             if deleteAccount {
                 action = .deleteAccount

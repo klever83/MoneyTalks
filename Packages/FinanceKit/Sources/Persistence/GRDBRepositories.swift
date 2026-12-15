@@ -116,23 +116,29 @@ public struct GRDBAccountRepository: AccountRepository {
 /// Собираем счета, на остаток которых могла повлиять запись. При переносе нужны оба
 /// счёта, а при смене категории или заметки полный пересчёт в транзакции не нужен.
 /// Один подготовленный запрос не ограничивает размер выписки числом параметров SQLite.
-/// В обоих путях записи сохраняем решение с MCC холда через saveDecision.
+/// При повторе импорта тот же ID допустим после отката, освободившего
+/// отпечаток. Активную или удалённую вручную строку нельзя заменить превью.
 /// Вызывающая сторона проверяет итоговые остатки в той же транзакции после
 /// всех замен холдов, когда в сумме уже нет двух версий одной покупки.
-private func saveTransactions(_ records: [TransactionRecord], in db: Database) throws -> Set<UUID> {
+private func saveTransactions(
+    _ records: [TransactionRecord], importing: Bool = false, in db: Database
+) throws -> Set<UUID> {
     struct Previous: Decodable, FetchableRecord {
         let accountID: UUID
         let amountMinor: Int64
         let currencyCode: String
         let active: Bool
+        let hasFingerprint: Bool
     }
     let previous = try db.cachedStatement(sql: """
-        SELECT accountID, amountMinor, currencyCode, deletedAt IS NULL AS active
+        SELECT accountID, amountMinor, currencyCode, deletedAt IS NULL AS active,
+               fingerprint IS NOT NULL AS hasFingerprint
         FROM transactions WHERE id = ?
         """)
     var affected = Set<UUID>()
     for record in records {
         let old = try Previous.fetchOne(previous, arguments: [record.id])
+        if importing, let old, old.active || old.hasFingerprint { throw ImportCommitError.transactionChanged }
         try record.saveDecision(in: db)
         if let old {
             if old.accountID == record.accountID, old.amountMinor == record.amountMinor,
@@ -551,9 +557,13 @@ public struct GRDBImportRepository: ImportRepository {
             if let balanceBatch {
                 try balanceBatch.applyOpeningBalance(from: accountRecords, in: db)
             }
-            var affected = try saveTransactions(transactionRecords, in: db)
+            var affected = try saveTransactions(transactionRecords, importing: true, in: db)
             affected.formUnion(accountRecords.map(\.id))
             for link in links {
+                // Проверяем актуальную строку внутри той же транзакции. Признак
+                // прямого ответа может лежать и во вложенном снимке холда.
+                guard let current = try TransactionRecord.fetchOne(db, key: link.transactionID.rawValue),
+                      current.domain.canLinkAutomatically else { throw ImportCommitError.transactionChanged }
                 if let batch {
                     // Если это уже был отдельный перевод, откат должен вернуть именно этот тип.
                     try db.execute(sql: """
@@ -563,7 +573,6 @@ public struct GRDBImportRepository: ImportRepository {
                 }
                 let changed = try TransactionRecord
                     .filter(key: link.transactionID.rawValue)
-                    .filter(deletedAt == nil && Column("transferPairID") == nil && Column("categoryLocked") == false)
                     .updateAll(
                         db,
                         Column("kind").set(to: FinanceTransaction.Kind.transfer.rawValue),

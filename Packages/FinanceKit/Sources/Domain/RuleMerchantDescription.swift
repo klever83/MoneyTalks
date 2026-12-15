@@ -77,6 +77,12 @@ package struct RuleMerchantDescription {
            let channel = RuleMerchantKey.channel(MerchantNormalizer.key(tail), raw: tail) {
             return channel
         }
+        // Тот же отпечаток может скрыть разделитель в названии канала.
+        // Решение остаётся разовым, даже если проведение выглядит как магазин.
+        if let source = original.holdDecisionSource,
+           case .channel = RuleMerchantDescription(source).identity(for: .holdMatching) {
+            return .channel(nil)
+        }
         guard !isSeparateFee, original.allowsMerchantKey, !changed || transaction.allowsMerchantKey else { return .excluded }
 
         var unscoped = RuleMerchantKey.preservingService(cleaned, raw: raw)

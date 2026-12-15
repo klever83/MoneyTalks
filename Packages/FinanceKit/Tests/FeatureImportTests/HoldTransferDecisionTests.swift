@@ -237,7 +237,9 @@ extension ImportModelTests {
         var neighbor = hold
         neighbor.isPending = false
         neighbor.bookedAt.addTimeInterval(86_400)
-        for (index, row) in (holdFirst ? [hold, neighbor] : [neighbor, hold]).enumerated() {
+        let rows: [ParsedRow] = holdFirst ? [hold, neighbor] : [neighbor, hold]
+        for index in rows.indices {
+            let row = rows[index]
             let model = makeModel(FakeParser(rows: [row]))
             let observing = Task { await model.observeAccounts() }
             defer { observing.cancel() }

@@ -99,16 +99,15 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
 
 extension MerchantSides {
     /// Для разобранной истории используем тот же признак, что при импорте.
-    /// При отсутствии каталога у подтверждённого холда с MCC сохраняем
-    /// исходную сторону. После проведения без кода соседняя покупка могла бы
-    /// превратить зачисление в неявный возврат или исключить его из истории.
+    /// Без каталога берём сторону из описания подтверждённого холда. Иначе
+    /// при смене пробелов или потере MCC можно принять доход за возврат.
     func historySide(
         of item: FinanceTransaction, categoryKinds: [FinanceCategory.ID: FinanceCategory.Kind]
     ) -> FinanceCategory.Kind? {
         if let id = item.categoryID, let kind = categoryKinds[id] {
             return MerchantHistory.side(of: item, categoryKind: kind)
         }
-        if item.hasUserCategoryDecision, item.confirmedHoldMCC != nil { return item.merchantSide }
+        if let original = item.holdDecisionSource { return original.merchantSide }
         return side(of: item)
     }
 }

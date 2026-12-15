@@ -47,14 +47,8 @@ public enum OwnTransfers {
     /// Операция, которую стоит отметить переводом без пары: не связана, не перевод, категорию
     /// пользователь не выбирал и не убирал, «Это не перевод» не нажимал, не удалена и не холд.
     public static func shouldMark(_ transaction: FinanceTransaction) -> Bool {
-        transaction.deletedAt == nil
-            && !transaction.isPending
-            && transaction.transferPairID == nil
-            && !transaction.transferDeclined
-            && transaction.kind != .transfer
-            && transaction.categoryID == nil
-            && !transaction.categoryLocked
-            && matches(transaction)
+        transaction.canLinkAutomatically && transaction.kind != .transfer
+            && transaction.categoryID == nil && matches(transaction)
     }
 
     /// Подходящая операция становится переводом без пары, остальные возвращаются как есть.
