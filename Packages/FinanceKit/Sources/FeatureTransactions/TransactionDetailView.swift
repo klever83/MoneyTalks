@@ -30,7 +30,7 @@ struct TransactionDetailView: View {
     /// Редактируемые поля. Сумма — строка без знака, знак задаёт `isExpense`.
     struct Draft: Equatable {
         var amountText: String
-        var isExpense: Bool
+        private(set) var isExpense: Bool
         var title: String
         var categoryID: FinanceCategory.ID?
         var date: Date
@@ -43,6 +43,18 @@ struct TransactionDetailView: View {
             categoryID = transaction.categoryID
             date = transaction.bookedAt
             note = transaction.note
+        }
+
+        /// Переключатель явно выбирает «Расход» или «Доход». Сохраняем только
+        /// совместимую категорию. Для возврата расходную категорию можно выбрать
+        /// после перехода к положительной сумме без нового переключения знака.
+        mutating func setExpense(_ value: Bool, categories: [FinanceCategory]) {
+            guard isExpense != value else { return }
+            isExpense = value
+            let kind: FinanceCategory.Kind = value ? .expense : .income
+            if let id = categoryID, !categories.contains(where: { $0.id == id && $0.kind == kind }) {
+                categoryID = nil
+            }
         }
 
         /// Операция с правками или `nil`, если сумма не разбирается или название пустое.
@@ -74,14 +86,16 @@ struct TransactionDetailView: View {
         /// Сумма уменьшения расходов. Без категории зачисление пока входит в доходы.
         let expenseReduction: Money?
 
-        /// Считаем по черновику, не меняя операцию или правила до сохранения.
-        init(_ item: FinanceTransaction, model: TransactionsViewModel) {
-            isCredit = item.amount.minorUnits > 0 && item.kind != .transfer
-            let kind = model.category(for: item)?.kind
-            isRefund = isCredit && (kind ?? model.review.side(of: item)) == .expense
-            expenseReduction = isCredit && kind == .expense ? item.amount : nil
-            options = item.kind == .transfer ? [] : model.pickerCategories(
-                kind: isCredit ? nil : .expense, current: item.categoryID
+        /// Пока сумма или название пусты, показываем варианты для текущего
+        /// переключателя и выбора в черновике. Итог считаем только для готовой правки.
+        init(_ item: FinanceTransaction?, model: TransactionsViewModel, draft: Draft? = nil) {
+            let current = item?.categoryID ?? draft?.categoryID
+            let kind = model.categories.first { $0.id == current }?.kind
+            isCredit = item.map { $0.amount.minorUnits > 0 && $0.kind != .transfer } ?? (draft?.isExpense == false)
+            isRefund = isCredit && (kind ?? item.flatMap { model.review.side(of: $0) }) == .expense
+            expenseReduction = isCredit && kind == .expense ? item?.amount : nil
+            options = item?.kind == .transfer ? [] : model.pickerCategories(
+                kind: isCredit ? nil : .expense, current: current
             )
         }
     }
@@ -106,17 +120,21 @@ struct TransactionDetailView: View {
             get: { draft ?? Draft(transaction) },
             set: { draft = $0 }
         )
-        let edited = binding.wrappedValue.applied(to: transaction)
+        let isExpense = Binding(
+            get: { binding.wrappedValue.isExpense },
+            set: { binding.wrappedValue.setExpense($0, categories: model.categories) }
+        )
+        let current = binding.wrappedValue
+        let edited = current.applied(to: transaction)
         let isTransfer = transaction.kind == .transfer
-        let item = edited ?? transaction
-        let choice = CategoryChoice(item, model: model)
+        let choice = CategoryChoice(edited, model: model, draft: current)
 
         Form {
             Section {
                 if isTransfer {
                     LabeledContent("Сумма") { MoneyText(transaction.amount) }
                 } else {
-                    Picker("Тип", selection: binding.isExpense) {
+                    Picker("Тип", selection: isExpense) {
                         Text("Расход").tag(true)
                         if choice.isRefund {
                             Text("Возврат").tag(false)
@@ -166,7 +184,7 @@ struct TransactionDetailView: View {
             } footer: {
                 if let amount = choice.expenseReduction {
                     Text("Возврат уменьшает расходы на \(amount.reviewAmount). В доходах эта сумма не учитывается.")
-                } else if choice.isCredit {
+                } else if choice.isCredit, edited != nil {
                     Text("Сейчас сумма входит в доходы. Чтобы учесть возврат, выбери категорию расхода.")
                 }
             }

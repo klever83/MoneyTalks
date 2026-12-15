@@ -51,13 +51,13 @@ final class TransactionsViewModel {
     }
 
     /// Без ограничения стороны доступны доходы и возвраты. Скрытая категория
-    /// остаётся только при текущем выборе, пока пользователь его не поменяет.
+    /// остаётся в списке только при совместимом типе и пока она выбрана.
     func pickerCategories(
         kind: FinanceCategory.Kind?, current: FinanceCategory.ID? = nil
     ) -> [(category: FinanceCategory, depth: Int)] {
         let hidden = FinanceCategory.hiddenIDs(categories)
         return FinanceCategory.tree(categories.filter {
-            $0.id == current || ((kind == nil || $0.kind == kind) && !hidden.contains($0.id))
+            (kind == nil || $0.kind == kind) && ($0.id == current || !hidden.contains($0.id))
         })
     }
 
@@ -132,15 +132,21 @@ final class TransactionsViewModel {
 
     /// Ручная смена категории закрепляет её за операцией. «Всегда так» предлагаем
     /// только при независимом совпадении стороны по выписке и по категории.
-    /// Без признаков возврата в выписке расходная категория действует только на эту операцию.
+    /// При зачислении без признаков возврата расходная категория действует только на эту операцию.
+    /// При смене знака на минус ещё раз исключаем доходную категорию перед записью.
     func save(_ edited: FinanceTransaction, original: FinanceTransaction) async -> AlwaysOffer? {
         var edited = edited
-        let categoryChanged = edited.categoryID != original.categoryID
-        if categoryChanged { edited.categoryLocked = true }
-        if edited.kind != .transfer {
-            edited.kind = edited.amount.isNegative ? .expense : .income
-        }
+        let categoryChanged: Bool
         do {
+            if edited.kind != .transfer {
+                if edited.amount.isNegative, !original.amount.isNegative, let id = edited.categoryID {
+                    let category = try await categoryRepository.categories().first { $0.id == id }
+                    if category?.kind != .expense { edited.categoryID = nil }
+                }
+                edited.kind = edited.amount.isNegative ? .expense : .income
+            }
+            categoryChanged = edited.categoryID != original.categoryID
+            if categoryChanged { edited.categoryLocked = true }
             try await transactionRepository.save([edited])
         } catch {
             errorMessage = String(localized: "Не удалось сохранить операцию.")

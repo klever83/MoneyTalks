@@ -122,22 +122,29 @@ public enum QuickReview {
     public struct SuggestionIndex: Sendable {
         package let sides: MerchantSides
         let history: MerchantHistory
-        /// Операции по ключу и стороне мерчанта, без удалённых и переводов.
-        let byMerchant: [UncategorizedReview.Group.ID: [FinanceTransaction]]
+        /// Операции группируем по выбору пользователя, коды — по признакам
+        /// продавца. У одной строки эти стороны могут различаться.
+        fileprivate struct Merchant {
+            var items: [FinanceTransaction] = []
+            var codes: [Int] = []
+        }
+
+        fileprivate let byMerchant: [UncategorizedReview.Group.ID: Merchant]
         /// Категории расходов по числу операций, самые частые первыми.
         let frequentExpense: [FinanceCategory.ID]
         /// Категории поступлений по числу операций, самые частые первыми.
         let frequentIncome: [FinanceCategory.ID]
 
         /// Индексируем продавцов независимо от текущего списка правил.
-        /// Типы уже назначенных категорий нужны для возвратов без пометки банка.
+        /// По типу категории распознаём возврат без пометки банка и учитываем
+        /// явный выбор дохода вопреки пометке. MCC проверяем отдельно.
         public init(
             _ transactions: [FinanceTransaction], categoryKinds: [FinanceCategory.ID: FinanceCategory.Kind] = [:]
         ) {
             let live = transactions.filter { $0.deletedAt == nil && $0.kind != .transfer }
             let sides = MerchantSides(live)
             self.sides = sides
-            var grouped: [UncategorizedReview.Group.ID: [FinanceTransaction]] = [:]
+            var grouped: [UncategorizedReview.Group.ID: Merchant] = [:]
             var expenses: [FinanceCategory.ID] = []
             var income: [FinanceCategory.ID] = []
             var history = MerchantHistory()
@@ -146,8 +153,14 @@ public enum QuickReview {
                 let key = RuleMerchantKey(item)
                 history.record(item, key: key, side: side)
                 guard let key else { continue }
-                let id: UncategorizedReview.Group.ID = side == .expense ? .merchant(key.current) : .income(key.current)
-                grouped[id, default: []].append(item)
+                func groupID(_ side: FinanceCategory.Kind) -> UncategorizedReview.Group.ID {
+                    side == .expense ? .merchant(key.current) : .income(key.current)
+                }
+                grouped[groupID(side), default: Merchant()].items.append(item)
+                if let code = item.mcc {
+                    let codeSide = MerchantHistory.compatibilitySide(of: item, categorySide: side)
+                    grouped[groupID(codeSide), default: Merchant()].codes.append(code)
+                }
                 guard let category = item.categoryID else { continue }
                 if side == .expense { expenses.append(category) } else { income.append(category) }
             }
@@ -162,12 +175,12 @@ public enum QuickReview {
         func conflicts(
             including answers: [FinanceTransaction.ID: CategoryRule]
         ) -> [UncategorizedReview.Group.ID: MerchantConflict] {
-            byMerchant.compactMapValues { items in
+            byMerchant.compactMapValues { merchant in
                 var categories = Set<FinanceCategory.ID>()
                 var unknownCode: Int?
                 var contexts = Set<CategoryRule.Context>()
                 var sharedScope: Set<CategoryRule.Context>?
-                for item in items {
+                for item in merchant.items {
                     if let id = item.categoryID {
                         categories.insert(id)
                     } else if !answers.isEmpty, UncategorizedReview.isPending(item) {
@@ -180,7 +193,8 @@ public enum QuickReview {
                             }
                         }
                     }
-                    guard let code = item.mcc else { continue }
+                }
+                for code in merchant.codes {
                     if let id = BuiltInRules.category(forMCC: code) { categories.insert(id) }
                     else { unknownCode = code }
                 }
@@ -188,7 +202,8 @@ public enum QuickReview {
                     return MerchantConflict(.categories, categories.sorted { $0.rawValue < $1.rawValue })
                 }
                 // Неизвестный MCC совместим лишь с самим собой, даже в группе со строкой без кода.
-                if let unknownCode, items.contains(where: { $0.mcc != unknownCode }) {
+                if let unknownCode, merchant.codes.contains(where: { $0 != unknownCode })
+                    || merchant.items.contains(where: { $0.mcc == nil }) {
                     return MerchantConflict(.mcc, [])
                 }
                 // По тем же счетам можно заменить правило, по части — уточнить.
@@ -231,9 +246,9 @@ public enum QuickReview {
             return result
         }
         guard let key = group.merchantKey else { return result }
-        let sameMerchant = index.byMerchant[group.isExpense ? .merchant(key) : .income(key)] ?? []
+        let merchant = index.byMerchant[group.isExpense ? .merchant(key) : .income(key)]
         add(group.ruleCategoryID)
-        let known = Dictionary(grouping: sameMerchant.compactMap(\.categoryID)) { $0 }.sorted {
+        let known = Dictionary(grouping: merchant?.items.compactMap(\.categoryID) ?? []) { $0 }.sorted {
             $0.value.count == $1.value.count ? $0.key.rawValue < $1.key.rawValue : $0.value.count > $1.value.count
         }.map(\.key)
         if let conflict = group.conflict {
@@ -248,8 +263,8 @@ public enum QuickReview {
         // 1. Тот же мерчант уже разложен в другой операции.
         known.forEach(add)
         // 2. MCC из операции, где он есть.
-        for transaction in sameMerchant {
-            add(transaction.mcc.flatMap(BuiltInRules.category(forMCC:)))
+        for code in merchant?.codes ?? [] {
+            add(BuiltInRules.category(forMCC: code))
         }
         // 3. Частые категории пользователя. На первом импорте истории может ещё не быть.
         frequent.forEach(add)

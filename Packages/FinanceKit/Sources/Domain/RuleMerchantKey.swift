@@ -214,14 +214,23 @@ public struct MerchantHistory: Sendable {
 
     public init() {}
 
-    /// У возврата без пометки банка может не сохраниться исходная покупка.
-    /// Расходная категория уже связывает такое зачисление со стороной покупок.
+    /// Ручной выбор и прямой ответ в анкете определяют сторону категории даже
+    /// вопреки пометке банка. Автоназначение не отменяет признаки возврата.
     package static func side(of item: FinanceTransaction, categoryKind: FinanceCategory.Kind) -> FinanceCategory.Kind {
-        categoryKind == .expense ? .expense : item.merchantSide
+        item.hasUserCategoryDecision ? categoryKind : compatibilitySide(of: item, categorySide: categoryKind)
+    }
+
+    /// MCC возврата остаётся признаком продавца для проверки совместимости покупок,
+    /// даже если конкретное зачисление отнесли к доходам. Для возврата без пометки
+    /// и исходной покупки сохраняем связь по расходной категории.
+    package static func compatibilitySide(
+        of item: FinanceTransaction, categorySide: FinanceCategory.Kind
+    ) -> FinanceCategory.Kind {
+        categorySide == .expense ? .expense : item.merchantSide
     }
 
     /// Общая проекция для базы, повторной раскладки и анкеты. Категорию и MCC
-    /// учитываем только под текущим ключом. У прежних форм отмечаем смену смысла,
+    /// учитываем раздельно под текущим ключом. У прежних форм отмечаем смену смысла,
     /// даже когда у разных сервисов совпадают и категория, и код.
     /// До проведения учитываем только личный выбор. Предварительное
     /// автоназначение не доказывает ни совпадение, ни конфликт.
@@ -239,9 +248,10 @@ public struct MerchantHistory: Sendable {
             }
             choices[form, default: [:]][side, default: Observations()].categories.insert(id)
             if let mcc = item.mcc {
-                choices[form, default: [:]][side, default: Observations()].codes.insert(mcc)
+                let codeSide = Self.compatibilitySide(of: item, categorySide: side)
+                choices[form, default: [:]][codeSide, default: Observations()].codes.insert(mcc)
                 if item.hasUserCategoryDecision {
-                    choices[form, default: [:]][side, default: Observations()].confirmedCodes.insert(mcc)
+                    choices[form, default: [:]][codeSide, default: Observations()].confirmedCodes.insert(mcc)
                 }
             }
         }

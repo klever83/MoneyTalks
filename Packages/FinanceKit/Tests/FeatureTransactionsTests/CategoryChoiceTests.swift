@@ -6,6 +6,150 @@ import Persistence
 import Testing
 
 extension TransactionsViewModelTests {
+    @Test("При переходе от зачисления к расходу «Зарплата» исчезает из выбора и из расчёта доходов")
+    func creditToExpense() async throws {
+        let account = try await cardAccount()
+        let salary = FinanceCategory.systemID(for: "salary")
+        let credit = imported("Возврат LUNA", account: account, minor: 500)
+        try await transactions.save([credit])
+        let observing = Task { await model.observe() }
+        defer { observing.cancel() }
+        try await waitUntil { !model.categories.isEmpty }
+        var draft = TransactionDetailView.Draft(credit)
+        draft.categoryID = salary
+        draft.amountText = ""
+        draft.setExpense(true, categories: model.categories)
+        let pending = TransactionDetailView.CategoryChoice(draft.applied(to: credit), model: model, draft: draft)
+        #expect(!pending.isCredit && pending.options.allSatisfy { $0.category.kind == .expense })
+        draft.amountText = "5"
+        let edited = try #require(draft.applied(to: credit))
+        let choice = TransactionDetailView.CategoryChoice(edited, model: model)
+        #expect(draft.categoryID == nil && edited.categoryID == nil)
+        #expect(choice.options.allSatisfy { $0.category.kind == .expense })
+        #expect(!model.pickerCategories(kind: .expense, current: salary).contains { $0.category.id == salary })
+        #expect(await model.save(edited, original: credit) == nil)
+        let saved = try #require(try await transactions.transactions(TransactionQuery()).first)
+        #expect(saved.amount == credit.amount.negated && saved.kind == .expense && saved.categoryID == nil)
+        let period = DateInterval(start: credit.bookedAt.addingTimeInterval(-60), duration: 120)
+        let analytics = GRDBAnalyticsRepository(database: database)
+        var summaries = analytics.observeSummaries([period], convertingTo: nil).makeAsyncIterator()
+        let total = try #require(try await summaries.next()?.first).incomeExpense(in: .byn)
+        #expect(total.income.isZero && total.expense == credit.amount)
+        #expect(try await rules.rules().isEmpty)
+    }
+
+    @Test("Переход к доходу не создаёт возврат, явный выбор расходной категории создаёт его без смены знака")
+    func expenseToCredit() async throws {
+        let account = try await cardAccount()
+        let purchase = imported("LUNA", account: account, minor: -500, categoryID: groceries, locked: true)
+        try await transactions.save([purchase])
+        let observing = Task { await model.observe() }
+        defer { observing.cancel() }
+        try await waitUntil { !model.categories.isEmpty }
+        var draft = TransactionDetailView.Draft(purchase)
+        draft.setExpense(false, categories: model.categories)
+        let income = try #require(draft.applied(to: purchase))
+        let choice = TransactionDetailView.CategoryChoice(income, model: model)
+        #expect(choice.isCredit && !choice.isRefund && income.categoryID == nil)
+        #expect(income.amount == purchase.amount.negated)
+        draft.categoryID = gifts
+        let refund = try #require(draft.applied(to: purchase))
+        #expect(TransactionDetailView.CategoryChoice(refund, model: model).expenseReduction == income.amount)
+        // Расходная категория возврата совместима и с обычным списанием.
+        draft.setExpense(true, categories: model.categories)
+        #expect(draft.categoryID == gifts)
+        draft.setExpense(false, categories: model.categories)
+        let salary = FinanceCategory.systemID(for: "salary")
+        draft.categoryID = salary
+        let edited = try #require(draft.applied(to: purchase))
+        let offer = try #require(await model.save(edited, original: purchase))
+        #expect(offer.side == .income && offer.category.id == salary)
+        let saved = try #require(try await transactions.transactions(TransactionQuery()).first)
+        #expect(saved.amount == income.amount && saved.kind == .income && saved.categoryID == salary)
+        #expect(saved.categoryLocked && saved.categoryEvidence == nil)
+        #expect(try await rules.rules().isEmpty)
+    }
+
+    @Test("Модель отбрасывает доходную категорию при смене знака до загрузки подписки")
+    func signedCategoryBeforeObservation() async throws {
+        let account = try await cardAccount()
+        let salary = FinanceCategory.systemID(for: "salary")
+        let original = imported("LUNA", account: account, minor: 500, categoryID: salary, locked: true)
+        try await transactions.save([original])
+        var edited = original
+        edited.amount = original.amount.negated
+        #expect(await model.save(edited, original: original) == nil)
+        let saved = try #require(try await transactions.transactions(TransactionQuery()).first)
+        #expect(saved.kind == .expense && saved.categoryID == nil && saved.amount == edited.amount)
+    }
+
+    @Test("Явный доход вместо возврата не спорит с покупками, MCC по-прежнему проверяется",
+          arguments: [nil, 5411, 5812, 9999] as [Int?])
+    func manualIncomeOverridesRefund(code: Int?) async throws {
+        let account = try await cardAccount()
+        let other = try await cardAccount()
+        let salary = FinanceCategory.systemID(for: "salary")
+        let purchase = imported("LUNA", account: account, categoryID: groceries, locked: true)
+        var marked = imported("Возврат LUNA", account: account, minor: 500)
+        marked.mcc = code
+        try await transactions.save([purchase, marked])
+        var draft = TransactionDetailView.Draft(marked)
+        draft.categoryID = salary
+        let edited = try #require(draft.applied(to: marked))
+        #expect(await model.save(edited, original: marked) == nil)
+        #expect(try await rules.rules().isEmpty)
+        let history = try await rules.merchantHistory(for: ["luna"])
+        #expect(history.categories(for: "luna", side: .expense) == [groceries])
+        #expect(history.categories(for: "luna", side: .income) == [salary])
+        let codes: Set<Int> = code.map { [$0] } ?? []
+        #expect(history.codes(for: "luna", side: .expense, onlyConfirmed: true) == codes)
+        #expect(history.codes(for: "luna", side: .income, onlyConfirmed: false).isEmpty)
+
+        let next = imported("LUNA", account: other)
+        let income = imported("LUNA", account: other, minor: 700)
+        let rows = try await transactions.transactions(TransactionQuery()) + [next, income]
+        let index = QuickReview.SuggestionIndex(rows, categoryKinds: try await rules.categoryKinds())
+        let groups = UncategorizedReview.groups(rows, index: index)
+        let expenses = try #require(groups.first { $0.isExpense })
+        let receipts = try #require(groups.first { !$0.isExpense })
+        #expect(receipts.conflict == nil && receipts.transactions == [income])
+        let incompatible = code == 5812 || code == 9999
+        #expect((expenses.conflict != nil) == incompatible)
+        #expect(expenses.conflict?.categories.contains(salary) != true)
+        if code == 5812 {
+            #expect(Set(expenses.conflict?.categories ?? []) == [groceries, FinanceCategory.systemID(for: "cafes")])
+        }
+
+        let rule = try #require(AlwaysRule.make(for: purchase, categoryID: groceries, existing: []))
+        try await rules.save(rule)
+        let categorizer = RuleBasedTransactionCategorizer(repository: rules)
+        let question = try #require(UncategorizedReview.groups(rows, rules: [rule], index: index).first { $0.isExpense })
+        #expect(question.conflict?.reason == (incompatible ? .mcc : nil))
+        #expect(question.conflict?.conflictingMCC == (incompatible ? code : nil))
+        let expected = incompatible ? nil : groceries
+        #expect(try await categorizer.categorize([next]).first?.categoryID == expected)
+        let backfill = try await categorizer.categorizeHistory(rows)
+        #expect(backfill.first { $0.id == next.id }?.categoryID == expected)
+        #expect(backfill.first { $0.id == marked.id }?.categoryID == salary)
+    }
+
+    @Test("После уточнения описания прямой ответ важнее пометки банка, срабатывание правила такого права не даёт",
+          arguments: [false, true])
+    func userChoiceInMerchantHistory(confirmed: Bool) async throws {
+        let account = try await cardAccount()
+        let salary = FinanceCategory.systemID(for: "salary")
+        let receipt = imported("LUNA", account: account, minor: 500)
+        let rule = try #require(AlwaysRule.make(for: receipt, categoryID: salary, existing: []))
+        var posted = receipt.applying(rule.evidence(userConfirmed: confirmed))
+        posted.merchantRaw = "REFUND LUNA"
+        posted.mcc = 5812
+        try await transactions.save([posted])
+        let history = try await rules.merchantHistory(for: ["luna"])
+        #expect(history.categories(for: "luna", side: .income).contains(salary) == confirmed)
+        #expect(history.codes(for: "luna", side: .expense, onlyConfirmed: false) == [5812])
+        #expect(history.codes(for: "luna", side: .expense, onlyConfirmed: true).contains(5812) == confirmed)
+    }
+
     @Test("Спорные правила LUNA видны раньше трёх частых категорий при любом порядке сохранения",
           arguments: [false, true])
     func conflictChoices(reverse: Bool) async throws {
