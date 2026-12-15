@@ -11,6 +11,14 @@ enum ReflowedStatement {
         let amount: Money
     }
 
+    private struct Posting: Hashable {
+        let name: String
+        let date: Date
+        let amount: Money
+        let original: Money?
+        let mcc: Int?
+    }
+
     private struct Entry {
         let item: FinanceTransaction
         let key: String
@@ -47,7 +55,15 @@ enum ReflowedStatement {
         else { return rows }
 
         let reserved = Set(initial)
-        var posted: [String: UUID] = [:]
+        var posted: [Posting: Set<UUID>] = [:]
+        func batches(_ row: ParsedRow) -> Set<UUID> {
+            guard !row.isPending else { return [] }
+            let key = Posting(
+                name: normalized(row.description), date: row.bookedAt, amount: row.amount,
+                original: row.originalAmount, mcc: row.mcc
+            )
+            return posted[key] ?? []
+        }
         var saved: [Position: [Entry]] = [:]
         for item in history {
             try checkCancellation?()
@@ -56,7 +72,13 @@ enum ReflowedStatement {
                   let batch = item.importBatchID, let key = item.fingerprint, existing.contains(key)
             else { continue }
             if item.deletedAt == nil && !item.isPending && reserved.contains(key) {
-                posted[key] = batch
+                // Порядковый номер ещё не выровнен по MCC. Учитываем все
+                // подтверждённые операции группы с совпавшими реквизитами.
+                let details = Posting(
+                    name: normalized(item.merchantRaw), date: item.bookedAt, amount: item.amount,
+                    original: item.originalAmount, mcc: item.mcc
+                )
+                posted[details, default: []].insert(batch)
             }
             // Не исключаем занятый номер до проверки MCC. На него могла
             // претендовать новая покупка, совпавшая со старой по отпечатку.
@@ -86,11 +108,11 @@ enum ReflowedStatement {
                 guard let after = saved[second] else { continue }
 
                 let leftItems = try candidates(
-                    before, row: from, date: source.date, posted: posted[initial[left]], checkCancellation: checkCancellation
+                    before, row: from, date: source.date, posted: batches(from), checkCancellation: checkCancellation
                 )
                 guard leftItems.present else { continue }
                 let rightItems = try candidates(
-                    after, row: to, date: target.date, posted: posted[initial[right]], checkCancellation: checkCancellation
+                    after, row: to, date: target.date, posted: batches(to), checkCancellation: checkCancellation
                 )
                 guard rightItems.present else { continue }
                 guard let original = leftItems.unique, let neighbor = rightItems.unique,
@@ -120,6 +142,26 @@ enum ReflowedStatement {
                 }
             }
         }
+        let byTail = try targetsByTail(
+            rows: rows, options: options, saved: saved, checkCancellation: checkCancellation
+        )
+        for (left, variants) in options.enumerated() where matches[left] == nil {
+            try checkCancellation?()
+            for source in variants {
+                for space in source.text.indices where source.text[space] == " " {
+                    let name = source.prefix + source.text[..<space]
+                    let amount = rows[left].originalAmount ?? rows[left].amount
+                    guard saved[Position(name: name, amount: amount)] != nil else { continue }
+                    let tail = String(source.text[source.text.index(after: space)...])
+                    guard let group = byTail[tail] else { continue }
+                    for (right, target) in group where abs(right - left) > 1 {
+                        try checkCancellation?()
+                        guard matches[right] == nil else { continue }
+                        try consider(left, right, source, target)
+                    }
+                }
+            }
+        }
         var result = rows
         for (index, pair) in matches where pair.left == index {
             if uncertain.contains(pair.left) || uncertain.contains(pair.right) {
@@ -139,6 +181,46 @@ enum ReflowedStatement {
             }
         }
         return result
+    }
+
+    /// Между двумя операциями старой выписки банк мог добавить новую.
+    /// Сопоставляем отрезанный хвост с точным началом старой детали второй
+    /// строки. Индекс по границам слов исключает полный перебор пар.
+    private static func targetsByTail(
+        rows: [ParsedRow], options: [[Detail]], saved: [Position: [Entry]],
+        checkCancellation: (() throws -> Void)?
+    ) rethrows -> [String: [(Int, Detail)]] {
+        var targets: [Position: [(Int, Detail)]] = [:]
+        for (index, variants) in options.enumerated() {
+            try checkCancellation?()
+            let row = rows[index]
+            for option in variants {
+                let key = Position(name: option.text, amount: row.originalAmount ?? row.amount)
+                targets[key, default: []].append((index, option))
+            }
+        }
+        var byTail: [String: [(Int, Detail)]] = [:]
+        for point in saved.keys {
+            try checkCancellation?()
+            let name = point.name
+            for space in name.indices where name[space] == " " {
+                let suffix = String(name[name.index(after: space)...])
+                let key = Position(name: suffix, amount: point.amount)
+                guard let group = targets[key] else { continue }
+                let prefix = name[..<space]
+                for (index, detail) in group where prefix.hasPrefix(detail.prefix) {
+                    try checkCancellation?()
+                    let tail = String(prefix.dropFirst(detail.prefix.count))
+                    byTail[tail, default: []].append((index, detail))
+                }
+            }
+        }
+        return byTail
+    }
+
+    /// Отрицательные номера помечают только восстановленные стыки.
+    static func hasReconstructedBoundary(_ row: ParsedRow) -> Bool {
+        row.previousPageBreaks.contains { $0 < 0 }
     }
 
     private static func normalized(_ value: String) -> String {
@@ -162,7 +244,7 @@ enum ReflowedStatement {
     /// передаём для вычисления ключа, новая остаётся в выписке. Архивный холд
     /// учитывается только в паре с проведением заменившей его партии.
     private static func candidates(
-        _ entries: [Entry], row: ParsedRow, date: Date, posted: UUID?,
+        _ entries: [Entry], row: ParsedRow, date: Date, posted: Set<UUID>,
         checkCancellation: (() throws -> Void)?
     ) rethrows -> (present: Bool, unique: Entry?) {
         var found: Entry?
@@ -177,13 +259,15 @@ enum ReflowedStatement {
                 new.amount = row.amount
                 new.originalAmount = row.originalAmount
                 new.isPending = row.isPending
-                new.mcc = row.mcc
+                // Изменение кода при проведении ещё не разрешает пропустить
+                // предупреждение. Окончательно проверяем MCC ниже.
+                new.mcc = nil
                 new.fingerprint = nil
                 guard HoldMatcher.sameDetails(hold: row.isPending ? new : saved, posted: row.isPending ? saved : new)
                 else { continue }
             }
             present = true
-            if saved.deletedAt != nil, posted == nil || saved.supersededByBatchID != posted { continue }
+            if saved.deletedAt != nil, saved.supersededByBatchID.map(posted.contains) != true { continue }
             guard saved.amount == row.amount, saved.originalAmount == row.originalAmount,
                   saved.postedAt == row.postedAt, saved.mcc == row.mcc else { continue }
             // После ручной правки отпечаток может относиться к прежним данным.
