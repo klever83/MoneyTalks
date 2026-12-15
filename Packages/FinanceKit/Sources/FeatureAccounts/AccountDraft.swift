@@ -34,8 +34,9 @@ struct AccountDraft {
         guard !editedName.isEmpty else { return nil }
         var balance: (from: Money, to: Money)?
         if let text = enteredBalance, !text.isEmpty {
-            guard let from = balanceAtInput, let value = AmountInput.parse(text, allowsNegative: true) else { return nil }
-            balance = (from, Money(value, currency: original.currency))
+            guard let from = balanceAtInput,
+                  let amount = AmountInput.money(text, currency: original.currency, allowsNegative: true) else { return nil }
+            balance = (from, amount)
         }
         return AccountEdit(original: original, name: editedName, kind: kind, balance: balance)
     }

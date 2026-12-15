@@ -4,6 +4,19 @@ import Testing
 
 @Suite("Money")
 struct MoneyTests {
+    @Test("Точный ввод исключает дробную копейку, потерю старших разрядов и нечисло")
+    func exactAmount() {
+        let maximum = Decimal(Int64.max) / 100
+        #expect(Money(exactly: maximum, currency: .byn)?.minorUnits == .max)
+        #expect(Money(exactly: -maximum, currency: .byn)?.minorUnits == -Int64.max)
+        #expect(Money(exactly: maximum + 0.01, currency: .byn) == nil)
+        #expect(Money(exactly: -maximum - 0.01, currency: .byn) == nil)
+        #expect(Money(exactly: 0.001, currency: .byn) == nil)
+        #expect(Money(exactly: .nan, currency: .byn) == nil)
+        #expect(Money(exactly: Decimal.greatestFiniteMagnitude, currency: .byn) == nil)
+        #expect(Money(exactly: 1, currency: Currency(code: "BYN", minorUnitDigits: -1)) == nil)
+    }
+
     @Test("Десятичное значение округляется до копеек")
     func roundsToMinorUnits() {
         #expect(Money(Decimal(string: "12.345")!, currency: .byn).minorUnits == 1235)

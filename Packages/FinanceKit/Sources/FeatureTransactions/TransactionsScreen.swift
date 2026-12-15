@@ -102,7 +102,11 @@ final class TransactionsViewModel {
 
     func addManual(_ draft: ManualTransactionDraft) async {
         guard let account = accounts.first(where: { $0.id == draft.accountID }), let value = draft.amount else { return }
-        let magnitude = Money(value < 0 ? -value : value, currency: account.currency)
+        guard let magnitude = Money(exactly: value < 0 ? -value : value, currency: account.currency),
+              !magnitude.isZero else {
+            errorMessage = AmountInput.invalidMessage
+            return
+        }
         let amount = draft.isExpense ? magnitude.negated : magnitude
         let transaction = FinanceTransaction(
             accountID: account.id,
@@ -294,8 +298,8 @@ public struct TransactionsScreen: View {
             }
             .overlay {
                 if model.transactions.isEmpty {
-                    ContentUnavailableView(
-                        "Операций пока нет",
+                    FinanceEmptyState(
+                        Text("Операций пока нет"),
                         systemImage: "list.bullet.rectangle",
                         description: Text("Импортируйте выписку или добавьте операцию вручную")
                     )
@@ -354,31 +358,20 @@ struct TransactionRow: View {
     }
 
     var body: some View {
-        HStack {
-            Image(systemName: systemImage)
-                .foregroundStyle(color)
-                .frame(width: 28)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading) {
-                Text(transaction.merchantNormalized)
-                Text(subtitle)
+        FinanceRow(
+            title: Text(transaction.merchantNormalized), detail: Text(subtitle),
+            symbol: systemImage, tint: color
+        ) {
+            MoneyText(transaction.amount)
+            if transaction.isStaleHold() {
+                Text("Давно в обработке")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            VStack(alignment: .trailing) {
-                MoneyText(transaction.amount)
-                if transaction.isStaleHold() {
-                    Text("Давно в обработке")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                } else if transaction.isPending {
-                    Text("В обработке")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
+                    .foregroundStyle(FinanceTone.debt)
+            } else if transaction.isPending {
+                Text("В обработке")
+                    .font(.caption)
+                    .foregroundStyle(FinanceTone.pending)
             }
         }
-        .accessibilityElement(children: .combine)
     }
 }

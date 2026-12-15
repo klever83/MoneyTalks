@@ -19,6 +19,40 @@ struct AccountRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
     var updatedAt: Date
     var deletedAt: Date?
 
+    /// Один и тот же диапазон для записи счёта и проверки резервной копии.
+    var hasValidAmounts: Bool {
+        (0...4).contains(currencyDigits) && Money.canStore(openingBalanceMinor)
+    }
+
+    /// Текущий остаток по всей истории счёта. SQLite переводит переполненное сложение
+    /// в REAL, а SUM может переполниться ещё до компенсирующей операции. Читаем только
+    /// целые суммы и проверяем диапазон один раз после точного сложения в Int128.
+    func currentBalance(in db: Database) throws -> Money {
+        guard hasValidAmounts else { throw MoneyError.outOfRange }
+        var total = Int128(openingBalanceMinor)
+        let amounts = try DatabaseValue.fetchCursor(db, sql: """
+            SELECT amountMinor FROM transactions
+            WHERE accountID = ? AND deletedAt IS NULL AND currencyCode = ?
+            """, arguments: [id, currencyCode])
+        while let value = try amounts.next() {
+            guard case let .int64(amount) = value.storage, Money.canStore(amount) else {
+                throw MoneyError.outOfRange
+            }
+            total += Int128(amount)
+        }
+        guard let units = Int64(exactly: total), Money.canStore(units) else { throw MoneyError.outOfRange }
+        return Money(minorUnits: units, currency: Currency(code: currencyCode, minorUnitDigits: currencyDigits))
+    }
+
+    /// Проверяем затронутые счета после всех изменений, пока запись ещё можно отменить.
+    /// Некорректный остаток другого счёта не должен мешать исправлению данных.
+    static func validateBalances(_ ids: Set<UUID>, in db: Database) throws {
+        for id in ids {
+            guard let account = try fetchOne(db, key: id), account.deletedAt == nil else { continue }
+            _ = try account.currentBalance(in: db)
+        }
+    }
+
     init(_ account: Account) {
         id = account.id.rawValue
         name = account.name
@@ -127,6 +161,12 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
     var createdAt: Date
     var updatedAt: Date
     var deletedAt: Date?
+
+    /// Проверяем обе валюты и суммы до записи или восстановления операции.
+    var hasValidAmounts: Bool {
+        (0...4).contains(currencyDigits) && (0...4).contains(originalCurrencyDigits ?? 2)
+            && Money.canStore(amountMinor) && Money.canStore(originalAmountMinor)
+    }
 
     init(_ transaction: FinanceTransaction) {
         id = transaction.id.rawValue
@@ -323,6 +363,11 @@ struct ImportBatchRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
     var appliedOpeningBalanceMinor: Int64?
     var createdAccount: Bool
     var rolledBackAt: Date?
+
+    /// Оба остатка остаются в копии даже после отката партии.
+    var hasValidAmounts: Bool {
+        Money.canStore(previousOpeningBalanceMinor) && Money.canStore(appliedOpeningBalanceMinor)
+    }
 
     init(_ batch: ImportBatch) {
         id = batch.id

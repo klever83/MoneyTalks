@@ -175,6 +175,7 @@ struct HoldMatcherTests {
     @Test("Канал в любом из описаний требует отпечатка даже при разнице в один пробел", arguments: [
         ("MOBILEBANK", "MOBILE BANK"),
         ("Оплатакартой INTERNET 123", "Оплата картой INTERNET 123"),
+        ("Комиссия: Оплатакартой SMS 123", "Комиссия: Оплата картой SMS 123"),
     ])
     func channelWhitespace(joined: String, spaced: String) {
         var compact = transaction(-700, joined, pending: true)
@@ -183,6 +184,64 @@ struct HoldMatcherTests {
         var channel = transaction(-700, spaced, pending: true)
         channel.mcc = 6011
         #expect(!HoldMatcher.matches(hold: channel, posted: transaction(-700, joined, days: 1)))
+    }
+
+    @Test("Комиссия за канал требует исходного отпечатка даже при совпадающих реквизитах", arguments: [
+        "Комиссия: MOBILE BANK", "Комиссия за INTERNET BANK 456", "Оплата комиссии за МОБИЛЬНЫЙ БАНК",
+        "Fee: MOBILE BANK", "Commission: INTERNET BANK", "Комиссия: BANK CARD PAYMENT KAZ ALMATY INTERNET 123",
+        "Fee: Оплата картой GEO TBILISI SMS 123", "Commission: KAZ ALMATY INTERNET 123",
+        "Retail KAZ ALMATY Commission: SMS 123", "Оплата картой Fee: INTERNET 123",
+        "BANK CARD PAYMENT GEO TBILISI Комиссия: SMS 456", "Оплата комиссии: KAZ ALMATY INTERNET 123",
+        "Комиссия: Оплата картой GEO TBILISI SMS 123", "Commission: MOB ILE BANK",
+        "Оплата комиссии за — GEO TBILISI SMS 123", "Commission: MOBILE BANK P2P NO FEE",
+    ], [-700, 700] as [Int64])
+    func feeChannel(_ name: String, amount: Int64) {
+        for code: Int? in [nil, 5812, 6011] {
+            var hold = transaction(amount, name, pending: true, fingerprint: "ph:hold")
+            hold.note = "Только для выбранной комиссии"
+            hold.mcc = code
+            let other = transaction(amount, name, days: 1, fingerprint: "h:next")
+            #expect(CashWithdrawals.isFee(name))
+            #expect(HoldMatcher.isChannel(hold))
+            #expect(HoldMatcher.isChannel(hold, key: MerchantNormalizer.key(name)))
+            #expect(HoldMatcher.sameDetails(hold: hold, posted: other))
+            #expect(!HoldMatcher.matches(hold: hold, posted: other))
+            let forward = HoldMatcher.resolve(new: [other], existing: [hold], statementFingerprints: [], period: nil)
+            let reverse = HoldMatcher.resolve(new: [hold], existing: [other], statementFingerprints: [], period: nil)
+            let partial = HoldMatcher.resolve(
+                new: [other], existing: [hold], statementFingerprints: [], period: nil, incomplete: true
+            )
+            #expect(forward.replaced.isEmpty && reverse.alreadyPosted.isEmpty && partial.deferred.isEmpty)
+            var exact = transaction(amount, name, fingerprint: "h:hold")
+            let matched = HoldMatcher.resolve(new: [exact], existing: [hold], statementFingerprints: [], period: nil)
+            matched.applyDecisions(to: &exact)
+            #expect(exact.note == hold.note)
+            if code != nil {
+                exact.mcc = 5411
+                #expect(!HoldMatcher.matches(hold: hold, posted: exact))
+            }
+        }
+    }
+
+    @Test("Комиссия за услугу конкретного банка сама по себе не означает платёжный канал",
+          arguments: ["Комиссия: БАНК NOVA", "Fee: LUNA BANK", "Commission: NOVA INTERNET"])
+    func feeForMerchant(_ name: String) {
+        let hold = transaction(-700, name, pending: true)
+        #expect(!HoldMatcher.isChannel(hold))
+        #expect(HoldMatcher.matches(hold: hold, posted: transaction(-700, name, days: 1)))
+    }
+
+    @Test("Пометка об отсутствии комиссии не мешает узнать канал и перевод на свою карту",
+          arguments: ["NO FEE", "NO   FEE:", "No Commission:", "NO   COMMISSION :"])
+    func channelWithoutFee(_ marker: String) {
+        let name = "\(marker) MOBILE BANK перевод на свою карту"
+        let debit = transaction(-700, name)
+        var credit = transaction(700, "Перевод между своими счетами")
+        credit.accountID = Account.ID()
+        #expect(!CashWithdrawals.isFee(name) && !RuleMerchantDescription(debit).isSeparateFee)
+        #expect(OwnTransfers.matches(debit))
+        #expect(TransferMatcher.pairs(in: [debit, credit]).count == 1)
+        #expect(HoldMatcher.isChannel(debit))
     }
 
     @Test("Снятие без ключа магазина сопоставляется по MCC или по признаку банкомата в описании")

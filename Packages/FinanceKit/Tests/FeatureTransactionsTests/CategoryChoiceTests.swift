@@ -6,8 +6,9 @@ import Persistence
 import Testing
 
 extension TransactionsViewModelTests {
-    @Test("При переходе от зачисления к расходу «Зарплата» исчезает из выбора и из расчёта доходов")
-    func creditToExpense() async throws {
+    @Test("При переходе от зачисления к расходу «Зарплата» исчезает из выбора и из расчёта доходов",
+          arguments: ["", "5,001", "184467440737095516.17"])
+    func creditToExpense(invalidAmount: String) async throws {
         let account = try await cardAccount()
         let salary = FinanceCategory.systemID(for: "salary")
         let credit = imported("Возврат LUNA", account: account, minor: 500)
@@ -17,9 +18,11 @@ extension TransactionsViewModelTests {
         try await waitUntil { !model.categories.isEmpty }
         var draft = TransactionDetailView.Draft(credit)
         draft.categoryID = salary
-        draft.amountText = ""
+        draft.amountText = invalidAmount
         draft.setExpense(true, categories: model.categories)
-        let pending = TransactionDetailView.CategoryChoice(draft.applied(to: credit), model: model, draft: draft)
+        let invalid = draft.applied(to: credit)
+        #expect(invalid == nil && draft.categoryID == nil)
+        let pending = TransactionDetailView.CategoryChoice(invalid, model: model, draft: draft)
         #expect(!pending.isCredit && pending.options.allSatisfy { $0.category.kind == .expense })
         draft.amountText = "5"
         let edited = try #require(draft.applied(to: credit))
@@ -140,6 +143,46 @@ extension TransactionsViewModelTests {
         let backfill = try await categorizer.categorizeHistory(rows)
         #expect(backfill.first { $0.id == next.id }?.categoryID == expected)
         #expect(backfill.first { $0.id == marked.id }?.categoryID == salary)
+    }
+
+    @Test("После правки возврата без ключа MCC холда ограничивает только перенос в другой банк",
+          arguments: [5411, 5812, 9999])
+    func postedRefundWithoutKey(code: Int) async throws {
+        let account = try await cardAccount()
+        let other = try await cardAccount()
+        let salary = FinanceCategory.systemID(for: "salary")
+        var posted = imported("REFUND ATM LUNA", account: account, minor: 500, categoryID: groceries, locked: true)
+        posted.retainHoldMCC(code)
+        // Без MCC проведения описание похоже на снятие. Учить по нему нельзя.
+        #expect(AlwaysRule.merchantKey(for: posted) == nil)
+        try await transactions.save([posted])
+        var draft = TransactionDetailView.Draft(posted)
+        draft.categoryID = salary
+        let edited = try #require(draft.applied(to: posted))
+        #expect(await model.save(edited, original: posted) == nil)
+        let saved = try #require(try await transactions.transactions(TransactionQuery()).first)
+        #expect(saved.categoryID == salary && saved.categoryLocked && saved.amount == posted.amount)
+        #expect(saved.mcc == nil && saved.historyMCC == code)
+        let history = try await rules.merchantHistory(for: ["luna"])
+        #expect(history.categories(for: "luna", side: .income) == [salary])
+        #expect(history.categories(for: "luna", side: .expense).isEmpty)
+        #expect(history.codes(for: "luna", side: .expense, onlyConfirmed: true) == [code])
+
+        let local = imported("LUNA", account: account)
+        let next = imported("LUNA", account: other)
+        let rule = try #require(AlwaysRule.make(for: local, categoryID: groceries, existing: []))
+        try await rules.save(rule)
+        let engine = RuleBasedTransactionCategorizer(repository: rules)
+        let expected = code == 5411 ? groceries : nil
+        let results = try await engine.categorize([local, next])
+        #expect(results.map(\.categoryID) == [groceries, expected])
+        let rows = [saved, next]
+        let index = QuickReview.SuggestionIndex(rows, categoryKinds: try await rules.categoryKinds())
+        let group = try #require(UncategorizedReview.groups(rows, rules: [rule], index: index).first)
+        #expect(group.conflict?.reason == (code == 5411 ? nil : .mcc))
+        #expect(group.conflict?.conflictingMCC == (code == 5411 ? nil : code))
+        let backfill = try await engine.categorizeHistory(rows)
+        #expect(backfill.map(\.categoryID) == [salary, expected])
     }
 
     @Test("После ручного выбора дохода только MCC из выписки даёт подсказку для покупки без конфликта",

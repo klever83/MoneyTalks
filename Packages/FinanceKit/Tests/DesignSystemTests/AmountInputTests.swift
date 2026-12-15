@@ -1,4 +1,5 @@
 import DesignSystem
+import Domain
 import Foundation
 import Testing
 
@@ -12,6 +13,29 @@ struct AmountInputTests {
         #expect(AmountInput.parse(",5") == Decimal(string: "0.5"))
         #expect(AmountInput.parse("1.234") == nil)
         #expect(AmountInput.parse("") == nil)
+    }
+
+    @Test("Знак не теряется при вставке чисел у границы копеек")
+    func exactRange() {
+        let maximum = Decimal(Int64.max) / 100
+        #expect(AmountInput.parse("92 233 720 368 547 758,07") == maximum)
+        #expect(AmountInput.parse("−92233720368547758,07", allowsNegative: true) == -maximum)
+        for text in ["92233720368547758,08", "184467440737095516.17", String(repeating: "9", count: 100)] {
+            #expect(AmountInput.parse(text) == nil)
+            #expect(AmountInput.parse("-" + text, allowsNegative: true) == nil)
+        }
+    }
+
+    @Test("Сумма должна помещаться в точность выбранной валюты")
+    func currencyDigits() {
+        let noFraction = Currency(code: "JPY", minorUnitDigits: 0)
+        let thousandths = Currency(code: "KWD", minorUnitDigits: 3)
+        #expect(AmountInput.parse("0,1", currency: noFraction) == nil)
+        #expect(AmountInput.parse("30", currency: noFraction) == 30)
+        #expect(AmountInput.parse("0,100") == nil)
+        #expect(AmountInput.money("0,001", currency: thousandths)?.minorUnits == 1)
+        #expect(AmountInput.parse("9223372036854775.808", currency: thousandths) == nil)
+        #expect(AmountInput.parse("1٢") == nil)
     }
 
     @Test("Минус только там, где он разрешён")

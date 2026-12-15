@@ -98,7 +98,11 @@ final class AccountsViewModel {
 
     /// Новый счёт: введённый остаток становится начальным, операций у счёта ещё нет.
     func add(name: String, kind: Account.Kind, currency: Currency, balance: Decimal?) async {
-        let opening = balance.map { Money($0, currency: currency) }
+        let opening = balance.flatMap { Money(exactly: $0, currency: currency) }
+        guard balance == nil || opening != nil else {
+            errorMessage = AmountInput.invalidMessage
+            return
+        }
         do {
             try await repository.save(Account(name: name, kind: kind, currency: currency, openingBalance: opening))
         } catch {
@@ -123,6 +127,9 @@ final class AccountsViewModel {
             return true
         } catch AccountEditError.changed {
             errorMessage = String(localized: "Данные счёта изменились. Проверьте их перед сохранением.")
+            return false
+        } catch MoneyError.outOfRange {
+            errorMessage = String(localized: "Начальный остаток с учётом операций слишком велик. Проверьте сумму.")
             return false
         } catch MoneyError.currencyMismatch(let first, let second) {
             errorMessage = String(localized: "Валюты не совпадают (\(first.code) и \(second.code)). Проверьте остаток по счёту.")
@@ -249,8 +256,8 @@ public struct AccountsScreen: View {
                 if deletionRequest != nil || (model.accountState == .loading && !model.balanceReadFailed) {
                     ProgressView()
                 } else if model.accountState == .ready && model.accounts.isEmpty && !model.balanceReadFailed {
-                    ContentUnavailableView(
-                        "Нет счетов",
+                    FinanceEmptyState(
+                        Text("Нет счетов"),
                         systemImage: "creditcard",
                         description: Text("Добавьте карту, счёт или наличные")
                     )
@@ -324,7 +331,7 @@ public struct AccountsScreen: View {
     private func totalsSection(_ summary: BalanceSummary) -> some View {
         Section("Итого") {
             if let overall = summary.overall {
-                LabeledContent("Общий баланс") { BalanceText(balance: overall) }
+                LabeledContent("Общий баланс") { MoneyText(overall, role: .balance) }
                     .font(.headline)
             } else if !summary.missingRates.isEmpty {
                 if rates.isLoading(summary.missingRates) {
@@ -341,7 +348,7 @@ public struct AccountsScreen: View {
             }
             if summary.totals.count > 1 || summary.totals.first != summary.overall {
                 ForEach(summary.totals, id: \.currency) { total in
-                    LabeledContent(total.currency.code) { BalanceText(balance: total) }
+                    LabeledContent(total.currency.code) { MoneyText(total, role: .balance) }
                 }
             }
         }
@@ -370,40 +377,22 @@ private struct AccountReadRetry: View {
     }
 }
 
-/// Остаток без «доходного» цвета: положительный остаток — не доход. Отрицательный выделяется.
-private struct BalanceText: View {
-    let balance: Money
-
-    var body: some View {
-        Text(balance.formatted())
-            .monospacedDigit()
-            .foregroundStyle(balance.isNegative ? Color.red : Color.primary)
-    }
-}
-
+/// На загрузке и при ошибке показываем валюту счёта. Нулевой баланс должен
+/// означать известный остаток, а не отсутствие данных.
 private struct AccountRow: View {
     let account: Account
     let balance: Money?
 
     var body: some View {
-        Label {
-            HStack {
-                VStack(alignment: .leading) {
-                    Text(account.name)
-                    Text(account.kind.title)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if let balance {
-                    BalanceText(balance: balance)
-                } else {
-                    Text(account.currency.code)
-                        .foregroundStyle(.secondary)
-                }
+        FinanceRow(
+            title: Text(account.name), detail: Text(account.kind.title),
+            symbol: account.kind.systemImage, tint: .primary
+        ) {
+            if let balance {
+                MoneyText(balance, role: .balance)
+            } else {
+                Text(account.currency.code).foregroundStyle(.secondary)
             }
-        } icon: {
-            Image(systemName: account.kind.systemImage)
         }
     }
 }
@@ -433,7 +422,7 @@ private struct AddAccountForm: View {
     let onSave: (String, Account.Kind, Currency, Decimal?) -> Void
 
     private var balance: Decimal? {
-        AmountInput.parse(balanceText, allowsNegative: true)
+        AmountInput.parse(balanceText, allowsNegative: true, currency: currency)
     }
 
     private var canSave: Bool {
@@ -456,6 +445,9 @@ private struct AddAccountForm: View {
                 }
                 Section {
                     BalanceField(title: "Остаток", text: $balanceText)
+                    if !balanceText.isEmpty && balance == nil {
+                        Text(AmountInput.invalidMessage).foregroundStyle(.red)
+                    }
                 } footer: {
                     Text("Сколько сейчас на счёте. Можно оставить пустым и задать позже.")
                 }
@@ -467,6 +459,7 @@ private struct AddAccountForm: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Сохранить") {
+                        guard canSave else { return }
                         onSave(name.trimmingCharacters(in: .whitespaces), kind, currency, balance)
                         dismiss()
                     }
@@ -519,6 +512,10 @@ private struct EditAccountForm: View {
                 Section {
                     BalanceField(title: "Текущий остаток", text: balanceText)
                         .disabled(knownBalance == nil)
+                    if let text = draft.enteredBalance, !text.isEmpty,
+                       AmountInput.money(text, currency: draft.original.currency, allowsNegative: true) == nil {
+                        Text(AmountInput.invalidMessage).foregroundStyle(.red)
+                    }
                     if model.accountState == .failed || model.balanceReadFailed {
                         AccountReadRetry(model: model)
                     } else if model.accountState == .ready && current == nil {
@@ -534,7 +531,7 @@ private struct EditAccountForm: View {
                     Section("Данные счёта изменились. Проверьте их перед сохранением.") {
                         LabeledContent("Название", value: current.name)
                         LabeledContent("Тип") { Text(current.kind.title) }
-                        LabeledContent("Текущий остаток") { BalanceText(balance: knownBalance) }
+                        LabeledContent("Текущий остаток") { MoneyText(knownBalance, role: .balance) }
                         Button("Оставить мои правки") {
                             draft.keepChanges(over: current, balance: knownBalance)
                         }

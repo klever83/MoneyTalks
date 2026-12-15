@@ -46,11 +46,12 @@ public enum HoldMatcher {
         }
     }
 
-    /// Распознаёт канал в исходной строке и после отделения заголовка.
+    /// Общая проверка для холдов и обеих версий описания на стыке страниц.
+    /// Сверяем также канал за пометкой комиссии, хотя сама комиссия не обучает правило.
     /// Для перевода и снятия наличных ключ обучения пуст. Если ключ уже вычислен,
     /// передаём именно результат MerchantNormalizer.key для исходного описания.
     static func isChannel(_ item: FinanceTransaction, key: String? = nil) -> Bool {
-        if case .channel = RuleMerchantDescription(item).identity(originalKey: key) { return true }
+        if case .channel = RuleMerchantDescription(item).identity(for: .holdMatching, originalKey: key) { return true }
         return false
     }
 

@@ -259,6 +259,76 @@ extension CategoryEvidenceTests {
         #expect(final.first { $0.id == saved.id } == before.first { $0.id == saved.id })
     }
 
+    @Test("Ограничение с холда не исчезает при распознавании наличных, взноса или своего счёта", arguments: [
+        ("ATM LUNA", "LUNA", false), ("BANK CARD PAYMENT ATM LUNA", "LUNA", false),
+        ("LUNA на свою карту", "LUNA СВОЮ", false),
+        ("CREDIT ATM LUNA", "LUNA", true), ("PST 123 LUNA", "PST LUNA", true),
+        ("CASH-IN 123 LUNA", "IN LUNA", true), ("REFUND ATM LUNA", "LUNA", true),
+    ], [false, true])
+    func postedContext(row: (String, String, Bool), reverse: Bool) async throws {
+        let (raw, name, credit) = row
+        let db = try AppDatabase.inMemory()
+        let other = Account(name: "Другой банк", kind: .card, currency: .byn)
+        let rules = GRDBCategoryRuleRepository(database: db)
+        let transactions = GRDBTransactionRepository(database: db)
+        let engine = RuleBasedTransactionCategorizer(repository: rules)
+        let isIncome = credit && !raw.hasPrefix("REFUND")
+        let category = isIncome ? FinanceCategory.systemID(for: "salary") : gifts
+        var hold = purchase(raw)
+        hold.accountID = reverse ? other.id : card.id
+        if credit {
+            hold.amount = Money(minorUnits: 100, currency: .byn)
+            hold.kind = .income
+        }
+        hold.mcc = 5812
+        hold.isPending = true
+        var target = purchase(name)
+        target.accountID = reverse ? card.id : other.id
+        if isIncome {
+            target.amount = hold.amount
+            target.kind = .income
+        }
+        let key = try #require(AlwaysRule.merchantKey(for: hold))
+        try #require(AlwaysRule.merchantKey(for: target) == key)
+        var posted = hold
+        posted.isPending = false
+        posted.mcc = nil
+        posted.categoryID = category
+        posted.categoryLocked = true
+        posted.retainHoldMCC(5812)
+        #expect(AlwaysRule.merchantKey(for: posted) == nil)
+        #expect(posted.mcc == nil && posted.historyMCC == 5812)
+        try await GRDBImportRepository(database: db).commitImport(
+            accounts: [card, other], transactions: [posted], links: []
+        )
+        let legacy = CategoryRule(conditions: [.merchantKey(key)], categoryID: category, origin: .user)
+        var source = target
+        source.accountID = hold.accountID
+        let modern = try #require(AlwaysRule.make(for: source, categoryID: category, existing: []))
+        let kinds = try await rules.categoryKinds()
+        for rule in [legacy, modern] {
+            try await rules.save(rule)
+            #expect(try await engine.categorize([target]) == [target])
+            let items = reverse ? [target, posted] : [posted, target]
+            #expect(try await engine.categorizeHistory(items) == items)
+            let index = QuickReview.SuggestionIndex(items, categoryKinds: kinds)
+            let group = try #require(UncategorizedReview.groups(items, rules: [rule], index: index).first)
+            #expect(group.conflict?.reason == .mcc && group.conflict?.conflictingMCC == 5812)
+            #expect(AlwaysRule.affected(by: rule, in: items, categoryKinds: kinds).isEmpty)
+            try await rules.delete(rule.id)
+        }
+        try await rules.save(legacy)
+        try await transactions.save([target])
+        let before = try await transactions.transactions(TransactionQuery())
+        let sourceRow = try #require(before.first { $0.id == posted.id })
+        let futureRow = try #require(before.first { $0.id == target.id })
+        #expect(before.count == 2 && futureRow.categoryID == nil)
+        #expect(sourceRow.mcc == nil && sourceRow.confirmedHoldMCC == 5812 && sourceRow.categoryID == category)
+        #expect(try await rules.rules() == [legacy])
+        #expect(try await CategoryBackfill.run(transactions: transactions, categorizer: engine) == 0)
+        #expect(Set(try await transactions.transactions(TransactionQuery())) == Set(before))
+    }
+
     @Test("Восстановленное правило LUNA не переносит исключение для MCC кафе в банк без кода",
           arguments: [false, true], [false, true])
     func legacySourceMCC(scoped: Bool, pending: Bool) async throws {

@@ -198,6 +198,45 @@ struct StatementWrapTests {
         #expect(ImportDeduplicator.split(statement.rows, accountID: account, existing: Set(current)).new.isEmpty)
     }
 
+    @Test("Беларусбанк: исправление остатка требует исходных отпечатков всех строк PDF",
+          arguments: [Variant.comma, .pageWrap])
+    func belarusbankOpeningRepeat(_ variant: Variant) throws {
+        let file = try parse(fixture(.belarusbank, variant), bank: .belarusbank)
+        try #require(file.warnings.isEmpty && file.rows.count == 3)
+        let bank = BankParsersBY.belarusbank
+        try #require(!bank.hasOverlappingFormats)
+        // Прежний импорт прочитал операции, но пропустил остатки. При переносе
+        // между страницами он также относил хвост описания к следующей строке.
+        var old = file
+        old.openingBalance = nil
+        old.closingBalance = nil
+        for index in old.rows.indices {
+            if let previous = file.rows[index].previousPageDescription { old.rows[index].description = previous }
+        }
+        let card = ImportPlanner.proposedAccount(for: old, bank: bank)
+        let saved = ImportPlanner.plan(
+            statement: old, bank: bank, account: card, isNewAccount: true, existingFingerprints: [],
+            existingAccounts: [], earliestTransactionDate: nil, recentTransactions: [], walletName: "Наличные"
+        ).newTransactions
+        let previous = Set(saved.compactMap(\.fingerprint))
+        var plan = ImportPlanner.plan(
+            statement: file, bank: bank, account: card, isNewAccount: false, existingFingerprints: previous,
+            existingAccounts: [card], earliestTransactionDate: saved.map(\.bookedAt).min(),
+            recentTransactions: [], accountTransactions: saved, walletName: "Наличные"
+        )
+        let keys = ImportDeduplicator.fingerprints(for: file.rows, accountID: card.id)
+        #expect(plan.statementFingerprints == Set(keys) && keys.count == 3)
+        #expect(plan.duplicates == 3 && !plan.hasChanges && plan.accountsToSave.isEmpty)
+        let exact = variant == .comma
+        #expect((previous == Set(keys)) == exact)
+        #expect(plan.onlyOpeningBalance == exact)
+        let turnover = saved.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(plan.account.openingBalance.minorUnits + turnover == 1_232)
+        plan.useProposedOpeningBalance(true)
+        #expect(plan.account.openingBalance.minorUnits + turnover == (exact ? 11_232 : 1_232))
+        #expect(plan.hasChanges == exact && plan.transactionsToSave.isEmpty)
+    }
+
     @Test("Альфа: разрыв маркера возврата меняет дату, но не создаёт дубли при обновлении")
     func previousVersionCardDate() throws {
         var pdf = fixture(.alfabank, .pageWrap)
@@ -368,6 +407,12 @@ struct StatementWrapTests {
         ("PART-EAST", "BANK CARD PAYMENT KAZ ALMATY INTE RNET 123", nil),
         ("PART-EAST", "GEO TBILISI SMS 123", nil),
         ("Оплата через МОБИЛЬНЫЙ", "БАНК 456", nil),
+        ("Комиссия: MOBILE", "BANK 456", nil),
+        ("Commission: INTERNET", "BANK 456", nil),
+        ("Fee: МОБИЛЬНЫЙ", "БАНК 456", nil),
+        ("MINSK", "Комиссия: MOBILE BANK", nil),
+        ("MINSK", "Оплата комиссии за KAZ ALMATY INTERNET 123", nil),
+        ("Commission: BANK CARD PAYMENT", "KAZ ALMATY INTE RNET 123", nil),
         ("MINSK", "MOB ILE BANK", "MINSK MOBILE BANK"),
         ("MINSK", "Оплатакартой INTERNET 123", "MINSK Оплата картой INTERNET 123"),
         ("MINSK", "MOBI  LE BANK", nil),
@@ -384,8 +429,10 @@ struct StatementWrapTests {
 
     @Test("При переоценке даже прежняя пометка канала запрещает неточную замену", arguments: [false, true])
     func previousOnlyChannel(incomingHold: Bool) throws {
-        try checkChannel(prefix: "Оплата через МОБИЛЬНЫЙ", incomingHold: incomingHold, exchanged: true,
-                         name: "БАНК 456", savedName: "БАНК 456", code: nil, locked: true)
+        for (prefix, name) in [("Оплата через МОБИЛЬНЫЙ", "БАНК 456"), ("Комиссия: MOBILE", "BANK 456")] {
+            try checkChannel(prefix: prefix, incomingHold: incomingHold, exchanged: true,
+                             name: name, savedName: name, code: nil, locked: true)
+        }
     }
 
     @Test("Название услуги и часть банковского бренда не образуют платёжный канал", arguments: [
@@ -469,7 +516,17 @@ struct StatementWrapTests {
         }
     }
 
-    private func checkExactChannelTwins(seconds: Int, reverse: Bool, incoming: String, saved: String) throws {
+    @Test("Одинаковые комиссии с точными отпечатками сохраняют свои заметки без создания наличных",
+          arguments: [0, 60], [false, true])
+    func exactFeeTwins(seconds: Int, reverse: Bool) throws {
+        for name in ["Комиссия: MOBILE BANK", "Commission: INTERNET BANK", "Fee: SMS BANK"] {
+            try checkExactChannelTwins(seconds: seconds, reverse: reverse, incoming: name, saved: name, fee: true)
+        }
+    }
+
+    private func checkExactChannelTwins(
+        seconds: Int, reverse: Bool, incoming: String, saved: String, fee: Bool = false
+    ) throws {
         var file = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
         let bank = BankParsersBY.bnb
         let account = ImportPlanner.proposedAccount(for: file, bank: bank)
@@ -508,7 +565,8 @@ struct StatementWrapTests {
         #expect(plan.statement.warnings.isEmpty)
         #expect(plan.newTransactions.map(\.note) == (reverse ? [] : ["Запись 2", "Запись 3"]))
         #expect(plan.replacedHolds.count == (reverse ? 0 : 2))
-        #expect(plan.walletTransactions.map(\.amount) == (reverse ? [] : Array(repeating: Money(10, currency: Currency(code: "EUR")), count: 2)))
+        let cash = Array(repeating: Money(10, currency: Currency(code: "EUR")), count: 2)
+        #expect(plan.walletTransactions.map(\.amount) == (reverse || fee ? [] : cash))
     }
 
     @Test("Пропуск зачисления прежним парсером не мешает проведению соседнего холда",

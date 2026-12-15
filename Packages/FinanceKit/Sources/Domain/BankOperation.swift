@@ -34,24 +34,43 @@ package extension FinanceTransaction {
 
 /// Общие признаки для импорта и применения правил к ранее загруженным операциям.
 package enum BankOperation {
-    /// Отдельная строка комиссии Белинвестбанка содержит и название самой покупки.
-    package static func isSeparateFee(_ transaction: FinanceTransaction) -> Bool {
-        guard transaction.amount.isNegative else { return false }
-        let text = transaction.merchantRaw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        return text.contains(/^(?:КОМИССИЯ(?:\s*:|\s+ЗА\b)|ОПЛАТА КОМИССИИ\b)/)
+    /// В отдельной строке комиссии различаем метку для категории и описание
+    /// самого платежа для сверки холдов. Перед меткой допустимы только служебные
+    /// слова и место операции. У английской метки обязательно двоеточие.
+    static func separateFee(in raw: String) -> (marker: String, payment: String)? {
+        let pattern = /(?i)\b(комиссия(?:\s*:|\s+за\b)|оплата\s+комиссии\b(?:\s+за\b)?|(?:fee|commission)\s*:)/
+        guard let match = raw.firstMatch(of: pattern) else { return nil }
+        let prefix = String(raw[..<match.range.lowerBound])
+        if !prefix.isEmpty {
+            guard !prefix.contains(/(?i)\bno\s*$/), MerchantNormalizer.isPaymentContext(prefix) else { return nil }
+        }
+        let label = match.1.uppercased()
+        let marker: String
+        if label.hasPrefix("ОПЛАТА") { marker = "ОПЛАТА КОМИССИИ" }
+        else if label.hasPrefix("КОМИССИЯ") { marker = "КОМИССИЯ" }
+        else { marker = label.hasPrefix("FEE") ? "FEE:" : "COMMISSION:" }
+        // Разделитель после «Оплата комиссии» не должен заслонить начальный код страны.
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":–—-"))
+        let payment = raw[match.range.upperBound...].trimmingCharacters(in: separators)
+        return (marker, payment)
     }
 
     /// MCC выдачи наличных: в отделении банка и в банкомате.
     static let cashMCC: Set<Int> = [6010, 6011]
 
-    /// Операция с наличными: по MCC или по типу операции в описании банка.
-    /// Комиссия за снятие или перевод — расход, а не сама операция, даже с MCC банкомата.
-    /// «NO FEE» в описании P2P Приорбанка значит обратное и комиссией не считается.
+    /// Признак комиссии исключает автоматическую пару перевода или снятия
+    /// даже с MCC банкомата. Для категории отдельно проверяем метку и знак суммы.
+    /// «NO FEE» и «NO COMMISSION» исключаем до поиска меток, сохраняя
+    /// остальной текст на случай отдельной комиссии за такой платёж.
     package static func isFee(_ text: String) -> Bool {
-        let lowered = text.lowercased().replacingOccurrences(of: "no fee", with: "")
-        return lowered.contains("комисс") || lowered.contains(/\bплата за\b/) || lowered.contains(/\bfee\b/)
+        let lowered = text.lowercased()
+        if lowered.contains("комисс") || lowered.contains(/\bплата\s+за\b/) { return true }
+        guard lowered.contains("fee") || lowered.contains("commission") else { return false }
+        let remaining = lowered.replacing(/\bno\s+(?:fee|commission)\b/, with: "")
+        return remaining.contains(/\bfee\b|\bcommission\s*:/)
     }
 
+    /// Определяет операции с наличными по MCC, а при его отсутствии по описанию банка.
     package static func isCashOperation(_ transaction: FinanceTransaction) -> Bool {
         if isFee(transaction.merchantRaw) { return false }
         // MCC точнее текста: с кодом покупки («ATM SHOP», магазин «PST 1») это не наличные.
