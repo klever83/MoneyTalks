@@ -142,7 +142,7 @@ final class UncategorizedViewModel {
             errorMessage = String(localized: "Операции изменились. Откройте список заново.")
             return false
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось сохранить результаты разбора операций.")
             return false
         }
     }
@@ -158,7 +158,7 @@ final class UncategorizedViewModel {
                 receive(items)
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось загрузить операции.")
         }
     }
 
@@ -204,7 +204,7 @@ final class UncategorizedViewModel {
                 rule: assignment.rule, checking: group.supportingPurchases
             )
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось загрузить правила категорий.")
             return false
         }
     }

@@ -102,7 +102,7 @@ final class AccountsViewModel {
         do {
             try await repository.save(Account(name: name, kind: kind, currency: currency, openingBalance: opening))
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось сохранить счёт.")
         }
     }
 
@@ -124,8 +124,11 @@ final class AccountsViewModel {
         } catch AccountEditError.changed {
             errorMessage = String(localized: "Данные счёта изменились. Проверьте их перед сохранением.")
             return false
+        } catch MoneyError.currencyMismatch(let first, let second) {
+            errorMessage = String(localized: "Валюты не совпадают (\(first.code) и \(second.code)). Проверьте остаток по счёту.")
+            return false
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось сохранить счёт.")
             return false
         }
     }
@@ -156,11 +159,13 @@ final class AccountsViewModel {
         }
     }
 
+    /// Устаревший снимок требует повторной проверки данных. В остальных случаях
+    /// не показываем технический текст ошибки хранилища.
     private func reportDeletionError(_ error: any Error) {
         if error is AccountEditError {
             errorMessage = String(localized: "Не удалось удалить счёт. Проверьте актуальные данные и повторите попытку.")
         } else {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось удалить счёт.")
         }
     }
 
@@ -295,7 +300,9 @@ public struct AccountsScreen: View {
                 do {
                     try await rates.observe(summary.requiredRates)
                 } catch {
-                    if !Task.isCancelled { model.errorMessage = error.localizedDescription }
+                    if !Task.isCancelled {
+                        model.errorMessage = String(localized: "Не удалось загрузить курсы валют.")
+                    }
                 }
             }
         }

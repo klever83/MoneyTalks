@@ -76,7 +76,7 @@ final class TransactionsViewModel {
                 transactions = items
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось загрузить операции.")
         }
     }
 
@@ -86,7 +86,7 @@ final class TransactionsViewModel {
                 accounts = items
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось загрузить счета.")
         }
     }
 
@@ -96,7 +96,7 @@ final class TransactionsViewModel {
                 categories = items
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось загрузить категории.")
         }
     }
 
@@ -118,7 +118,7 @@ final class TransactionsViewModel {
             // Категорию, выбранную вручную, правила не трогают; без неё — подсказка по описанию.
             try await transactionRepository.save(try await categorizer.categorize([transaction]))
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось сохранить операцию.")
         }
     }
 
@@ -141,6 +141,11 @@ final class TransactionsViewModel {
         }
         do {
             try await transactionRepository.save([edited])
+        } catch {
+            errorMessage = String(localized: "Не удалось сохранить операцию.")
+            return nil
+        }
+        do {
             guard categoryChanged, let categoryID = edited.categoryID,
                   let key = AlwaysRule.merchantKey(for: edited) else { return nil }
             let rules = try await ruleRepository.rules()
@@ -158,7 +163,7 @@ final class TransactionsViewModel {
                 past: past
             )
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Операция сохранена, но не удалось подобрать правило категории.")
             return nil
         }
     }
@@ -187,7 +192,7 @@ final class TransactionsViewModel {
         } catch TransactionReviewError.changed {
             errorMessage = String(localized: "Операции изменились. Откройте список заново.")
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось применить правило категории.")
         }
     }
 
@@ -198,7 +203,7 @@ final class TransactionsViewModel {
         do {
             try await transactionRepository.save(try await categorizer.categorize([restored]))
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось снять отметку о переводе.")
         }
     }
 
@@ -206,7 +211,7 @@ final class TransactionsViewModel {
         do {
             try await transactionRepository.delete(transaction.id)
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось удалить операцию.")
         }
     }
 }

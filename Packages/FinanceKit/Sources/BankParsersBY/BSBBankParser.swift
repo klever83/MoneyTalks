@@ -64,9 +64,9 @@ public struct BSBBankParser: StatementParser {
 
         guard let headerEnd = lines.firstIndex(where: { line in line.words.contains { $0.text == "карточки" } }),
               let headerStart = lines[..<headerEnd].lastIndex(where: { line in line.words.contains { $0.text == "последние" } })
-        else { throw .missingColumn("Шапка таблицы") }
+        else { throw .missingTableHeader }
         let boundaries = TableExtractor.columnBoundaries(for: Array(lines[headerStart...headerEnd]), minGap: 6)
-        guard boundaries.count == Self.columnCount - 1 else { throw .missingColumn("Шапка таблицы") }
+        guard boundaries.count == Self.columnCount - 1 else { throw .missingTableHeader }
 
         let pages = TableExtractor.tablePages(
             in: layout,
@@ -99,14 +99,15 @@ public struct BSBBankParser: StatementParser {
             else {
                 skippedOperation = true
                 warnings.append(ParseWarning(
-                    line: nil,
-                    message: "Не удалось разобрать операцию №\(index + 1) из-за неверной даты \(cells[0]) | \(cells[1])"
+                    reason: .invalidDates(number: index + 1, posted: cells[0], booked: cells[1])
                 ))
                 continue
             }
             guard let amount = Self.decimal(row.columns[7]), let balance = rowBalance else {
                 skippedOperation = true
-                warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
+                warnings.append(ParseWarning(
+                    reason: .unreadableTransaction(number: index + 1, details: cells.joined(separator: " | "))
+                ))
                 continue
             }
             if cells[2].wholeMatch(of: /\d{4}/) != nil { cards[cells[2], default: 0] += 1 }
@@ -127,7 +128,7 @@ public struct BSBBankParser: StatementParser {
             if cells[5].wholeMatch(of: /[A-Z]{3}/) != nil, cells[5] != currency.code {
                 guard let value = Self.originalAmount(row.columns[6]) else {
                     skippedOperation = true
-                    warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать сумму в валюте операции №\(index + 1)"))
+                    warnings.append(ParseWarning(reason: .unreadableOriginalAmount(number: index + 1)))
                     continue
                 }
                 original = Money(isCredit ? value : -value, currency: Currency(code: cells[5]))
@@ -141,25 +142,18 @@ public struct BSBBankParser: StatementParser {
         }
 
         if overdraftRepayments > 0 {
-            warnings.append(ParseWarning(
-                line: nil,
-                message: "Погашение технического овердрафта — внутренняя проводка банка, пропущено (\(overdraftRepayments))"
-            ))
+            warnings.append(ParseWarning(reason: .overdraftRepayments(count: overdraftRepayments)))
         }
         if layout.uncertainWords > 0 {
-            warnings.append(ParseWarning(
-                line: nil,
-                message: "Положение части текста в PDF определено неточно (\(layout.uncertainWords)): проверьте описания операций"
-            ))
+            warnings.append(ParseWarning(reason: .uncertainText(words: layout.uncertainWords)))
         }
         let income = rows.map(\.amount.decimalValue).filter { $0 > 0 }.reduce(0, +)
         let expense = -rows.map(\.amount.decimalValue).filter { $0 < 0 }.reduce(0, +)
         if let credited, let debited {
             if credited != income || debited != expense {
-                warnings.append(ParseWarning(
-                    line: nil,
-                    message: "Сумма операций не сходится с оборотами выписки: поступило \(credited) и списано \(debited), получилось \(income) и \(expense)"
-                ))
+                warnings.append(ParseWarning(reason: .creditsMismatch(
+                    credited: credited, debited: debited, actualCredit: income, actualDebit: expense
+                )))
             }
         } else {
             warnings.append(BankParsersBY.noCheckWarning)

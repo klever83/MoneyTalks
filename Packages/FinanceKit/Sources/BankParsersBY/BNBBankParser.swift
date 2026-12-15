@@ -74,7 +74,7 @@ public struct BNBBankParser: StatementParser {
             let body = lines[(start ?? lines.endIndex)...].prefix { $0.text.wholeMatch(of: /\d+\/\d+/) == nil }
             if let header {
                 let boundaries = TableExtractor.columnBoundaries(for: Array(page.lines[header]), minGap: 4)
-                guard boundaries.count == Self.columnCount - 1 else { throw .missingColumn("Шапка таблицы") }
+                guard boundaries.count == Self.columnCount - 1 else { throw .missingTableHeader }
                 lastBoundaries = boundaries
                 table += TableExtractor.rows(Array(body), boundaries: boundaries) { cells in
                     cells[1].firstMatch(of: /^\d{2}\.\d{2}\.\d{4}/) != nil
@@ -86,10 +86,7 @@ public struct BNBBankParser: StatementParser {
                 )
                 table += continuation.rows
                 if continuation.incomplete {
-                    warnings.append(ParseWarning(
-                        line: nil,
-                        message: "Импорт неполный. Проверьте операции на странице \(index + 1) без шапки таблицы."
-                    ))
+                    warnings.append(ParseWarning(reason: .missingHeader(page: index + 1)))
                 }
             }
         }
@@ -100,7 +97,9 @@ public struct BNBBankParser: StatementParser {
             guard let bookedAt = BYDate.dateTime(cells[1]),
                   let amount = Self.money(cells[5]), amount.currency == accountCurrency
             else {
-                warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
+                warnings.append(ParseWarning(
+                    reason: .unreadableTransaction(number: index + 1, details: cells.joined(separator: " | "))
+                ))
                 continue
             }
             // Начисления по нулям (капитализация без процентов) в выписке есть, но это не операции.
@@ -131,28 +130,17 @@ public struct BNBBankParser: StatementParser {
         if let earliest = pendingDates.min() {
             // Проведённая операция приходит с датой совершения, то есть внутри этого периода:
             // следующая выписка должна его захватить, иначе холд не заменится.
-            let day = BYDate.calendar.dateComponents([.year, .month, .day], from: earliest)
             warnings.append(ParseWarning(
-                line: nil,
-                message: "Операции в обработке (\(pendingDates.count)) импортированы с отметкой. "
-                    + String(format: "Следующую выписку выгрузите начиная с %02d.%02d.%04d", day.day ?? 0, day.month ?? 0, day.year ?? 0)
-                    + ", тогда они заменятся проведёнными",
-                isInformational: true
+                reason: .pendingTransactions(count: pendingDates.count, earliest: earliest), isInformational: true
             ))
         }
         if layout.uncertainWords > 0 {
-            warnings.append(ParseWarning(
-                line: nil,
-                message: "Положение части текста в PDF определено неточно (\(layout.uncertainWords)): проверьте описания операций"
-            ))
+            warnings.append(ParseWarning(reason: .uncertainText(words: layout.uncertainWords)))
         }
         if let opening, let closing {
             let total = rows.map(\.amount).reduce(opening) { $0 + $1.decimalValue }
             if total != closing {
-                warnings.append(ParseWarning(
-                    line: nil,
-                    message: "Сумма операций не сходится с остатком выписки: ожидалось \(closing), получилось \(total)"
-                ))
+                warnings.append(ParseWarning(reason: .closingMismatch(expected: closing, actual: total)))
             }
         } else {
             warnings.append(BankParsersBY.noCheckWarning)
