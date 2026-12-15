@@ -289,12 +289,7 @@ extension ImportModelTests {
             edited.bookedAt.addTimeInterval(30)
             try await transactions.save([edited])
         }
-        var hidden = try #require(model.categories.all.first { $0.systemKey == "taxi" })
-        hidden.isHidden = true
-        try await GRDBCategoryRepository(database: database).save(hidden)
-        let observer = Task { await model.observePreviewCategories() }
-        defer { observer.cancel() }
-        try await waitUntil { model.phase != .preview || model.categories.all.contains { $0.id == hidden.id && $0.isHidden } }
+        try await refreshTransferCategories(model)
         #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
         #expect(!model.canConfirm)
         await model.confirm()
@@ -345,6 +340,190 @@ extension ImportModelTests {
             var cards = accounts.observeAccounts().makeAsyncIterator()
             let unchanged = try #require(try await cards.next()?.first { $0.id == target.id })
             #expect(unchanged == plan.snapshot.account)
+        }
+    }
+
+    /// Изменение посторонней категории вызывает обычный пересчёт уже показанного плана.
+    private func refreshTransferCategories(_ model: ImportModel) async throws {
+        var hidden = try #require(model.categories.all.first { $0.systemKey == "taxi" })
+        hidden.isHidden = true
+        try await GRDBCategoryRepository(database: database).save(hidden)
+        let observer = Task { await model.observePreviewCategories() }
+        defer { observer.cancel() }
+        try await waitUntil { model.phase != .preview || model.categories.all.contains { $0.id == hidden.id && $0.isHidden } }
+    }
+
+    @Test("Встречная операция имеет своего конкурента за пределами трёх суток от выписки",
+          arguments: [-3, -2, 2, 3], [false, true])
+    func counterpartWindow(days: Int, incoming: Bool) async throws {
+        let amount = Money(minorUnits: incoming ? 10_000 : -10_000, currency: .byn)
+        let offset = TimeInterval(days * 86_400)
+        let second = Account(name: "Банк Б", kind: .card, currency: .byn)
+        let third = Account(name: "Банк В", kind: .card, currency: .byn)
+        try await accounts.save(second)
+        try await accounts.save(third)
+        let partner = FinanceTransaction(accountID: second.id, bookedAt: Self.day.addingTimeInterval(offset),
+                                         amount: amount.negated, merchantRaw: "Перевод P2P", source: .manual)
+        try await transactions.save([partner])
+        let row = ParsedRow(bookedAt: Self.day, amount: amount, description: "Перевод P2P")
+        let model = makeModel(FakeParser(rows: [row]))
+        let url = try file()
+        await model.open(url)
+        try #require(model.canConfirm && model.plan?.transferLinks.first?.transactionID == partner.id)
+
+        let rival = FinanceTransaction(accountID: third.id, bookedAt: partner.bookedAt.addingTimeInterval(offset),
+                                       amount: amount, merchantRaw: "Перевод P2P", source: .manual)
+        try await transactions.save([rival])
+        let before = try await transactions.transactions(TransactionQuery())
+        await model.confirm()
+        #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+        await model.open(url)
+        try #require(model.canConfirm && model.plan?.links.isEmpty == true)
+        await model.confirm()
+        #expect(model.phase == .done(imported: 1))
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.count == 3 && saved.allSatisfy { $0.transferPairID == nil })
+        #expect(try await transferExpenses() == (incoming ? 0 : 10_000))
+    }
+
+    @Test("Правка в превью приоритетнее новой встречной операции, соседняя строка остаётся кандидатом",
+          arguments: [false, true], [false, true])
+    func manualCategoryBeforeTransfer(uncategorized: Bool, duplicate: Bool) async throws {
+        let row = ParsedRow(bookedAt: Self.day, amount: Money(minorUnits: -10_000, currency: .byn),
+                            description: "Перевод P2P")
+        let model = makeModel(FakeParser(rows: duplicate ? [row, row] : [row]))
+        await model.open(try file())
+        let plan = try #require(model.plan)
+        try #require(plan.links.isEmpty)
+        let id = try #require(plan.newTransactions.first?.id)
+        let category = uncategorized ? nil : FinanceCategory.systemID(for: "gifts")
+        model.setCategory(category, for: id)
+        try #require(model.plan?.newTransactions.first?.categoryLocked == true)
+        let card = Account(name: "Банк Б", kind: .card, currency: .byn)
+        try await accounts.save(card)
+        let partner = FinanceTransaction(accountID: card.id, bookedAt: Self.day, amount: row.amount.negated,
+                                         merchantRaw: "Перевод P2P", source: .manual)
+        try await transactions.save([partner])
+
+        try await refreshTransferCategories(model)
+        let refreshed = try #require(model.plan)
+        let edited = try #require(refreshed.newTransactions.first { $0.id == id })
+        #expect(edited.kind == .expense && edited.categoryLocked && edited.categoryID == category)
+        #expect(refreshed.links.count == (duplicate ? 1 : 0))
+        if duplicate { #expect(refreshed.links.first?.outgoing.id == plan.newTransactions[1].id) }
+        await model.confirm()
+        try #require(model.phase == .done(imported: duplicate ? 2 : 1))
+        let saved = try await transactions.transactions(TransactionQuery())
+        let expense = try #require(saved.first { $0.id == id })
+        #expect(expense.kind == .expense && expense.transferPairID == nil)
+        #expect(expense.categoryLocked && expense.categoryID == category)
+        #expect(saved.filter { $0.transferPairID != nil }.count == (duplicate ? 2 : 0))
+        #expect(try await transferExpenses() == 10_000)
+        try await GRDBImportRepository(database: database).rollback(plan.batchID)
+        let remaining = try await transactions.transactions(TransactionQuery())
+        #expect(remaining.count == 1 && remaining.first?.id == partner.id)
+        #expect(remaining.first?.kind == .income && remaining.first?.transferPairID == nil)
+    }
+
+    /// Все строки попадают в расширенную выборку. Ни одна не лишает исходную пару однозначности.
+    enum Neighbor: CaseIterable {
+        case amount, currency, fee, pending, category, declined, later, outsideWindow
+    }
+
+    @Test("Соседняя операция в окне встречного счёта не отменяет однозначный перевод",
+          arguments: Neighbor.allCases)
+    func counterpartWindowNonCompetitor(neighbor: Neighbor) async throws {
+        let row = ParsedRow(bookedAt: Self.day, amount: Money(minorUnits: -10_000, currency: .byn),
+                            description: "Перевод P2P")
+        let card = Account(name: "Получатель", kind: .card, currency: .byn)
+        let other = Account(name: "Соседний счёт", kind: .card, currency: neighbor == .currency ? .usd : .byn)
+        try await accounts.save(card)
+        try await accounts.save(other)
+        let partner = FinanceTransaction(accountID: card.id, bookedAt: Self.day.addingTimeInterval(2 * 86_400),
+                                         amount: row.amount.negated, merchantRaw: "Перевод P2P", source: .manual)
+        try await transactions.save([partner])
+        let model = makeModel(FakeParser(rows: [row]))
+        await model.open(try file())
+        let link = try #require(model.plan?.transferLinks.first)
+        var extra = FinanceTransaction(accountID: other.id, bookedAt: Self.day.addingTimeInterval(4 * 86_400),
+                                       amount: row.amount, merchantRaw: "Перевод P2P", source: .manual)
+        switch neighbor {
+        case .amount: extra.amount.minorUnits -= 1
+        case .currency: extra.amount.currency = other.currency
+        case .fee: extra.merchantRaw = "Комиссия за перевод P2P"
+        case .pending: extra.isPending = true
+        case .category: extra.categoryLocked = true
+        case .declined: extra.transferDeclined = true
+        case .later: extra.bookedAt.addTimeInterval(60)
+        case .outsideWindow: extra.bookedAt = partner.bookedAt.addingTimeInterval(TransferMatcher.defaultWindow + 1)
+        }
+        try await transactions.save([extra])
+        await model.confirm()
+        #expect(model.phase == .done(imported: 1))
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.count == 3 && saved.filter { $0.transferPairID == link.pairID }.count == 2)
+        #expect(saved.first { $0.id == extra.id }?.transferPairID == nil)
+    }
+
+    @Test("После обновления справочника снятая связь доступна для явного возврата и повторного снятия")
+    func manualCategoryBeforeTransferToggle() async throws {
+        let (model, _, original) = try await transferPreview()
+        let link = try #require(model.plan?.links.first)
+        await model.setIncluded(false, link: link)
+        let category = FinanceCategory.systemID(for: "gifts")
+        model.setCategory(category, for: link.outgoing.id)
+        try await refreshTransferCategories(model)
+        try #require(model.plan?.links.first?.isExcluded == true)
+        #expect(model.plan?.newTransactions.first?.categoryID == category)
+        await model.setIncluded(true, link: link)
+        #expect(model.plan?.transferLinks.first?.transactionID == original.id)
+        #expect(model.plan?.newTransactions.first?.categoryLocked == false)
+        await model.setIncluded(false, link: link)
+        await model.confirm()
+        try #require(model.phase == .done(imported: 1))
+        let saved = try await transactions.transactions(TransactionQuery())
+        let edited = try #require(saved.first { $0.id == link.outgoing.id })
+        #expect(edited.categoryLocked && edited.categoryID == category && edited.kind == .expense)
+        #expect(saved.first { $0.id == original.id } == original)
+        #expect(try await transferExpenses() == 10_000)
+    }
+
+    @Test("Закреплённая строка не может занять конкурента другой пары при повторной проверке",
+          arguments: [false, true], [false, true])
+    func manualCategoryBeforeTransferValidation(manual: Bool, refresh: Bool) async throws {
+        let amount = Money(minorUnits: 10_000, currency: .byn)
+        let second = Account(name: "Банк Б", kind: .card, currency: .byn)
+        let third = Account(name: "Банк В", kind: .card, currency: .byn)
+        try await accounts.save(second)
+        try await accounts.save(third)
+        let partner = FinanceTransaction(accountID: second.id, bookedAt: Self.day.addingTimeInterval(2 * 86_400),
+                                         amount: amount, merchantRaw: "Перевод P2P", source: .manual)
+        try await transactions.save([partner])
+        let debit = ParsedRow(bookedAt: Self.day, amount: amount.negated, description: "Перевод P2P")
+        let credit = ParsedRow(bookedAt: Self.day.addingTimeInterval(3 * 86_400), amount: amount, description: "Перевод P2P")
+        let model = makeModel(FakeParser(rows: [debit, credit]))
+        await model.open(try file())
+        let plan = try #require(model.plan)
+        try #require(plan.transferLinks.first?.transactionID == partner.id && plan.links.count == 1)
+        let incoming = try #require(plan.newTransactions.first { $0.amount == amount })
+        if manual { model.setCategory(FinanceCategory.systemID(for: "salary"), for: incoming.id) }
+
+        // Свободное зачисление четвёртого числа ближе к новому списанию, чем третьего.
+        // Если оно занято ручным решением, на третье число претендуют оба списания.
+        let rival = FinanceTransaction(accountID: third.id, bookedAt: Self.day.addingTimeInterval(4 * 86_400),
+                                       amount: amount.negated, merchantRaw: "Перевод P2P", source: .manual)
+        try await transactions.save([rival])
+        let before = try await transactions.transactions(TransactionQuery())
+        if refresh { try await refreshTransferCategories(model) }
+        await model.confirm()
+        if manual {
+            #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+            #expect(try await transactions.transactions(TransactionQuery()) == before)
+        } else {
+            #expect(model.phase == .done(imported: 2))
+            let saved = try await transactions.transactions(TransactionQuery())
+            #expect(saved.filter { $0.transferPairID == plan.links[0].id }.count == 2)
         }
     }
 }

@@ -597,6 +597,7 @@ public struct GRDBImportRepository: ImportRepository {
     /// Постоянный ID новой стороны разрешено занять повторно только после отката
     /// её партии. При обычном удалении отпечаток продолжает защищать от повторов.
     /// Конкурентов проверяем в очереди GRDB до любых изменений, в том числе для нового счёта.
+    /// Передаём строки после ручных правок, чтобы занятый платёж не отвёл конкурента от пары.
     private static func validateTransfers(
         _ transfers: any ImportTransferSnapshot, transactions: [FinanceTransaction],
         links: [TransferLink], live: [Account], in db: Database
@@ -623,7 +624,7 @@ public struct GRDBImportRepository: ImportRepository {
         for row in recent where linkedIDs.contains(row.id) {
             guard currencies[row.accountID] == row.amount.currency else { throw ImportCommitError.stalePreview }
         }
-        try transfers.validateHistory(recent, includingExcluded: false)
+        try transfers.validateHistory(recent, newTransactions: transactions, includingExcluded: false)
     }
 
     /// В транзакции до записи счёта сверяем всю историю файла и основания переводов с исходным снимком.

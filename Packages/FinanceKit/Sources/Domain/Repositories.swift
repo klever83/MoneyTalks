@@ -244,15 +244,19 @@ public struct TransferLink: Hashable, Sendable {
 /// Поиск переводов принадлежит модулю импорта. Хранилище повторяет его выборку
 /// в транзакции записи и передаёт её для проверки по тем же правилам.
 package protocol ImportTransferSnapshot: Sendable {
-    /// Полуоткрытое окно поиска по всем счетам, включая возможных конкурентов.
+    /// Полуоткрытый период по всем счетам, покрывающий окна обеих сторон пары.
+    /// Соседние операции влияют на запись, только если меняют результат подбора.
     var interval: DateInterval { get }
     /// Обе новые стороны или одна новая сторона каждой принятой автоматической пары.
     var inserted: Set<FinanceTransaction> { get }
     /// Точечные изменения ранее сохранённых сторон этих же пар.
     var links: Set<TransferLink> { get }
+    /// Учитываем ручные категории, выбранные в новых строках после построения снимка.
     /// При записи проверяем принятые пары. При пересчёте проверяем и снятые,
     /// иначе отвергнутую пользователем связь может заменить другая с новым ID.
-    func validateHistory(_ recent: [FinanceTransaction], includingExcluded: Bool) throws
+    func validateHistory(
+        _ recent: [FinanceTransaction], newTransactions: [FinanceTransaction], includingExcluded: Bool
+    ) throws
 }
 
 /// Состояние, по которому построено превью. Проверяется в транзакции до первой записи.

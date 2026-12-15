@@ -599,11 +599,15 @@ final class ImportModel {
         }
     }
 
+    /// Закрепляем решение за конкретной строкой. Если пользователь снял связь,
+    /// запоминаем её ID, чтобы разрешить ему снова включить именно этот перевод.
     func setCategory(_ categoryID: FinanceCategory.ID?, for id: FinanceTransaction.ID) {
         guard phase == .preview, !isPlanning, var plan,
               let index = plan.newTransactions.firstIndex(where: { $0.id == id })
         else { return }
-        let edit = PreviewCategoryEdit(categoryID: categoryID, originalHold: plan.replacedHoldByTransactionID[id])
+        let link = plan.links.first { $0.isExcluded && ($0.outgoing.id == id || $0.incoming.id == id) }
+        let edit = PreviewCategoryEdit(categoryID: categoryID, kind: plan.newTransactions[index].kind,
+                                       originalHold: plan.replacedHoldByTransactionID[id], excludedLinkID: link?.id)
         guard edit.apply(to: &plan.newTransactions[index], categories: categories) else { return }
         categoryEdits[id] = edit
         self.plan = plan
@@ -838,6 +842,8 @@ final class ImportModel {
     /// этот снимок и репозитории. Новая команда прерывает предыдущий поиск пар.
     /// Для проверки полного повтора берём все действующие партии из исходного снимка файла.
     /// Снятые холды нужны только для сверки стыков страниц по счёту выписки.
+    /// Ручной выбор, включая «Без категории», исключает строку из автоматического
+    /// поиска до распределения пар. Отдельно сохраняем переключатели уже снятых связей.
     /// Обновление категорий и переключение связей не должны подменить исходную
     /// сторону уже показанного перевода. Проверяем её на фоновой задаче по той же выборке.
     /// Поиск переводов видит обычную историю. В снимок для записи входят только
@@ -902,8 +908,15 @@ final class ImportModel {
                 }
             }
             if let previous, previous.batchID == batchID, previous.account.id == account.id {
-                try previous.snapshot.transfers?.validateHistory(recent, includingExcluded: true)
+                try previous.snapshot.transfers?.validateHistory(
+                    recent, newTransactions: previous.newTransactions, includingExcluded: true
+                )
             }
+            let categories = PreviewCategories(try await categoryRepository.categories())
+            try Task.checkCancellation()
+            let manualCategories = categoryEdits.filter { _, edit in
+                edit.excludedLinkID == nil && edit.isAvailable(in: categories)
+            }.mapValues(\.categoryID)
             var plan = try ImportPlanner.plan(
                 statement: statement,
                 bank: bank,
@@ -918,6 +931,7 @@ final class ImportModel {
                 accountTransactions: accountTransactions,
                 previousFileBatches: previousFileBatches,
                 walletName: String(localized: "Наличные"),
+                manualCategories: manualCategories,
                 excludedLinks: excluded,
                 excludedPostingIDs: Set(postingSelection.keys),
                 batchID: batchID,
@@ -930,8 +944,6 @@ final class ImportModel {
             try Task.checkCancellation()
             plan.walletTransactions = try await categorizer.categorize(plan.walletTransactions)
             try Task.checkCancellation()
-            let categories = PreviewCategories(try await categoryRepository.categories())
-            try Task.checkCancellation()
             // Пересчёт из-за изменения справочника не должен незаметно
             // заменить снимок проверенных операций или отменяемых и проводимых холдов.
             if let previous, previous.batchID == plan.batchID, previous.account.id == plan.account.id,
@@ -940,8 +952,8 @@ final class ImportModel {
                    || previous.replacedHoldByTransactionID != plan.replacedHoldByTransactionID {
                 throw ImportCommitError.stalePreview
             }
-            // ID строки стабилен в пределах счёта. У перевода правка остаётся в памяти
-            // на случай повторного снятия связи, но не попадает в план записи.
+            // У снятой связи сохраняем переключатель. Прежнюю категорию применяем,
+            // пока пользователь не включил именно эту пару. Новую подставлять нельзя.
             if !categoryEdits.isEmpty {
                 for index in plan.newTransactions.indices {
                     try Task.checkCancellation()
@@ -951,7 +963,13 @@ final class ImportModel {
                     guard edit.originalHold == plan.replacedHoldByTransactionID[id] else {
                         throw ImportCommitError.stalePreview
                     }
-                    edit.apply(to: &plan.newTransactions[index], categories: categories)
+                    if let linkID = edit.excludedLinkID {
+                        if let current = plan.newTransactions[index].transferPairID {
+                            guard current == linkID, !excluded.contains(linkID) else { throw ImportCommitError.stalePreview }
+                        } else {
+                            edit.apply(to: &plan.newTransactions[index], categories: categories)
+                        }
+                    }
                 }
             }
             // У ручной операции нет отпечатка. Если она сдвинула начало истории,

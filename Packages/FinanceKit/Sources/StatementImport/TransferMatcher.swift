@@ -70,10 +70,13 @@ public enum TransferMatcher {
         }
     }
 
-    /// Выборка превью и повторная проверка охватывают одинаковый период по времени
-    /// операций. Верхняя граница запроса не включается, точное окно проверяет поиск.
+    /// Вторая сторона может отстоять от строки выписки на три дня, а её конкурент
+    /// ещё на три дня в том же направлении. Читаем оба окна при подготовке и записи.
+    /// Запрос не включает верхнюю границу. Расстояние внутри каждой пары по-прежнему
+    /// ограничивает `matches`, в том числе для двух строк одного счёта.
     package static func searchInterval(first: Date, last: Date) -> DateInterval {
-        DateInterval(start: first.addingTimeInterval(-defaultWindow), end: last.addingTimeInterval(defaultWindow + 1))
+        let reach = 2 * defaultWindow
+        return DateInterval(start: first.addingTimeInterval(-reach), end: last.addingTimeInterval(reach + 1))
     }
 
     /// Пары переводов среди операций. Порядок операций не важен.
@@ -217,7 +220,7 @@ public enum TransferMatcher {
     }
 
     /// Исходные кандидаты до разметки переводов, предложенные пары и принятые изменения.
-    /// При неизменной истории повторный поиск пар не нужен. При изменении соседних
+    /// При неизменном наборе кандидатов повторный поиск пар не нужен. При изменении соседних
     /// строк проверяем все связи тем же алгоритмом, включая конкуренцию между старыми
     /// операциями. Подменять показанную пару новой при записи нельзя.
     struct Snapshot: ImportTransferSnapshot {
@@ -230,18 +233,23 @@ public enum TransferMatcher {
 
         /// Время или счёт могут измениться и остаться в пределах правил поиска.
         /// Для уже выбранной стороны обязательно равенство исходной операции целиком.
-        func validateHistory(_ recent: [FinanceTransaction], includingExcluded: Bool) throws {
+        /// Ручная правка могла появиться после расчёта. Такая строка не должна занять
+        /// конкурента другой пары. При пересчёте сохраняем проверку самой снятой связи.
+        func validateHistory(
+            _ recent: [FinanceTransaction], newTransactions: [FinanceTransaction], includingExcluded: Bool
+        ) throws {
             let candidates = try TransferMatcher.candidates(in: recent, checkCancellation: Task.checkCancellation)
             let current = Set(candidates)
-            guard current != saved else { return }
-
             let accepted = Set(inserted.compactMap(\.transferPairID))
             let required = pairs.filter { includingExcluded || accepted.contains($0.id) }
             let sides = Set(required.flatMap { [$0.outgoing, $0.incoming] })
+            let locked = Set(newTransactions.lazy.filter(\.categoryLocked).map(\.id))
+            let available = locked.isEmpty ? imported : imported.filter { !locked.contains($0.id) || sides.contains($0.id) }
+            guard current != saved || available.count != imported.count else { return }
             guard saved.allSatisfy({ !sides.contains($0.id) || current.contains($0) }) else {
                 throw ImportCommitError.stalePreview
             }
-            let matches = try TransferMatcher.pairs(among: imported + candidates, checkCancellation: Task.checkCancellation)
+            let matches = try TransferMatcher.pairs(among: available + candidates, checkCancellation: Task.checkCancellation)
             guard required.isSubset(of: matches) else { throw ImportCommitError.stalePreview }
         }
     }

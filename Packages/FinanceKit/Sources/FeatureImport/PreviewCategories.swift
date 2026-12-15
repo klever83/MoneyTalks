@@ -1,4 +1,5 @@
 import Domain
+import Foundation
 
 /// Список для меню строится один раз на превью. Имя уже назначенной категории
 /// (например, у проведённого холда) показываем, даже если её скрыли.
@@ -34,14 +35,23 @@ struct PreviewCategories {
 /// Отсутствие правки и явный выбор «Без категории» — разные состояния.
 struct PreviewCategoryEdit {
     let categoryID: FinanceCategory.ID?
+    let kind: FinanceTransaction.Kind
     let originalHold: FinanceTransaction?
+    /// Категорию снятой связи можно временно отложить только при явном возврате той же пары.
+    let excludedLinkID: UUID?
 
+    /// Скрытые и удалённые категории больше нельзя закрепить. Явное снятие категории
+    /// сохраняет силу и при изменении справочника.
+    func isAvailable(in categories: PreviewCategories) -> Bool {
+        guard kind != .transfer else { return false }
+        guard let categoryID else { return true }
+        return categories.options(for: kind).contains { $0.category.id == categoryID }
+    }
+
+    /// Применяет правку сразу при выборе или после снятия ранее показанной связи.
     @discardableResult
     func apply(to transaction: inout FinanceTransaction, categories: PreviewCategories) -> Bool {
-        guard transaction.kind != .transfer else { return false }
-        if let categoryID, !categories.options(for: transaction.kind).contains(where: { $0.category.id == categoryID }) {
-            return false
-        }
+        guard transaction.kind == kind, isAvailable(in: categories) else { return false }
         transaction.categoryID = categoryID
         transaction.categoryLocked = true
         return true

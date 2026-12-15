@@ -172,8 +172,8 @@ public enum ImportPlanner {
     ///     `nil`, если операций нет. Нужна, чтобы взять начальный остаток из более ранней выписки.
     ///   - deletedAccountIDs: удалённые счета: их идентификаторы новым кошелькам не достаются.
     ///   - recentTransactions: сохранённые операции всех счетов за период выписки с запасом
-    ///     в окно поиска переводов. Для предложенных пар снимок хранит исходные стороны
-    ///     до разметки и состав кандидатов, чтобы заметить конкурента и при записи.
+    ///     в два окна поиска переводов с каждой стороны. Первое охватывает встречные
+    ///     операции, второе — их конкурентов. Снимок сохраняет кандидатов до разметки.
     ///   - accountTransactions: действующие операции счёта за период с запасом `HoldMatcher.window`.
     ///     Для сверки переноса между страницами выборка может также содержать снятые импортом
     ///     холды. При полном повторе состав выписки подтверждают только действующие операции.
@@ -183,6 +183,8 @@ public enum ImportPlanner {
     ///     Для счёта без банка и для пересекающихся форматов все операции должны
     ///     принадлежать одной исходной партии этого банка. Подсказка этого не доказывает.
     ///   - walletName: имя для нового кошелька наличных (локализованное).
+    ///   - manualCategories: проверенные ручные решения по ID новых строк до подбора пар.
+    ///     Отсутствие ключа разрешает автоматику, значение `nil` закрепляет «Без категории».
     ///   - excludedLinks: связи, которые пользователь снял в превью.
     ///   - excludedPostingIDs: только подтверждённые повторы на существующем счёте.
     ///     Снимок пар проверяется отдельно при записи. Холды и их проведения недоступны для выбора.
@@ -201,6 +203,7 @@ public enum ImportPlanner {
         accountTransactions: [FinanceTransaction] = [],
         previousFileBatches: [ImportBatch] = [],
         walletName: String,
+        manualCategories: [FinanceTransaction.ID: FinanceCategory.ID?] = [:],
         excludedLinks: Set<UUID> = [],
         excludedPostingIDs: Set<FinanceTransaction.ID> = [],
         batchID: UUID = UUID(),
@@ -336,6 +339,17 @@ public enum ImportPlanner {
             proposedOpeningBalance = account.openingBalance
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false
+        }
+
+        // Ручная категория должна вывести строку из поиска до распределения встречных
+        // операций. Снятие отметки уже после поиска лишило бы соседнюю строку её пары.
+        if !manualCategories.isEmpty {
+            for index in imported.indices {
+                try checkCancellation?()
+                guard let categoryID = manualCategories[imported[index].id], imported[index].kind != .transfer else { continue }
+                imported[index].categoryID = categoryID
+                imported[index].categoryLocked = true
+            }
         }
 
         // Снятие наличных: один кошелёк на валюту на весь импорт.
