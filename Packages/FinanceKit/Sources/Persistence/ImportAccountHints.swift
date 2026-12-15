@@ -2,6 +2,43 @@ import Domain
 import Foundation
 import GRDB
 
+/// Проверяет привязки в одном снимке базы после миграции v20, не изменяя данные.
+/// Владельцем может быть только действующая партия подходящего счёта. Маску и формат
+/// сверяем с исходными, если эта же партия создала счёт. Позднее пользователь может
+/// подтвердить другую карту или договор.
+///
+/// Для подсказок Приорбанка проверяем ту же пару кода и точности, что и в `ImportAccountKey`.
+/// У других банков сохраняем прежний допуск в два знака. Без подсказки ограничений
+/// по списку валют нет, даже если у партии сохранён формат исходной маски.
+/// Возвращает `false` при недопустимой или неоднозначной привязке. Ошибки чтения
+/// передаёт вызывающему коду, который определяет, можно ли использовать базу.
+func hasValidImportAccountHints(in db: Database) throws -> Bool {
+    let kinds = Account.Kind.allCases.filter { $0 != .cash }.map(\.rawValue)
+    let currencies = Currency.supported.map { currency -> SQL in
+        "(\(currency.code), \(currency.minorUnitDigits))"
+    }.joined(separator: ", ")
+    let invalid: SQLRequest<Int> = """
+        SELECT 1 FROM importAccountHints h LEFT JOIN importBatches b ON b.id = h.batchID
+        LEFT JOIN accounts a ON a.id = b.accountID
+        WHERE b.rolledBackAt IS NOT NULL OR a.deletedAt IS NOT NULL OR a.kind NOT IN \(kinds)
+            OR a.bankID IS NOT h.bankID OR a.currencyCode COLLATE NOCASE != h.currencyCode
+            OR CASE WHEN h.bankID = 'by.priorbank'
+                THEN (h.currencyCode COLLATE NOCASE, a.currencyDigits) NOT IN (VALUES \(currencies))
+                ELSE a.currencyDigits != 2 END
+            OR (b.createdAccount = 1 AND (b.createdAccountSource IS NOT h.source
+                OR a.maskedNumber IS NOT ('•• ' || h.digits)))
+        LIMIT 1
+        """
+    guard try invalid.fetchOne(db) == nil else { return false }
+
+    // Первичный ключ v20 различает byn и BYN, а при выборе счёта это одна подсказка.
+    return try Int.fetchOne(db, sql: """
+        SELECT 1 FROM importAccountHints
+        GROUP BY bankID, currencyCode COLLATE NOCASE, source, digits
+        HAVING COUNT(*) > 1 LIMIT 1
+        """) == nil
+}
+
 extension GRDBImportRepository {
     /// Читаем выбор вместе со всеми подходящими счетами из одной версии базы.
     public func accountSelection(for key: ImportAccountKey) async throws -> ImportAccountSelection {

@@ -114,13 +114,9 @@ extension AppDatabase {
         }
     }
 
-    /// Проверяем Swift-типы по одной записи и согласованность подсказки с партией.
-    /// Для каждого ключа допустима одна партия. Игнорируем регистр только у кода валюты,
-    /// сохраняя проверку точности, банка, получателя и формата исходной маски.
-    /// Маска нового счёта обязана совпасть с исходной. У ранее созданного счёта
-    /// карта и договор могут отличаться, если пользователь явно подтвердил связь.
-    /// Для действующих счетов сверяем допустимость полного остатка тем же расчётом,
-    /// что при записи и чтении.
+    /// Проверяем записи по одной до замены базы. Проверка исходного типа счёта
+    /// не даёт подставить `.current` при чтении неизвестного значения из копии.
+    /// Для действующих счетов сверяем остаток тем же расчётом, что при записи и чтении.
     private static func validateRecords(_ db: Database) throws {
         func decode<T: FetchableRecord & TableRecord>(_ type: T.Type) throws {
             let cursor = try T.fetchCursor(db)
@@ -130,7 +126,9 @@ extension AppDatabase {
         // валюты с нулём, тремя и четырьмя знаками в исходной сумме покупки.
         let accounts = try AccountRecord.fetchCursor(db)
         while let account = try accounts.next() {
-            guard account.hasValidAmounts else { throw BackupError.notBackup }
+            guard Account.Kind(rawValue: account.kind) != nil, account.hasValidAmounts else {
+                throw BackupError.notBackup
+            }
             if account.deletedAt == nil { _ = try account.currentBalance(in: db) }
         }
         try decode(CategoryRecord.self)
@@ -151,24 +149,7 @@ extension AppDatabase {
         }
         try decode(Rate.self)
 
-        // Внешний ключ сам по себе допускает откаченную партию либо чужую валюту.
-        // Такую копию нельзя подставить вместо действующей базы.
-        guard try Int.fetchOne(db, sql: """
-            SELECT 1 FROM importAccountHints h JOIN importBatches b ON b.id = h.batchID
-            JOIN accounts a ON a.id = b.accountID
-            WHERE b.rolledBackAt IS NOT NULL OR a.deletedAt IS NOT NULL OR a.kind = 'cash'
-                OR a.bankID IS NOT h.bankID OR a.currencyCode COLLATE NOCASE != h.currencyCode OR a.currencyDigits != 2
-                OR (b.createdAccount = 1 AND (b.createdAccountSource IS NOT h.source
-                    OR a.maskedNumber IS NOT ('•• ' || h.digits)))
-            LIMIT 1
-            """) == nil else { throw BackupError.notBackup }
-
-        // Первичный ключ v20 различает byn и BYN, а при выборе счёта это одна подсказка.
-        guard try Int.fetchOne(db, sql: """
-            SELECT 1 FROM importAccountHints
-            GROUP BY bankID, currencyCode COLLATE NOCASE, source, digits
-            HAVING COUNT(*) > 1 LIMIT 1
-            """) == nil else { throw BackupError.notBackup }
+        guard try hasValidImportAccountHints(in: db) else { throw BackupError.notBackup }
     }
 }
 

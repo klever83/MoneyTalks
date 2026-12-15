@@ -445,6 +445,7 @@ final class BackupTests: Sendable {
         "DROP TABLE exchangeRates",
         "CREATE UNIQUE INDEX grdb_legacy ON accounts(currencyCode)",
         "CREATE UNIQUE INDEX pragma_legacy ON accounts(currencyCode)",
+        "UPDATE accounts SET kind = 'invalid'",
         "UPDATE accounts SET currencyDigits = -1",
         "UPDATE transactions SET currencyDigits = 99999",
         "UPDATE transactions SET originalCurrencyDigits = -1",
