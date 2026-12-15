@@ -85,6 +85,8 @@ struct TransactionsViewModelTests {
             let transaction = imported("Тест", account: account)
             var draft = TransactionDetailView.Draft(transaction)
             draft.isExpense = isExpense
+            draft.amountText = "5,55"
+            #expect(draft.applied(to: transaction) != nil)
             draft.amountText = text
             #expect(draft.applied(to: transaction) == nil)
             draft.amountText = "12,34"
