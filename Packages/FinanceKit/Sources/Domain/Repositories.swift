@@ -221,12 +221,24 @@ public protocol TransactionCategorizer: Sendable {
     /// Возвращает те же операции, у которых без категории появилась подсказанная.
     /// Переводы, операции с закреплённой или уже выбранной категорией не меняются.
     func categorize(_ transactions: [FinanceTransaction]) async throws -> [FinanceTransaction]
+    /// При наличии изменяемых правил вместе с результатом сохраняем в снимке
+    /// способ проверить автоматические назначения перед записью этой партии.
+    func categorizeForImport(
+        _ transactions: [FinanceTransaction], snapshot: inout ImportSnapshot
+    ) async throws -> [FinanceTransaction]
     /// Раскладка полного снимка. Назначенные операции уже переданы как контекст,
     /// поэтому повторно запрашивать их из хранилища не нужно.
     func categorizeHistory(_ transactions: [FinanceTransaction]) async throws -> [FinanceTransaction]
 }
 
 public extension TransactionCategorizer {
+    /// Категоризатор без зависимостей от содержимого базы не требует повторного чтения.
+    func categorizeForImport(
+        _ transactions: [FinanceTransaction], snapshot: inout ImportSnapshot
+    ) async throws -> [FinanceTransaction] {
+        try await categorize(transactions)
+    }
+
     /// Категоризаторам без собственного источника истории достаточно обычного вызова.
     func categorizeHistory(_ transactions: [FinanceTransaction]) async throws -> [FinanceTransaction] {
         try await categorize(transactions)
@@ -250,6 +262,14 @@ public struct TransferLink: Hashable, Sendable {
 /// `ImportCommitError.stalePreview` заново прочитайте историю и постройте план.
 /// Подмена снимка при сохранении старого плана скрыла бы изменения пользователя.
 public struct ImportSnapshot: Sendable {
+    /// В транзакции записи проверяем показанные назначения на актуальных правилах
+    /// и каталоге. Чтение истории синхронное и только по нужным ключам, чтобы
+    /// между проверкой и записью не мог появиться новый конфликт.
+    package typealias CategoryCheck = @Sendable (
+        [FinanceTransaction], [CategoryRule], [FinanceCategory], (Set<String>) throws -> MerchantHistory
+    ) throws -> Bool
+    package var categoryCheck: CategoryCheck?
+
     /// Счёт до пересчёта начального остатка. Для нового счёта значение равно `nil`.
     public let account: Account?
     /// Собственные отпечатки всего счёта, включая удалённые строки и даты вне выписки.
@@ -304,6 +324,8 @@ public enum ImportCommitError: Error, Equatable, Sendable {
     case transactionChanged
     /// Категория операции удалена после подготовки превью. Перед повтором нужен пересчёт.
     case categoryDeleted
+    /// Изменился результат автоматической раскладки. Нужен новый показ и явное подтверждение.
+    case categoriesChanged
 }
 
 /// Единица записи и отката импорта — партия. При подтверждении превью

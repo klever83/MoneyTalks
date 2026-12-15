@@ -1192,6 +1192,16 @@
         }
       }
     },
+    "Категории в превью изменились. Проверьте операции и подтвердите импорт ещё раз.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Categories in the preview have changed. Review the transactions and confirm the import again."
+          }
+        }
+      }
+    },
     "Одну из категорий удалили. Проверьте операции и повторите импорт.": {
       "localizations": {
         "en": {

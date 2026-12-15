@@ -19,7 +19,7 @@ public struct ImportPlan: Sendable {
     public var statement: ParsedStatement
     public var bank: BankInfo
     public var account: Account
-    public let snapshot: ImportSnapshot
+    public package(set) var snapshot: ImportSnapshot
     public var isNewAccount: Bool
     public var batchID: UUID
     /// Новые операции выписки (уже с отметками переводов).

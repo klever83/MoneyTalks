@@ -79,7 +79,8 @@ final class ImportModel {
     private var work: (id: UUID, keepPreviewOnCancel: Bool, cancel: () -> Void)?
     /// После отката сохраняем правки и ждём первого обновлённого превью этой партии.
     /// При его публикации показываем предупреждение и снимаем блокировку записи.
-    private var needsCategoryRecovery = false
+    private var categoryRecovery: ImportCommitError?
+    private var needsCategoryRecovery: Bool { categoryRecovery != nil }
     private var document: StatementDocument?
     private var statement: ParsedStatement?
     private var bank: BankInfo?
@@ -505,7 +506,8 @@ final class ImportModel {
     /// Партия без новых строк может сохранять решения, снимать холды или отдельно
     /// исправлять начальный остаток по подтверждённому полному повтору.
     /// Результат записи относится только к той партии, которую подтвердили.
-    /// Если категорию удалили, уход с вкладки сохраняет правки до обновления превью.
+    /// Изменившиеся назначения требуют нового подтверждения. Уход с вкладки
+    /// сохраняет правки, но не разрешает записать прежний результат до пересчёта.
     /// Повторно проверяем допуск после нажатия и удерживаем до публикации результата.
     func confirm() async {
         guard !Task.isCancelled, canConfirm, let plan, session.beginWrite() else { return }
@@ -555,11 +557,11 @@ final class ImportModel {
             return
         } catch ImportCommitError.stalePreview {
             invalidatePreview()
-        } catch ImportCommitError.categoryDeleted {
+        } catch let error as ImportCommitError where error == .categoryDeleted || error == .categoriesChanged {
             // Для повторной сверки пар нужен тот же снимок, что и в исходном превью.
             phase = .preview
             acceptedOverlap = []
-            needsCategoryRecovery = true
+            categoryRecovery = error
             await replan(keepPreviewOnCancel: true)
         } catch {
             phase = .failed(Self.message(for: error, during: .commit))
@@ -570,7 +572,7 @@ final class ImportModel {
     func reset(consuming: Bool = true) {
         cancelWork()
         if consuming { finishIncoming() } else { currentFile = nil }
-        needsCategoryRecovery = false
+        categoryRecovery = nil
         fileName = ""
         postingResult = nil
         postingSelection = [:]
@@ -761,7 +763,9 @@ final class ImportModel {
             try Task.checkCancellation()
             // Категории по правилам. Переводы не категоризуются; снятая в превью связь
             // снова делает операции расходом и доходом, и они получают категорию при пересчёте.
-            plan.newTransactions = try await categorizer.categorize(plan.newTransactions)
+            plan.newTransactions = try await categorizer.categorizeForImport(
+                plan.newTransactions, snapshot: &plan.snapshot
+            )
             try Task.checkCancellation()
             plan.walletTransactions = try await categorizer.categorize(plan.walletTransactions)
             try Task.checkCancellation()
@@ -821,9 +825,9 @@ final class ImportModel {
             self.categories = categories
             self.plan = plan
             phase = .preview
-            if needsCategoryRecovery {
-                needsCategoryRecovery = false
-                errorMessage = Self.message(for: ImportCommitError.categoryDeleted, during: .commit)
+            if let reason = categoryRecovery {
+                categoryRecovery = nil
+                errorMessage = Self.message(for: reason, during: .commit)
             }
         } catch ImportCommitError.stalePreview {
             invalidatePreview()
@@ -912,6 +916,8 @@ final class ImportModel {
             return String(localized: "Сумма или остаток по счёту выходит за допустимые пределы. Изменения не сохранены.", bundle: bundle)
         case ImportCommitError.transactionChanged, ImportCommitError.stalePreview:
             return String(localized: "Операции изменились, пока шёл импорт. Выберите файл ещё раз.", bundle: bundle)
+        case ImportCommitError.categoriesChanged:
+            return String(localized: "Категории в превью изменились. Проверьте операции и подтвердите импорт ещё раз.", bundle: bundle)
         case ImportCommitError.categoryDeleted:
             return String(localized: "Одну из категорий удалили. Проверьте операции и повторите импорт.", bundle: bundle)
         default:

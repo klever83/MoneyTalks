@@ -409,7 +409,7 @@ public struct GRDBCategoryRepository: CategoryRepository {
         }
     }
 
-    private static var request: QueryInterfaceRequest<CategoryRecord> {
+    fileprivate static var request: QueryInterfaceRequest<CategoryRecord> {
         CategoryRecord
             .filter(deletedAt == nil)
             .order(Column("kind"), Column("sortOrder"))
@@ -431,13 +431,15 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
     }
 
     public func rules() async throws -> [CategoryRule] {
-        try await database.writer.read { db in
-            try CategoryRuleRecord
-                .filter(deletedAt == nil)
-                .order(Column("createdAt"))
-                .fetchAll(db)
-                .compactMap(\.domain)
-        }
+        try await database.writer.read { db in try Self.rules(in: db) }
+    }
+
+    fileprivate static func rules(in db: Database) throws -> [CategoryRule] {
+        try CategoryRuleRecord
+            .filter(deletedAt == nil)
+            .order(Column("createdAt"))
+            .fetchAll(db)
+            .compactMap(\.domain)
     }
 
     /// Для готового снимка операций достаточно двух полей каталога.
@@ -458,25 +460,27 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
     /// Проверку снимка категории и прежних ключей оставляем общей проекции истории.
     public func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory {
         guard !keys.isEmpty else { return MerchantHistory() }
-        return try await database.writer.read { db in
-            let rows = try Row.fetchCursor(db, sql: """
-                SELECT t.*, c.kind AS categoryKind FROM transactions t
-                JOIN categories c ON c.id = t.categoryID
-                WHERE t.deletedAt IS NULL
-                  AND (t.isPending = 0 OR t.categoryLocked = 1 OR t.categoryEvidence IS NOT NULL)
-                  AND t.kind != 'transfer' AND t.transferPairID IS NULL AND t.amountMinor != 0
-                GROUP BY t.merchantRaw, t.amountMinor < 0, t.mcc, t.categoryID,
-                         t.isPending, t.categoryLocked, t.categoryEvidence
-                """)
-            var history = MerchantHistory()
-            while let row = try rows.next() {
-                let item = try TransactionRecord(row: row).domain
-                let kind = FinanceCategory.Kind(rawValue: row["categoryKind"]) ?? .expense
-                let side = MerchantHistory.side(of: item, categoryKind: kind)
-                history.record(item, key: RuleMerchantKey(item), side: side, matching: keys)
-            }
-            return history
+        return try await database.writer.read { db in try Self.merchantHistory(for: keys, in: db) }
+    }
+
+    fileprivate static func merchantHistory(for keys: Set<String>, in db: Database) throws -> MerchantHistory {
+        let rows = try Row.fetchCursor(db, sql: """
+            SELECT t.*, c.kind AS categoryKind FROM transactions t
+            JOIN categories c ON c.id = t.categoryID
+            WHERE t.deletedAt IS NULL
+              AND (t.isPending = 0 OR t.categoryLocked = 1 OR t.categoryEvidence IS NOT NULL)
+              AND t.kind != 'transfer' AND t.transferPairID IS NULL AND t.amountMinor != 0
+            GROUP BY t.merchantRaw, t.amountMinor < 0, t.mcc, t.categoryID,
+                     t.isPending, t.categoryLocked, t.categoryEvidence
+            """)
+        var history = MerchantHistory()
+        while let row = try rows.next() {
+            let item = try TransactionRecord(row: row).domain
+            let kind = FinanceCategory.Kind(rawValue: row["categoryKind"]) ?? .expense
+            let side = MerchantHistory.side(of: item, categoryKind: kind)
+            history.record(item, key: RuleMerchantKey(item), side: side, matching: keys)
         }
+        return history
     }
 
     public func save(_ rule: CategoryRule) async throws {
@@ -543,6 +547,16 @@ public struct GRDBImportRepository: ImportRepository {
             if !categoryIDs.isEmpty {
                 let activeCount = try CategoryRecord.filter(keys: categoryIDs).filter(deletedAt == nil).fetchCount(db)
                 guard activeCount == categoryIDs.count else { throw ImportCommitError.categoryDeleted }
+            }
+            // Наблюдение за справочником не видит решения на другом счёте.
+            // Проверяем правила и историю в той же транзакции до первой записи.
+            if let check = snapshot?.categoryCheck {
+                let rules = try GRDBCategoryRuleRepository.rules(in: db)
+                let catalog = try GRDBCategoryRepository.request.fetchAll(db).map(\.domain)
+                let valid = try check(transactions, rules, catalog) { keys in
+                    try GRDBCategoryRuleRepository.merchantHistory(for: keys, in: db)
+                }
+                guard valid else { throw ImportCommitError.categoriesChanged }
             }
             // Существующий счёт, которому выписка меняет остаток, обновляем точечно
             // после вставки партии: владелец остатка ссылается на неё внешним ключом.

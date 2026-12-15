@@ -31,36 +31,87 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
         try await categorize(transactions, completeHistory: true)
     }
 
-    private func categorize(_ transactions: [FinanceTransaction], completeHistory: Bool) async throws -> [FinanceTransaction] {
-        try Task.checkCancellation()
-        guard transactions.contains(where: Self.needsCategory) else { return transactions }
-        var userRules = try await repository.rules().filter { $0.origin == .user }
-        try Task.checkCancellation()
+    /// Сохраняем исходные строки до применения правил и ручных правок. Повторный
+    /// вызов на уже разложенных строках пропустил бы все старые автоназначения.
+    public func categorizeForImport(
+        _ transactions: [FinanceTransaction], snapshot: inout ImportSnapshot
+    ) async throws -> [FinanceTransaction] {
+        let inputs = try await inputs(for: transactions, completeHistory: false)
+        guard let inputs else { return transactions }
+        let result = try inputs.apply(to: transactions, builtIn: builtIn)
+        snapshot.categoryCheck = { [builtIn] shown, rules, catalog, readHistory in
+            var latest = Inputs(rules: rules, catalog: inputs.visible == nil ? nil : catalog)
+            if latest.needsKinds { latest.readKinds(catalog) }
+            let keys = latest.rules == inputs.rules ? inputs.keys
+                : try Self.transferKeys(for: transactions, rules: latest.rules)
+            latest.keys = keys
+            if !keys.isEmpty { latest.history = try readHistory(keys) }
+            guard latest != inputs else { return true }
+
+            // Изменение чужого правила не требует повторного согласия. Решение
+            // пользователя в превью, включая снятие категории, имеет приоритет.
+            let expected = try latest.apply(to: transactions, builtIn: builtIn)
+            guard shown.count >= expected.count else { return false }
+            for (row, preview) in zip(expected, shown) {
+                guard row.id == preview.id else { return false }
+                if preview.hasUserCategoryDecision { continue }
+                if row.categoryID != preview.categoryID || row.categoryEvidence != preview.categoryEvidence {
+                    return false
+                }
+            }
+            return true
+        }
+        return result
+    }
+
+    /// Превью и транзакция записи используют одну проекцию правил и каталога.
+    /// При равных данных не запускаем подбор категорий повторно под блокировкой записи.
+    private struct Inputs: Equatable, Sendable {
+        let rules: [CategoryRule]
         let visible: Set<FinanceCategory.ID>?
         var kinds: [FinanceCategory.ID: FinanceCategory.Kind] = [:]
-        if let categories {
-            let catalog = try await categories.categories()
-            for category in catalog { kinds[category.id] = category.kind }
-            let available = Set(FinanceCategory.visible(catalog).map(\.id))
-            userRules = userRules.filter { available.contains($0.categoryID) }
-            visible = available
-        } else {
-            visible = nil
-            if userRules.contains(where: { $0.merchantKey != nil }) {
-                kinds = try await repository.categoryKinds()
-            }
-        }
-        try Task.checkCancellation()
+        var keys = Set<String>()
         var history = MerchantHistory()
-        if !completeHistory {
-            let keys = try Self.transferKeys(for: transactions, rules: userRules)
-            if !keys.isEmpty { history = try await repository.merchantHistory(for: keys) }
+
+        var needsKinds: Bool { visible == nil && rules.contains { $0.merchantKey != nil } }
+
+        init(rules: [CategoryRule], catalog: [FinanceCategory]?) {
+            let ids = catalog.map { Set(FinanceCategory.visible($0).map(\.id)) }
+            visible = ids
+            self.rules = rules.filter { $0.origin == .user && ids?.contains($0.categoryID) != false }
+            if let catalog { readKinds(catalog) }
         }
-        // Скрытая категория по MCC не должна уступать слабому совпадению в названии.
+
+        mutating func readKinds(_ catalog: [FinanceCategory]) {
+            for category in catalog { kinds[category.id] = category.kind }
+        }
+
+        func apply(to rows: [FinanceTransaction], builtIn: [CategoryRule]) throws -> [FinanceTransaction] {
+            try Task.checkCancellation()
+            return try RuleCategorizer(rules: rules + builtIn, history: history).apply(
+                to: rows, visible: visible, categoryKinds: kinds, checkCancellation: Task.checkCancellation
+            )
+        }
+    }
+
+    private func categorize(_ transactions: [FinanceTransaction], completeHistory: Bool) async throws -> [FinanceTransaction] {
+        let inputs = try await inputs(for: transactions, completeHistory: completeHistory)
+        return try inputs?.apply(to: transactions, builtIn: builtIn) ?? transactions
+    }
+
+    private func inputs(for transactions: [FinanceTransaction], completeHistory: Bool) async throws -> Inputs? {
         try Task.checkCancellation()
-        return try RuleCategorizer(rules: userRules + builtIn, history: history).apply(
-            to: transactions, visible: visible, categoryKinds: kinds, checkCancellation: Task.checkCancellation
-        )
+        guard transactions.contains(where: Self.needsCategory) else { return nil }
+        let rules = try await repository.rules()
+        try Task.checkCancellation()
+        var inputs = Inputs(rules: rules, catalog: try await categories?.categories())
+        if inputs.needsKinds { inputs.kinds = try await repository.categoryKinds() }
+        try Task.checkCancellation()
+        if !completeHistory {
+            inputs.keys = try Self.transferKeys(for: transactions, rules: inputs.rules)
+            if !inputs.keys.isEmpty { inputs.history = try await repository.merchantHistory(for: inputs.keys) }
+        }
+        return inputs
     }
 
     /// Правило может совпасть по прежнему имени, а его MCC и категория храниться

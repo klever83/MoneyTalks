@@ -155,7 +155,7 @@ final class ImportModelTests {
     }
 
     /// Позволяет запросить восстановление, пока подтверждение ожидает ответа репозитория.
-    private struct PausedImport: ImportRepository {
+    struct PausedImport: ImportRepository {
         let base: GRDBImportRepository
         let release: AsyncStream<Void>
         var session: DatabaseSession { base.session }
