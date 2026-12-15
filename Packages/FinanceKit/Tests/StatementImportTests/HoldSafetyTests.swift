@@ -4,6 +4,49 @@ import Foundation
 import Testing
 
 extension ImportPlannerTests {
+    @Test("Сходство с холдом только по старой разбивке страниц не удваивает списание",
+          arguments: [false, true], [false, true])
+    func weakPageHold(incomingHold: Bool, repriced: Bool) throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let eur = Money(minorUnits: -1000, currency: .eur)
+        var saved = row(-3510, "LUNA", mcc: 5812)
+        saved.isPending = !incomingHold
+        saved.originalAmount = repriced ? eur : nil
+        let key = ImportDeduplicator.fingerprint(for: saved, accountID: card.id, occurrence: 0)
+        var existing = saved.holdCandidate(accountID: card.id, fingerprint: key)
+        existing.note = "Сохранённая строка"
+
+        var neighbor = row(-300, "NOVA LU")
+        neighbor.previousPageDescription = "NOVA"
+        neighbor.previousPageBreaks = [2]
+        var candidate = row(repriced ? -3498 : -3510, "NA", hours: incomingHold ? -12 : 12)
+        candidate.originalAmount = saved.originalAmount
+        candidate.isPending = incomingHold
+        candidate.previousPageDescription = "LU NA"
+        candidate.previousPageBreaks = [2]
+        func plan(_ rows: [ParsedRow]) -> ImportPlan {
+            let input = ParsedStatement(accountHint: AccountHint(currency: .byn), rows: rows)
+            return ImportPlanner.plan(
+                statement: input, bank: bank, account: card, isNewAccount: false,
+                existingFingerprints: [key], existingAccounts: [card], earliestTransactionDate: start,
+                recentTransactions: [existing], accountTransactions: [existing], walletName: "Наличные"
+            )
+        }
+        let pending = plan([neighbor, candidate])
+        #expect(pending.newTransactions.map(\.merchantRaw) == [neighbor.description])
+        #expect(pending.statement.warnings.last?.reason == .deferredTransactions(count: 1))
+        #expect(pending.duplicates == 0 && pending.supersededHolds.isEmpty)
+
+        // Отдельное точное проведение занимает соответствующий холд.
+        // Та же старая разбивка уже не повод пропускать соседнюю покупку.
+        var exact = saved
+        exact.isPending = incomingHold
+        let resolved = plan([neighbor, candidate, exact])
+        #expect(resolved.statement.warnings.isEmpty)
+        #expect(resolved.newTransactions.contains { $0.merchantRaw == candidate.description })
+        #expect(resolved.newTransactions.contains { $0.merchantRaw == neighbor.description })
+    }
+
     @Test("Спорное проведение не удваивает списание и не создаёт кошелёк",
           arguments: [("ATM LUNA", "ATM LUNA"), ("LUNA", "LU NA")], [false, true])
     func repricedHold(names: (String, String), incomplete: Bool) throws {
@@ -42,6 +85,31 @@ extension ImportPlannerTests {
 }
 
 extension HoldMatcherTests {
+    @Test("В одной валюте проверяем смену признака наличных даже без ручного ответа",
+          arguments: [5812, 9999], [false, true])
+    func cashSignalAtSameAmount(code: Int, codeOnHold: Bool) {
+        var hold = transaction(-700, "ATM LUNA", pending: true, fingerprint: "ph:one")
+        var next = transaction(-700, "ATM LUNA", days: 1, fingerprint: "h:next")
+        if codeOnHold { hold.mcc = code } else { next.mcc = code }
+        let period = DateInterval(start: hold.bookedAt, duration: 40 * 86_400)
+        for incomplete in [false, true] {
+            let result = HoldMatcher.resolve(new: [next], existing: [hold], statementFingerprints: [],
+                                             period: period, incomplete: incomplete)
+            #expect(result.replaced.isEmpty && result.cancelled.isEmpty)
+            #expect(result.deferred == [next.id])
+        }
+        let older = HoldMatcher.resolve(new: [hold], existing: [next], statementFingerprints: [], period: nil)
+        #expect(older.alreadyPosted.isEmpty && older.deferred == [hold.id])
+        var exact = next
+        exact.bookedAt = hold.bookedAt
+        exact.fingerprint = "h:one"
+        #expect(HoldMatcher.matches(hold: hold, posted: exact))
+        // С одинаковым кодом в обеих выписках причина отсрочки исчезает.
+        hold.mcc = code
+        next.mcc = code
+        #expect(HoldMatcher.matches(hold: hold, posted: next))
+    }
+
     @Test("Слабая связь откладывается в обоих порядках. Точная пара освобождает соседнюю покупку",
           arguments: [false, true])
     func doubtfulHold(reverse: Bool) {

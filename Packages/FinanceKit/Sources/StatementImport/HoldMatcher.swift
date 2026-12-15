@@ -85,7 +85,7 @@ public enum HoldMatcher {
 
     /// Сходство без права автоматической замены остаётся поводом для сверки.
     /// Независимые платежи не участвуют ни в подборе пар, ни в отсрочке.
-    private enum Relation {
+    enum Relation {
         case independent, review, compatible, exact
 
         var canReplace: Bool { self == .exact || self == .compatible }
@@ -98,8 +98,10 @@ public enum HoldMatcher {
         relation(hold: hold, posted: posted, exactOnly: exactOnly).canReplace
     }
 
-    private static func relation(
-        hold: FinanceTransaction, posted: FinanceTransaction, exactOnly: Set<FinanceTransaction.ID>
+    /// Старое описание страницы тоже может указать на возможное повторное
+    /// списание. Для автоматической пары и для предупреждения нужны разные ответы.
+    static func relation(
+        hold: FinanceTransaction, posted: FinanceTransaction, exactOnly: Set<FinanceTransaction.ID> = []
     ) -> Relation {
         guard sameDetails(hold: hold, posted: posted) else { return .independent }
         // Отпечаток учитывает номер повтора даже у канала или числового названия.
