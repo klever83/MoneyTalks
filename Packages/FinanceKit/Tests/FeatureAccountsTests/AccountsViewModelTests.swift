@@ -6,6 +6,42 @@ import Testing
 @Suite("Счета: остатки")
 @MainActor
 struct AccountsViewModelTests {
+    @Test("Запись нового счёта сохраняет выбранную валюту и введённый остаток")
+    func successfulCreation() async {
+        let repository = Snapshot(accounts: [], balances: [:]) { account in
+            #expect(account.name == "Карта" && account.kind == .card)
+            #expect(account.currency == .eur && account.openingBalance == Money(-12, currency: .eur))
+        }
+        let model = AccountsViewModel(repository: repository)
+        #expect(await model.add(name: "Карта", kind: .card, currency: .eur, balance: -12))
+        #expect(model.errorMessage == nil)
+    }
+
+    @Test("Имя счёта проверяется и сохраняется одинаково при вставке из буфера")
+    func pastedName() async throws {
+        let repository = Snapshot(accounts: [], balances: [:]) { account in
+            #expect(account.name == "Карта")
+        }
+        let model = AccountsViewModel(repository: repository)
+        #expect(await model.add(name: " \n\t", kind: .card, currency: .byn, balance: nil) == false)
+        #expect(await model.add(name: "\r\n Карта \n", kind: .card, currency: .byn, balance: nil))
+
+        var draft = AccountDraft(Account(name: "Банк", kind: .card, currency: .byn))
+        draft.name = "\n"
+        #expect(draft.edit == nil)
+        draft.name = " Карта\n"
+        let edited = try #require(draft.edit).applying(to: draft.original, balance: nil)
+        #expect(edited.name == "Карта")
+    }
+
+    @Test("При ошибке записи форма нового счёта остаётся открытой")
+    func failedCreation() async {
+        let repository = Snapshot(accounts: [], balances: [:]) { _ in throw CocoaError(.fileWriteOutOfSpace) }
+        let model = AccountsViewModel(repository: repository)
+        #expect(await model.add(name: "Счёт", kind: .current, currency: .eur, balance: 12) == false)
+        #expect(model.errorMessage != nil && model.accounts.isEmpty)
+    }
+
     @Test("Итоги по валютам в порядке появления")
     func totals() {
         let totals = AccountsViewModel.totals([
@@ -263,10 +299,9 @@ struct AccountsViewModelTests {
 
     @Test("Сбой создания счёта сообщает об ошибке сохранения")
     func rejectedCreation() async {
-        let model = AccountsViewModel(repository: Snapshot(
-            accounts: [], balances: [:], creationError: CocoaError(.fileWriteUnknown)
-        ))
-        await model.add(name: "Карта", kind: .card, currency: .byn, balance: 70)
+        let repository = Snapshot(accounts: [], balances: [:]) { _ in throw CocoaError(.fileWriteUnknown) }
+        let model = AccountsViewModel(repository: repository)
+        #expect(await model.add(name: "Карта", kind: .card, currency: .byn, balance: 70) == false)
         #expect(model.errorMessage == "Не удалось сохранить счёт.")
     }
 
@@ -326,7 +361,7 @@ struct AccountsViewModelTests {
         let value = try #require(Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")))
         for amount in [value, -value] {
             model.errorMessage = nil
-            await model.add(name: "Карта", kind: .card, currency: .byn, balance: amount)
+            #expect(await model.add(name: "Карта", kind: .card, currency: .byn, balance: amount) == false)
             #expect(model.errorMessage != nil)
         }
         let current = Money(50, currency: .byn)
@@ -355,7 +390,7 @@ private struct Snapshot: AccountRepository {
     let accounts: [Account]
     let balances: [Account.ID: Money]
     var writeError: CocoaError?
-    var creationError: CocoaError?
+    var onSave: @Sendable (Account) throws -> Void = { _ in Issue.record("Неожиданная запись полного счёта") }
 
     func observeAccounts() -> AsyncThrowingStream<[Account], any Error> {
         AsyncThrowingStream { $0.yield(accounts); $0.finish() }
@@ -365,10 +400,7 @@ private struct Snapshot: AccountRepository {
         AsyncThrowingStream { $0.yield(balances); $0.finish() }
     }
 
-    func save(_ account: Account) throws {
-        if let creationError { throw creationError }
-        Issue.record("Неожиданная запись полного счёта")
-    }
+    func save(_ account: Account) throws { try onSave(account) }
 
     func update(_ edit: AccountEdit) throws {
         if let writeError { throw writeError }

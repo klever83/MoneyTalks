@@ -28,6 +28,8 @@ public enum SettingsKey {
     public static let appearance = "appearance"
     public static let baseCurrencyCode = "baseCurrencyCode"
     public static let convertToBaseCurrency = "convertToBaseCurrency"
+    /// Приветствие пропущено или в базе уже была история. Хранится только на устройстве.
+    package static let firstLaunchCompleted = "firstLaunchCompleted"
     /// Блокировка приложения по Face ID (#19).
     public static let appLockEnabled = "appLockEnabled"
     /// Версия встроенных правил категорий, по которой уже разложены сохранённые операции.

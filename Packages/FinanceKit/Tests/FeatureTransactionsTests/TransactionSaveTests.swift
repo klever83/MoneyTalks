@@ -182,6 +182,60 @@ extension TransactionsViewModelTests {
         #expect(try await rules.rules().isEmpty)
     }
 
+    @Test("Команда из очереди не пишет во время проверки копии. После отмены тот же черновик доступен")
+    func queuedDraftDuringRestore() async throws {
+        let account = try await cardAccount()
+        let draft = ManualTransactionDraft(
+            account: account, isExpense: true, amount: 5, title: "Тест", categoryID: gifts, date: .now, note: ""
+        )
+        // Нажатие уже обработано, но задача на главном акторе ещё не начала сохранение.
+        let queued = Task { try await model.addManual(draft) }
+        try #require(database.session.beginRestore())
+        await #expect(throws: CancellationError.self) { try await queued.value }
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+
+        database.session.endRestore(replaced: false)
+        try await model.addManual(draft)
+        #expect(try await transactions.transactions(TransactionQuery()).map(\.id) == [draft.id])
+        #expect(database.session.canRestore)
+    }
+
+    @Test("После восстановления даже идентичной копии старые формы не добавляют и не меняют операции")
+    func staleDraftsAfterRestore() async throws {
+        let account = try await cardAccount()
+        let item = imported("LUNA", account: account)
+        try await transactions.save([item])
+        var edit = TransactionDetailView.Draft(try await stored(item), account: account)
+        edit.note = "Старая правка"
+        let edited = try #require(edit.applied())
+        let draft = ManualTransactionDraft(
+            account: account, isExpense: false, amount: 12, title: "Тест", categoryID: nil, date: .now, note: ""
+        )
+
+        let service = GRDBBackupService(database: database)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await service.exportBackup(to: url)
+        try #require(service.session.beginRestore())
+        try await service.restoreBackup(from: url)
+        service.session.endRestore(replaced: true)
+        let restored = database.afterRestore()
+        let current = GRDBTransactionRepository(database: restored)
+
+        await #expect(throws: CancellationError.self) { try await model.addManual(draft) }
+        await #expect(throws: CancellationError.self) {
+            try await model.save(edited, original: edit.original, account: edit.account)
+        }
+        #expect(try await current.transactions(TransactionQuery()) == [edit.original])
+
+        // Строки действительно совпадают. Новый сеанс с теми же снимками может записать правку.
+        var fresh = edit.original
+        fresh.note = "Новая правка"
+        try await current.saveFromForm(fresh, replacing: edit.original, in: account)
+        #expect(try await current.transactions(TransactionQuery()).map(\.note) == [fresh.note])
+        #expect(restored.session.canRestore && !service.session.canWrite)
+    }
+
     @Test("Сбой подбора или записи «Всегда так» не требует повторно сохранять операцию", arguments: [false, true])
     func savedBeforeRuleFailure(failLookup: Bool) async throws {
         let account = try await cardAccount()

@@ -129,8 +129,12 @@ public protocol TransactionRepository: Sendable {
     /// Для добавления передайте `nil` вместо `original`. Идентификатор должен быть свободен.
     /// - Throws: `AccountEditError.changed` при смене или удалении счёта,
     ///   `TransactionReviewError.changed` при конфликте операций, `MoneyError.outOfRange`
-    ///   при недопустимой сумме или остатке. При ошибке запись целиком отменяется.
-    func saveFromForm(_ transaction: FinanceTransaction, replacing original: FinanceTransaction?, in account: Account) async throws
+    ///   при недопустимой сумме или остатке. Во время восстановления и после замены базы
+    ///   прежний репозиторий отклоняет запись с `CancellationError`, даже при совпадении снимков.
+    ///   При ошибке запись целиком отменяется.
+    func saveFromForm(
+        _ transaction: FinanceTransaction, replacing original: FinanceTransaction?, in account: Account
+    ) async throws
     /// Применяет ответ по мерчанту и сохраняет правило одной транзакцией базы.
     /// При `MoneyError.outOfRange` операция и правило остаются без изменений.
     func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws
@@ -292,6 +296,9 @@ public enum ImportCommitError: Error, Equatable, Sendable {
 /// передавайте исходный снимок вместе с планом, чтобы обнаружить изменения
 /// счетов, операций и решений о повторах до записи.
 public protocol ImportRepository: Sendable {
+    /// Допуск к той же базе, которую меняет служба восстановления.
+    var session: DatabaseSession { get }
+
     /// Сохраняет результат импорта одной транзакцией базы: партию, новые счета и операции, а у уже
     /// сохранённых операций точечно отмечает перевод (только тип, пару и категорию, остальное
     /// не трогается). Если такая операция за это время удалена, уже связана или пользователь
@@ -373,11 +380,15 @@ public enum BackupError: Error, Equatable, Sendable {
 
 /// Резервная копия всей базы в файл и восстановление из неё (#69).
 public protocol BackupService: Sendable {
+    /// Общий с репозиториями допуск. В настройках занимаем его до проверки копии.
+    var session: DatabaseSession { get }
+
     /// Записывает согласованный снимок базы в файл `url`.
     func exportBackup(to url: URL) async throws
     /// Заменяет содержимое базы копией из `url`. Копия проверяется и доводится миграциями до
     /// текущей схемы во временном файле. Если остаток действующего счёта недопустим
     /// до или после исправления пар переводов, восстановление завершается ошибкой `BackupError.notBackup`.
     /// При отказе текущие данные не меняются.
+    /// Отмена допустима до замены. После фиксации возвращаем успех даже при поздней отмене.
     func restoreBackup(from url: URL) async throws
 }
