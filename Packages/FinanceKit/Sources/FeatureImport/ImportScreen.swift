@@ -8,12 +8,18 @@ import UniformTypeIdentifiers
 public struct ImportScreen: View {
     @State private var model: ImportModel
     @State private var isPickingFile = false
-    /// Файл, открытый в MoneyTalks из другого приложения: экран сразу начинает его импорт.
+    @State private var isVisible = false
+    /// Диалог выбора может завершиться после ухода в фон.
+    @State private var pickedFile: URL?
+    private let canReadFiles: @MainActor () -> Bool
+    /// Голова очереди из «Файлов». Во время блокировки и восстановления недоступна.
     @Binding private var incomingFile: URL?
     private let banks: [BankInfo]
     /// «Разложить по категориям» после импорта: открывает анкету разбора трат.
     private let onReviewCategories: (() -> Void)?
 
+    /// Оба способа открытия ждут видимой вкладки и доступной базы.
+    /// Запись nil подтверждает показ результата или явное закрытие запроса.
     public init(
         registry: ParserRegistry,
         banks: [BankInfo],
@@ -22,10 +28,12 @@ public struct ImportScreen: View {
         imports: any ImportRepository,
         categories: any CategoryRepository,
         categorizer: any TransactionCategorizer,
+        canReadFiles: @escaping @MainActor () -> Bool = { true },
         incomingFile: Binding<URL?> = .constant(nil),
         onReviewCategories: (() -> Void)? = nil
     ) {
         self.banks = banks
+        self.canReadFiles = canReadFiles
         self.onReviewCategories = onReviewCategories
         _incomingFile = incomingFile
         _model = State(initialValue: ImportModel(
@@ -49,29 +57,49 @@ public struct ImportScreen: View {
                 ) { result in
                     switch result {
                     case let .success(url):
-                        Task { await model.open(url, source: .picker) }
+                        model.filePickerSucceeded()
+                        pickedFile = url
                     case let .failure(error):
                         model.filePickerFailed(error)
                     }
                 }
         }
         .errorAlert($model.errorMessage)
-        .onChange(of: incomingFile, initial: true) { openIncomingFile() }
-        .onChange(of: model.phase) { openIncomingFile() }
-        .onChange(of: isPickingFile) { openIncomingFile() }
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
+        .onChange(of: nextRequest, initial: true) { _, id in
+            if let id { openNextFile(id) }
+        }
+        .task(id: visibleResult) { [id = visibleResult] in
+            guard let id else { return }
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            model.didPresent(id, visible: ready)
+        }
         .task { await model.observeAccounts() }
         .task { await model.observeBatches() }
     }
 
-    /// Входящий файл открывается, когда экран свободен: во время чтения или сохранения он ждёт,
-    /// иначе `open` сбросил бы экран посреди записи и результат прошлого импорта потерялся бы.
-    private func openIncomingFile() {
+    /// Одной готовности модели мало. Пользователь должен видеть активную вкладку.
+    private var ready: Bool { isVisible && !isPickingFile && canReadFiles() }
+    /// Для скрытого экрана подтверждение показа не создаётся.
+    private var visibleResult: UUID? { ready ? model.resultID : nil }
+
+    /// После возврата или разблокировки прерванное чтение начинается с того же запроса.
+    private var nextRequest: UUID? {
+        guard ready, pickedFile != nil || incomingFile != nil else { return nil }
+        return model.idleID
+    }
+
+    /// Сброс и показ потребляют только голову очереди. Новое поступление не заменяет её.
+    private func openNextFile(_ id: UUID) {
         Task {
-            // До старта задачи сцена могла снова заблокироваться.
-            // Следующая выписка не должна подменять превью, выбор банка или результат предыдущей.
-            guard let url = incomingFile, !isPickingFile, model.phase == .idle else { return }
-            incomingFile = nil
-            await model.open(url, source: .openIn)
+            guard nextRequest == id, let url = pickedFile ?? incomingFile else { return }
+            let source: ImportModel.FileSource = pickedFile == nil ? .openIn : .picker
+            let file = source == .picker ? $pickedFile : $incomingFile
+            await model.open(url, source: source, canRead: { ready }) {
+                if file.wrappedValue == url { file.wrappedValue = nil }
+            }
         }
     }
 
@@ -181,6 +209,7 @@ public struct ImportScreen: View {
                 .disabled(!model.canConfirm)
             }
         case .choosingBank,
+             .failed where model.hasIncomingRequest,
              .working where model.isPlanning:
             // Чтение и поиск пар можно прервать до записи в базу.
             ToolbarItem(placement: .cancellationAction) {
