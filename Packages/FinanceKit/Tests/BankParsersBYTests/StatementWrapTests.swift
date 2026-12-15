@@ -887,7 +887,9 @@ struct StatementWrapTests {
     func previousVersionExactOnly(incomplete: Bool) throws {
         var statement = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
         let (account, previous, hold) = try previousHold(in: statement)
-        if incomplete { statement.warnings.append(ParseWarning(line: 2, message: "Не удалось разобрать операцию")) }
+        if incomplete {
+            statement.warnings.append(ParseWarning(line: 2, reason: .unreadableTransaction(number: 2, details: "SHOP")))
+        }
         var mismatched = hold
         mismatched.mcc = 5912
         let unrelated = FinanceTransaction(
