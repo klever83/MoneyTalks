@@ -32,9 +32,13 @@ public enum ImportDeduplicator {
     }
 
     /// Отпечатки для всех строк выписки с учётом повторов.
-    public static func fingerprints(for rows: [ParsedRow], accountID: Account.ID) -> [String] {
+    /// Проверка отмены перед каждой строкой позволяет не хешировать остаток большой выписки.
+    public static func fingerprints(
+        for rows: [ParsedRow], accountID: Account.ID, checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> [String] {
         var seen: [String: Int] = [:]
-        return rows.map { row in
+        return try rows.map { row in
+            try checkCancellation?()
             let base = fingerprint(for: row, accountID: accountID, occurrence: 0)
             let occurrence = seen[base, default: 0]
             seen[base] = occurrence + 1
@@ -42,15 +46,17 @@ public enum ImportDeduplicator {
         }
     }
 
-    /// Делит строки на новые и уже импортированные.
+    /// Делит строки на новые и уже импортированные. При отмене не возвращает неполную выборку.
     public static func split(
         _ rows: [ParsedRow],
         accountID: Account.ID,
-        existing: Set<String>
-    ) -> (new: [(row: ParsedRow, fingerprint: String)], duplicates: [ParsedRow]) {
+        existing: Set<String>,
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> (new: [(row: ParsedRow, fingerprint: String)], duplicates: [ParsedRow]) {
         var new: [(row: ParsedRow, fingerprint: String)] = []
         var duplicates: [ParsedRow] = []
-        for (row, fingerprint) in zip(rows, fingerprints(for: rows, accountID: accountID)) {
+        let hashes = try fingerprints(for: rows, accountID: accountID, checkCancellation: checkCancellation)
+        for (row, fingerprint) in zip(rows, hashes) {
             if existing.contains(fingerprint) {
                 duplicates.append(row)
             } else {
