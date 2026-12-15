@@ -258,9 +258,121 @@ struct StatementWrapTests {
         }
     }
 
+    @Test("Старый стык подтверждают обе строки при новой границе, проведении и другом MCC у соседа",
+          arguments: [false, true])
+    func previousLayoutEdges(reverse: Bool) throws {
+        let bank = BankParsersBY.bnb
+        var old = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+        let current = try parse(fixture(.bnb, .comma), bank: .bnb)
+        let account = ImportPlanner.proposedAccount(for: old, bank: bank)
+        for i in [1, 2] {
+            old.rows[i].description = try #require(old.rows[i].previousPageDescription)
+        }
+        func compare(_ statement: ParsedStatement, with old: ParsedStatement, additional: [FinanceTransaction] = []) -> ImportPlan {
+            let first = ImportPlanner.plan(
+                statement: old, bank: bank, account: account, isNewAccount: true, existingFingerprints: [],
+                existingAccounts: [], earliestTransactionDate: nil, recentTransactions: [], walletName: "Наличные"
+            )
+            let saved = first.newTransactions + additional
+            var file = statement
+            if reverse { file.rows.reverse() }
+            return ImportPlanner.plan(
+                statement: file, bank: bank, account: first.account, isNewAccount: false,
+                existingFingerprints: Set(saved.compactMap(\.fingerprint)),
+                existingAccounts: [first.account], earliestTransactionDate: saved.map(\.bookedAt).min(),
+                recentTransactions: [], accountTransactions: saved, walletName: "Наличные"
+            )
+        }
+
+        // PDF уже разделил другую пару. Прежняя граница была между EAST и SOUTH.
+        var moved = current
+        moved.rows[0].previousPageDescription = "NORTH"
+        moved.rows[0].previousPageBreaks = [2]
+        moved.rows[1].previousPageDescription = "PART-NORTH EAST PART-EAST"
+        moved.rows[1].previousPageBreaks = [2]
+        moved.rows[1].previouslySkippedAmount = true
+        let same = compare(moved, with: old)
+        #expect(same.duplicates == 3 && !same.hasChanges)
+        #expect(same.statement.warnings.isEmpty)
+
+        var held = old
+        held.rows[2].isPending = true
+        var changed = current
+        changed.rows[2].bookedAt.addTimeInterval(60)
+        let next = compare(changed, with: held)
+        #expect(next.duplicates == 2 && next.newTransactions.count == 1)
+        #expect(next.supersededHolds.count == 1)
+        #expect(next.newTransactions.first?.bookedAt == changed.rows[2].bookedAt)
+
+        // Старый отпечаток не включает MCC. Не отдаём этот номер новой покупке.
+        var extra = current.rows[2]
+        extra.description = old.rows[2].description
+        extra.pageDetail = extra.description
+        extra.mcc = 5912
+        var another = current
+        another.rows.append(extra)
+        another.closingBalance = Money(minorUnits: 11_231, currency: .byn)
+        let extended = compare(another, with: old)
+        #expect(extended.duplicates == 3 && extended.newTransactions.count == 1)
+        #expect(extended.newTransactions.first?.mcc == 5912)
+        #expect(extended.statement.warnings.isEmpty)
+        let reloaded = compare(another, with: old, additional: extended.newTransactions)
+        #expect(reloaded.duplicates == 4 && !reloaded.hasChanges)
+        #expect(reloaded.statement.warnings.isEmpty)
+    }
+
+    @Test("Альфа после смены страниц сверяет необработанный маркер возврата с датой проведения")
+    func previousLayoutCardDate() throws {
+        func refund(_ variant: Variant) throws -> ParsedStatement {
+            var pdf = fixture(.alfabank, variant)
+            for page in pdf.pages.indices {
+                for index in pdf.pages[page].indices {
+                    switch pdf.pages[page][index].text {
+                    case "EAST": pdf.pages[page][index].text = "20261001 MINSK Возврат"
+                    case "PART-EAST": pdf.pages[page][index].text = "покупки EAST"
+                    default: break
+                    }
+                }
+            }
+            return try parse(pdf, bank: .alfabank)
+        }
+        var old = try refund(.pageWrap)
+        for i in [1, 2] {
+            old.rows[i].description = try #require(old.rows[i].previousPageDescription)
+            old.rows[i].bookedAt = try #require(old.rows[i].previousPageDate)
+        }
+        let current = try refund(.comma)
+        try #require(old.rows[1].bookedAt != current.rows[1].bookedAt)
+        let bank = BankParsersBY.alfabank
+        let account = ImportPlanner.proposedAccount(for: old, bank: bank)
+        let first = ImportPlanner.plan(
+            statement: old, bank: bank, account: account, isNewAccount: true, existingFingerprints: [],
+            existingAccounts: [], earliestTransactionDate: nil, recentTransactions: [], walletName: "Наличные"
+        )
+        let saved = first.newTransactions
+        let plan = ImportPlanner.plan(
+            statement: current, bank: bank, account: first.account, isNewAccount: false,
+            existingFingerprints: Set(saved.compactMap(\.fingerprint)),
+            existingAccounts: [first.account], earliestTransactionDate: saved.map(\.bookedAt).min(),
+            recentTransactions: [], accountTransactions: saved, walletName: "Наличные"
+        )
+        #expect(plan.duplicates == 3 && !plan.hasChanges)
+        #expect(plan.statement.warnings.isEmpty)
+    }
+
     @Test("Смена листа в БНБ, проведение холда, ещё одна покупка, повтор и откат",
           arguments: [0, 1, 2], [false, true])
     func previousLayoutHistory(pending: Int, reverse: Bool) async throws {
+        try await checkReflowHistory(pending: pending, reverse: reverse, shift: 0)
+    }
+
+    @Test("Сдвиг времени проведения на минуту не меняет результат повторного импорта или отката",
+          arguments: [1, 2], [false, true])
+    func previousLayoutWithTimeChange(pending: Int, reverse: Bool) async throws {
+        try await checkReflowHistory(pending: pending, reverse: reverse, shift: 60)
+    }
+
+    private func checkReflowHistory(pending: Int, reverse: Bool, shift: TimeInterval) async throws {
         let bank = BankParsersBY.bnb
         var old = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
         var current = try parse(fixture(.bnb, .comma), bank: .bnb)
@@ -301,6 +413,7 @@ struct StatementWrapTests {
             )
         }
         try await save(first)
+        current.rows[pending].bookedAt.addTimeInterval(shift)
         var extra = current.rows[2]
         extra.description = "NEW"
         extra.pageDetail = "NEW"

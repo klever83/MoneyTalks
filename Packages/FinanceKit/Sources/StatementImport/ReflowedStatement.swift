@@ -7,15 +7,22 @@ import Foundation
 /// Сумма и время только сужают поиск. Сами по себе они не доказывают повтор.
 enum ReflowedStatement {
     private struct Position: Hashable {
-        var date: Date
-        var amount: Money
+        let name: String
+        let amount: Money
     }
 
     private struct Entry {
         let item: FinanceTransaction
         let key: String
         let batch: UUID
-        var repeated = false
+    }
+
+    /// Отдельный вариант нужен Альфе. Пока маркер покупки был разделён,
+    /// дата в начале колонки оставалась частью текста.
+    private struct Detail {
+        let text: String
+        let date: Date
+        let prefix: String
     }
 
     private struct Pair: Equatable {
@@ -23,6 +30,8 @@ enum ReflowedStatement {
         let right: Int
         let oldLeft: String
         let oldRight: String
+        let leftDate: Date
+        let rightDate: Date
     }
 
     /// Подставляем прежние описания только для сверки. Правила нумерации
@@ -38,64 +47,62 @@ enum ReflowedStatement {
         else { return rows }
 
         let reserved = Set(initial)
-        // Архивный холд подтверждает старое описание только вместе с
-        // проведённой строкой именно той партии, которая его заменила.
         var posted: [String: UUID] = [:]
-        for item in history where item.deletedAt == nil && !item.isPending && item.accountID == accountID {
-            try checkCancellation?()
-            if let key = item.fingerprint, reserved.contains(key), existing.contains(key),
-               item.source == .imported, let batch = item.importBatchID {
-                posted[key] = batch
-            }
-        }
-        var saved: [Position: [String: Entry]] = [:]
+        var saved: [Position: [Entry]] = [:]
         for item in history {
             try checkCancellation?()
             guard item.source == .imported, item.accountID == accountID,
                   item.deletedAt == nil || (item.isPending && item.supersededByBatchID != nil),
-                  let batch = item.importBatchID, let key = item.fingerprint,
-                  existing.contains(key), !reserved.contains(key) else { continue }
-            let point = Position(date: item.bookedAt, amount: item.originalAmount ?? item.amount)
-            let name = normalized(item.merchantRaw)
-            if saved[point]?[name] == nil {
-                saved[point, default: [:]][name] = Entry(item: item, key: key, batch: batch)
-            } else {
-                saved[point]?[name]?.repeated = true
+                  let batch = item.importBatchID, let key = item.fingerprint, existing.contains(key)
+            else { continue }
+            if item.deletedAt == nil && !item.isPending && reserved.contains(key) {
+                posted[key] = batch
             }
+            // Не исключаем занятый номер до проверки MCC. На него могла
+            // претендовать новая покупка, совпавшая со старой по отпечатку.
+            let position = Position(name: normalized(item.merchantRaw), amount: item.originalAmount ?? item.amount)
+            saved[position, default: []].append(Entry(item: item, key: key, batch: batch))
         }
         guard !saved.isEmpty else { return rows }
 
         var matches: [Int: Pair] = [:]
-        func consider(_ left: Int, _ right: Int) throws {
+        let options = try rows.map { row in
+            try checkCancellation?()
+            return details(row)
+        }
+        func consider(_ left: Int, _ right: Int, _ source: Detail, _ target: Detail) throws {
             let from = rows[left]
             let to = rows[right]
-            guard from.previousPageDescription == nil, to.previousPageDescription == nil,
-                  from.bankReference == nil, to.bankReference == nil,
-                  let source = from.pageDetail, let target = to.pageDetail,
-                  !existing.contains(initial[left]) || !existing.contains(initial[right]),
-                  let before = saved[Position(date: from.bookedAt, amount: from.originalAmount ?? from.amount)],
-                  let after = saved[Position(date: to.bookedAt, amount: to.originalAmount ?? to.amount)]
-            else { return }
-            let first = normalized(from.description)
-            let second = normalized(to.description)
-            let sourceDetail = normalized(source)
-            let targetDetail = normalized(target)
-            guard !targetDetail.isEmpty, first.hasSuffix(sourceDetail), second.hasSuffix(targetDetail) else { return }
-            let prefix = second.dropLast(targetDetail.count)
+            guard !existing.contains(initial[left]) || !existing.contains(initial[right]) else { return }
             // Перемещение целой части по границе слов, без нечёткого поиска.
-            let start = first.index(first.endIndex, offsetBy: -sourceDetail.count)
-            for space in first[start...].indices where first[space] == " " {
+            for space in source.text.indices where source.text[space] == " " {
                 try checkCancellation?()
-                let a = String(first[..<space])
-                guard let original = before[a] else { continue }
-                let tail = first[first.index(after: space)...]
-                let b = "\(prefix)\(tail) \(targetDetail)"
-                guard let neighbor = after[b], neighbor.key != original.key else { continue }
-                let pair = Pair(left: left, right: right, oldLeft: a, oldRight: b)
-                guard original.batch == neighbor.batch, !original.repeated, !neighbor.repeated,
-                      verifies(original, from, posted: posted[initial[left]]),
-                      verifies(neighbor, to, posted: posted[initial[right]]),
-                      matches[left].map({ $0 == pair }) ?? true, matches[right].map({ $0 == pair }) ?? true
+                let a = source.prefix + source.text[..<space]
+                let first = Position(name: a, amount: from.originalAmount ?? from.amount)
+                guard let before = saved[first] else { continue }
+                let tail = source.text[source.text.index(after: space)...]
+                let b = "\(target.prefix)\(tail) \(target.text)"
+                let second = Position(name: b, amount: to.originalAmount ?? to.amount)
+                guard let after = saved[second] else { continue }
+
+                let leftItems = try candidates(
+                    before, row: from, date: source.date, posted: posted[initial[left]], checkCancellation: checkCancellation
+                )
+                guard leftItems.present else { continue }
+                let rightItems = try candidates(
+                    after, row: to, date: target.date, posted: posted[initial[right]], checkCancellation: checkCancellation
+                )
+                guard rightItems.present else { continue }
+                guard let original = leftItems.unique, let neighbor = rightItems.unique,
+                      original.batch == neighbor.batch, neighbor.key != original.key else {
+                    uncertain.formUnion([left, right])
+                    continue
+                }
+                let pair = Pair(
+                    left: left, right: right, oldLeft: a, oldRight: b,
+                    leftDate: original.item.bookedAt, rightDate: neighbor.item.bookedAt
+                )
+                guard matches[left].map({ $0 == pair }) ?? true, matches[right].map({ $0 == pair }) ?? true
                 else {
                     uncertain.formUnion([left, right])
                     continue
@@ -106,8 +113,12 @@ enum ReflowedStatement {
         }
         for index in rows.indices.dropLast() {
             try checkCancellation?()
-            try consider(index, index + 1)
-            try consider(index + 1, index)
+            for left in options[index] {
+                for right in options[index + 1] {
+                    try consider(index, index + 1, left, right)
+                    try consider(index + 1, index, right, left)
+                }
+            }
         }
         var result = rows
         for (index, pair) in matches where pair.left == index {
@@ -118,10 +129,14 @@ enum ReflowedStatement {
             // Настоящие номера листов неотрицательны. Для каждой восстановленной
             // пары нужна собственная граница, даже если в PDF были и обычные.
             let boundary = -(index + 1)
-            result[pair.left].previousPageBreaks = [boundary]
-            result[pair.left].previousPageDescription = pair.oldLeft
-            result[pair.right].previousPageBreaks = [boundary]
-            result[pair.right].previousPageDescription = pair.oldRight
+            for (position, name, date) in [
+                (pair.left, pair.oldLeft, pair.leftDate), (pair.right, pair.oldRight, pair.rightDate)
+            ] {
+                result[position].previousPageBreaks = [boundary]
+                result[position].previousPageDescription = name
+                result[position].previousPageDate = date
+                result[position].previouslySkippedAmount = false
+            }
         }
         return result
     }
@@ -130,16 +145,58 @@ enum ReflowedStatement {
         value.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
-    /// После ручной правки отпечаток может относиться к прежним данным.
-    /// Подтверждаем исходное описание, время и сумму, включая валюту покупки.
-    private static func verifies(_ entry: Entry, _ row: ParsedRow, posted: UUID?) -> Bool {
-        let saved = entry.item
-        if saved.deletedAt != nil, posted == nil || saved.supersededByBatchID != posted { return false }
-        guard saved.amount == row.amount, saved.originalAmount == row.originalAmount,
-              saved.postedAt == row.postedAt, saved.mcc == row.mcc else { return false }
-        var copy = row
-        copy.description = saved.merchantRaw
-        copy.isPending = saved.isPending
-        return ImportDeduplicator.fingerprint(for: copy, accountID: saved.accountID, occurrence: 0) == entry.key
+    private static func details(_ row: ParsedRow) -> [Detail] {
+        guard row.bankReference == nil, let detail = row.pageDetail else { return [] }
+        let text = normalized(detail)
+        let description = normalized(row.description)
+        guard !text.isEmpty, description.hasSuffix(text) else { return [] }
+        let prefix = String(description.dropLast(text.count))
+        var result = [Detail(text: text, date: row.bookedAt, prefix: prefix)]
+        if let card = row.pageCard {
+            result.append(Detail(text: normalized(card.raw), date: card.date, prefix: ""))
+        }
+        return result
+    }
+
+    /// Время может сдвинуться только между холдом и проведением. Старую дату
+    /// передаём для вычисления ключа, новая остаётся в выписке. Архивный холд
+    /// учитывается только в паре с проведением заменившей его партии.
+    private static func candidates(
+        _ entries: [Entry], row: ParsedRow, date: Date, posted: UUID?,
+        checkCancellation: (() throws -> Void)?
+    ) rethrows -> (present: Bool, unique: Entry?) {
+        var found: Entry?
+        var present = false
+        for entry in entries {
+            try checkCancellation?()
+            let saved = entry.item
+            if saved.bookedAt != date {
+                guard saved.isPending != row.isPending else { continue }
+                var new = saved
+                new.bookedAt = date
+                new.amount = row.amount
+                new.originalAmount = row.originalAmount
+                new.isPending = row.isPending
+                new.mcc = row.mcc
+                new.fingerprint = nil
+                guard HoldMatcher.sameDetails(hold: row.isPending ? new : saved, posted: row.isPending ? saved : new)
+                else { continue }
+            }
+            present = true
+            if saved.deletedAt != nil, posted == nil || saved.supersededByBatchID != posted { continue }
+            guard saved.amount == row.amount, saved.originalAmount == row.originalAmount,
+                  saved.postedAt == row.postedAt, saved.mcc == row.mcc else { continue }
+            // После ручной правки отпечаток может относиться к прежним данным.
+            // Проверяем его заново. Номер для реальных повторов выделяется далее.
+            var copy = row
+            copy.description = saved.merchantRaw
+            copy.bookedAt = saved.bookedAt
+            copy.isPending = saved.isPending
+            guard ImportDeduplicator.fingerprint(for: copy, accountID: saved.accountID, occurrence: 0) == entry.key
+            else { continue }
+            guard found == nil else { return (true, nil) }
+            found = entry
+        }
+        return (present, found)
     }
 }

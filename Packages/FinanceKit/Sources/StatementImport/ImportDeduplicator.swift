@@ -240,6 +240,10 @@ public enum ImportDeduplicator {
         let current = try ordered(rows, keys: initial)
         let previousRows = rows.map(previousRow)
         var previous = try fingerprints(for: previousRows, accountID: accountID, checkCancellation: checkCancellation)
+        if rows.contains(where: { $0.previousPageBreaks.contains(where: { $0 < 0 }) }) {
+            // Реальный новый платёж мог занять старый номер при смене порядка.
+            previous = try ordered(previousRows, keys: previous)
+        }
         var selected = rows
         var paired: Set<Int> = []
         var changedStatus: Set<Int> = []

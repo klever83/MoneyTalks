@@ -91,6 +91,19 @@ public struct ParsedRow: Hashable, Sendable {
     /// При смене вёрстки проверяем прежний стык по обеим сохранённым операциям.
     /// nil у форматов без такого переноса. На сам отпечаток поле не влияет.
     package var pageDetail: String?
+    /// Исходная колонка Альфы нужна только для сверки старой версии, которая
+    /// не узнала дату в тексте из-за разделённого страницами маркера покупки.
+    package struct PageCard: Hashable, Sendable {
+        package let raw: String
+        package let date: Date
+
+        package init(raw: String, date: Date) {
+            self.raw = raw
+            self.date = date
+        }
+    }
+    package var pageCard: PageCard?
+
 
     /// Только для чтения старых отпечатков при переносе между соседними страницами.
     /// При новом импорте сохраняется исключительно актуальное описание.
