@@ -192,6 +192,54 @@ final class ImportModelTests {
         #expect(try await transactions.transactions(TransactionQuery()).count == 2)
     }
 
+    @Test("После отмены восстановления проведение сохраняет снимок холда, повтор со стыком листов видит снятый холд")
+    func pageBreakAfterCancelledRestore() async throws {
+        var credit = ParsedRow(bookedAt: Self.day, amount: Money(minorUnits: 1234, currency: .byn), description: "EAST")
+        var payment = ParsedRow(bookedAt: Self.day, amount: Money(minorUnits: -3510, currency: .byn),
+                                description: "SHOP SOUTH", mcc: 5411, isPending: true)
+        let old = makeModel(FakeParser(rows: [credit, payment]))
+        await old.open(try file("old.csv", "A"))
+        await old.confirm()
+        try #require(old.phase == .done(imported: 2))
+        let hold = try #require(try await transactions.transactions(TransactionQuery()).first(where: \.isPending))
+
+        // В новом разборе слово SHOP относится к соседней строке, время проведения сдвинуто.
+        credit.previousPageBreaks = [1]
+        credit.previousPageDescription = credit.description
+        credit.description = "EAST SHOP"
+        payment.previousPageBreaks = [1]
+        payment.previousPageDescription = payment.description
+        payment.previousPageDate = payment.bookedAt
+        payment.description = "SOUTH"
+        payment.bookedAt.addTimeInterval(60)
+        payment.isPending = false
+        let post = makeModel(FakeParser(rows: [credit, payment]))
+        let observing = Task { await post.observeAccounts() }
+        defer { observing.cancel() }
+        try await waitUntil { post.accounts.count == 1 }
+        await post.open(try file("posted.csv", "B"))
+        try #require(post.plan?.snapshot.supersededHolds == [hold])
+        try #require(database.session.beginRestore())
+        await post.confirm()
+        #expect(post.phase == .preview && !post.canConfirm)
+        database.session.endRestore(replaced: false)
+        await post.confirm()
+        try #require(post.phase == .done(imported: 1))
+        let visible = try await transactions.transactions(TransactionQuery())
+        #expect(visible.count == 2 && !visible.contains(where: \.isPending))
+
+        // Без прежней даты совпадение подтверждает только связь снятого холда с партией.
+        payment.previousPageDate = nil
+        let repeated = makeModel(FakeParser(rows: [credit, payment]))
+        let observingAgain = Task { await repeated.observeAccounts() }
+        defer { observingAgain.cancel() }
+        try await waitUntil { repeated.accounts.count == 1 }
+        await repeated.open(try file("repeat.csv", "C"))
+        let plan = try #require(repeated.plan)
+        #expect(plan.duplicates == 2 && !plan.hasChanges && plan.statement.warnings.isEmpty)
+        #expect(plan.snapshot.supersededHolds.isEmpty && !repeated.canConfirm)
+    }
+
     @Test("Удаление, смена валюты и изменение остатка после превью отменяют весь импорт",
           arguments: ["delete", "currency", "balance", "restore"])
     func changedTarget(change: String) async throws {
