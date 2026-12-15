@@ -128,6 +128,20 @@ public enum QuickReview {
             /// Код из холда ограничивает перенос, но сам по себе не даёт
             /// подсказку для новой операции без конфликта.
             var codes: [(value: Int, fromHold: Bool)] = []
+
+            /// Сначала частые категории продавца. При равной частоте порядок
+            /// по идентификатору не зависит от порядка операций в истории.
+            var categoriesByFrequency: [FinanceCategory.ID] {
+                var counts: [FinanceCategory.ID: Int] = [:]
+                for item in items {
+                    if let id = item.categoryID { counts[id, default: 0] += 1 }
+                }
+                let ranked = counts.sorted { lhs, rhs in
+                    if lhs.value != rhs.value { return lhs.value > rhs.value }
+                    return lhs.key.rawValue < rhs.key.rawValue
+                }
+                return ranked.map(\.key)
+            }
         }
 
         fileprivate let byMerchant: [UncategorizedReview.Group.ID: Merchant]
@@ -249,9 +263,7 @@ public enum QuickReview {
         guard let key = group.merchantKey else { return result }
         let merchant = index.byMerchant[group.isExpense ? .merchant(key) : .income(key)]
         add(group.ruleCategoryID)
-        let known = Dictionary(grouping: merchant?.items.compactMap(\.categoryID) ?? []) { $0 }.sorted {
-            $0.value.count == $1.value.count ? $0.key.rawValue < $1.key.rawValue : $0.value.count > $1.value.count
-        }.map(\.key)
+        let known: [FinanceCategory.ID] = merchant?.categoriesByFrequency ?? []
         if let conflict = group.conflict {
             // История может упорядочить спорные категории, но не вытеснить их.
             // У конфликта с MCC порядок уже задан парой «правило, код».

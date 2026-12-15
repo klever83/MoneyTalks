@@ -32,34 +32,55 @@ struct TransactionDetailView: View {
         var amountText: String
         private(set) var isExpense: Bool
         var title: String
-        var categoryID: FinanceCategory.ID?
+        /// Категория для текущего типа. При смене типа несовместимый выбор
+        /// временно скрывается до возврата к исходному знаку или нового выбора.
+        private(set) var categoryID: FinanceCategory.ID?
         var date: Date
         var note: String
+
+        /// Последний выбор хранится отдельно от категории, доступной при текущем знаке.
+        /// При обратном переключении он восстанавливается без нового подтверждения.
+        private struct Selection: Equatable {
+            let id: FinanceCategory.ID?
+            let isExpense: Bool
+            let explicit: Bool
+        }
+        private var selection: Selection
 
         init(_ transaction: FinanceTransaction) {
             amountText = AmountInput.text(for: transaction.amount.decimalValue)
             isExpense = transaction.amount.isNegative
             title = transaction.merchantNormalized
             categoryID = transaction.categoryID
+            selection = Selection(id: transaction.categoryID, isExpense: transaction.amount.isNegative, explicit: false)
             date = transaction.bookedAt
             note = transaction.note
         }
 
-        /// Переключатель явно выбирает «Расход» или «Доход». Сохраняем только
-        /// совместимую категорию. Для возврата расходную категорию можно выбрать
-        /// после перехода к положительной сумме без нового переключения знака.
+        /// Повторный выбор того же ID и явное «Без категории» закрепляют решение
+        /// даже при совпадении с исходным значением.
+        mutating func selectCategory(_ id: FinanceCategory.ID?) {
+            selection = Selection(id: id, isExpense: isExpense, explicit: true)
+            categoryID = id
+        }
+
+        /// Покупка не становится возвратом при переходе к доходу. В обратную сторону
+        /// расходная категория возврата подходит списанию. До загрузки каталога
+        /// сохраняем её вместе с MCC и откладываем проверку до записи.
         mutating func setExpense(_ value: Bool, categories: [FinanceCategory]) {
             guard isExpense != value else { return }
             isExpense = value
-            let kind: FinanceCategory.Kind = value ? .expense : .income
-            if let id = categoryID, !categories.contains(where: { $0.id == id && $0.kind == kind }) {
+            categoryID = selection.id
+            guard value != selection.isExpense, let id = selection.id else { return }
+            if !value || categories.first(where: { $0.id == id })?.kind == .income {
                 categoryID = nil
             }
         }
 
         /// Заново проверяет текущий ввод, в том числе перед сохранением. Пустое название,
         /// ноль и сумма вне диапазона или точности валюты счёта дают `nil`.
-        /// Знак задаёт переключатель. Выбор категории возврата его не меняет.
+        /// Знак задаёт переключатель. Только явный выбор из меню меняет
+        /// автоматическое назначение на закреплённое, включая тот же ID или снятие.
         func applied(to transaction: FinanceTransaction) -> FinanceTransaction? {
             guard let magnitude = AmountInput.money(amountText, currency: transaction.amount.currency),
                   !magnitude.isZero else { return nil }
@@ -69,6 +90,7 @@ struct TransactionDetailView: View {
             result.amount = isExpense ? magnitude.negated : magnitude
             result.merchantNormalized = trimmed
             result.categoryID = categoryID
+            if selection.explicit && selection.id == categoryID { result.categoryLocked = true }
             result.bookedAt = date
             result.note = note
             return result
@@ -175,15 +197,7 @@ struct TransactionDetailView: View {
                 if isTransfer {
                     LabeledContent("Категория", value: String(localized: "Перевод между счетами"))
                 } else {
-                    Picker("Категория", selection: binding.categoryID) {
-                        Text("Без категории").tag(FinanceCategory.ID?.none)
-                        if choice.isCredit {
-                            Section("Доходы") { categoryRows(choice, kind: .income) }
-                            Section("Возврат") { categoryRows(choice, kind: .expense) }
-                        } else {
-                            categoryRows(choice)
-                        }
-                    }
+                    categoryMenu(choice, draft: binding)
                 }
                 DatePicker("Дата", selection: binding.date)
                 TextField("Заметка", text: binding.note, axis: .vertical)
@@ -269,10 +283,45 @@ struct TransactionDetailView: View {
         }
     }
 
+    /// У каждого пункта своё действие, чтобы нажатие на уже выбранную категорию
+    /// тоже дошло до черновика. Изменение типа не вызывает эти действия.
+    private func categoryMenu(_ choice: CategoryChoice, draft: Binding<Draft>) -> some View {
+        let current = draft.wrappedValue.categoryID
+        let selected = choice.options.first { $0.category.id == current }
+        return LabeledContent("Категория") {
+            Menu {
+                Button { draft.wrappedValue.selectCategory(nil) } label: {
+                    if selected == nil { Label("Без категории", systemImage: "checkmark") }
+                    else { Text("Без категории") }
+                }
+                if choice.isCredit {
+                    Section("Доходы") { categoryRows(choice, draft: draft, kind: .income) }
+                    Section("Возврат") { categoryRows(choice, draft: draft, kind: .expense) }
+                } else {
+                    categoryRows(choice, draft: draft, kind: .expense)
+                }
+            } label: {
+                if let selected {
+                    Text(selected.category.displayName)
+                } else if current != nil && model.categories.isEmpty {
+                    ProgressView()
+                } else {
+                    Text("Без категории")
+                }
+            }
+        }
+    }
+
     /// В меню возвратов используются те же расходные категории, что у покупок.
-    private func categoryRows(_ choice: CategoryChoice, kind: FinanceCategory.Kind? = nil) -> some View {
-        ForEach(choice.options.filter { kind == nil || $0.category.kind == kind }, id: \.category.id) { item in
-            CategoryPickerLabel(category: item.category, depth: item.depth).tag(Optional(item.category.id))
+    private func categoryRows(_ choice: CategoryChoice, draft: Binding<Draft>, kind: FinanceCategory.Kind) -> some View {
+        ForEach(choice.options.filter { $0.category.kind == kind }, id: \.category.id) { item in
+            Button { draft.wrappedValue.selectCategory(item.category.id) } label: {
+                if item.category.id == draft.wrappedValue.categoryID {
+                    Label(item.category.displayName, systemImage: "checkmark")
+                } else {
+                    CategoryPickerLabel(category: item.category, depth: item.depth)
+                }
+            }
         }
     }
 

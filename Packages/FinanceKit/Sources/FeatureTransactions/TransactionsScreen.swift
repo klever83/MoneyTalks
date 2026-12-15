@@ -134,23 +134,26 @@ final class TransactionsViewModel {
         accounts.first { $0.id == transaction.accountID }
     }
 
-    /// Ручная смена категории закрепляет её за операцией. «Всегда так» предлагаем
-    /// только при независимом совпадении стороны по выписке и по категории.
-    /// При зачислении без признаков возврата расходная категория действует только на эту операцию.
-    /// При смене знака на минус ещё раз исключаем доходную категорию перед записью.
+    /// Черновик передаёт явный выбор, включая повторное назначение и снятие, через
+    /// `categoryLocked`. Сброс несовместимой категории при смене знака сам по себе
+    /// не закрепляет пустую категорию. Для списания сверяем тип с актуальным каталогом.
+    /// «Всегда так» предлагаем лишь при смене категории и совпадении сторон по
+    /// выписке и по категории. Возврат без признаков в выписке остаётся разовым.
     func save(_ edited: FinanceTransaction, original: FinanceTransaction) async -> AlwaysOffer? {
         var edited = edited
+        let signChanged = edited.amount.isNegative != original.amount.isNegative
         let categoryChanged: Bool
         do {
             if edited.kind != .transfer {
-                if edited.amount.isNegative, !original.amount.isNegative, let id = edited.categoryID {
+                if edited.amount.isNegative, let id = edited.categoryID,
+                   signChanged || id != original.categoryID {
                     let category = try await categoryRepository.categories().first { $0.id == id }
                     if category?.kind != .expense { edited.categoryID = nil }
                 }
                 edited.kind = edited.amount.isNegative ? .expense : .income
             }
             categoryChanged = edited.categoryID != original.categoryID
-            if categoryChanged { edited.categoryLocked = true }
+            if categoryChanged, edited.categoryID != nil || !signChanged { edited.categoryLocked = true }
             try await transactionRepository.save([edited])
         } catch {
             errorMessage = String(localized: "Не удалось сохранить операцию.")
