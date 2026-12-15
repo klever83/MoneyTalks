@@ -156,8 +156,9 @@ public enum ImportPlanner {
     ///   - deletedAccountIDs: удалённые счета: их идентификаторы новым кошелькам не достаются.
     ///   - recentTransactions: сохранённые операции всех счетов за период выписки с запасом
     ///     в окно поиска переводов: с ними ищутся пары для новых строк.
-    ///   - accountTransactions: сохранённые операции выбранного счёта за период выписки с запасом
-    ///     `HoldMatcher.window`: среди них холды, которые выписка может провести или отменить.
+    ///   - accountTransactions: сохранённые операции счёта с запасом `HoldMatcher.window`.
+    ///     На совпавшее проведение до поиска пар переносятся заметка, закреплённая
+    ///     категория и явное решение пользователя о переводе с исходного холда.
     ///   - walletName: имя для нового кошелька наличных (локализованное).
     ///   - excludedLinks: связи, которые пользователь снял в превью.
     ///   - excludedPostingIDs: только подтверждённые повторы на существующем счёте.
@@ -252,13 +253,7 @@ public enum ImportPlanner {
             updatesOpeningBalance = false
         }
         for index in imported.indices {
-            guard let hold = holds.replaced[imported[index].id] else { continue }
-            // Что пользователь выбрал для холда, переходит к проведённой операции.
-            if hold.categoryLocked {
-                imported[index].categoryID = hold.categoryID
-                imported[index].categoryLocked = true
-            }
-            imported[index].note = hold.note
+            holds.applyDecisions(to: &imported[index])
         }
 
         // Нумерацию одинаковых строк и решения по холдам уже получили по полной

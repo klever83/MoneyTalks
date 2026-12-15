@@ -245,10 +245,11 @@ public struct TransactionsScreen: View {
                                 VStack(alignment: .leading) {
                                     Text("Разобрать без категории")
                                     Group {
-                                        if let share = model.review.progress?.categorizedShare {
-                                            Text("Разобрано \(share.formatted(.percent.precision(.fractionLength(0)))) трат · без категории: \(model.review.count)")
-                                        } else {
-                                            Text("Операций: \(model.review.count)")
+                                        Text("Операций: \(model.review.count)")
+                                        ForEach(model.review.progress.byCurrency) { row in
+                                            if row.needsReviewCount > 0 {
+                                                Text("Расходы к разбору \(row.needsReviewCount) · \(row.needsReviewAmount.reviewAmount)")
+                                            }
                                         }
                                     }
                                     .font(.caption)

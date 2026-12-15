@@ -326,6 +326,35 @@ struct ImportPlannerTests {
         #expect(plan.walletTransactions.first?.accountID == wallet.id)
     }
 
+    @Test("Отказ на холде блокирует автоматические переводы, включая наличные и встречную операцию",
+          arguments: ["ATM BLR MINSK ATM 1", "Перевод между своими счетами", "P2P"])
+    func postedHoldDeclined(_ description: String) throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let other = Account(name: "Вторая", kind: .card, currency: .byn)
+        let payment = row(-700, description)
+        var pending = payment
+        pending.isPending = true
+        let key = ImportDeduplicator.fingerprint(for: pending, accountID: card.id, occurrence: 0)
+        let hold = FinanceTransaction(
+            accountID: card.id, bookedAt: start, amount: payment.amount, merchantRaw: description,
+            transferDeclined: true, source: .imported, fingerprint: key, isPending: true
+        )
+        let incoming = FinanceTransaction(
+            accountID: other.id, bookedAt: start, amount: payment.amount.negated,
+            merchantRaw: "P2P", source: .imported
+        )
+        let plan = ImportPlanner.plan(
+            statement: ParsedStatement(accountHint: AccountHint(currency: .byn), rows: [payment]),
+            bank: bank, account: card, isNewAccount: false,
+            existingFingerprints: [key], existingAccounts: [card, other], earliestTransactionDate: start,
+            recentTransactions: [hold, incoming], accountTransactions: [hold], walletName: "Наличные"
+        )
+        let replacement = try #require(plan.newTransactions.first)
+        #expect(plan.supersededHolds == [hold.id])
+        #expect(replacement.kind == .expense && replacement.transferDeclined && replacement.transferPairID == nil)
+        #expect(plan.walletTransactions.isEmpty && plan.updatedTransactions.isEmpty && plan.links.isEmpty)
+    }
+
     @Test("Холд: свой отпечаток, без наличных; проведённая строка заменяет сохранённый холд с его категорией")
     func holds() throws {
         let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "by.test")
