@@ -93,13 +93,18 @@ extension ImportModelTests {
         #expect(try await transactions.transactions(TransactionQuery()).count == 2)
     }
 
-    @Test("Совпадающие маски требуют выбора. Точный файл выше новой связи, замена не переносит платежи")
-    func accountHintConflict() async throws {
-        let first = Account(name: "Одна", kind: .card, currency: .byn, bankID: hintBank.id, maskedNumber: "•• 0042")
-        let second = Account(name: "Другая", kind: .card, currency: .byn, bankID: hintBank.id, maskedNumber: "0042")
+    @Test("Совпадающие маски требуют выбора. Точный файл выше новой связи, замена не переносит платежи",
+          arguments: [false, true])
+    func accountHintConflict(sameName: Bool) async throws {
+        let first = Account(name: "Основной", kind: .card, currency: .byn, bankID: hintBank.id,
+                            maskedNumber: "•• 0042", createdAt: Self.day)
+        let second = Account(name: sameName ? first.name : "Другой", kind: .card, currency: .byn,
+                             bankID: hintBank.id, maskedNumber: "0042", createdAt: Self.day)
         try await accounts.save(first)
         try await accounts.save(second)
         let initial = try await hintPreview(1)
+        let titles = PreviewAccountTitles(initial.targetAccounts, proposed: initial.proposedAccount)
+        #expect(titles[first] != titles[second])
         #expect(initial.target == .choose && initial.overlapBlocksImport)
         await initial.confirm()
         #expect(initial.phase == .preview && !initial.canRememberAccount)
@@ -111,7 +116,11 @@ extension ImportModelTests {
         let secondBatch = try await remember(ambiguous, on: second)
         let exact = try await hintPreview(1)
         #expect(exact.suggestedAccount?.id == second.id && exact.target == .existing(first.id))
-        #expect(exact.plan?.hasChanges == false)
+        let repeated = PreviewAccountTitles(exact.targetAccounts, proposed: exact.proposedAccount)
+        let previous = try #require(exact.previousFileAccount)
+        let suggested = try #require(exact.suggestedAccount)
+        #expect(repeated[previous] == titles[first] && repeated[suggested] == titles[second])
+        #expect(exact.plan?.account.id == first.id && exact.plan?.hasChanges == false)
         await exact.setTarget(.existing(second.id))
         await exact.confirm()
         #expect(exact.phase == .preview && exact.overlapBlocksImport)

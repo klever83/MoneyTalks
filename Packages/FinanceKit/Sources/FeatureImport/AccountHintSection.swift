@@ -3,10 +3,13 @@ import StatementImport
 import SwiftUI
 
 /// Согласие запомнить получателя относится только к одной маске и формату выписки.
+/// Маска из выписки описывает источник. Подписи получателей берём из текущего
+/// списка выбора, даже если исходная маска счёта отличается от маски в выписке.
 /// Удаление доступно и для точного повтора без новых операций.
 struct AccountHintSection: View {
     let model: ImportModel
     let plan: ImportPlan
+    let titles: PreviewAccountTitles
     /// Запоминаем партию при открытии диалога. При перерисовке экрана тот же набор
     /// реквизитов может уже относиться к другому файлу.
     @State private var removing: (selection: ImportAccountSelection, batch: UUID)?
@@ -21,11 +24,11 @@ struct AccountHintSection: View {
                 case .account: LabeledContent("Договор в выписке", value: mask)
                 }
                 if let suggested = model.suggestedAccount {
-                    Text("Раньше вы выбрали «\(suggested.name)».")
+                    Text("Раньше вы выбрали «\(titles[suggested])».")
                     if let previous = model.previousFileAccount, previous.id != suggested.id {
-                        Text("Для этого файла сохранён счёт «\(previous.name)».")
+                        Text("Для этого файла сохранён счёт «\(titles[previous])».")
                     } else if model.target != .existing(suggested.id) {
-                        Button("Выбрать счёт «\(suggested.name)»") {
+                        Button("Выбрать счёт «\(titles[suggested])»") {
                             Task { await model.setTarget(.existing(suggested.id)) }
                         }
                     }
@@ -37,9 +40,9 @@ struct AccountHintSection: View {
                         set: { model.setRememberAccount($0, for: plan.account.id) }
                     )) {
                         if selection.hint == nil {
-                            Text("Запомнить счёт «\(plan.account.name)»")
+                            Text("Запомнить счёт «\(titles[plan.account])»")
                         } else {
-                            Text("Заменить связь на «\(plan.account.name)»")
+                            Text("Заменить связь на «\(titles[plan.account])»")
                         }
                     }
                 }

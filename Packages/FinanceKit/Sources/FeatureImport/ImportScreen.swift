@@ -303,8 +303,10 @@ struct ImportPreviewView: View {
     let model: ImportModel
     let plan: ImportPlan
     let fileName: String
+    @Environment(\.locale) private var locale
 
     var body: some View {
+        let titles = PreviewAccountTitles(model.targetAccounts, proposed: model.proposedAccount, locale: locale)
         List {
             Section {
                 LabeledContent("Банк", value: plan.bank.displayName)
@@ -347,8 +349,6 @@ struct ImportPreviewView: View {
             }
 
             Section("Счёт") {
-                let recipients = model.targetAccounts
-                let byName = Dictionary(grouping: recipients, by: \.name)
                 Picker("Счёт", selection: Binding(
                     get: { model.target },
                     set: { target in Task { await model.setTarget(target) } }
@@ -357,15 +357,10 @@ struct ImportPreviewView: View {
                         Text("Выберите счёт").tag(ImportModel.Target.choose).disabled(true)
                     }
                     if let proposed = model.proposedAccount {
-                        Text("Новый: \(proposed.name)").tag(ImportModel.Target.new)
+                        Text(titles[proposed]).tag(ImportModel.Target.new)
                     }
-                    ForEach(recipients) { account in
-                        if (byName[account.name]?.count ?? 0) > 1 {
-                            Text("\(account.name) · создан \(account.createdAt, format: .dateTime.day().month().year().hour().minute())")
-                                .tag(ImportModel.Target.existing(account.id))
-                        } else {
-                            Text(account.name).tag(ImportModel.Target.existing(account.id))
-                        }
+                    ForEach(titles.accounts) { account in
+                        Text(titles[account]).tag(ImportModel.Target.existing(account.id))
                     }
                 }
                 .pickerStyle(.inline)
@@ -377,10 +372,10 @@ struct ImportPreviewView: View {
             }
 
             if plan.statement.accountHint.source != nil {
-                AccountHintSection(model: model, plan: plan)
+                AccountHintSection(model: model, plan: plan, titles: titles)
             }
 
-            if model.target != .choose { review }
+            if model.target != .choose { review(titles: titles) }
             ImportWarnings(warnings: plan.statement.warnings)
             if model.target != .choose { operations }
         }
@@ -388,17 +383,18 @@ struct ImportPreviewView: View {
     }
 
     /// Пропуски и итоги имеют смысл только после выбора получателя.
-    @ViewBuilder private var review: some View {
+    /// Для прошлого файла и подтверждения берём те же подписи, что и в списке.
+    @ViewBuilder private func review(titles: PreviewAccountTitles) -> some View {
         Group {
             if let previous = model.previousFileAccount, model.target != .existing(previous.id) {
                 Section {
-                    Text("Этот файл уже загружен на счёт «\(previous.name)». Выберите его для повторного импорта.")
-                    Button("Выбрать счёт «\(previous.name)»") {
+                    Text("Этот файл уже загружен на счёт «\(titles[previous])». Выберите его для повторного импорта.")
+                    Button("Выбрать счёт «\(titles[previous])»") {
                         Task { await model.setTarget(.existing(previous.id)) }
                     }
                 }
             } else if !model.overlaps.isEmpty {
-                PostingReviewSections(model: model, plan: plan)
+                PostingReviewSections(model: model, plan: plan, titles: titles)
             }
 
             Section("Итог") {
@@ -455,7 +451,7 @@ struct ImportPreviewView: View {
                         if plan.isNewAccount {
                             Text("Это другой счёт. Создать новый счёт «\(plan.account.name)»")
                         } else {
-                            Text("Я проверил платежи и подтверждаю итог для счёта «\(plan.account.name)»")
+                            Text("Я проверил платежи и подтверждаю итог для счёта «\(titles[plan.account])»")
                         }
                     }
                     .disabled(model.isPlanning || (model.postingQuery != nil && model.postingMatches == nil))

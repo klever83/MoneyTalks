@@ -53,6 +53,50 @@ extension ImportModelTests {
         return (ru, en)
     }
 
+    @Test("Подписи одноимённых счетов за одну минуту различимы и сохраняют порядок при перестановке")
+    func accountTitlesOrder() throws {
+        let (ru, en) = try importBundles()
+        let first = Account(id: .init(UUID(uuidString: "00000000-0000-0000-0000-000000000001")!),
+                            name: "Main", kind: .card, currency: .byn, maskedNumber: "•• 0042", createdAt: Self.day)
+        var second = first
+        second.id = .init(UUID(uuidString: "00000000-0000-0000-0000-000000000002")!)
+        var later = first
+        later.id = .init(UUID(uuidString: "00000000-0000-0000-0000-000000000000")!)
+        later.createdAt.addTimeInterval(1)
+        let unique = Account(name: "Обзор", kind: .current, currency: .byn, createdAt: Self.day.addingTimeInterval(-1))
+        let proposed = Account(name: first.name, kind: .card, currency: .byn)
+        let ordered = [unique, first, second, later]
+        let locale = Locale(identifier: "ru_BY")
+        let date = first.createdAt.formatted(.dateTime.day().month().year().hour().minute().locale(locale))
+        for input in [ordered, ordered.reversed(), [later, first, unique, second]] {
+            let russian = PreviewAccountTitles(input, proposed: proposed, bundle: ru, locale: locale)
+            let english = PreviewAccountTitles(input, proposed: proposed, bundle: en, locale: locale)
+            #expect(russian.accounts.map(\.id) == ordered.map(\.id))
+            #expect(english.accounts.map(\.id) == ordered.map(\.id))
+            for (index, account) in [first, second, later].enumerated() {
+                #expect(russian[account] == "№\(index + 1) · Main · создан \(date)")
+                #expect(english[account] == "#\(index + 1) · Main · created \(date)")
+            }
+            #expect(english[unique] == unique.name && russian[unique] == unique.name)
+            #expect(russian[proposed] == "Новый: Main" && english[proposed] == "New: Main")
+        }
+    }
+
+    @Test("Превью использует только сокращённые маски и не повторяет цифры, уже видимые в имени")
+    func accountTitlesMasks() throws {
+        let first = Account(name: "Карта", kind: .card, currency: .byn, maskedNumber: "0042")
+        let second = Account(name: "Карта", kind: .card, currency: .byn, maskedNumber: "•• 5678")
+        let invalid = Account(name: "Карта", kind: .card, currency: .byn, maskedNumber: "1234567890123456")
+        let named = Account(name: "Банк •• 1234", kind: .card, currency: .byn, maskedNumber: "•• 1234")
+        let other = Account(name: named.name, kind: .card, currency: .byn)
+        let titles = PreviewAccountTitles([first, second, invalid, named, other], proposed: nil)
+        #expect(titles[first].contains("Карта •• 0042"))
+        #expect(titles[second].contains("Карта •• 5678"))
+        #expect(!titles[invalid].contains("••") && !titles[invalid].contains("12345678"))
+        #expect(titles[named].components(separatedBy: "•• 1234").count == 2)
+        #expect(PreviewAccountTitles([first], proposed: second)[first] == "Карта")
+    }
+
     @Test("Все причины предупреждений переводятся, а язык и регион выбираются независимо")
     func localizedWarnings() throws {
         let (ru, en) = try importBundles()
