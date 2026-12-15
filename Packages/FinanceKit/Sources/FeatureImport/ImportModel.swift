@@ -838,6 +838,8 @@ final class ImportModel {
     /// этот снимок и репозитории. Новая команда прерывает предыдущий поиск пар.
     /// Для проверки полного повтора берём все действующие партии из исходного снимка файла.
     /// Снятые холды нужны только для сверки стыков страниц по счёту выписки.
+    /// Обновление категорий и переключение связей не должны подменить исходную
+    /// сторону уже показанного перевода. Проверяем её на фоновой задаче по той же выборке.
     /// Поиск переводов видит обычную историю. В снимок для записи входят только
     /// те холды, которые этот план заменяет или отменяет.
     /// Только опубликованный план получает предупреждение об откате, даже при смене наблюдателя.
@@ -882,13 +884,12 @@ final class ImportModel {
             let earliest = isNew ? nil : try await transactionRepository.earliestBookedAt(accountID: account.id)
             try Task.checkCancellation()
             let dates = statement.rows.map(\.bookedAt)
-            let window = TransferMatcher.defaultWindow
             let deletedAccounts = try await accountRepository.deletedAccountIDs()
             try Task.checkCancellation()
             var recent: [FinanceTransaction] = []
             var accountTransactions: [FinanceTransaction] = []
             if let first = dates.min(), let last = dates.max() {
-                let interval = DateInterval(start: first.addingTimeInterval(-window), end: last.addingTimeInterval(window + 1))
+                let interval = TransferMatcher.searchInterval(first: first, last: last)
                 recent = try await transactionRepository.transactions(TransactionQuery(interval: interval))
                 try Task.checkCancellation()
                 if !isNew {
@@ -899,6 +900,9 @@ final class ImportModel {
                     query.includeSupersededHolds = statement.rows.contains { $0.previousPageDescription != nil }
                     accountTransactions = try await transactionRepository.transactions(query)
                 }
+            }
+            if let previous, previous.batchID == batchID, previous.account.id == account.id {
+                try previous.snapshot.transfers?.validateHistory(recent, includingExcluded: true)
             }
             var plan = try ImportPlanner.plan(
                 statement: statement,

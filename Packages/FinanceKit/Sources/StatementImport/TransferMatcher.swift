@@ -70,13 +70,27 @@ public enum TransferMatcher {
         }
     }
 
+    /// Выборка превью и повторная проверка охватывают одинаковый период по времени
+    /// операций. Верхняя граница запроса не включается, точное окно проверяет поиск.
+    package static func searchInterval(first: Date, last: Date) -> DateInterval {
+        DateInterval(start: first.addingTimeInterval(-defaultWindow), end: last.addingTimeInterval(defaultWindow + 1))
+    }
+
     /// Пары переводов среди операций. Порядок операций не важен.
     /// - Parameter checkCancellation: прерывает поиск с ошибкой, не возвращая частичный набор пар.
     public static func pairs(
         in transactions: [FinanceTransaction], window: TimeInterval = defaultWindow,
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [Pair] {
-        let candidates = try transactions.filter { transaction in
+        let candidates = try candidates(in: transactions, checkCancellation: checkCancellation)
+        return try pairs(among: candidates, window: window, checkCancellation: checkCancellation)
+    }
+
+    /// Один и тот же отбор при планировании и при повторном чтении в транзакции.
+    static func candidates(
+        in transactions: [FinanceTransaction], checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> [FinanceTransaction] {
+        try transactions.filter { transaction in
             try checkCancellation?()
             return transaction.deletedAt == nil
                 // Холд связывается переводом, когда проведётся: иначе связь ушла бы вместе с ним.
@@ -88,6 +102,13 @@ public enum TransferMatcher {
                 && !transaction.amount.isZero
                 && looksLikeTransfer(transaction)
         }
+    }
+
+    /// При повторной проверке на входе уже отобранные кандидаты в исходном порядке.
+    static func pairs(
+        among candidates: [FinanceTransaction], window: TimeInterval = defaultWindow,
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> [Pair] {
         let debits = candidates.filter(\.amount.isNegative)
         guard !debits.isEmpty, debits.count != candidates.count else { return [] }
         let outgoing = try debits.map {
@@ -192,6 +213,36 @@ public enum TransferMatcher {
             transfer.categoryID = nil
             transfer.updatedAt = now
             return transfer
+        }
+    }
+
+    /// Исходные кандидаты до разметки переводов, предложенные пары и принятые изменения.
+    /// При неизменной истории повторный поиск пар не нужен. При изменении соседних
+    /// строк проверяем все связи тем же алгоритмом, включая конкуренцию между старыми
+    /// операциями. Подменять показанную пару новой при записи нельзя.
+    struct Snapshot: ImportTransferSnapshot {
+        let interval: DateInterval
+        let imported: [FinanceTransaction]
+        let saved: Set<FinanceTransaction>
+        let pairs: Set<Pair>
+        let inserted: Set<FinanceTransaction>
+        let links: Set<TransferLink>
+
+        /// Время или счёт могут измениться и остаться в пределах правил поиска.
+        /// Для уже выбранной стороны обязательно равенство исходной операции целиком.
+        func validateHistory(_ recent: [FinanceTransaction], includingExcluded: Bool) throws {
+            let candidates = try TransferMatcher.candidates(in: recent, checkCancellation: Task.checkCancellation)
+            let current = Set(candidates)
+            guard current != saved else { return }
+
+            let accepted = Set(inserted.compactMap(\.transferPairID))
+            let required = pairs.filter { includingExcluded || accepted.contains($0.id) }
+            let sides = Set(required.flatMap { [$0.outgoing, $0.incoming] })
+            guard saved.allSatisfy({ !sides.contains($0.id) || current.contains($0) }) else {
+                throw ImportCommitError.stalePreview
+            }
+            let matches = try TransferMatcher.pairs(among: imported + candidates, checkCancellation: Task.checkCancellation)
+            guard required.isSubset(of: matches) else { throw ImportCommitError.stalePreview }
         }
     }
 

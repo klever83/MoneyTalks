@@ -482,6 +482,7 @@ public struct GRDBImportRepository: ImportRepository {
     }
 
     /// Сохраняет решения о повторах и добровольную подсказку в той же транзакции, что и партию.
+    /// Перед первой записью проверяет принятые пары, включая обе стороны из одной выписки.
     /// Ошибка записи любого платежа или перевода отменяет и новые отпечатки.
     /// Даже без снимка до записи проверяет суммы счёта, операций и истории отката.
     /// Текущий остаток проверяет после последнего изменения, до фиксации транзакции.
@@ -512,7 +513,7 @@ public struct GRDBImportRepository: ImportRepository {
         try await writeImport { db in
             if let snapshot {
                 guard let batch else { throw ImportCommitError.stalePreview }
-                try Self.validate(snapshot, batch: batch, accounts: accounts, transactions: transactions, in: db)
+                try Self.validate(snapshot, batch: batch, accounts: accounts, transactions: transactions, links: links, in: db)
             }
             // Внешний ключ не защищает от мягкого удаления после показа превью.
             if !categoryIDs.isEmpty {
@@ -593,12 +594,44 @@ public struct GRDBImportRepository: ImportRepository {
         }
     }
 
-    /// В транзакции до записи счёта сверяем всю историю файла с исходным снимком.
+    /// Постоянный ID новой стороны разрешено занять повторно только после отката
+    /// её партии. При обычном удалении отпечаток продолжает защищать от повторов.
+    /// Конкурентов проверяем в очереди GRDB до любых изменений, в том числе для нового счёта.
+    private static func validateTransfers(
+        _ transfers: any ImportTransferSnapshot, transactions: [FinanceTransaction],
+        links: [TransferLink], live: [Account], in db: Database
+    ) throws {
+        let insertedIDs = Set(transfers.inserted.map(\.id))
+        let linkedIDs = Set(links.map(\.transactionID))
+        let pairIDs = Set(transfers.inserted.compactMap(\.transferPairID))
+        let sides = transactions.filter {
+            insertedIDs.contains($0.id) || linkedIDs.contains($0.id) || $0.transferPairID.map(pairIDs.contains) == true
+        }
+        guard links.count == transfers.links.count, Set(links) == transfers.links,
+              sides.count == transfers.inserted.count, Set(sides) == transfers.inserted else {
+            throw ImportCommitError.stalePreview
+        }
+        for side in transfers.inserted {
+            guard let old = try TransactionRecord.fetchOne(db, key: side.id.rawValue) else { continue }
+            guard old.accountID == side.accountID.rawValue, old.deletedAt != nil, old.fingerprint == nil,
+                  let batchID = old.importBatchID, try ImportBatchRecord.fetchOne(db, key: batchID)?.rolledBackAt != nil
+            else { throw ImportCommitError.stalePreview }
+        }
+        let query = TransactionQuery(interval: transfers.interval)
+        let recent = try GRDBTransactionRepository.request(for: query).fetchAll(db).map(\.domain)
+        let currencies = Dictionary(uniqueKeysWithValues: live.map { ($0.id, $0.currency) })
+        for row in recent where linkedIDs.contains(row.id) {
+            guard currencies[row.accountID] == row.amount.currency else { throw ImportCommitError.stalePreview }
+        }
+        try transfers.validateHistory(recent, includingExcluded: false)
+    }
+
+    /// В транзакции до записи счёта сверяем всю историю файла и основания переводов с исходным снимком.
     /// Для исправления остатка дополнительно проверяем обе границы периода включительно.
     /// Мягкое удаление или правка суммы могут не менять отпечатки и первую дату.
     private static func validate(
         _ snapshot: ImportSnapshot, batch: ImportBatch, accounts: [Account],
-        transactions: [FinanceTransaction], in db: Database
+        transactions: [FinanceTransaction], links: [TransferLink], in db: Database
     ) throws {
         let id = batch.accountID.rawValue
         let live = try AccountRecord.filter(deletedAt == nil).fetchAll(db).map(\.domain)
@@ -608,6 +641,11 @@ public struct GRDBImportRepository: ImportRepository {
             walletIDs.contains($0.id) || (batch.createdAccount && $0.bankID == target?.bankID && $0.currency == target?.currency)
         }
         guard Set(related) == snapshot.relatedAccounts else { throw ImportCommitError.stalePreview }
+        if let transfers = snapshot.transfers, !transfers.inserted.isEmpty {
+            try validateTransfers(transfers, transactions: transactions, links: links, live: live, in: db)
+        } else if !links.isEmpty {
+            throw ImportCommitError.transactionChanged
+        }
         if let selection = snapshot.accountSelection {
             try validateAccountSelection(selection, snapshot: snapshot, batch: batch,
                                          accounts: accounts, transactions: transactions, live: live, in: db)
