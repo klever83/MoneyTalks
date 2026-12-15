@@ -898,6 +898,8 @@ final class ImportModel {
                 String(localized: "Не удалось разобрать выписку: не найдено «Шапка таблицы».", bundle: bundle)
             case .missingTableColumns:
                 String(localized: "Не удалось разобрать выписку: не найдено «Колонки таблицы».", bundle: bundle)
+            case .amountOutOfRange:
+                String(localized: "Сумма в выписке слишком велика или содержит лишние знаки после запятой. Проверьте файл.", bundle: bundle)
             case let .missingColumn(name):
                 String(localized: "Не удалось разобрать выписку: не найдено «\(name)».", bundle: bundle)
             case let .invalidValue(line, field, value):

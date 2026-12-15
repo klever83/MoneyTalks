@@ -2382,6 +2382,16 @@
         }
       }
     },
+    "Сумма в выписке слишком велика или содержит лишние знаки после запятой. Проверьте файл.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An amount in the statement is too large or has too many decimal places. Check the file."
+          }
+        }
+      }
+    },
     "Не удалось сохранить операцию.": {
       "localizations": {
         "en": {

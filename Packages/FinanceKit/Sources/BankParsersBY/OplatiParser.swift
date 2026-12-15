@@ -91,7 +91,7 @@ public struct OplatiParser: StatementParser {
             let description = Self.description(type: cells[2], details: cells[7])
             rows.append(ParsedRow(
                 bookedAt: bookedAt,
-                amount: Money(value, currency: currency),
+                amount: try StatementAmount.checked(value, currency: currency),
                 description: description,
                 bankReference: "oplati:\(cells[1])"
             ))
@@ -116,8 +116,8 @@ public struct OplatiParser: StatementParser {
         return ParsedStatement(
             accountHint: AccountHint(currency: currency),
             period: period,
-            openingBalance: opening.map { Money($0, currency: currency) },
-            closingBalance: closing.map { Money($0, currency: currency) },
+            openingBalance: try StatementAmount.balance(opening, currency: currency),
+            closingBalance: try StatementAmount.balance(closing, currency: currency),
             rows: rows,
             warnings: warnings
         )
