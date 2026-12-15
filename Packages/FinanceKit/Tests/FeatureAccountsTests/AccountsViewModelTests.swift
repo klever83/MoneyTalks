@@ -300,6 +300,43 @@ struct AccountsViewModelTests {
         #expect(edited.openingBalance == Money(minorUnits: 9_550, currency: .byn))
     }
 
+    @Test("Допустимый текущий остаток не должен переполнить начальный при пересчёте")
+    func extremeBalanceAfterTurnover() throws {
+        for sign: Int64 in [1, -1] {
+            let card = Account(name: "Карта", kind: .card, currency: .byn)
+            let current = Money(minorUnits: -sign, currency: .byn)
+            let input = sign > 0 ? "92233720368547758,07" : "-92233720368547758,07"
+            var draft = AccountDraft(card)
+            draft.setBalanceText(input, current: current)
+            let edit = try #require(draft.edit)
+            #expect(throws: MoneyError.outOfRange) {
+                try edit.applying(to: card, balance: current)
+            }
+            draft.setBalanceText(sign > 0 ? "12" : "-12", current: current)
+            let corrected = try #require(draft.edit)
+            #expect(try corrected.applying(to: card, balance: current).openingBalance.minorUnits == 1_201 * sign)
+        }
+    }
+
+    @Test("Недопустимый остаток не сохраняется при создании и правке счёта")
+    func outOfRangeBalance() async throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let model = AccountsViewModel(repository: Snapshot(accounts: [], balances: [:]))
+        let text = "184467440737095516.17"
+        let value = try #require(Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")))
+        for amount in [value, -value] {
+            model.errorMessage = nil
+            await model.add(name: "Карта", kind: .card, currency: .byn, balance: amount)
+            #expect(model.errorMessage != nil)
+        }
+        let current = Money(50, currency: .byn)
+        var draft = AccountDraft(card)
+        draft.setBalanceText("-" + text, current: current)
+        #expect(draft.edit == nil)
+        draft.setBalanceText("-12,34", current: current)
+        #expect(draft.edit?.balance?.to.minorUnits == -1_234)
+    }
+
     @Test("Начальный остаток сохраняется при прежнем значении или пустом поле")
     func keepsOpeningBalance() throws {
         let account = Account(name: "Карта", kind: .card, currency: .byn, openingBalance: Money(minorUnits: 10_000, currency: .byn))
