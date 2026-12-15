@@ -2,6 +2,43 @@ import Domain
 import Foundation
 import GRDB
 
+/// Проверяет привязки в одном снимке базы после миграции v20, не изменяя данные.
+/// Владельцем может быть только действующая партия подходящего счёта. Маску и формат
+/// сверяем с исходными, если эта же партия создала счёт. Позднее пользователь может
+/// подтвердить другую карту или договор.
+///
+/// Для подсказок Приорбанка проверяем ту же пару кода и точности, что и в `ImportAccountKey`.
+/// У других банков сохраняем прежний допуск в два знака. Без подсказки ограничений
+/// по списку валют нет, даже если у партии сохранён формат исходной маски.
+/// Возвращает `false` при недопустимой или неоднозначной привязке. Ошибки чтения
+/// передаёт вызывающему коду, который определяет, можно ли использовать базу.
+func hasValidImportAccountHints(in db: Database) throws -> Bool {
+    let kinds = Account.Kind.allCases.filter { $0 != .cash }.map(\.rawValue)
+    let currencies = Currency.supported.map { currency -> SQL in
+        "(\(currency.code), \(currency.minorUnitDigits))"
+    }.joined(separator: ", ")
+    let invalid: SQLRequest<Int> = """
+        SELECT 1 FROM importAccountHints h LEFT JOIN importBatches b ON b.id = h.batchID
+        LEFT JOIN accounts a ON a.id = b.accountID
+        WHERE b.rolledBackAt IS NOT NULL OR a.deletedAt IS NOT NULL OR a.kind NOT IN \(kinds)
+            OR a.bankID IS NOT h.bankID OR a.currencyCode COLLATE NOCASE != h.currencyCode
+            OR CASE WHEN h.bankID = 'by.priorbank'
+                THEN (h.currencyCode COLLATE NOCASE, a.currencyDigits) NOT IN (VALUES \(currencies))
+                ELSE a.currencyDigits != 2 END
+            OR (b.createdAccount = 1 AND (b.createdAccountSource IS NOT h.source
+                OR a.maskedNumber IS NOT ('•• ' || h.digits)))
+        LIMIT 1
+        """
+    guard try invalid.fetchOne(db) == nil else { return false }
+
+    // Первичный ключ v20 различает byn и BYN, а при выборе счёта это одна подсказка.
+    return try Int.fetchOne(db, sql: """
+        SELECT 1 FROM importAccountHints
+        GROUP BY bankID, currencyCode COLLATE NOCASE, source, digits
+        HAVING COUNT(*) > 1 LIMIT 1
+        """) == nil
+}
+
 extension GRDBImportRepository {
     /// Читаем выбор вместе со всеми подходящими счетами из одной версии базы.
     public func accountSelection(for key: ImportAccountKey) async throws -> ImportAccountSelection {
@@ -11,7 +48,9 @@ extension GRDBImportRepository {
         }
     }
 
-    /// Повторяем поиск при записи. Учитываем только активную партию и действующий счёт.
+    /// При чтении и записи сравниваем код ISO без учёта регистра. Ключ в схеме v20
+    /// различает регистр, поэтому проверяем, что у подсказки ровно один владелец.
+    /// При неоднозначности или несовпадении партии и счёта отклоняем превью.
     static func accountSelection(
         for key: ImportAccountKey, live: [Account], in db: Database
     ) throws -> ImportAccountSelection {
@@ -20,15 +59,17 @@ extension GRDBImportRepository {
             SELECT accountID FROM importBatches WHERE createdAccount = 1 AND createdAccountSource = ?
                 AND rolledBackAt IS NULL AND bankName = ?
             """, arguments: [key.source.rawValue, key.bankName])
-        let row = try Row.fetchOne(db, sql: """
-            SELECT h.batchID, b.accountID FROM importAccountHints h JOIN importBatches b ON b.id = h.batchID
-            WHERE h.bankID = ? AND h.currencyCode = ? AND h.source = ? AND h.digits = ?
-                AND b.rolledBackAt IS NULL AND b.bankName = ?
-            """, arguments: [key.bankID, key.currency.code, key.source.rawValue, key.digits, key.bankName])
+        let rows = try Row.fetchAll(db, sql: """
+            SELECT h.batchID, b.accountID, b.rolledBackAt IS NULL AND b.bankName = ? AS validOwner
+            FROM importAccountHints h JOIN importBatches b ON b.id = h.batchID
+            WHERE h.bankID = ? AND h.currencyCode COLLATE NOCASE = ? AND h.source = ? AND h.digits = ?
+            LIMIT 2
+            """, arguments: [key.bankName, key.bankID, key.currency.code, key.source.rawValue, key.digits])
         var hint: ImportAccountSelection.Hint?
-        if let row {
+        if let row = rows.first {
             let id = Account.ID(row["accountID"])
-            guard candidates.contains(where: { $0.id == id }) else { throw ImportCommitError.stalePreview }
+            guard rows.count == 1, row["validOwner"], candidates.contains(where: { $0.id == id })
+            else { throw ImportCommitError.stalePreview }
             hint = .init(accountID: id, batchID: row["batchID"])
         }
         return ImportAccountSelection(
@@ -68,6 +109,8 @@ extension GRDBImportRepository {
 
     /// После проверки снимка и вставки партии регистрируем формат исходной маски.
     /// Без отдельного согласия ни новую маску, ни новую связь со счётом не храним.
+    /// Для замены используем уникальный идентификатор партии из проверенного снимка.
+    /// Вставка по ключу с другим регистром могла бы оставить в базе две подсказки.
     static func saveAccountSelection(
         _ selection: ImportAccountSelection, remember: Bool, batch: ImportBatch, in db: Database
     ) throws {
@@ -77,9 +120,14 @@ extension GRDBImportRepository {
                            arguments: [key.source.rawValue, batch.id])
         }
         guard remember else { return }
+        if let previous = selection.hint {
+            try db.execute(sql: "UPDATE importAccountHints SET batchID = ? WHERE batchID = ?",
+                           arguments: [batch.id, previous.batchID])
+            guard db.changesCount == 1 else { throw ImportCommitError.stalePreview }
+            return
+        }
         try db.execute(sql: """
             INSERT INTO importAccountHints (bankID, currencyCode, source, digits, batchID) VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT (bankID, currencyCode, source, digits) DO UPDATE SET batchID = excluded.batchID
             """, arguments: [key.bankID, key.currency.code, key.source.rawValue, key.digits, batch.id])
     }
 

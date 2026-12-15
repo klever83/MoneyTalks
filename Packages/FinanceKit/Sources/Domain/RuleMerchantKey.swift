@@ -165,6 +165,15 @@ package struct RuleMerchantKey: Equatable, Sendable {
         return MerchantNormalizer.channelKeys.contains(joined) ? joined : nil
     }
 
+    /// После слитного заголовка разрешены только известное имя канала и
+    /// необязательный номер в конце. «A1 INTERNET» не является таким именем.
+    static func wholeChannel(_ raw: String) -> RuleMerchantDescription.Identity? {
+        var label = raw.lowercased().filter { $0.isLetter || $0.isNumber }
+        while label.last?.isNumber == true { label.removeLast() }
+        if let channel = channelNames[label] { return .channel(channel) }
+        return MerchantNormalizer.channelKeys.contains(label) ? .channel(label) : nil
+    }
+
     /// Если за описанием БСБ мог стоять магазин, потерянный при удалении места,
     /// запрещаем обучение и неточное сопоставление холда. Вопрос о платежах
     /// через БСБ показываем лишь для известного описания без получателя.

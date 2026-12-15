@@ -31,14 +31,41 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
         try await categorize(transactions, completeHistory: true)
     }
 
-    /// Сохраняем исходные строки до применения правил и ручных правок. Повторный
-    /// вызов на уже разложенных строках пропустил бы все старые автоназначения.
+    /// Ручной выбор в этом же файле ограничивает перенос по правилу. Для каждой
+    /// проверки накладываем его на исходные строки, чтобы прежние подсказки
+    /// не стали подтверждениями и могли исчезнуть либо вернуться после правки.
     public func categorizeForImport(
         _ transactions: [FinanceTransaction], snapshot: inout ImportSnapshot
     ) async throws -> [FinanceTransaction] {
         let inputs = try await inputs(for: transactions, completeHistory: false)
         guard let inputs else { return transactions }
         let result = try inputs.apply(to: transactions, builtIn: builtIn)
+
+        // При записи за банковскими строками следуют проводки кошелька.
+        // В самом превью правку выдаёт блокировка, в том числе у «Без категории».
+        @Sendable func editedRows(_ shown: [FinanceTransaction]) throws -> [FinanceTransaction]? {
+            guard shown.count >= transactions.count else { throw ImportCommitError.stalePreview }
+            var rows = transactions
+            var changed = false
+            for index in rows.indices {
+                let item = shown[index]
+                guard item.id == rows[index].id else { throw ImportCommitError.stalePreview }
+                if item.categoryLocked, item != rows[index] {
+                    rows[index] = item
+                    changed = true
+                }
+            }
+            return changed ? rows : nil
+        }
+
+        // Если нечего переносить между контекстами, соседние строки от правки
+        // не зависят. В этом случае форма меняет только выбранную операцию.
+        if transactions.count > 1, !inputs.keys.isEmpty {
+            snapshot.refreshCategories = { [builtIn] shown in
+                guard let rows = try editedRows(shown) else { return result }
+                return try inputs.apply(to: rows, builtIn: builtIn)
+            }
+        }
         snapshot.categoryCheck = { [builtIn] shown, rules, catalog, readHistory in
             var latest = Inputs(rules: rules, catalog: inputs.visible == nil ? nil : catalog)
             if latest.needsKinds { latest.readKinds(catalog) }
@@ -46,15 +73,12 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
                 : try Self.transferKeys(for: transactions, rules: latest.rules)
             latest.keys = keys
             if !keys.isEmpty { latest.history = try readHistory(keys) }
-            guard latest != inputs else { return true }
-
-            // Изменение чужого правила не требует повторного согласия. Решение
-            // пользователя в превью, включая снятие категории, имеет приоритет.
-            let expected = try latest.apply(to: transactions, builtIn: builtIn)
-            guard shown.count >= expected.count else { return false }
+            let edits = try editedRows(shown)
+            // Изменение чужого правила не требует повторного согласия, если
+            // с учётом всех ответов результат совпадает с показанным.
+            let expected = latest == inputs && edits == nil
+                ? result : try latest.apply(to: edits ?? transactions, builtIn: builtIn)
             for (row, preview) in zip(expected, shown) {
-                guard row.id == preview.id else { return false }
-                if preview.hasUserCategoryDecision { continue }
                 if row.categoryID != preview.categoryID || row.categoryEvidence != preview.categoryEvidence {
                     return false
                 }

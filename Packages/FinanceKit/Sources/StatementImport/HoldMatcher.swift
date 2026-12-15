@@ -61,8 +61,9 @@ public enum HoldMatcher {
         return false
     }
 
-    /// Общие реквизиты ограничивают круг кандидатов. У канала этих данных
-    /// недостаточно даже для отсрочки соседнего платежа на ту же сумму.
+    /// Общие реквизиты ограничивают круг возможных повторов. Совпадение
+    /// двух пустых описаний или суммы покупки при разных MCC допускает
+    /// проверку риска, но не даёт разрешения связать операции.
     static func sameDetails(hold: FinanceTransaction, posted: FinanceTransaction) -> Bool {
         guard hold.accountID == posted.accountID,
               hold.amount.isNegative == posted.amount.isNegative
@@ -73,14 +74,12 @@ public enum HoldMatcher {
         if let a = hold.originalAmount, let b = posted.originalAmount {
             guard a == b else { return false }
         } else if hold.amount != posted.amount { return false }
-        if let a = hold.mcc, let b = posted.mcc, a != b { return false }
         // Ключ для правил удаляет номера магазинов. Для переноса личной заметки
         // оставляем их и игнорируем только регистр и пробелы между словами.
         func description(_ row: FinanceTransaction) -> String {
             row.merchantRaw.lowercased().filter { !$0.isWhitespace }
         }
-        let merchant = description(hold)
-        return !merchant.isEmpty && merchant == description(posted)
+        return description(hold) == description(posted)
     }
 
     /// Сходство без права автоматической замены остаётся поводом для сверки.
@@ -104,13 +103,24 @@ public enum HoldMatcher {
         hold: FinanceTransaction, posted: FinanceTransaction, exactOnly: Set<FinanceTransaction.ID> = []
     ) -> Relation {
         guard sameDetails(hold: hold, posted: posted) else { return .independent }
-        // Отпечаток учитывает номер повтора даже у канала или числового названия.
-        if let fingerprint = posted.fingerprint, !fingerprint.isEmpty, hold.fingerprint == "p" + fingerprint {
-            return .exact
+        let exact = posted.fingerprint.map { !$0.isEmpty && hold.fingerprint == "p" + $0 } ?? false
+        // На подтверждённом стыке листов соседний холд не относится к этой строке.
+        let reconstructed = exactOnly.contains(hold.id) || exactOnly.contains(posted.id)
+        if reconstructed && !exact { return .independent }
+        let sameOriginal = hold.originalAmount != nil && posted.originalAmount != nil
+        guard !hold.merchantRaw.allSatisfy(\.isWhitespace) else { return .review }
+        if let a = hold.mcc, let b = posted.mcc, a != b {
+            // Старый ключ на стыке страниц восстановлен только для совместимой
+            // пары. Противоречащий MCC указывает на соседнюю строку повторов.
+            if reconstructed { return .independent }
+            // Отпечаток не включает MCC. Разные коды помогают отделить соседнюю
+            // покупку только при разном времени, без совпавшей исходной суммы
+            // и при наличии имени. Номер сам по себе продавца не определяет.
+            if exact || sameOriginal || hold.bookedAt == posted.bookedAt { return .review }
+            return MerchantNormalizer.key(hold.merchantRaw).isEmpty ? .review : .independent
         }
-        // Для прежнего описания на стыке листов соседний холд не подходит
-        // ни для замены, ни для отсрочки проведения в неполной выписке.
-        guard !exactOnly.contains(hold.id), !exactOnly.contains(posted.id) else { return .independent }
+        // Отпечаток учитывает номер повтора даже у канала или числового названия.
+        if exact { return .exact }
 
         // Разные пробелы могут дать разные ключи при одинаковом описании выше.
         // У канала MCC 6010/6011 не позволяет отличить два платежа на одну сумму.
@@ -125,15 +135,21 @@ public enum HoldMatcher {
             // канала или переоценка той же валютной суммы требуют сверки.
             return holdChannel != postedChannel || hold.amount != posted.amount ? .review : .independent
         }
-        let protectsDecision = hold.hasUserCategoryDecision || posted.hasUserCategoryDecision
-            || hold.kind == .transfer || hold.transferDeclined || !hold.note.isEmpty
-        if protectsDecision || !key.isEmpty {
-            let words = hold.merchantRaw.lowercased().split(whereSeparator: \.isWhitespace)
-            guard words == posted.merchantRaw.lowercased().split(whereSeparator: \.isWhitespace),
-                  CashWithdrawals.isCashOperation(hold) == CashWithdrawals.isCashOperation(posted),
-                  OwnTransfers.matches(hold) == OwnTransfers.matches(posted) else { return .review }
+        let words = hold.merchantRaw.lowercased().split(whereSeparator: \.isWhitespace)
+        guard words == posted.merchantRaw.lowercased().split(whereSeparator: \.isWhitespace),
+              OwnTransfers.matches(hold) == OwnTransfers.matches(posted) else { return .review }
+        let cash = CashWithdrawals.isCashOperation(hold)
+        if cash != CashWithdrawals.isCashOperation(posted) {
+            // У снятия с номером вместо имени банк иногда опускает MCC.
+            // Сохраняем это соответствие лишь без переоценки, личных данных
+            // и встречного кода покупки. Текст «ATM» сам по себе слабее MCC.
+            guard key.isEmpty, cash, hold.mcc != nil, posted.mcc == nil, hold.amount == posted.amount,
+                  !hold.hasUserCategoryDecision, !posted.hasUserCategoryDecision,
+                  hold.kind != .transfer, !hold.transferDeclined, hold.note.isEmpty else { return .review }
         }
-        return !key.isEmpty || CashWithdrawals.isCashOperation(hold) ? .compatible : .independent
+        // Если совпали сумма и числовое описание, отсутствие названия
+        // исключает автоматическую пару, но не исключает двойное списание.
+        return !key.isEmpty || cash ? .compatible : .review
     }
 
     /// В обоих порядках импорта и при отложенной сверке неполной выписки
@@ -198,12 +214,10 @@ public enum HoldMatcher {
         return resolution
     }
 
-    /// Точное совпадение отпечатков (без признака холда) учитывает кратность
-    /// одинаковых покупок. Затем берём ближайшие по времени пары. При равном
-    /// расстоянии не переносим данные на произвольно выбранную строку.
-    /// Уже занятый точной парой холд не задерживает другие покупки той же суммы.
-    /// При пропусках в документе даже точное проведение откладываем до сверки.
-    /// Отмену проверяем и для неподходящих кандидатов, пока список пар ещё пуст.
+    /// Сначала резервируем взаимно однозначные точные совпадения. Среди
+    /// оставшихся допускаем только пару без конкурентов с обеих сторон.
+    /// Близкая дата не разрешает спор. Пока пара не установлена, каждая
+    /// возможная связь ограничивает импорт, в том числе в неполной выписке.
     static func pairs(
         _ holds: [FinanceTransaction], _ posted: [FinanceTransaction],
         exactOnly: Set<FinanceTransaction.ID> = [], incomplete: Bool = false,
@@ -211,10 +225,9 @@ public enum HoldMatcher {
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [(hold: FinanceTransaction, posted: FinanceTransaction)] {
         struct Edge {
-            var hold: Int
-            var posted: Int
-            var distance: TimeInterval
-            var relation: Relation
+            let hold: Int
+            let posted: Int
+            let relation: Relation
         }
         var edges: [Edge] = []
         for (h, hold) in holds.enumerated() {
@@ -222,31 +235,32 @@ public enum HoldMatcher {
                 if p.isMultiple(of: 64) { try checkCancellation?() }
                 let match = relation(hold: hold, posted: transaction, exactOnly: exactOnly)
                 guard match != .independent else { continue }
-                let distance = match == .exact ? -1 : abs(transaction.bookedAt.timeIntervalSince(hold.bookedAt))
-                edges.append(Edge(hold: h, posted: p, distance: distance, relation: match))
+                if incomplete {
+                    onReview(hold, transaction)
+                } else {
+                    edges.append(Edge(hold: h, posted: p, relation: match))
+                }
             }
         }
         var usedHolds = Set<Int>()
         var usedPosted = Set<Int>()
         var result: [(FinanceTransaction, FinanceTransaction)] = []
-        try checkCancellation?()
-        let groups = Dictionary(grouping: edges, by: \.distance)
-        for distance in groups.keys.sorted() {
+        for exactPass in [true, false] {
             try checkCancellation?()
-            let available = (groups[distance] ?? []).filter {
+            let available = edges.filter {
                 !usedHolds.contains($0.hold) && !usedPosted.contains($0.posted)
+                    && (!exactPass || $0.relation == .exact)
             }
             let left = Dictionary(grouping: available, by: \.hold)
             let right = Dictionary(grouping: available, by: \.posted)
             for edge in available {
-                usedHolds.insert(edge.hold)
-                usedPosted.insert(edge.posted)
                 let hold = holds[edge.hold]
                 let posting = posted[edge.posted]
-                if !incomplete, edge.relation.canReplace,
-                   left[edge.hold]?.count == 1, right[edge.posted]?.count == 1 {
+                if edge.relation.canReplace, left[edge.hold]?.count == 1, right[edge.posted]?.count == 1 {
+                    usedHolds.insert(edge.hold)
+                    usedPosted.insert(edge.posted)
                     result.append((hold, posting))
-                } else {
+                } else if !exactPass {
                     onReview(hold, posting)
                 }
             }

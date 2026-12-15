@@ -3,6 +3,7 @@ import Categorization
 import Domain
 @testable import FeatureImport
 import Foundation
+import Observation
 import Persistence
 import StatementImport
 import Testing
@@ -31,10 +32,29 @@ struct PriorbankOverlapTests {
         return url
     }
 
-    private func wait(for condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
-        try #require(condition())
+    /// Ждём публикацию счетов, партий или результата сверки в модели. Подписку
+    /// ставим при чтении условия на главном акторе. Observation сигнализирует
+    /// до записи, поэтому читаем состояние после возврата на тот же актор.
+    /// Таймер только ограничивает зависание, готовый результат возвращаем сразу.
+    private func wait(sourceLocation: SourceLocation = #_sourceLocation, for condition: () -> Bool) async throws {
+        guard !condition() else { return }
+        let (changes, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(60))
+            signal.finish()
+        }
+        defer {
+            timeout.cancel()
+            signal.finish()
+        }
+        var events = changes.makeAsyncIterator()
+        while !withObservationTracking(condition, onChange: { signal.yield(()) }) {
+            guard await events.next() != nil else {
+                try Task.checkCancellation()
+                try #require(condition(), "Модель импорта не перешла в ожидаемое состояние", sourceLocation: sourceLocation)
+                return
+            }
+        }
     }
 
     /// В прежнем импорте платежи прочитаны из того же PDF, а оба остатка пропущены.

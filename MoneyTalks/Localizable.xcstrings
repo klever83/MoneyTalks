@@ -2152,22 +2152,22 @@
         }
       }
     },
-    "Отложены операции с неоднозначным совпадением (%lld). Сверьте их с холдами на счёте перед повторным импортом.": {
+    "Отложены операции (%lld). Неясно, какие платежи соответствуют холдам. Эти строки не добавлены, чтобы не учесть сумму дважды.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Transactions with uncertain matches were deferred (%lld). Check them against pending transactions on the account before importing again."
+            "value": "Transactions with uncertain matches were deferred (%lld). We could not match payments to holds safely, so these rows were left out to avoid counting the same amount twice."
           }
         }
       }
     },
-    "Отложены операции, похожие на сохранённые холды (%lld). Импортируйте полную выписку без ошибок.": {
+    "Отложены операции (%lld). В выписке есть пропуски. Эти строки могут относиться к холдам и не добавлены, чтобы не учесть сумму дважды.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Transactions that may match existing holds were deferred (%lld). Import a complete statement without errors."
+            "value": "Transactions that may match existing holds were deferred (%lld). The statement has gaps. These rows were left out to avoid counting the same amount twice."
           }
         }
       }
@@ -2182,12 +2182,12 @@
         }
       }
     },
-    "Отложены операции с возможными дублями или холдами (%lld). Импортируйте полную выписку без ошибок.": {
+    "Отложены операции (%lld). На стыке страниц неясно, какие строки уже учтены или относятся к холдам. Эти строки не добавлены, чтобы не учесть сумму дважды.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Possible duplicates or matches for existing holds were deferred (%lld). Import a complete statement without errors."
+            "value": "Possible duplicates or matches for existing holds were deferred (%lld). The page break makes these rows ambiguous. They were left out to avoid counting the same amount twice."
           }
         }
       }
@@ -4778,6 +4778,66 @@
         }
       }
     },
+    "Итоги за месяц недоступны. Сумма выходит за допустимый диапазон.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Monthly totals are unavailable. An amount is outside the supported range."
+          }
+        }
+      }
+    },
+    "Диаграмма недоступна. Сумма расходов по категориям выходит за допустимый диапазон.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The chart is unavailable. Total spending across categories is outside the supported range."
+          }
+        }
+      }
+    },
+    "График недоступен. Сумма за один из прошлых месяцев выходит за допустимый диапазон.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The chart is unavailable. An amount for a previous month is outside the supported range."
+          }
+        }
+      }
+    },
+    "При пересчёте некоторые суммы округлились до нуля. Чтобы увидеть исходные суммы, отключите пересчёт в настройках.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some amounts rounded to zero during conversion. Turn off conversion in Settings to see the original amounts."
+          }
+        }
+      }
+    },
+    "Итоги за месяц неполные. Суммы в %@ выходят за допустимый диапазон.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Monthly totals are incomplete. Amounts in %@ are outside the supported range."
+          }
+        }
+      }
+    },
+    "Итоги за прошлые месяцы неполные. Суммы в %@ выходят за допустимый диапазон.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Totals for earlier months are incomplete. Amounts in %@ are outside the supported range."
+          }
+        }
+      }
+    },
     "Итоги за месяц неполные. Без курсов %@ часть операций не учтена.": {
       "localizations": {
         "en": {
@@ -4798,12 +4858,12 @@
         }
       }
     },
-    "≈ Для части операций использован ближайший известный курс НБ РБ.": {
+    "≈ Итоги рассчитаны по неполным данным о курсах. Для части операций взят ближайший курс НБ РБ.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "≈ Some transactions use the nearest available exchange rate from the National Bank of Belarus."
+            "value": "≈ Totals use incomplete exchange rate data. Some transactions use the nearest available rate from the National Bank of Belarus."
           }
         }
       }

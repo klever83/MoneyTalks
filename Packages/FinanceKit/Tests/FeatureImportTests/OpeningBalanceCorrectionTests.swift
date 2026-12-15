@@ -230,6 +230,44 @@ extension ImportModelTests {
         #expect(try await balance(in: restored) == byn(allowed ? closing : amount))
     }
 
+    @Test("При повторе точность более поздней операции определяет допустимость нового остатка",
+          arguments: [(3, Int64(10)), (0, 1)])
+    func repeatWithMixedPrecision(digits: Int, units: Int64) async throws {
+        let row = ParsedRow(bookedAt: Self.day, amount: byn(1), description: "В выписке")
+        var parser = FakeParser(rows: [row], period: DateInterval(start: Self.day, duration: 1))
+        let first = makeModel(parser)
+        await first.open(try file("Повтор.csv", "Синтетическая выписка"))
+        await first.confirm()
+        try #require(first.phase == .done(imported: 1))
+        let card = try #require(first.plan?.account)
+        let later = FinanceTransaction(
+            accountID: card.id, bookedAt: Self.day.addingTimeInterval(86_400),
+            amount: Money(minorUnits: units, currency: Currency(code: "BYN", minorUnitDigits: digits)),
+            merchantRaw: "Позже", source: .manual
+        )
+        try await transactions.save([later])
+        parser.openingBalance = byn(Int64.max - 2)
+        parser.closingBalance = byn(Int64.max - 1)
+        let model = try await previewOnCard(parser)
+        model.setOpeningBalanceFromStatement(true)
+        try #require(model.canConfirm)
+        let before = try await history(in: database)
+        await model.confirm()
+        // В остатке есть место для одной копейки, но не для целого рубля.
+        if digits == 3 {
+            #expect(model.phase == .done(imported: 0))
+            #expect(try await balance(in: database) == byn(.max))
+            let correction = try #require(model.plan?.batchID)
+            try await GRDBImportRepository(database: database).rollback(correction)
+            #expect(try await balance(in: database) == byn(2))
+        } else {
+            #expect(model.phase == .failed(ImportModel.message(for: MoneyError.outOfRange, during: .commit)))
+            #expect(try await balance(in: database) == byn(101))
+        }
+        #expect(try await history(in: database) == before)
+        #expect(try await transactions.transactions(TransactionQuery()).count == 2)
+    }
+
     @Test("Исправление учитывает операции после выписки и отклоняет недопустимый текущий остаток",
           arguments: [1, -1, -2] as [Int64])
     func correctionBeyondStatement(later: Int64) async throws {

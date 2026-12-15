@@ -6,6 +6,12 @@ import Testing
 @Suite("Адаптация финансовых строк")
 @MainActor
 struct FinanceRowTests {
+    @Test("Ненулевая тысячная доля видна при нестандартной точности валюты")
+    func fractionalUnits() {
+        let amount = Money(minorUnits: 1, currency: Currency(code: "BYN", minorUnitDigits: 3))
+        #expect(amount.formatted(locale: Locale(identifier: "en_US")).contains("0.001"))
+    }
+
     @Test("Знак операции и знак остатка имеют разный смысл")
     func moneyTones() {
         let debit = Money(minorUnits: -1, currency: .byn)
