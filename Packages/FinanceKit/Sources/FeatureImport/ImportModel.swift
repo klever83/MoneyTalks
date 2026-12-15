@@ -2,6 +2,7 @@ import CryptoKit
 import Domain
 import Foundation
 import StatementImport
+import Synchronization
 import UniformTypeIdentifiers
 
 /// Импорт выписки: файл → банк → превью → сохранение.
@@ -49,6 +50,30 @@ final class ImportModel {
     private var previousFileBatches: [ImportBatch] = []
     var errorMessage: String?
     private var fileHash: String?
+    /// До видимого результата или явного сброса запрос остаётся в голове очереди.
+    private var currentFile: (source: FileSource, finish: () -> Void)?
+    /// При ошибке чтения можно закрыть запрос, даже если больше нет файлов.
+    var hasIncomingRequest: Bool { currentFile?.source == .openIn }
+
+    /// Повторный допуск после прерывания должен сработать даже при прежнем URL.
+    var idleID: UUID? { phase == .idle ? batchID : nil }
+
+    /// Идентификатор связывает появление результата на экране с конкретным открытием.
+    /// При ошибке сохраняем копию до явного закрытия, как и при неудачном чтении.
+    var resultID: UUID? {
+        guard currentFile != nil else { return nil }
+        switch phase {
+        case .preview, .choosingBank, .done: return batchID
+        case .idle, .working, .failed: return nil
+        }
+    }
+
+    /// Позднее появление старого превью не подтверждает показ следующей выписки.
+    func didPresent(_ id: UUID, visible: Bool) {
+        guard visible, session.canWrite, resultID == id else { return }
+        finishIncoming()
+    }
+
     /// Только текущая задача вправе менять превью. При её замене наблюдатель
     /// наследует признак того, что показанный план можно оставить после отмены.
     private var work: (id: UUID, keepPreviewOnCancel: Bool, cancel: () -> Void)?
@@ -72,6 +97,8 @@ final class ImportModel {
     private let accountRepository: any AccountRepository
     private let transactionRepository: any TransactionRepository
     private let importRepository: any ImportRepository
+    /// Старый экран после замены базы не может подтвердить импорт или забрать файл из очереди.
+    private var session: DatabaseSession { importRepository.session }
     private let categoryRepository: any CategoryRepository
     private let categorizer: any TransactionCategorizer
 
@@ -277,10 +304,14 @@ final class ImportModel {
         }
     }
 
-    /// Откат импорта целиком (см. `ImportRepository.rollback`). Операциям других выписок, с которых
-    /// снят перевод, категория проставляется заново по правилам: при связи она была стёрта.
+    /// Откатываем партию и заново подбираем категории для освободившихся
+    /// сторон переводов из других выписок. Заполняем лишь пустую категорию,
+    /// сохраняя ответы и заметки, изменённые за время пересчёта.
+    /// Замена базы недоступна до завершения пересчёта и удаления счёта.
     /// - Parameter deleteAccount: удалить и счёт, созданный этим импортом.
     func rollback(_ batch: ImportBatch, deleteAccount: Bool = false) async {
+        guard !Task.isCancelled, session.beginWrite() else { return }
+        defer { session.endWrite() }
         var action = Action.rollback
         do {
             let released = try await importRepository.rollback(batch.id)
@@ -288,7 +319,7 @@ final class ImportModel {
             let categorized = try await categorizer.categorize(released)
             let changed = zip(released, categorized).filter { $0.categoryID != $1.categoryID }.map(\.1)
             if !changed.isEmpty {
-                try await transactionRepository.save(changed)
+                _ = try await transactionRepository.fillCategories(changed)
             }
             if deleteAccount {
                 action = .deleteAccount
@@ -338,50 +369,40 @@ final class ImportModel {
 
     // MARK: - Шаги
 
+    /// Ручной выбор не даёт права удалять файл, даже если он находится в Inbox.
     enum FileSource: Sendable {
         case picker
         case openIn
     }
 
-    /// Разрешаем удаление только в двух системных каталогах внутри контейнера приложения.
-    /// Путь к самому Inbox не разрешаем через симлинк — он может указывать наружу.
-    struct Inbox: Sendable {
-        var documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-        var temporary = FileManager.default.temporaryDirectory
-        var bundleID = Bundle.main.bundleIdentifier
-
-        func containsCopy(_ url: URL) -> Bool {
-            guard url.isFileURL,
-                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-                  values.isRegularFile == true, values.isSymbolicLink == false else { return false }
-            let folder = url.deletingLastPathComponent().resolvingSymlinksInPath().path
-            if let documents,
-               folder == documents.resolvingSymlinksInPath().appendingPathComponent("Inbox").path {
-                return true
-            }
-            guard let bundleID, !bundleID.isEmpty else { return false }
-            return folder == temporary.resolvingSymlinksInPath().appendingPathComponent(bundleID + "-Inbox").path
-        }
-    }
-
-    /// Новый файл отменяет прежнее чтение и расчёт, даже если банк ещё не определён.
-    func open(_ url: URL, source: FileSource = .picker, inbox: Inbox = Inbox()) async {
-        guard !Task.isCancelled else { return }
+    /// Ручной выбор заменяет прежнюю работу. Запрос из «Файлов» ждёт свободного экрана.
+    /// URL не определяет содержимое. Отпечаток вычисляется из тех же байтов, что идут в превью.
+    /// При потере доступа отзываем разрешение без ожидания файловой операции.
+    /// Ошибка отозванного чтения тоже оставляет запрос для следующей попытки.
+    /// - Parameter canRead: проверяет активную вкладку, блокировку и готовность базы.
+    /// - Parameter onFinish: снимает только показанный или явно отменённый запрос.
+    func open(
+        _ url: URL, source: FileSource = .picker, inbox: StatementInbox = .app,
+        canRead: @escaping @MainActor @Sendable () -> Bool = { true },
+        onFinish: @escaping @MainActor () -> Void = {}
+    ) async {
+        guard !Task.isCancelled, source == .picker || phase == .idle else { return }
+        // Наблюдение срабатывает синхронно при потере доступа, ещё до перерисовки SwiftUI.
+        let access = Atomic(true)
+        guard withObservationTracking({ session.canWrite && canRead() }, onChange: {
+            access.store(false, ordering: .releasing)
+        }) else { return }
         reset()
         phase = .working
         fileName = url.lastPathComponent
+        currentFile = (source, {
+            if source == .openIn { inbox.discardReservation(url) }
+            onFinish()
+        })
         do {
             let read = { @Sendable [fileName, importRepository, registry] in
-                let data: Data
-                do {
-                    let access = url.startAccessingSecurityScopedResource()
-                    defer { if access { url.stopAccessingSecurityScopedResource() } }
-                    data = try Data(contentsOf: url)
-                    if source == .openIn, inbox.containsCopy(url) {
-                        try? FileManager.default.removeItem(at: url)
-                    }
-                }
-                try Task.checkCancellation()
+                guard await canRead() else { throw CancellationError() }
+                let data = try inbox.read(url, fromInbox: source == .openIn, access: access)
                 let document = try Self.readDocument(data, fileName: fileName)
                 try Task.checkCancellation()
                 let hash = Self.fileHash(data)
@@ -404,7 +425,10 @@ final class ImportModel {
                     ? .failed(String(localized: "Банк этой выписки пока не поддерживается."))
                     : .choosingBank
             }
+        } catch where error is CancellationError || !access.load(ordering: .acquiring) {
+            reset(consuming: false)
         } catch {
+            // До закрытия ошибки ещё можно восстановить непрочитанную копию при перезапуске.
             phase = .failed(Self.message(for: error, during: .readFile))
         }
     }
@@ -471,8 +495,9 @@ final class ImportModel {
 
     /// Общее условие для кнопки и записи. После ухода с вкладки расчёт может быть
     /// уже отменён, а отклонённый план ещё требует обновления.
+    /// При восстановлении даже план нового счёта без пересечений недействителен.
     var canConfirm: Bool {
-        phase == .preview && !isPlanning && !needsCategoryRecovery
+        session.canWrite && phase == .preview && !isPlanning && !needsCategoryRecovery
             && plan?.hasChanges == true && !overlapBlocksImport
     }
 
@@ -481,8 +506,10 @@ final class ImportModel {
     /// исправлять начальный остаток по подтверждённому полному повтору.
     /// Результат записи относится только к той партии, которую подтвердили.
     /// Если категорию удалили, уход с вкладки сохраняет правки до обновления превью.
+    /// Повторно проверяем допуск после нажатия и удерживаем до публикации результата.
     func confirm() async {
-        guard !Task.isCancelled, canConfirm, let plan else { return }
+        guard !Task.isCancelled, canConfirm, let plan, session.beginWrite() else { return }
+        defer { session.endWrite() }
         var snapshot = plan.snapshot
         if plan.bank.hasOverlappingFormats {
             snapshot.acceptedOverlap = Set(overlaps.map(\.id))
@@ -522,7 +549,7 @@ final class ImportModel {
                 supersededHolds: plan.supersededHolds,
                 snapshot: snapshot
             )
-            guard batchID == plan.batchID else { return }
+            guard session.canWrite, batchID == plan.batchID else { return }
             phase = .done(imported: plan.newTransactions.count)
         } catch where batchID != plan.batchID {
             return
@@ -539,9 +566,10 @@ final class ImportModel {
         }
     }
 
-    /// Закрытие превью отменяет расчёт и сбрасывает выбор и отложенное предупреждение этой партии.
-    func reset() {
+    /// Только явная отмена завершает запрос. При потере доступа он ждёт повторного показа.
+    func reset(consuming: Bool = true) {
         cancelWork()
+        if consuming { finishIncoming() } else { currentFile = nil }
         needsCategoryRecovery = false
         fileName = ""
         postingResult = nil
@@ -563,6 +591,15 @@ final class ImportModel {
     }
 
     // MARK: - Внутреннее
+
+    /// Забираем действие один раз. После начала восстановления старому экрану
+    /// нельзя снимать запрос, который будет показан с восстановленными данными.
+    private func finishIncoming() {
+        let file = currentFile
+        currentFile = nil
+        guard session.canWrite else { return }
+        file?.finish()
+    }
 
     /// Остановка без ожидания: синхронный парсер ещё может заканчивать работу.
     private func cancelWork() {
@@ -592,7 +629,7 @@ final class ImportModel {
         guard work?.id == id else { return nil }
         work = nil
         guard !Task.isCancelled else {
-            if !keepPreviewOnCancel { reset() }
+            if !keepPreviewOnCancel { reset(consuming: false) }
             return nil
         }
         return try result.get()
@@ -639,6 +676,9 @@ final class ImportModel {
 
     /// Фиксируем счёт, выписку и решения до первого ожидания. Расчёт читает только
     /// этот снимок и репозитории. Новая команда прерывает предыдущий поиск пар.
+    /// Снятые холды нужны только для сверки стыков страниц по счёту выписки.
+    /// Поиск переводов видит обычную историю. В снимок для записи входят только
+    /// те холды, которые этот план заменяет или отменяет.
     /// Только опубликованный план получает предупреждение об откате, даже при смене наблюдателя.
     /// - Parameter keepPreviewOnCancel: сохранить правки при отмене обновления категорий,
     ///   в том числе после отката. Возможность записи отдельно проверяет `canConfirm`.
@@ -819,6 +859,16 @@ final class ImportModel {
         /// Ошибка чтения сохранённых платежей при проверке возможных повторов.
         case comparePostings
         case rollback, restoreCategories, deleteAccount
+    }
+
+    /// Диалог может вернуть выбор, когда уже начат другой запрос. В этом случае
+    /// выбранный файл дождётся освобождения экрана без отмены текущего импорта.
+    func filePickerSucceeded() {
+        guard !hasIncomingRequest else { return }
+        switch phase {
+        case .failed, .done: reset()
+        case .idle, .working, .choosingBank, .preview: break
+        }
     }
 
     /// Отмена системного диалога не является ошибкой и не сбрасывает предыдущий результат.

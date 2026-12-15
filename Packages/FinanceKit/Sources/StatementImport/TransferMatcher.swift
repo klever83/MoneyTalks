@@ -78,14 +78,8 @@ public enum TransferMatcher {
     ) rethrows -> [Pair] {
         let candidates = try transactions.filter { transaction in
             try checkCancellation?()
-            return transaction.deletedAt == nil
-                // Холд связывается переводом, когда проведётся: иначе связь ушла бы вместе с ним.
-                && !transaction.isPending
-                && transaction.transferPairID == nil
-                && !transaction.transferDeclined
-                && !transaction.categoryLocked
+            return transaction.canLinkAutomatically
                 && (transaction.kind != .transfer || OwnTransfers.matches(transaction))
-                && !transaction.amount.isZero
                 && looksLikeTransfer(transaction)
         }
         let debits = candidates.filter(\.amount.isNegative)
@@ -177,10 +171,13 @@ public enum TransferMatcher {
         return result
     }
 
-    /// Операции с отмеченными парами: обе стороны становятся переводом с общим `transferPairID`.
+    /// Применяем пару целиком. Если после поиска одна сторона исчезла или
+    /// получила ручное решение, вторую тоже оставляем без новой связи.
     public static func apply(_ pairs: [Pair], to transactions: [FinanceTransaction], now: Date = .now) -> [FinanceTransaction] {
+        guard !pairs.isEmpty else { return transactions }
+        let eligible = Set(transactions.lazy.filter(\.canLinkAutomatically).map(\.id))
         var pairByTransaction: [FinanceTransaction.ID: UUID] = [:]
-        for pair in pairs {
+        for pair in pairs where eligible.contains(pair.outgoing) && eligible.contains(pair.incoming) {
             pairByTransaction[pair.outgoing] = pair.id
             pairByTransaction[pair.incoming] = pair.id
         }

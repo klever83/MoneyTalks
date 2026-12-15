@@ -199,11 +199,13 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
         deletedAt = transaction.deletedAt
     }
 
-    /// Расширяем снимок только для подтверждённого холда, если проведение пришло
-    /// без кода. Разовое закрепление может не иметь основания автоматического выбора.
+    /// Контекст хранится вместе с ответом. Прежний снимок с одним MCC
+    /// читаем с описанием проведения, не угадывая границы слов по отпечатку.
+    /// У разового закрепления может не быть основания автоматического выбора.
     private struct HoldDecision: Codable {
         let categoryID: FinanceCategory.ID
-        let holdMCC: Int
+        let holdMerchant: String?
+        let holdMCC: Int?
         let evidence: CategoryEvidence?
     }
 
@@ -212,8 +214,9 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
             let encoder = databaseJSONEncoder(for: "categoryEvidence")
             return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) }
         }
-        if let code = item.confirmedHoldMCC, let category = item.categoryID, item.hasUserCategoryDecision {
-            return json(HoldDecision(categoryID: category, holdMCC: code, evidence: item.categoryEvidence))
+        if let source = item.holdDecisionSource, let category = item.categoryID {
+            return json(HoldDecision(categoryID: category, holdMerchant: source.merchantRaw,
+                                     holdMCC: source.mcc, evidence: item.categoryEvidence))
         }
         return item.categoryEvidence.flatMap(json)
     }
@@ -286,7 +289,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
         if let evidence = decision.evidence, evidence.categoryID == decision.categoryID {
             posted = posted.applying(evidence)
         }
-        posted.retainHoldMCC(decision.holdMCC)
+        posted.retainHoldMCC(decision.holdMCC, merchantRaw: decision.holdMerchant)
         return posted
     }
 }

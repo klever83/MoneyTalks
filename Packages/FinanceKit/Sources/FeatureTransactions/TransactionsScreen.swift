@@ -213,10 +213,14 @@ final class TransactionsViewModel {
 
     /// «Это не перевод» для перевода без пары: операция возвращается в доходы и расходы,
     /// правила раскладывают её заново, а без подходящего правила она попадает в «Без категории».
+    /// Результат пересчёта актуален только для показанной версии перевода.
     func undoTransfer(_ transaction: FinanceTransaction) async {
         guard let restored = QuickReview.undoTransfer(transaction) else { return }
         do {
-            try await transactionRepository.save(try await categorizer.categorize([restored]))
+            let updated = try await categorizer.categorize([restored])
+            try await transactionRepository.saveReview(updated, replacing: [transaction], rule: nil)
+        } catch TransactionReviewError.changed {
+            errorMessage = String(localized: "Операции изменились. Откройте список заново.")
         } catch {
             errorMessage = String(localized: "Не удалось снять отметку о переводе.")
         }

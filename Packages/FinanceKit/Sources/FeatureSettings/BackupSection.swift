@@ -4,6 +4,12 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// События подтверждённой замены базы. Отмена выбора файла ничего не меняет.
+/// Отмена проверки даёт failed. После succeeded владелец вкладок создаёт новый сеанс.
+public enum RestoreEvent: Sendable {
+    case started, succeeded, failed
+}
+
 /// Общий сценарий выбора и подтверждения для настроек и сбоя при запуске.
 @MainActor
 @Observable
@@ -26,7 +32,14 @@ final class BackupModel {
     let lock: AppLock
     private let defaults: UserDefaults
 
-    init(mode: Mode, lock: AppLock, defaults: UserDefaults = .standard) {
+    private let onRestore: @MainActor (RestoreEvent) -> Void
+
+    /// Сообщает о замене базы отдельно от экспорта и выбора файла.
+    init(
+        mode: Mode, lock: AppLock, defaults: UserDefaults = .standard,
+        onRestore: @escaping @MainActor (RestoreEvent) -> Void = { _ in }
+    ) {
+        self.onRestore = onRestore
         self.mode = mode
         self.lock = lock
         self.defaults = defaults
@@ -36,7 +49,18 @@ final class BackupModel {
         "MoneyTalks-\(ExchangeRateKey.day(for: date)).sqlite"
     }
 
-    var canStart: Bool { !lock.isLocked && !isWorking && exportDocument == nil }
+    /// При сбое запуска ещё нет открытой базы и допуска к ней. Повтор и аварийное
+    /// восстановление зависят только от блокировки и занятости самого экрана.
+    private var session: DatabaseSession? {
+        guard case let .settings(service) = mode else { return nil }
+        return service.session
+    }
+
+    /// Экспорт снимка и завершение выбора файла допустимы даже при обычной записи.
+    var canStart: Bool { !lock.isLocked && !isWorking && exportDocument == nil && (session?.canWrite ?? true) }
+
+    /// Проверяем занятость и при показе кнопки, и при обработке отложенного подтверждения.
+    var canRestore: Bool { canStart && (session?.canRestore ?? true) }
 
     func retry() {
         guard canStart, case let .recovery(retry, _) = mode else { return }
@@ -115,22 +139,34 @@ final class BackupModel {
         }
     }
 
+    /// Закрываем запись до проверки копии. При отмене ждём ответа службы, так как
+    /// замена могла уже завершиться. Повтор и аварийное восстановление обходятся без сеанса.
     func restore(from url: URL) async {
-        guard canStart else { return }
+        guard !Task.isCancelled, canStart else { return }
+        if let session, !session.beginRestore() { return }
+        message = nil
         isWorking = true
-        defer { isWorking = false }
+        onRestore(.started)
+        var result = RestoreEvent.failed
+        defer {
+            session?.endRestore(replaced: result == .succeeded)
+            isWorking = false
+            onRestore(result)
+        }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         do {
             switch mode {
             case let .settings(service):
                 try await service.restoreBackup(from: url)
-                message = String(localized: "Данные восстановлены из копии.")
             case let .recovery(_, restore):
                 try await restore(url)
             }
             // После успешной замены заново применяем текущие встроенные правила.
             defaults.removeObject(forKey: SettingsKey.categorizedWithRulesVersion)
+            result = .succeeded
+        } catch is CancellationError {
+            // До замены не было изменений. Возвращаем прежние экраны без сообщения об успехе.
         } catch BackupError.notBackup {
             message = String(localized: "Файл повреждён или не является резервной копией MoneyTalks. Выберите другую копию.")
         } catch BackupError.newerVersion {
@@ -146,10 +182,12 @@ public struct BackupSection: View {
     @State private var isImporting = false
     @State private var confirmsExport = false
 
-    init(service: any BackupService, lock: AppLock) {
-        _model = State(initialValue: BackupModel(mode: .settings(service), lock: lock))
+    /// Из настроек передаём события восстановления корневой навигации.
+    init(service: any BackupService, lock: AppLock, onRestore: @escaping @MainActor (RestoreEvent) -> Void) {
+        _model = State(initialValue: BackupModel(mode: .settings(service), lock: lock, onRestore: onRestore))
     }
 
+    /// При ошибке открытия базы нет сеанса вкладок, можно выбрать другую копию или повторить запуск.
     public init(
         lock: AppLock,
         retry: @escaping @MainActor () -> Void,
@@ -189,6 +227,7 @@ public struct BackupSection: View {
                 Button("Повторить попытку") { model.retry() }
             }
             Button("Восстановить из копии") { isImporting = true }
+                .disabled(!model.canRestore)
             if model.isWorking { ProgressView() }
         } header: {
             Text("Данные")
@@ -217,6 +256,7 @@ public struct BackupSection: View {
         ) { url in
             // URL принадлежит этому диалогу. SwiftUI может очистить pendingRestore до запуска Task.
             Button("Заменить", role: .destructive) { Task { await model.restore(from: url) } }
+                .disabled(!model.canRestore)
             Button("Отмена", role: .cancel) {}
         } message: { url in
             Text("Файл «\(url.lastPathComponent)» заменит все счета, операции, категории и правила. Настройки приложения и блокировки сохранятся.")

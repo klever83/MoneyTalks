@@ -97,6 +97,76 @@ struct HoldMatcherTests {
         #expect(!HoldMatcher.matches(hold: transaction(-500, "", pending: true), posted: transaction(-500, "")))
     }
 
+    @Test("При изменении границ слов или типа операции для переноса ответа нужен точный отпечаток", arguments: [
+        ("LUNA", "LU NA"), ("AT M LUNA", "ATM LUNA"), ("ATM LUNA", "ATM LUNA"),
+        ("P2 P LUNA", "P2P LUNA"), ("Оплатакартой INTERNET 123", "Оплата картой INTERNET 123"),
+    ])
+    func uncertainDecision(before: String, after: String) {
+        var hold = transaction(-700, before, pending: true, fingerprint: "ph:one")
+        hold.mcc = 5812
+        hold.categoryLocked = true
+        hold.categoryID = FinanceCategory.ID()
+        hold.note = "Только эта покупка"
+        var next = transaction(-700, after, days: 1, fingerprint: "h:two")
+        #expect(HoldMatcher.sameDetails(hold: hold, posted: next))
+        #expect(!HoldMatcher.matches(hold: hold, posted: next))
+        next.fingerprint = nil
+        let plan = HoldMatcher.resolve(new: [next], existing: [hold], statementFingerprints: [], period: nil)
+        #expect(plan.replaced.isEmpty)
+        plan.applyDecisions(to: &next)
+        #expect(next.categoryID == nil && next.note.isEmpty && next.holdDecisionSource == nil)
+
+        var exact = transaction(-700, after, fingerprint: "h:one")
+        #expect(HoldMatcher.matches(hold: hold, posted: exact))
+        exact.mcc = 9999
+        #expect(!HoldMatcher.matches(hold: hold, posted: exact))
+        exact.mcc = nil
+        exact.accountID = Account.ID()
+        #expect(!HoldMatcher.matches(hold: hold, posted: exact))
+    }
+
+    @Test("Результат сверки не заменяет более позднюю категорию и заметку проведения")
+    func independentDecision() throws {
+        var hold = transaction(-700, " LUNA ", pending: true)
+        hold.mcc = 5812
+        hold.categoryLocked = true
+        hold.categoryID = FinanceCategory.ID()
+        hold.note = "Заметка холда"
+        var posted = transaction(-700, "lUna", days: 1)
+        let plan = HoldMatcher.resolve(new: [posted], existing: [hold], statementFingerprints: [], period: nil)
+        try #require(plan.replaced[posted.id] == hold)
+        posted.note = "Новая заметка"
+        var chosen = posted.applying(CategoryEvidence(
+            categoryID: FinanceCategory.ID(), reason: .user, ruleID: CategoryRule.ID(),
+            rulesVersion: nil, userConfirmed: true
+        ))
+        let original = chosen
+        plan.applyDecisions(to: &chosen)
+        #expect(chosen == original)
+        plan.applyDecisions(to: &posted)
+        #expect(posted.categoryID == hold.categoryID && posted.note == original.note)
+    }
+
+    @Test("Утрата разделителя в проведении не разрешает обучение на канале")
+    func holdWasChannel() throws {
+        var hold = transaction(-700, "Оплата картой INTERNET 123", pending: true, fingerprint: "ph:exact")
+        hold.categoryID = FinanceCategory.ID()
+        hold.categoryLocked = true
+        var posted = transaction(-700, "Оплатакартой INTERNET 123", fingerprint: "h:exact")
+        try #require(HoldMatcher.isChannel(hold) && !HoldMatcher.isChannel(posted))
+        let plan = HoldMatcher.resolve(new: [posted], existing: [hold], statementFingerprints: [], period: nil)
+        plan.applyDecisions(to: &posted)
+        #expect(posted.categoryID == hold.categoryID && posted.categoryLocked)
+        #expect(HoldMatcher.isChannel(posted) && RuleMerchantKey(posted) == nil)
+        // В старой выписке буквальное имя совпадает уже с проведением.
+        // Подтверждённое исходное описание всё ещё запрещает неточную пару.
+        let other = transaction(-700, posted.merchantRaw, days: -1, pending: true, fingerprint: "ph:other")
+        let older = HoldMatcher.resolve(new: [other], existing: [posted], statementFingerprints: [], period: nil)
+        #expect(older.alreadyPosted.isEmpty)
+        posted.categoryID = nil
+        #expect(posted.holdDecisionSource == nil && !HoldMatcher.isChannel(posted))
+    }
+
     @Test("Равнозначные кандидаты не зависят от порядка строк")
     func ambiguous() {
         let a = transaction(-500, "SHOP", pending: true)

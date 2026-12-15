@@ -3,7 +3,7 @@ import Foundation
 /// После миграций v12–v13 у правила без метаданных остался точный ключ
 /// MerchantNormalizer. Номер для такого ключа выводим при чтении. В историю
 /// не записываем промежуточные формы, отпечаток импорта остаётся прежним.
-package struct RuleMerchantKey: Sendable {
+package struct RuleMerchantKey: Equatable, Sendable {
     package static let version = 6
     /// Начиная с этого формата магазин и банковский сервис имели разные ключи.
     package static let serviceVersion = 5
@@ -234,29 +234,48 @@ public struct MerchantHistory: Sendable {
         item.hasUserCategoryDecision ? categoryKind : compatibilitySide(of: item, categorySide: categoryKind)
     }
 
-    /// MCC возврата остаётся признаком продавца для проверки совместимости покупок,
-    /// даже если конкретное зачисление отнесли к доходам. Для возврата без пометки
-    /// и исходной покупки сохраняем связь по расходной категории.
+    /// MCC возврата ограничивает перенос на покупки даже при явном выборе дохода.
+    /// Пометку банка читаем из исходного холда, если при проведении изменились
+    /// границы слов. Без пометки и исходной покупки связь даёт расходная категория.
     package static func compatibilitySide(
         of item: FinanceTransaction, categorySide: FinanceCategory.Kind
     ) -> FinanceCategory.Kind {
-        categorySide == .expense ? .expense : item.merchantSide
+        categorySide == .expense ? .expense : (item.holdDecisionSource ?? item).merchantSide
     }
 
-    /// Общая проекция для базы, повторной раскладки и анкеты. Категорию и MCC
-    /// учитываем раздельно под текущим ключом. У прежних форм отмечаем смену смысла,
-    /// даже когда у разных сервисов совпадают и категория, и код.
-    /// Если при проведении банк не повторил MCC, код подтверждённого холда
-    /// ограничивает перенос на той же стороне, что и код из выписки.
-    /// До проведения учитываем только личный выбор. Предварительное
-    /// автоназначение не доказывает ни совпадение, ни конфликт.
+    /// Проверяем оба описания независимо. Отпечаток разрешает заменить холд,
+    /// но не доказывает тождество ключей. Каждое надёжное имя может запретить
+    /// перенос по своей истории, ни одно не становится синонимом другого.
+    /// У холда до проведения учитываем только личный выбор.
     package mutating func record(
         _ item: FinanceTransaction, key: RuleMerchantKey?, side: FinanceCategory.Kind,
         matching requested: Set<String>? = nil
     ) {
         guard let id = item.categoryID, item.deletedAt == nil, item.kind != .transfer,
-              item.transferPairID == nil, !item.isPending || item.hasUserCategoryDecision,
-              let key = key ?? Self.keyInDecisionContext(item) else { return }
+              item.transferPairID == nil, !item.isPending || item.hasUserCategoryDecision else { return }
+        if let key { observe(item, category: id, key: key, side: side, matching: requested) }
+        guard item.hasUserCategoryDecision else { return }
+        var original: FinanceTransaction
+        if let source = item.holdDecisionSource {
+            original = source
+        } else {
+            // До появления снимков код наличных мог прийти только при проведении.
+            guard key == nil, let code = item.mcc, BankOperation.cashMCC.contains(code) else { return }
+            original = item
+            original.mcc = nil
+        }
+        if let previous = RuleMerchantKey(original), previous != key {
+            observe(item, category: id, key: previous, side: side, matching: requested)
+        }
+    }
+
+    /// Для прежних форм учитываем только смену смысла. У каждого проверенного
+    /// ключа отдельно сохраняем сторону категории и сторону ограничения по MCC.
+    /// Платёжный канал по-прежнему не даёт ключа для обучения.
+    private mutating func observe(
+        _ item: FinanceTransaction, category id: FinanceCategory.ID, key: RuleMerchantKey,
+        side: FinanceCategory.Kind, matching requested: Set<String>?
+    ) {
         for form in key.lookupKeys where requested?.contains(form) != false {
             if form != key.current {
                 choices[form, default: [:]][side, default: Observations()].replacements.insert(key.current)
@@ -271,23 +290,6 @@ public struct MerchantHistory: Sendable {
                 }
             }
         }
-    }
-
-    /// Исчезнувший MCC может превратить покупку в снятие, взнос или перевод
-    /// по описанию. Появившийся код наличных, наоборот, закрывает прежний ключ.
-    /// Восстанавливаем контекст только для запрета переноса. Копия проходит
-    /// обычные проверки канала, служебных слов и надёжности имени.
-    private static func keyInDecisionContext(_ item: FinanceTransaction) -> RuleMerchantKey? {
-        guard item.hasUserCategoryDecision else { return nil }
-        var original = item
-        if let code = item.mcc {
-            guard BankOperation.cashMCC.contains(code) else { return nil }
-            original.mcc = nil
-        } else {
-            guard let code = item.confirmedHoldMCC else { return nil }
-            original.mcc = code
-        }
-        return RuleMerchantKey(original)
     }
 
     /// Переход «refund luna» → «luna» безопасен, пока он ведёт к тому же продавцу.

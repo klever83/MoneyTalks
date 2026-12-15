@@ -99,6 +99,7 @@ extension TransactionsViewModelTests {
         #expect(saved.kind == .expense && saved.amount == original.amount.negated)
         #expect(saved.categoryID == (refund ? groceries : nil))
         #expect(saved.mcc == nil && saved.confirmedHoldMCC == (refund ? 5812 : nil))
+        #expect(saved.holdDecisionSource?.merchantRaw == (refund ? original.merchantRaw : nil))
         if refund {
             #expect(saved.categoryLocked == locked && saved.categoryEvidence == original.categoryEvidence)
         }
@@ -121,6 +122,7 @@ extension TransactionsViewModelTests {
         let saved = try #require(try await transactions.transactions(TransactionQuery()).first)
         #expect(saved.amount == original.amount && saved.categoryLocked && saved.categoryID == nil)
         #expect(saved.categoryEvidence == nil && saved.confirmedHoldMCC == nil)
+        #expect(saved.holdDecisionSource == nil && !saved.canLinkAutomatically)
         #expect(!UncategorizedReview.isPending(saved))
     }
 
@@ -182,6 +184,7 @@ extension TransactionsViewModelTests {
         next.selectCategory(gifts)
         let changed = try #require(next.applied(to: current))
         let offer = try #require(await model.save(changed, original: current))
+        #expect(!saved.canLinkAutomatically && other.canLinkAutomatically)
         #expect(offer.past.map(\.id) == [other.id])
         await model.acceptAlways(offer, applyToPast: true)
         let after = try await transactions.transactions(TransactionQuery())

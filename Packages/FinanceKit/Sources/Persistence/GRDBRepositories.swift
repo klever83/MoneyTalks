@@ -27,7 +27,7 @@ public struct GRDBAccountRepository: AccountRepository {
         account.updatedAt = .now
         let record = AccountRecord(account)
         guard record.hasValidAmounts else { throw MoneyError.outOfRange }
-        try await database.writer.write { db in
+        try await database.write { db in
             try record.save(db)
             if record.deletedAt == nil { _ = try record.currentBalance(in: db) }
         }
@@ -46,7 +46,7 @@ public struct GRDBAccountRepository: AccountRepository {
     /// Читаем счёт, проверяем остаток и записываем изменённые столбцы в одной транзакции.
     /// Удалённую или исчезнувшую строку нельзя создать повторно через старую форму.
     public func update(_ edit: AccountEdit) async throws {
-        try await database.writer.write { db in
+        try await database.write { db in
             let id = edit.original.id
             guard let record = try AccountRecord.fetchOne(db, key: id.rawValue), record.deletedAt == nil else {
                 throw AccountEditError.changed
@@ -96,7 +96,7 @@ public struct GRDBAccountRepository: AccountRepository {
     /// До первой записи сверяет исходное подтверждение, включая новые и изменённые операции.
     public func delete(_ id: Account.ID, matching snapshot: AccountDeletionSnapshot?) async throws {
         let now = Date.now
-        try await database.writer.write { db in
+        try await database.write { db in
             if let snapshot {
                 guard snapshot.account.id == id else { throw AccountEditError.changed }
                 try Self.validateDeletion(snapshot, in: db)
@@ -116,23 +116,29 @@ public struct GRDBAccountRepository: AccountRepository {
 /// Собираем счета, на остаток которых могла повлиять запись. При переносе нужны оба
 /// счёта, а при смене категории или заметки полный пересчёт в транзакции не нужен.
 /// Один подготовленный запрос не ограничивает размер выписки числом параметров SQLite.
-/// В обоих путях записи сохраняем решение с MCC холда через saveDecision.
+/// При повторе импорта тот же ID допустим после отката, освободившего
+/// отпечаток. Активную или удалённую вручную строку нельзя заменить превью.
 /// Вызывающая сторона проверяет итоговые остатки в той же транзакции после
 /// всех замен холдов, когда в сумме уже нет двух версий одной покупки.
-private func saveTransactions(_ records: [TransactionRecord], in db: Database) throws -> Set<UUID> {
+private func saveTransactions(
+    _ records: [TransactionRecord], importing: Bool = false, in db: Database
+) throws -> Set<UUID> {
     struct Previous: Decodable, FetchableRecord {
         let accountID: UUID
         let amountMinor: Int64
         let currencyCode: String
         let active: Bool
+        let hasFingerprint: Bool
     }
     let previous = try db.cachedStatement(sql: """
-        SELECT accountID, amountMinor, currencyCode, deletedAt IS NULL AS active
+        SELECT accountID, amountMinor, currencyCode, deletedAt IS NULL AS active,
+               fingerprint IS NOT NULL AS hasFingerprint
         FROM transactions WHERE id = ?
         """)
     var affected = Set<UUID>()
     for record in records {
         let old = try Previous.fetchOne(previous, arguments: [record.id])
+        if importing, let old, old.active || old.hasFingerprint { throw ImportCommitError.transactionChanged }
         try record.saveDecision(in: db)
         if let old {
             if old.accountID == record.accountID, old.amountMinor == record.amountMinor,
@@ -200,7 +206,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
             return TransactionRecord(transaction)
         }
         guard records.allSatisfy(\.hasValidAmounts) else { throw MoneyError.outOfRange }
-        try await database.writer.write { db in
+        try await database.write { db in
             if let originals {
                 guard originals.elementsEqual(transactions, by: { $0.id == $1.id }) else {
                     throw TransactionReviewError.changed
@@ -224,7 +230,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
             && Column("categoryLocked") == false
             && Column("kind") != FinanceTransaction.Kind.transfer.rawValue
             && deletedAt == nil
-        return try await database.writer.write { db in
+        return try await database.write { db in
             var count = 0
             let encoder = TransactionRecord.databaseJSONEncoder(for: "categoryEvidence")
             for transaction in transactions {
@@ -254,7 +260,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
         let notTransfer: SQLExpression = Column("kind") != FinanceTransaction.Kind.transfer.rawValue
             && Column("transferPairID") == nil
         let notDeclined: SQLExpression = Column("transferDeclined") == false && deletedAt == nil
-        return try await database.writer.write { db in
+        return try await database.write { db in
             try TransactionRecord
                 .filter(keys: ids.map(\.rawValue))
                 .filter(uncategorized)
@@ -270,7 +276,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
 
     public func delete(_ id: FinanceTransaction.ID) async throws {
         let now = Date.now
-        try await database.writer.write { db in
+        try await database.write { db in
             let deletion = try deleteTransactions(TransactionRecord.filter(key: id.rawValue), at: now, in: db)
             try AccountRecord.validateBalances(deletion.accountIDs, in: db)
         }
@@ -360,7 +366,7 @@ public struct GRDBCategoryRepository: CategoryRepository {
         updated.updatedAt = .now
         let record = CategoryRecord(updated)
         let category = updated
-        try await database.writer.write { db in
+        try await database.write { db in
             if let parentID = category.parentID {
                 guard parentID != category.id,
                       let parent = try CategoryRecord.filter(key: parentID.rawValue).filter(deletedAt == nil).fetchOne(db),
@@ -375,7 +381,7 @@ public struct GRDBCategoryRepository: CategoryRepository {
 
     public func delete(_ id: FinanceCategory.ID) async throws {
         let now = Date.now
-        try await database.writer.write { db in
+        try await database.write { db in
             guard let category = try CategoryRecord.fetchOne(db, key: id.rawValue), category.deletedAt == nil else { return }
             guard category.systemKey == nil else { throw CategoryError.systemCategoryCannotBeDeleted }
             let ids = [id.rawValue] + (try CategoryRecord
@@ -472,14 +478,14 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
 
     public func save(_ rule: CategoryRule) async throws {
         let now = Date.now
-        try await database.writer.write { db in
+        try await database.write { db in
             try saveCategoryRule(rule, at: now, in: db)
         }
     }
 
     public func delete(_ id: CategoryRule.ID) async throws {
         let now = Date.now
-        try await database.writer.write { db in
+        try await database.write { db in
             _ = try CategoryRuleRecord
                 .filter(key: id.rawValue)
                 .updateAll(db, deletedAt.set(to: now), Column("updatedAt").set(to: now))
@@ -488,6 +494,9 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
 }
 
 public struct GRDBImportRepository: ImportRepository {
+    /// Превью и транзакция импорта привязаны к одному сеансу.
+    public var session: DatabaseSession { database.session }
+
     private let database: AppDatabase
 
     public init(database: AppDatabase) {
@@ -551,9 +560,13 @@ public struct GRDBImportRepository: ImportRepository {
             if let balanceBatch {
                 try balanceBatch.applyOpeningBalance(from: accountRecords, in: db)
             }
-            var affected = try saveTransactions(transactionRecords, in: db)
+            var affected = try saveTransactions(transactionRecords, importing: true, in: db)
             affected.formUnion(accountRecords.map(\.id))
             for link in links {
+                // Проверяем актуальную строку внутри той же транзакции. Признак
+                // прямого ответа может лежать и во вложенном снимке холда.
+                guard let current = try TransactionRecord.fetchOne(db, key: link.transactionID.rawValue),
+                      current.domain.canLinkAutomatically else { throw ImportCommitError.transactionChanged }
                 if let batch {
                     // Если это уже был отдельный перевод, откат должен вернуть именно этот тип.
                     try db.execute(sql: """
@@ -563,7 +576,6 @@ public struct GRDBImportRepository: ImportRepository {
                 }
                 let changed = try TransactionRecord
                     .filter(key: link.transactionID.rawValue)
-                    .filter(deletedAt == nil && Column("transferPairID") == nil && Column("categoryLocked") == false)
                     .updateAll(
                         db,
                         Column("kind").set(to: FinanceTransaction.Kind.transfer.rawValue),
@@ -597,7 +609,7 @@ public struct GRDBImportRepository: ImportRepository {
     /// как при вставке строк, так и при фиксации. Остальные ошибки передаём без изменений.
     private func writeImport(_ updates: @Sendable (Database) throws -> Void) async throws {
         do {
-            try await database.writer.write(updates)
+            try await database.write(updates)
         } catch DatabaseError.SQLITE_FULL {
             throw ImportCommitError.outOfSpace
         }
@@ -741,7 +753,7 @@ public struct GRDBImportRepository: ImportRepository {
     @discardableResult
     public func rollback(_ batchID: UUID) async throws -> [FinanceTransaction] {
         let now = Date.now
-        return try await database.writer.write { db -> [FinanceTransaction] in
+        return try await database.write { db -> [FinanceTransaction] in
             guard let batch = try ImportBatchRecord.fetchOne(db, key: batchID), batch.rolledBackAt == nil else { return [] }
             // Освобождаем и отпечатки этой выписки, и ссылки на её платежи из других выписок.
             try db.execute(sql: """

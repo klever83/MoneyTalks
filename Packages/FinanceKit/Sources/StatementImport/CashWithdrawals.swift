@@ -54,14 +54,7 @@ public enum CashWithdrawals {
         var created: [FinanceTransaction] = []
         let updated = transactions.map { transaction -> FinanceTransaction in
             // Холд не трогаем: кошелёк получит вторую сторону, когда операция проведётся.
-            guard transaction.deletedAt == nil,
-                  !transaction.isPending,
-                  transaction.transferPairID == nil,
-                  transaction.kind != .transfer,
-                  !transaction.transferDeclined,
-                  !transaction.hasUserCategoryDecision,
-                  !transaction.amount.isZero,
-                  isCashOperation(transaction)
+            guard transaction.canLinkAutomatically, transaction.kind != .transfer, isCashOperation(transaction)
             else { return transaction }
 
             // Наличные в валюте операции: снятие евро с рублёвой карты кладёт в кошелёк евро.
