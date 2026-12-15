@@ -99,6 +99,10 @@ swift test --package-path Packages/FinanceKit --force-resolved-versions --skip-b
 на наличие выписок вне каталогов синтетических фикстур.
 Имена найденных файлов в логи не попадают.
 
+Проверка скриптов `python3 -B -m unittest discover -s Scripts` читает оба каталога переводов.
+После объединения веток проверьте, что в одном объекте JSON каждый ключ записан один раз.
+Xcode и Python могут по-разному выбрать значение повторного ключа.
+
 Для проверки локализации соберите схему с `SWIFT_EMIT_LOC_STRINGS=YES` и отдельным чистым
 `-derivedDataPath`. Передайте этот путь в `python3 Scripts/check_localization.py ПУТЬ`.
 Проверяются ключи таблицы Localizable, которые компилятор извлёк из приложения и пакета FinanceKit.
