@@ -85,12 +85,7 @@ struct AddTransactionForm: View {
                     Text("Счёт изменился или удалён. Выберите счёт заново.").foregroundStyle(.red)
                 }
 
-                Picker("Категория", selection: $categoryID) {
-                    Text("Без категории").tag(FinanceCategory.ID?.none)
-                    ForEach(availableCategories, id: \.category.id) { item in
-                        CategoryPickerLabel(category: item.category, depth: item.depth).tag(Optional(item.category.id))
-                    }
-                }
+                TransactionCategoryPicker(selection: $categoryID, items: availableCategories)
 
                 DatePicker("Дата", selection: $date)
                 TextField("Заметка", text: $note, axis: .vertical)
@@ -136,5 +131,30 @@ struct AddTransactionForm: View {
         }
         .interactiveDismissDisabled(save.isSaving)
         .errorAlert($save.errorMessage)
+    }
+}
+
+/// У недоступной категории остаётся собственный пункт с прежним ID.
+/// Так «Без категории» остаётся отдельным выбором, а обновление списка не меняет черновик.
+struct TransactionCategoryPicker: View {
+    @Binding var selection: FinanceCategory.ID?
+    let items: [(category: FinanceCategory, depth: Int)]
+
+    /// Пункт исчезает сразу после выбора другой категории или снятия привязки.
+    var unavailableID: FinanceCategory.ID? {
+        guard let selection, !items.contains(where: { $0.category.id == selection }) else { return nil }
+        return selection
+    }
+
+    var body: some View {
+        Picker("Категория", selection: $selection) {
+            if let unavailableID {
+                Text("Категория недоступна").tag(Optional(unavailableID)).disabled(true)
+            }
+            Text("Без категории").tag(FinanceCategory.ID?.none)
+            ForEach(items, id: \.category.id) { item in
+                CategoryPickerLabel(category: item.category, depth: item.depth).tag(Optional(item.category.id))
+            }
+        }
     }
 }

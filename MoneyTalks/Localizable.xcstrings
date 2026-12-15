@@ -2382,6 +2382,26 @@
         }
       }
     },
+    "Категория недоступна": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Category unavailable"
+          }
+        }
+      }
+    },
+    "Эта категория больше недоступна. Выберите другую или «Без категории» и повторите попытку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This category is no longer available. Choose another category or “Uncategorized” and try again."
+          }
+        }
+      }
+    },
     "После операции остаток на счёте выйдет за допустимые пределы. Исправьте сумму и повторите попытку.": {
       "localizations": {
         "en": {

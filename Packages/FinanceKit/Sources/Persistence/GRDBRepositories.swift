@@ -175,7 +175,8 @@ public struct GRDBTransactionRepository: TransactionRepository {
     }
 
     /// Для правки используем ту же сверку полных строк, что и при разборе операций.
-    /// Проверка счёта в отдельном чтении не защищает от удаления до начала записи.
+    /// Счёт и выбранную категорию проверяем при записи. После отдельного чтения
+    /// категорию могут удалить, а её строка по-прежнему удовлетворит внешнему ключу.
     public func saveFromForm(
         _ transaction: FinanceTransaction, replacing original: FinanceTransaction?, in account: Account
     ) async throws {
@@ -228,6 +229,12 @@ public struct GRDBTransactionRepository: TransactionRepository {
                           try TransactionRecord.fetchOne(db, key: before.id.rawValue)?.domain == before
                     else { throw TransactionReviewError.changed }
                 }
+            }
+            // У старой операции уже может быть ссылка на удалённую категорию.
+            // Проверяем выбор формы после правки, чтобы можно было исправить такую строку.
+            if account != nil, let categoryID = records.first?.categoryID,
+               try CategoryRecord.filter(key: categoryID).filter(deletedAt == nil).isEmpty(db) {
+                throw CategoryError.unavailable
             }
             if let rule { try saveCategoryRule(rule, at: now, in: db) }
             let affected = try saveTransactions(records, in: db)

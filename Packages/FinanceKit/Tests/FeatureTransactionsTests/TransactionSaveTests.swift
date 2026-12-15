@@ -2,7 +2,7 @@ import Categorization
 import Domain
 @testable import FeatureTransactions
 import Foundation
-import Persistence
+@testable import Persistence
 import Testing
 
 extension TransactionsViewModelTests {
@@ -85,7 +85,7 @@ extension TransactionsViewModelTests {
         #expect(saved.merchantNormalized == draft.title && saved.note == draft.note && saved.bookedAt == draft.date)
     }
 
-    @Test("Ошибка записи: исправление внешнего ключа позволяет повторить тот же черновик", arguments: [false, true])
+    @Test("Отсутствующую категорию и сбой SQLite различаем при повторе того же черновика", arguments: [false, true])
     func retryStorageError(edit: Bool) async throws {
         let account = try await cardAccount()
         let category = FinanceCategory(name: "Тест", systemImage: "cart", colorHex: "123456", kind: .expense)
@@ -105,18 +105,29 @@ extension TransactionsViewModelTests {
             }
         }
 
-        // Категории пока нет в базе. SQLite отклоняет запись.
+        await #expect(throws: CategoryError.unavailable) { try await submit() }
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+        try await GRDBCategoryRepository(database: database).save(category)
+
+        // Временный триггер прерывает запись уже после всех проверок.
+        let action = edit ? "UPDATE" : "INSERT"
+        try await database.write { db in
+            try db.execute(sql: """
+                CREATE TEMP TRIGGER reject_draft BEFORE \(action) ON transactions
+                BEGIN SELECT RAISE(ABORT, 'Отказ записи'); END
+                """)
+        }
         var save = TransactionSaveState()
         #expect(save.begin() == true)
         do {
             try await submit()
-            Issue.record("Сохранена операция с несуществующей категорией")
+            Issue.record("SQLite не отклонила запись")
         } catch {
             save.fail(error)
         }
         #expect(save.errorMessage == String(localized: "Не удалось сохранить операцию. Проверьте данные и повторите попытку."))
         #expect(try await transactions.transactions(TransactionQuery()) == before)
-        try await GRDBCategoryRepository(database: database).save(category)
+        try await database.write { try $0.execute(sql: "DROP TRIGGER reject_draft") }
         save.errorMessage = nil
         #expect(save.begin() == true)
         try await submit()
@@ -125,6 +136,132 @@ extension TransactionsViewModelTests {
         let saved = try #require(rows.first)
         #expect(!edit || saved.id == before.first?.id)
         #expect(saved.categoryID == category.id && saved.categoryLocked && saved.note == draft.note)
+    }
+
+    @Test("Удаление категории между отказом по остатку и повтором не меняет базу до нового выбора",
+          arguments: [false, true], [false, true])
+    func deletedCategoryOnRetry(edit: Bool, clear: Bool) async throws {
+        let categories = GRDBCategoryRepository(database: database)
+        let selected = FinanceCategory(name: "Выбор", systemImage: "cart", colorHex: "123456", kind: .expense)
+        try await categories.save(selected)
+        let account = try await cardAccount(opening: -1_377)
+        if edit { try await transactions.save([imported("LUNA", account: account)]) }
+        let before = try await transactions.transactions(TransactionQuery())
+        try #require(before.count == (edit ? 1 : 0))
+        if let original = before.first { try #require(UncategorizedReview.isPending(original)) }
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        var draft = ManualTransactionDraft(
+            account: account, isExpense: true, amount: Decimal(Int64.max) / 100, title: "LUNA",
+            categoryID: selected.id, date: date, note: "Сохранить заметку"
+        )
+        var fields = before.first.map { TransactionDetailView.Draft($0, account: account) }
+        fields?.amountText = "92233720368547758,07"
+        fields?.categoryID = selected.id
+        fields?.note = draft.note
+        fields?.date = date
+        func submit() async throws -> AlwaysOffer? {
+            if let fields {
+                let edited = try #require(fields.applied())
+                return try await model.save(edited, original: fields.original, account: fields.account)
+            }
+            try await model.addManual(draft)
+            return nil
+        }
+
+        await #expect(throws: MoneyError.outOfRange) { try await submit() }
+        try await categories.delete(selected.id)
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+        draft.amount = 7
+        fields?.amountText = "7"
+        var state = TransactionSaveState()
+        #expect(state.begin() == true)
+        do {
+            _ = try await submit()
+            Issue.record("Повтор привязал операцию к мягко удалённой категории")
+        } catch {
+            #expect(error as? CategoryError == .unavailable)
+            state.fail(error)
+        }
+        let after = try await transactions.transactions(TransactionQuery())
+        try #require(after == before)
+        #expect(!state.isSaving)
+        #expect(state.errorMessage == String(
+            localized: "Эта категория больше недоступна. Выберите другую или «Без категории» и повторите попытку."
+        ))
+        #expect(draft.categoryID == selected.id && draft.note == "Сохранить заметку")
+        if let fields { #expect(fields.categoryID == selected.id && fields.amountText == "7") }
+        #expect(try await rules.rules().isEmpty)
+
+        state.errorMessage = nil
+        draft.categoryID = clear ? nil : gifts
+        fields?.categoryID = draft.categoryID
+        #expect(state.begin() == true)
+        let offer = try await submit()
+        #expect((offer != nil) == (edit && !clear))
+        let rows = try await transactions.transactions(TransactionQuery())
+        #expect(rows.count == 1)
+        let saved = try #require(rows.first)
+        #expect(saved.id == (before.first?.id ?? draft.id))
+        #expect(saved.amount.minorUnits == -700 && saved.bookedAt == date && saved.note == draft.note)
+        #expect(saved.categoryID == draft.categoryID && saved.categoryLocked == !clear)
+        #expect(UncategorizedReview.isPending(saved) == clear)
+    }
+
+    @Test("Старую привязку к удалённой категории можно убрать или заменить в редакторе", arguments: [false, true])
+    func repairOrphanedCategory(clear: Bool) async throws {
+        let categories = GRDBCategoryRepository(database: database)
+        let removed = FinanceCategory(name: "Старая", systemImage: "cart", colorHex: "123456", kind: .expense)
+        try await categories.save(removed)
+        try await categories.delete(removed.id)
+
+        // Воспроизводим строку старой версии через обычный репозиторий вне формы.
+        let account = try await cardAccount()
+        let item = imported("LUNA", account: account, categoryID: removed.id, locked: true)
+        try await transactions.save([item])
+        let original = try await stored(item)
+        try #require(original.categoryID == removed.id && original.categoryLocked)
+
+        let observing = Task { await model.observe() }
+        defer { observing.cancel() }
+        try await waitUntil { model.categories.contains { $0.id == gifts } }
+        let items = model.pickerCategories(kind: .expense, current: original.categoryID)
+        var draft = TransactionDetailView.Draft(original, account: account)
+        let picker = TransactionCategoryPicker(
+            selection: .init(get: { draft.categoryID }, set: { draft.categoryID = $0 }), items: items
+        )
+        #expect(picker.unavailableID == removed.id)
+        draft.note = "Исправлено"
+        let stale = try #require(draft.applied())
+        await #expect(throws: CategoryError.unavailable) {
+            try await model.save(stale, original: original, account: account)
+        }
+        #expect(try await stored(item) == original)
+
+        picker.selection = clear ? nil : gifts
+        #expect(picker.unavailableID == nil)
+        #expect(draft.categoryID == (clear ? nil : gifts))
+        let edited = try #require(draft.applied())
+        let offer = try await model.save(edited, original: original, account: account)
+        #expect((offer == nil) == clear)
+        let saved = try await stored(item)
+        #expect(saved.note == draft.note && saved.categoryID == draft.categoryID)
+    }
+
+    @Test("Скрытую, но действующую категорию можно оставить при правке заметки")
+    func keepHiddenCategory() async throws {
+        let categories = GRDBCategoryRepository(database: database)
+        let category = FinanceCategory(name: "Скрытая", systemImage: "cart", colorHex: "123456",
+                                       kind: .expense, isHidden: true)
+        try await categories.save(category)
+        let account = try await cardAccount()
+        let item = imported("LUNA", account: account, categoryID: category.id, locked: true)
+        try await transactions.save([item])
+        let original = try await stored(item)
+        var edited = original
+        edited.note = "Заметка"
+        #expect(try await model.save(edited, original: original, account: account) == nil)
+        let saved = try await stored(item)
+        #expect(saved.note == edited.note && saved.categoryID == category.id && saved.categoryLocked)
     }
 
     @Test("Счёт изменён или удалён: старый выбор не годится для добавления и правки", arguments: [false, true])

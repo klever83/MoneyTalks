@@ -146,12 +146,10 @@ struct TransactionDetailView: View {
                 if isTransfer {
                     LabeledContent("Категория", value: String(localized: "Перевод между счетами"))
                 } else {
-                    Picker("Категория", selection: binding.categoryID) {
-                        Text("Без категории").tag(FinanceCategory.ID?.none)
-                        ForEach(model.pickerCategories(kind: side, current: transaction.categoryID), id: \.category.id) { item in
-                            CategoryPickerLabel(category: item.category, depth: item.depth).tag(Optional(item.category.id))
-                        }
-                    }
+                    TransactionCategoryPicker(
+                        selection: binding.categoryID,
+                        items: model.pickerCategories(kind: side, current: transaction.categoryID)
+                    )
                 }
                 DatePicker("Дата", selection: binding.date)
                 TextField("Заметка", text: binding.note, axis: .vertical)

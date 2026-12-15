@@ -16,7 +16,8 @@ struct TransactionSaveState {
         return true
     }
 
-    /// Разрешает повтор только при отказе записи. Ошибки правила после записи сюда не попадают.
+    /// Разрешает повтор только при отказе записи. Недоступную категорию пользователь
+    /// снимает или заменяет сам. Ошибки правила после записи сюда не попадают.
     mutating func fail(_ error: any Error) {
         isSaving = false
         errorMessage = switch error {
@@ -24,6 +25,8 @@ struct TransactionSaveState {
             AmountInput.invalidMessage
         case MoneyError.outOfRange:
             String(localized: "После операции остаток на счёте выйдет за допустимые пределы. Исправьте сумму и повторите попытку.")
+        case CategoryError.unavailable:
+            String(localized: "Эта категория больше недоступна. Выберите другую или «Без категории» и повторите попытку.")
         case AccountEditError.changed:
             String(localized: "Счёт изменился или удалён. Проверьте счёт перед повторной попыткой.")
         case TransactionReviewError.changed:
