@@ -143,6 +143,35 @@ struct TransferMatcherTests {
         #expect(pairs == expected)
     }
 
+    @Test("Проверка отмены не меняет порядок пар и не разрешает неоднозначность на третьем счёте",
+          arguments: [false, true])
+    func cancellablePairs(thirdAccount: Bool) throws {
+        let debits = (0..<40).map { _ in transaction(card, -500) }
+        let credits = (0..<40).map { transaction(thirdAccount && $0 == 39 ? usd : deposit, 500) }
+        let pool = debits + credits
+        let pairs = try TransferMatcher.pairs(in: pool, checkCancellation: Task.checkCancellation)
+        #expect(pairs == TransferMatcher.pairs(in: pool))
+        #expect(pairs.count == (thirdAccount ? 0 : debits.count))
+    }
+
+    @Test("Поиск прекращается внутри разбора 500 × 500 кандидатов на трёх счетах")
+    func interruptDenseTransfers() {
+        let debits = (0..<500).map { _ in transaction(card, -500) }
+        let credits = (0..<500).map { transaction($0 == 499 ? usd : deposit, 500) }
+        // Тот же объём подготовки без подходящих пар — точка отсчёта для отмены
+        // внутри разбора конкурентов, независимо от скорости машины.
+        let unrelated = (0..<500).map { transaction($0 == 499 ? usd : deposit, 501) }
+        var preparation = 0
+        _ = TransferMatcher.pairs(in: debits + unrelated) { preparation += 1 }
+        var checks = 0
+        #expect(throws: CancellationError.self) {
+            _ = try TransferMatcher.pairs(in: debits + credits) {
+                checks += 1
+                if checks > preparation + 1 { throw CancellationError() }
+            }
+        }
+    }
+
     @Test("Два одинаковых перевода между теми же счетами склеиваются оба")
     func repeatedTransfers() {
         let pairs = TransferMatcher.pairs(in: [

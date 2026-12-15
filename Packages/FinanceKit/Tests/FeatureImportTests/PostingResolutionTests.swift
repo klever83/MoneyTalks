@@ -124,15 +124,20 @@ extension ImportModelTests {
         #expect(try await transactions.transactions(TransactionQuery()).count == 2)
     }
 
-    @Test("Более ранняя ручная операция при пересчёте отменяет подтверждение остатка")
-    func postingEarlierManualTransaction() async throws {
+    @Test("Более ранняя ручная операция при пересчёте отменяет согласие на пересечение и замену остатка",
+          arguments: [false, true])
+    func postingEarlierManualTransaction(overlapOnly: Bool) async throws {
         let batch = try await history([payment("Магазин")])
-        let model = try await comparison([payment("Покупка"), payment("Аптека", -150)], opening: 20_000)
-        let matches = try #require(model.postingMatches)
-        await model.setAllSinglePostings(true, reviewID: matches.id)
-        model.setOpeningBalanceFromStatement(true)
+        let model = try await comparison([payment("Покупка"), payment("Аптека", -150)],
+                                         opening: overlapOnly ? 10_000 : 20_000)
+        if !overlapOnly {
+            let matches = try #require(model.postingMatches)
+            await model.setAllSinglePostings(true, reviewID: matches.id)
+            model.setOpeningBalanceFromStatement(true)
+        }
         model.overlapAccepted = true
-        try #require(model.plan?.updatesOpeningBalance == true && !model.overlapBlocksImport)
+        try #require(model.postingSelection.isEmpty == overlapOnly && model.plan?.updatesOpeningBalance == !overlapOnly)
+        try #require(model.overlapAccepted && !model.overlapBlocksImport)
 
         // У ручной операции нет отпечатка, но меняется граница допустимой
         // замены остатка. Обновление категорий не должно скрыть это изменение.
@@ -380,6 +385,123 @@ extension ImportModelTests {
         #expect(try await balances.next()?[batch.accountID]?.minorUnits == 9_500)
     }
 
+    @Test("Быстрый возврат на исходный счёт не восстанавливает согласие на замену остатка")
+    func returnToAccountDuringPlanning() async throws {
+        let batch = try await history([payment("Карта")])
+        let row = payment("Счёт")
+        let priorReview = try await comparison([row])
+        let matches = try #require(priorReview.postingMatches)
+        await priorReview.setAllSinglePostings(true, reviewID: matches.id)
+        priorReview.overlapAccepted = true
+        await priorReview.confirm()
+        try #require(priorReview.phase == .done(imported: 0))
+
+        // Уже сохранённый повтор снова даёт выбор остатка без ручного выбора пар.
+        let parser = FakeParser(bank: prior, openingBalance: Money(minorUnits: 20_000, currency: .byn),
+                                rows: [row, payment("Аптека", -150)])
+        let gate = PausedCategorizer()
+        let model = ImportModel(
+            registry: ParserRegistry(parsers: [parser]), accounts: accounts, transactions: transactions,
+            imports: GRDBImportRepository(database: database), categories: GRDBCategoryRepository(database: database),
+            categorizer: gate
+        )
+        let observing = Task { await model.observeAccounts() }
+        defer { observing.cancel() }
+        try await waitUntil { model.accounts.count == 1 }
+        await model.open(try file())
+        model.setOpeningBalanceFromStatement(true)
+        try #require(model.plan?.proposedOpeningBalance != nil && model.plan?.updatesOpeningBalance == true)
+
+        gate.pause = true
+        let pending = Task { await model.setTarget(.new) }
+        try await waitUntil { gate.waiting.count == 1 }
+        gate.pause = false
+        await model.setTarget(.existing(batch.accountID))
+        gate.resume()
+        await pending.value
+        let plan = try #require(model.plan)
+        #expect(gate.cancellations == [true] && model.phase == .preview && !model.isPlanning)
+        #expect(plan.account.id == batch.accountID && plan.duplicates == 1)
+        #expect(plan.proposedOpeningBalance?.minorUnits == 20_000)
+        #expect(!plan.updatesOpeningBalance && plan.account.openingBalance.minorUnits == 10_000)
+    }
+
+    @Test("Смена счёта или периода во время пересчёта не переносит подтверждения разных партий",
+          arguments: [false, true])
+    func supersededPostingDecisions(newPeriod: Bool) async throws {
+        let original = try await history([payment("Карта А"), payment("Карта В", -900)])
+        _ = try await history([payment("Карта Б", -700)], accountID: original.accountID)
+        let confirmed = [payment("Счёт А"), payment("Счёт Б", -700)]
+        for (index, row) in confirmed.enumerated() {
+            let previous = try await comparison([row], batches: 2 + index, fileName: "\(index).csv")
+            let review = try #require(previous.postingMatches)
+            await previous.setAllSinglePostings(true, reviewID: review.id)
+            previous.overlapAccepted = true
+            await previous.confirm()
+            try #require(previous.phase == .done(imported: 0))
+        }
+        let saved = try await transactions.importFingerprints(accountID: original.accountID)
+        try #require(Set(saved.confirmed.values.map(\.batchID)).count == 2)
+        let other = Account(name: "Другой", kind: .card, currency: .byn, bankID: prior.id, maskedNumber: "5678")
+        try await accounts.save(other)
+        let rows = confirmed + [payment("Счёт В", -900), payment("ATM BLR", -1_200)]
+        let parser = PeriodParser(bank: prior, rows: rows, day: Self.day)
+        let gate = PausedCategorizer()
+        let model = ImportModel(
+            registry: ParserRegistry(parsers: [parser]), accounts: accounts, transactions: transactions,
+            imports: GRDBImportRepository(database: database), categories: GRDBCategoryRepository(database: database),
+            categorizer: gate
+        )
+        let a = Task { await model.observeAccounts() }
+        let b = Task { await model.observeBatches() }
+        defer { a.cancel(); b.cancel() }
+        try await waitUntil { model.accounts.count == 2 && model.batches.count == 4 }
+        await model.open(try file("Вместе.csv", "Вместе"))
+        let before = try #require(model.plan)
+        try #require(before.duplicates == 2 && before.snapshot.usedPostingIDs == Set(saved.confirmed.values.map(\.transactionID)))
+        let link = try #require(before.links.first)
+        let watch = Task { await model.observePostingMatches() }
+        defer { watch.cancel() }
+        try await waitUntil { model.postingMatches != nil }
+        let review = try #require(model.postingMatches)
+        await model.setAllSinglePostings(true, reviewID: review.id)
+        model.overlapAccepted = true
+        try #require(model.postingSelection.count == 1 && model.overlapAccepted)
+
+        let later = try file("Позже.csv", "Позже")
+        gate.pause = true
+        let pending = Task { await model.setIncluded(false, link: link) }
+        try await waitUntil { gate.waiting.count == 1 }
+        gate.pause = false
+        if newPeriod {
+            await model.open(later)
+        } else {
+            await model.setTarget(.existing(other.id))
+        }
+        gate.resume()
+        await pending.value
+        await model.setAllSinglePostings(true, reviewID: review.id)
+        let after = try #require(model.plan)
+        #expect(gate.cancellations == [true] && !model.isPlanning && model.phase == .preview)
+        #expect(after.account.id == (newPeriod ? original.accountID : other.id))
+        #expect((after.statement.period != before.statement.period) == newPeriod)
+        #expect(after.snapshot.confirmedPostings == (newPeriod ? saved.confirmed : [:]))
+        #expect(after.snapshot.usedPostingIDs.isEmpty && after.duplicates == 0)
+        #expect(after.newTransactions.count == rows.count && after.excludedPostings.isEmpty)
+        #expect(model.postingSelection.isEmpty && !model.overlapAccepted && model.postingMatches == nil)
+        #expect(model.overlapBlocksImport == !newPeriod)
+        #expect(try await transactions.importFingerprints(accountID: original.accountID) == saved)
+
+        // Для другого счёта нужен новый просмотр пересечений. Другой период
+        // можно записать сразу, не меняя прежние подтверждения этого счёта.
+        await model.confirm()
+        #expect(model.phase == (newPeriod ? .done(imported: rows.count) : .preview))
+        let result = try await transactions.importFingerprints(accountID: original.accountID)
+        #expect(result.confirmed == saved.confirmed)
+        #expect(result.exact.count == saved.exact.count + (newPeriod ? rows.count : 0))
+        #expect(try await transactions.transactions(TransactionQuery(accountID: other.id)).isEmpty)
+    }
+
     @Test("Обычная выписка с точным дублем расширяет историю и сохраняет итог 75 BYN в обоих порядках",
           arguments: [false, true])
     func ordinaryExtension(longFirst: Bool) async throws {
@@ -561,5 +683,24 @@ extension ImportModelTests {
         try await transactions.save([saved])
         try await waitUntil { model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)) }
         #expect(model.plan == nil && !model.isPlanning)
+    }
+}
+
+/// Одинаковые суммы и описания в двух файлах, отличаются только дни операций и период.
+private struct PeriodParser: StatementParser {
+    let bank: BankInfo
+    let rows: [ParsedRow]
+    let day: Date
+    let id: ParserID = "test.period"
+    let formats: Set<StatementFormat> = [.csv]
+
+    func confidence(for document: StatementDocument) -> Double { 1 }
+
+    func parse(_ document: StatementDocument) throws(ParseError) -> ParsedStatement {
+        let date = document.fileName == "Позже.csv" ? day.addingTimeInterval(7 * 86_400) : day
+        let payments = rows.map { row in
+            ParsedRow(bookedAt: date, postedAt: date, amount: row.amount, description: row.description)
+        }
+        return try FakeParser(bank: bank, rows: payments, period: DateInterval(start: date, duration: 1)).parse(document)
     }
 }

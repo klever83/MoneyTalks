@@ -44,15 +44,22 @@ final class ImportModel {
     private(set) var accountSelection: ImportAccountSelection?
     /// Отдельный выбор для текущего файла и получателя, не зависит от отметок повторов.
     private(set) var rememberAccount = false
-    /// Идёт пересчёт превью: подтверждать нельзя, план ещё старый.
-    private(set) var isPlanning = false
+    /// Проверка при возврате на вкладку не отменяет параллельный пересчёт категорий.
+    private var accountCheck: UUID?
+    /// При чтении, сверке подсказки или пересчёте прежний план подтверждать нельзя.
+    var isPlanning: Bool { work != nil || accountCheck != nil }
     /// Прошлые импорты, новые сверху: их можно откатить.
     private(set) var batches: [ImportBatch] = []
     /// Этот же файл уже импортирован: превью предупреждает.
     private(set) var alreadyImported: ImportBatch?
     var errorMessage: String?
     private var fileHash: String?
-    private var generation = 0
+    /// Только текущая задача вправе менять превью. При её замене наблюдатель
+    /// наследует признак того, что показанный план можно оставить после отмены.
+    private var work: (id: UUID, keepPreviewOnCancel: Bool, cancel: () -> Void)?
+    /// После отката сохраняем правки и ждём первого обновлённого превью этой партии.
+    /// При его публикации показываем предупреждение и снимаем блокировку записи.
+    private var needsCategoryRecovery = false
     private var document: StatementDocument?
     private var statement: ParsedStatement?
     private var bank: BankInfo?
@@ -161,19 +168,19 @@ final class ImportModel {
 
     /// Отображаем все подходящие платежи, которые не зачтены в текущем файле.
     /// Изменение истории после выбора не должно перенести решение на другую покупку.
+    /// При остановке наблюдения отменяется и дочерняя задача сверки.
     func observePostingMatches() async {
         guard let key = postingQuery, let plan else { return }
         let query = TransactionQuery.postings(in: Set(key.accounts.keys))
         do {
             for try await saved in transactionRepository.observeTransactions(query) {
                 guard !Task.isCancelled, key == postingQuery else { return }
-                let matches = await Task.detached(priority: .userInitiated) {
-                    PostingMatches(
-                        incoming: plan.postingCandidates, saved: saved, accounts: key.accounts,
-                        target: plan.isNewAccount ? nil : plan.account.id, statementFingerprints: plan.statementFingerprints,
-                        usedPostingIDs: key.usedPostingIDs
-                    )
-                }.value
+                async let comparison = PostingMatches(
+                    incoming: plan.postingCandidates, saved: saved, accounts: key.accounts,
+                    target: plan.isNewAccount ? nil : plan.account.id, statementFingerprints: plan.statementFingerprints,
+                    usedPostingIDs: key.usedPostingIDs, checkCancellation: Task.checkCancellation
+                )
+                let matches = try await comparison
                 guard !Task.isCancelled, key == postingQuery else { return }
                 if postingMatches?.reviewed == matches.reviewed { continue }
                 if !postingSelection.isEmpty || overlapAccepted {
@@ -192,7 +199,7 @@ final class ImportModel {
     /// Ручной выбор одной пары, включая неоднозначные группы. Повторно
     /// использовать одну сохранённую операцию для двух новых строк нельзя.
     func setPosting(_ incoming: FinanceTransaction.ID, matching saved: FinanceTransaction.ID?, reviewID: UUID) async {
-        guard !isPlanning, let review = postingMatches, review.id == reviewID,
+        guard !Task.isCancelled, !isPlanning, let review = postingMatches, review.id == reviewID,
               let group = review.groups.first(where: { $0.incoming.contains { $0.id == incoming } }),
               postingSelection[incoming] != saved else { return }
         if let saved {
@@ -206,7 +213,7 @@ final class ImportModel {
     /// После подтверждения в диалоге отмечаем только группы «один к одному».
     /// Уже разобранные вручную группы сохраняются. Сброс возвращает все строки.
     func setAllSinglePostings(_ skip: Bool, reviewID: UUID) async {
-        guard !isPlanning, let review = postingMatches, review.id == reviewID else { return }
+        guard !Task.isCancelled, !isPlanning, let review = postingMatches, review.id == reviewID else { return }
         if skip {
             for group in review.groups where group.isSinglePair {
                 postingSelection[group.incoming[0].id] = group.saved[0].id
@@ -256,6 +263,32 @@ final class ImportModel {
         return matches.isEmpty && selection.candidates.count < 2 ? .new : .choose
     }
 
+    /// При возврате на вкладку проверяем историю точного файла даже без надёжной маски.
+    /// Сохраняем ручной выбор и согласие, пока исходные данные прежние. Если данные изменились,
+    /// не подставляем другой счёт под уже просмотренные операции. Восстановление категорий
+    /// и сверка платежей могут выполняться одновременно с этой проверкой.
+    func checkAccountSelection(for batch: UUID) async {
+        guard phase == .preview, batchID == batch, !Task.isCancelled,
+              statement?.accountHint.source != nil, let fileHash else { return }
+        let check = UUID()
+        accountCheck = check
+        defer { if accountCheck == check { accountCheck = nil } }
+        do {
+            if let shown = accountSelection {
+                let current = try await importRepository.accountSelection(for: shown.key)
+                guard phase == .preview, accountCheck == check, !Task.isCancelled else { return }
+                guard current == shown else { invalidatePreview(); return }
+            }
+            let previous = try await importRepository.batch(fileHash: fileHash)
+            guard phase == .preview, accountCheck == check, !Task.isCancelled else { return }
+            if previous != alreadyImported { invalidatePreview() }
+        } catch {
+            guard phase == .preview, accountCheck == check, !Task.isCancelled else { return }
+            invalidatePreview()
+            phase = .failed(Self.message(for: error, during: .preview))
+        }
+    }
+
     /// Показываем только живой счёт, который пользователь действительно просил запомнить.
     var suggestedAccount: Account? {
         guard let selection = accountSelection, let hint = selection.hint else { return nil }
@@ -277,9 +310,10 @@ final class ImportModel {
 
     /// После отдельного подтверждения забываем связь без импорта. Выбранный в открытом
     /// превью получатель и решения о платежах сохраняются до отмены или смены счёта.
-    func forgetAccountHint(_ shown: ImportAccountSelection) async {
-        guard phase == .preview, !isPlanning, shown == accountSelection, shown.hint != nil else { return }
-        let request = batchID
+    /// Команда из закрытого диалога не может удалить связь в новом превью с той же маской.
+    func forgetAccountHint(_ shown: ImportAccountSelection, for request: UUID) async {
+        guard phase == .preview, !Task.isCancelled, !isPlanning, request == batchID,
+              shown == accountSelection, shown.hint != nil else { return }
         phase = .working
         do {
             try await importRepository.forgetAccountHint(shown)
@@ -329,11 +363,13 @@ final class ImportModel {
     func observeBatches() async {
         do {
             for try await items in importRepository.observeBatches() {
+                guard !Task.isCancelled else { return }
                 batches = items
                 hasBatches = true
                 checkPostingSelection()
             }
         } catch {
+            guard !Task.isCancelled else { return }
             errorMessage = Self.message(for: error, during: .history)
         }
     }
@@ -383,14 +419,23 @@ final class ImportModel {
     }
 
     /// После удаления счёта или смены его валюты прежние пары могут быть недоступны.
+    /// При возврате на вкладку проверяем и выбранный вручную счёт без банка —
+    /// он не входит в число получателей постоянной подсказки.
     func observeAccounts() async {
         do {
             for try await items in accountRepository.observeAccounts() {
+                guard !Task.isCancelled else { return }
                 accounts = items
                 hasAccounts = true
+                if phase == .preview, statement?.accountHint.source != nil, let original = plan?.snapshot.account,
+                   target == .existing(original.id), !items.contains(original) {
+                    invalidatePreview()
+                }
                 checkPostingSelection()
             }
         } catch {
+            guard !Task.isCancelled else { return }
+            cancelWork()
             phase = .failed(Self.message(for: error, during: .accounts))
         }
     }
@@ -423,31 +468,37 @@ final class ImportModel {
         }
     }
 
-    /// Результат чтения файла или его истории может прийти уже после отмены и выбора нового файла.
+    /// Новый файл отменяет прежнее чтение, поиск счёта по истории и расчёт превью.
     func open(_ url: URL, source: FileSource = .picker, inbox: Inbox = Inbox()) async {
+        guard !Task.isCancelled else { return }
         reset()
-        let request = batchID
         phase = .working
         fileName = url.lastPathComponent
         do {
-            let name = fileName
-            let (document, hash) = try await Task.detached(priority: .userInitiated) {
-                let access = url.startAccessingSecurityScopedResource()
-                defer { if access { url.stopAccessingSecurityScopedResource() } }
-                let data = try Data(contentsOf: url)
-                if source == .openIn, inbox.containsCopy(url) {
-                    try? FileManager.default.removeItem(at: url)
+            let read = { @Sendable [fileName, importRepository, registry] in
+                let data: Data
+                do {
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    data = try Data(contentsOf: url)
+                    if source == .openIn, inbox.containsCopy(url) {
+                        try? FileManager.default.removeItem(at: url)
+                    }
                 }
-                return (try Self.readDocument(data, fileName: name), Self.fileHash(data))
-            }.value
-            guard request == batchID else { return }
-            // Точный повтор имеет приоритет над предположением по сокращённому номеру.
-            let previous = try await importRepository.batch(fileHash: hash)
-            guard request == batchID else { return }
+                try Task.checkCancellation()
+                let document = try Self.readDocument(data, fileName: fileName)
+                try Task.checkCancellation()
+                let hash = Self.fileHash(data)
+                let previous = try await importRepository.batch(fileHash: hash)
+                try Task.checkCancellation()
+                return (document, hash, previous, registry.bestMatch(for: document))
+            }
+            guard let (document, hash, previous, parser) = try await perform(read) else { return }
             self.document = document
             fileHash = hash
+            // Точный повтор имеет приоритет над предположением по сокращённому номеру.
             alreadyImported = previous
-            if let parser = registry.bestMatch(for: document) {
+            if let parser {
                 await parse(with: parser)
             } else {
                 bankOptions = registry.parsers
@@ -458,20 +509,23 @@ final class ImportModel {
                     : .choosingBank
             }
         } catch {
-            guard request == batchID else { return }
             phase = .failed(Self.message(for: error, during: .readFile))
         }
     }
 
+    /// Повторное нажатие после закрытия выбора банка не запускает разбор заново.
     func choose(_ option: BankOption) async {
+        guard phase == .choosingBank, !Task.isCancelled else { return }
         phase = .working
         await parse(with: option.parser)
     }
 
-    /// Смена получателя отменяет и сверку, и согласие запомнить прежний счёт.
+    /// Смена получателя отменяет сверку и оба согласия — на замену остатка и запоминание
+    /// счёта. Быстрый возврат к прежнему счёту до конца расчёта не возвращает согласия.
     func setTarget(_ target: Target) async {
-        guard phase == .preview, target != .choose, target != self.target else { return }
+        guard phase == .preview, !Task.isCancelled, target != .choose, target != self.target else { return }
         rememberAccount = false
+        plan?.useProposedOpeningBalance(false)
         postingResult = nil
         postingSelection = [:]
         acceptedOverlap = []
@@ -481,13 +535,20 @@ final class ImportModel {
 
     /// Категорию могли скрыть или удалить на вкладке настроек, пока открыто превью.
     /// При изменении списка пересчитываем и подсказки правил, и ручные назначения.
+    /// После ухода с вкладки продолжаем прерванное восстановление при первом событии,
+    /// даже если справочник снова выглядит как до отката.
+    /// Если расчёт начался со смены счёта или решения, прежний план уже неприменим.
     func observePreviewCategories() async {
+        let batch = batchID
         do {
             for try await items in categoryRepository.observeCategories() {
-                guard phase == .preview, !Task.isCancelled else { return }
-                if items != categories.all { await replan() }
+                guard phase == .preview, batchID == batch, !Task.isCancelled else { return }
+                if needsCategoryRecovery || items != categories.all {
+                    await replan(keepPreviewOnCancel: work?.keepPreviewOnCancel ?? true)
+                }
             }
         } catch {
+            guard batchID == batch, !Task.isCancelled else { return }
             errorMessage = Self.message(for: error, during: .categories)
         }
     }
@@ -502,16 +563,31 @@ final class ImportModel {
         self.plan = plan
     }
 
+    /// Следующий переключатель отменяет пересчёт, сохраняя выбор остальных связей.
+    /// Отложенная команда из закрытого превью не относится к новому файлу или счёту.
     func setIncluded(_ included: Bool, link: ImportLink) async {
+        guard phase == .preview, !Task.isCancelled, let plan,
+              target == (plan.isNewAccount ? .new : .existing(plan.account.id)),
+              link.outgoing.importBatchID == batchID || link.incoming.importBatchID == batchID,
+              plan.links.contains(where: { $0.id == link.id }) else { return }
         if included { excluded.remove(link.id) } else { excluded.insert(link.id) }
         await replan()
+    }
+
+    /// Общее условие для кнопки и записи. После ухода с вкладки расчёт может быть
+    /// уже отменён, а отклонённый план ещё требует обновления.
+    var canConfirm: Bool {
+        phase == .preview && !isPlanning && !needsCategoryRecovery
+            && plan?.hasChanges == true && !overlapBlocksImport
     }
 
     /// Фиксируем именно показанные платежи до смены фазы и остановки наблюдения.
     /// В том числе разрешена партия только с решениями, без движения денег.
     /// Согласие запомнить счёт передаётся явно вместе со снимком из превью.
+    /// Результат записи относится только к той партии, которую подтвердили.
+    /// Если категорию удалили, уход с вкладки сохраняет правки до обновления превью.
     func confirm() async {
-        guard phase == .preview, let plan, plan.hasChanges, !isPlanning, !overlapBlocksImport else { return }
+        guard !Task.isCancelled, canConfirm, let plan else { return }
         var snapshot = plan.snapshot
         guard !rememberAccount || canRememberAccount else { invalidatePreview(); return }
         snapshot.accountSelection = accountSelection
@@ -554,25 +630,29 @@ final class ImportModel {
                 supersededHolds: plan.supersededHolds,
                 snapshot: snapshot
             )
+            guard batchID == plan.batchID else { return }
             phase = .done(imported: plan.newTransactions.count)
+        } catch where batchID != plan.batchID {
+            return
         } catch ImportCommitError.stalePreview {
             invalidatePreview()
         } catch ImportCommitError.categoryDeleted {
             // Для повторной сверки пар нужен тот же снимок, что и в исходном превью.
             phase = .preview
             acceptedOverlap = []
-            await replan()
-            if phase == .preview {
-                errorMessage = Self.message(for: ImportCommitError.categoryDeleted, during: .commit)
-            }
+            needsCategoryRecovery = true
+            await replan(keepPreviewOnCancel: true)
         } catch {
             phase = .failed(Self.message(for: error, during: .commit))
         }
     }
 
-    /// Закрытие превью сбрасывает согласие на запоминание и решения о платежах.
-    /// Отдельно подтверждённое удаление подсказки уже завершено и не отменяется.
+    /// Закрытие превью отменяет расчёт и сбрасывает согласия, правки и предупреждения партии.
+    /// Уже подтверждённое отдельно удаление подсказки при этом не отменяется.
     func reset() {
+        cancelWork()
+        needsCategoryRecovery = false
+        fileName = ""
         postingResult = nil
         postingSelection = [:]
         acceptedOverlap = []
@@ -591,23 +671,59 @@ final class ImportModel {
         fileHash = nil
         alreadyImported = nil
         batchID = UUID()
-        generation += 1
-        isPlanning = false
     }
 
     // MARK: - Внутреннее
+
+    /// Поздний результат проверки вкладки тоже отбрасываем. Саму задачу вкладки отменяет SwiftUI.
+    private func cancelWork() {
+        accountCheck = nil
+        work?.cancel()
+        work = nil
+    }
+
+    /// Выполняет один этап вне главного актора. Отмена вызывающей задачи прерывает
+    /// и фоновую работу. Поздний результат или ошибка не затрагивают следующий этап.
+    /// - Parameter keepPreviewOnCancel: можно ли вернуть управление с прежним планом при отмене.
+    /// - Returns: результат текущего этапа или nil, если его отменили или заменили.
+    private func perform<Value: Sendable>(
+        _ operation: @escaping @Sendable () async throws -> Value, keepPreviewOnCancel: Bool = false
+    ) async throws -> Value? {
+        work?.cancel()
+        let id = UUID()
+        let task = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try await operation()
+        }
+        work = (id, keepPreviewOnCancel, { task.cancel() })
+        let result = await withTaskCancellationHandler {
+            await task.result
+        } onCancel: {
+            task.cancel()
+        }
+        guard work?.id == id else { return nil }
+        work = nil
+        guard !Task.isCancelled else {
+            if !keepPreviewOnCancel { reset() }
+            return nil
+        }
+        return try result.get()
+    }
 
     /// При точном повторе файла приоритет у прошлого выбора пользователя.
     /// Для форматов с разными масками читаем подсказку до первого расчёта превью.
     private func parse(with parser: any StatementParser) async {
         guard let document else { return }
-        let request = batchID
         var action = Action.parse
         do {
-            let statement = try await Task.detached(priority: .userInitiated) {
-                try parser.parse(document)
-            }.value
-            guard request == batchID else { return }
+            let parse = { @Sendable in
+                let statement = try parser.parse(document)
+                try Task.checkCancellation()
+                let proposed = ImportPlanner.proposedAccount(for: statement, bank: parser.bank)
+                try Task.checkCancellation()
+                return (statement, proposed, statement.accountKey(for: parser.bank))
+            }
+            guard let (statement, proposed, key) = try await perform(parse) else { return }
             guard !statement.rows.isEmpty else {
                 let message = statement.warnings.isEmpty
                     ? String(localized: "В выписке нет операций.")
@@ -616,52 +732,57 @@ final class ImportModel {
                 return
             }
             action = .preview
-            // При открытии файла извне начальная подписка экрана иногда приходит позже парсера.
-            // Нельзя принимать ещё не загруженный список за отсутствие знакомого счёта.
-            if statement.accountHint.source != nil, !hasAccounts {
-                var stream = accountRepository.observeAccounts().makeAsyncIterator()
-                guard let initial = try await stream.next() else { throw ImportCommitError.stalePreview }
-                guard request == batchID else { return }
-                if !hasAccounts {
+            if statement.accountHint.source != nil {
+                // На холодном старте подписка может прийти позже парсера. Читаем счета и связь
+                // в отменяемом этапе, не публикуя частичный результат от предыдущего файла.
+                let load = { @Sendable [accountRepository, importRepository, hasAccounts] in
+                    var initial: [Account]?
+                    if !hasAccounts {
+                        var stream = accountRepository.observeAccounts().makeAsyncIterator()
+                        initial = try await stream.next()
+                        try Task.checkCancellation()
+                        guard initial != nil else { throw ImportCommitError.stalePreview }
+                    }
+                    var selection: ImportAccountSelection?
+                    if let key { selection = try await importRepository.accountSelection(for: key) }
+                    try Task.checkCancellation()
+                    return (initial, selection)
+                }
+                guard let (initial, selection) = try await perform(load) else { return }
+                if !hasAccounts, let initial {
                     accounts = initial
                     hasAccounts = true
                 }
-            }
-            if let key = statement.accountKey(for: parser.bank) {
-                let selection = try await importRepository.accountSelection(for: key)
-                guard request == batchID else { return }
                 accountSelection = selection
             }
             self.statement = statement
             bank = parser.bank
-            let proposed = ImportPlanner.proposedAccount(for: statement, bank: parser.bank)
             proposedAccount = proposed
             initialAccountIDs = matchingAccountIDs
             target = initialTarget(for: statement, bank: parser.bank)
             await replan()
         } catch {
-            guard request == batchID else { return }
             phase = .failed(Self.message(for: error, during: action))
         }
     }
 
-    /// Не даём уже запущенному пересчёту вернуть на экран устаревшие данные.
+    /// Останавливаем пересчёт и отзываем согласие, данное для устаревшего превью.
     private func invalidatePreview() {
-        generation += 1
-        isPlanning = false
+        cancelWork()
+        accountSelection = nil
+        rememberAccount = false
         acceptedOverlap = []
         plan = nil
         phase = .failed(Self.message(for: ImportCommitError.stalePreview))
     }
 
-    /// Пересчёт превью. Если за время запросов к базе пользователь снова что-то переключил,
-    /// результат устарел и отбрасывается: применяется только последний пересчёт.
-    private func replan() async {
+    /// Фиксируем счёт, выписку и решения до первого ожидания. Расчёт читает только
+    /// этот снимок и репозитории. Новая команда прерывает предыдущий поиск пар.
+    /// Только опубликованный план получает предупреждение об откате, даже при смене наблюдателя.
+    /// - Parameter keepPreviewOnCancel: сохранить правки при отмене обновления категорий,
+    ///   в том числе после отката. Возможность записи отдельно проверяет `canConfirm`.
+    private func replan(keepPreviewOnCancel: Bool = false) async {
         guard let statement, let bank, let proposedAccount else { return }
-        generation += 1
-        let current = generation
-        isPlanning = true
-        defer { if current == generation { isPlanning = false } }
         // Во время запросов к базе поток observeAccounts может принести новый счёт.
         // В план передаём тот же список, который проверили до первого await.
         let previewAccounts = accounts
@@ -688,17 +809,25 @@ final class ImportModel {
             account = existing
             isNew = false
         }
-        do {
-            let fingerprints = isNew ? ImportFingerprints() : try await transactionRepository.importFingerprints(accountID: account.id)
+        let build = { @Sendable [
+            transactionRepository, accountRepository, categorizer, categoryRepository,
+            excluded, postingSelection, acceptedOverlap, batchID, categoryEdits, previous = plan
+        ] in
+            let fingerprints = isNew ? ImportFingerprints()
+                : try await transactionRepository.importFingerprints(accountID: account.id)
+            try Task.checkCancellation()
             let earliest = isNew ? nil : try await transactionRepository.earliestBookedAt(accountID: account.id)
+            try Task.checkCancellation()
             let dates = statement.rows.map(\.bookedAt)
             let window = TransferMatcher.defaultWindow
             let deletedAccounts = try await accountRepository.deletedAccountIDs()
+            try Task.checkCancellation()
             var recent: [FinanceTransaction] = []
             var accountTransactions: [FinanceTransaction] = []
             if let first = dates.min(), let last = dates.max() {
                 let interval = DateInterval(start: first.addingTimeInterval(-window), end: last.addingTimeInterval(window + 1))
                 recent = try await transactionRepository.transactions(TransactionQuery(interval: interval))
+                try Task.checkCancellation()
                 if !isNew {
                     // Холды счёта, которые выписка может провести или отменить, и уже проведённые операции.
                     let start = min(first, statement.period?.start ?? first).addingTimeInterval(-HoldMatcher.window)
@@ -708,7 +837,7 @@ final class ImportModel {
                     )
                 }
             }
-            var plan = ImportPlanner.plan(
+            var plan = try ImportPlanner.plan(
                 statement: statement,
                 bank: bank,
                 account: account,
@@ -723,65 +852,80 @@ final class ImportModel {
                 walletName: String(localized: "Наличные"),
                 excludedLinks: excluded,
                 excludedPostingIDs: Set(postingSelection.keys),
-                batchID: batchID
+                batchID: batchID,
+                checkCancellation: Task.checkCancellation
             )
+            try Task.checkCancellation()
             // Категории по правилам. Переводы не категоризуются; снятая в превью связь
             // снова делает операции расходом и доходом, и они получают категорию при пересчёте.
             plan.newTransactions = try await categorizer.categorize(plan.newTransactions)
+            try Task.checkCancellation()
             plan.walletTransactions = try await categorizer.categorize(plan.walletTransactions)
+            try Task.checkCancellation()
             let categories = PreviewCategories(try await categoryRepository.categories())
-            guard current == generation else { return }
+            try Task.checkCancellation()
             // Пересчёт из-за изменения справочника не должен незаметно
             // заменить исходный снимок отменяемых или проводимых холдов.
-            if let previous = self.plan, previous.batchID == plan.batchID, previous.account.id == plan.account.id,
+            if let previous, previous.batchID == plan.batchID, previous.account.id == plan.account.id,
                Set(previous.cancelledHolds) != Set(plan.cancelledHolds)
                    || previous.replacedHoldByTransactionID != plan.replacedHoldByTransactionID {
-                invalidatePreview()
-                return
+                throw ImportCommitError.stalePreview
             }
             // ID строки стабилен в пределах счёта. У перевода правка остаётся в памяти
             // на случай повторного снятия связи, но не попадает в план записи.
-            let edits = categoryEdits
-            if !edits.isEmpty {
+            if !categoryEdits.isEmpty {
                 for index in plan.newTransactions.indices {
+                    try Task.checkCancellation()
                     let id = plan.newTransactions[index].id
-                    guard let edit = edits[id] else { continue }
+                    guard let edit = categoryEdits[id] else { continue }
                     // Свежий снимок при записи уже не обнаружит изменение холда до пересчёта.
                     guard edit.originalHold == plan.replacedHoldByTransactionID[id] else {
-                        invalidatePreview()
-                        return
+                        throw ImportCommitError.stalePreview
                     }
                     edit.apply(to: &plan.newTransactions[index], categories: categories)
                 }
             }
             // У ручной операции нет отпечатка. Если она сдвинула начало истории,
             // прежнее согласие на замену остатка или на пересечение больше не действует.
-            if let before = self.plan, before.account.id == plan.account.id,
+            if let before = previous, before.account.id == plan.account.id,
                before.snapshot.earliest != plan.snapshot.earliest,
                !postingSelection.isEmpty || !acceptedOverlap.isEmpty || before.updatesOpeningBalance {
-                invalidatePreview()
-                return
+                throw ImportCommitError.stalePreview
             }
             // Не подменяем снимок истории при смене связи или обновлении справочника.
             if !postingSelection.isEmpty {
-                guard let before = self.plan, postingMatches != nil,
+                guard let before = previous,
                       before.snapshot.fingerprints == plan.snapshot.fingerprints,
                       before.snapshot.confirmedPostings == plan.snapshot.confirmedPostings,
                       before.postingCandidates.map(\.id) == plan.postingCandidates.map(\.id),
                       Set(plan.excludedPostings.map(\.id)) == Set(postingSelection.keys)
-                else { invalidatePreview(); return }
+                else { throw ImportCommitError.stalePreview }
             }
             // Пересчёт категорий и переводов не отменяет отдельное согласие на остаток.
-            if let before = self.plan, before.account.id == plan.account.id, before.updatesOpeningBalance,
+            if let before = previous, before.account.id == plan.account.id, before.updatesOpeningBalance,
                let proposed = before.proposedOpeningBalance, plan.proposedOpeningBalance == proposed,
                before.excludedPostings.map(\.id) == plan.excludedPostings.map(\.id) {
                 plan.useProposedOpeningBalance(true)
             }
+            return (plan, categories)
+        }
+        do {
+            guard let (plan, categories) = try await perform(build, keepPreviewOnCancel: keepPreviewOnCancel) else { return }
+            // За время расчёта могли измениться сам счёт и состав пересекающихся партий.
+            guard isNew ? matchingAccountIDs == initialAccountIDs : accounts.contains(account),
+                  postingSelection.isEmpty || postingMatches != nil else { throw ImportCommitError.stalePreview }
             self.categories = categories
             self.plan = plan
             phase = .preview
+            if needsCategoryRecovery {
+                needsCategoryRecovery = false
+                errorMessage = Self.message(for: ImportCommitError.categoryDeleted, during: .commit)
+            }
+        } catch ImportCommitError.stalePreview {
+            invalidatePreview()
         } catch {
-            guard current == generation else { return }
+            // perform проверяет идентификатор задачи до извлечения
+            // результата. Ошибка отменённой задачи сюда не попадёт.
             phase = .failed(Self.message(for: error, during: .preview))
         }
     }

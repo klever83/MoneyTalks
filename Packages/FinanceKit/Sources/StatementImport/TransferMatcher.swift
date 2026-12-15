@@ -71,9 +71,14 @@ public enum TransferMatcher {
     }
 
     /// Пары переводов среди операций. Порядок операций не важен.
-    public static func pairs(in transactions: [FinanceTransaction], window: TimeInterval = defaultWindow) -> [Pair] {
-        let candidates = transactions.filter { transaction in
-            transaction.deletedAt == nil
+    /// - Parameter checkCancellation: прерывает поиск с ошибкой, не возвращая частичный набор пар.
+    public static func pairs(
+        in transactions: [FinanceTransaction], window: TimeInterval = defaultWindow,
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> [Pair] {
+        let candidates = try transactions.filter { transaction in
+            try checkCancellation?()
+            return transaction.deletedAt == nil
                 // Холд связывается переводом, когда проведётся: иначе связь ушла бы вместе с ним.
                 && !transaction.isPending
                 && transaction.transferPairID == nil
@@ -85,8 +90,14 @@ public enum TransferMatcher {
         }
         let debits = candidates.filter(\.amount.isNegative)
         guard !debits.isEmpty, debits.count != candidates.count else { return [] }
-        let outgoing = debits.map(Candidate.init)
-        let incoming = candidates.filter { !$0.amount.isNegative }.map(Candidate.init)
+        let outgoing = try debits.map {
+            try checkCancellation?()
+            return Candidate($0)
+        }
+        let incoming = try candidates.filter { !$0.amount.isNegative }.map {
+            try checkCancellation?()
+            return Candidate($0)
+        }
 
         struct Edge {
             var outgoing: Int
@@ -96,6 +107,7 @@ public enum TransferMatcher {
         var edges: [Edge] = []
         for (o, out) in outgoing.enumerated() {
             for (i, into) in incoming.enumerated() {
+                if i.isMultiple(of: 1024) { try checkCancellation?() }
                 let distance = abs(into.bookedAt.timeIntervalSince(out.bookedAt))
                 if matches(out, into, distance: distance, window: window) {
                     edges.append(Edge(outgoing: o, incoming: i, distance: distance))
@@ -103,8 +115,10 @@ public enum TransferMatcher {
             }
         }
         // Даже подтверждённая сумма обмена может повториться. Не выбираем одну из нескольких пар.
+        try checkCancellation?()
         let outgoingCounts = edges.reduce(into: [Int: Int]()) { $0[$1.outgoing, default: 0] += 1 }
         let incomingCounts = edges.reduce(into: [Int: Int]()) { $0[$1.incoming, default: 0] += 1 }
+        try checkCancellation?()
         var ambiguousOutgoing = Set<Int>()
         var ambiguousIncoming = Set<Int>()
         for edge in edges where outgoing[edge.outgoing].amount.currency != incoming[edge.incoming].amount.currency {
@@ -124,7 +138,9 @@ public enum TransferMatcher {
             // У кошелька Оплати и на карте разные названия операции, обе стороны указывают кошелёк.
             return !(out.wallet && into.wallet)
         }
+        try checkCancellation?()
         edges.sort { $0.distance < $1.distance }
+        try checkCancellation?()
 
         // Конкурент должен иметь общую сторону и другой встречный счёт.
         // Если счёт один, для этого направления индекс не требуется.
@@ -135,7 +151,10 @@ public enum TransferMatcher {
         var usedOutgoing = Set<Int>()
         var usedIncoming = Set<Int>()
         var result: [Pair] = []
-        for edge in edges where !usedOutgoing.contains(edge.outgoing) && !usedIncoming.contains(edge.incoming) {
+        for (index, edge) in edges.enumerated() {
+            // На трёх счетах проверка конкурентов может занять больше времени, чем построение пар.
+            if index.isMultiple(of: 64) { try checkCancellation?() }
+            guard !usedOutgoing.contains(edge.outgoing), !usedIncoming.contains(edge.incoming) else { continue }
             // Та же операция с другой стороны так же близко, но на другом счёте: не угадываем.
             let otherDeposit = byOutgoing[edge.outgoing]?.contains { index in
                 let other = edges[index]

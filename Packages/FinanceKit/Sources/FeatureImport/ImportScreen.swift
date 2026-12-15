@@ -100,6 +100,7 @@ public struct ImportScreen: View {
             if let plan = model.plan {
                 ImportPreviewView(model: model, plan: plan, fileName: model.fileName)
                     .task { await model.observePreviewCategories() }
+                    .task(id: plan.batchID) { await model.checkAccountSelection(for: plan.batchID) }
             }
         case let .done(imported):
             ContentUnavailableView {
@@ -168,9 +169,11 @@ public struct ImportScreen: View {
                         Text("Импортировать")
                     }
                 }
-                .disabled(model.overlapBlocksImport || model.isPlanning || model.plan?.hasChanges != true)
+                .disabled(!model.canConfirm)
             }
-        case .choosingBank:
+        case .choosingBank,
+             .working where model.isPlanning:
+            // Чтение и поиск пар можно прервать до записи в базу.
             ToolbarItem(placement: .cancellationAction) {
                 Button("Отмена") { model.reset() }
             }

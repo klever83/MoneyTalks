@@ -156,7 +156,9 @@ struct PriorbankOverlapTests {
         }
         if remember {
             let shown = try #require(model.accountSelection)
-            await model.forgetAccountHint(shown)
+            let previewID = try #require(model.plan?.batchID)
+            await model.checkAccountSelection(for: previewID)
+            await model.forgetAccountHint(shown, for: previewID)
             #expect(model.suggestedAccount == nil)
             await model.open(second)
             #expect(model.target == .existing(original.id) && model.suggestedAccount == nil)

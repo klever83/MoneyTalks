@@ -132,6 +132,48 @@ struct ImportAccountHintTests {
         #expect(try await imports.accountSelection(for: key()) == initial)
     }
 
+    /// В #141 подтверждение категории хранится внутри существующих полей JSON схемы v19.
+    /// Проверяем сам текст, чтобы миграция не отбросила поля незнакомой ей версии правила.
+    @Test("Миграция подсказок сохраняет подтверждение и основание категории из #141")
+    func confirmedCategoryBackup() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let queue = try DatabaseQueue(path: file.path)
+        try AppDatabase.migrator.migrate(queue, upTo: "v19-posting-exclusions-per-batch")
+        let account = Account(name: "Карта", kind: .card, currency: .byn, bankID: "by.priorbank", maskedNumber: "•• 0042")
+        let category = FinanceCategory.systemID(for: "cafes")
+        let rule = UUID()
+        let conditions = """
+            {"conditions":[{"merchantKey":{"_0":"luna"}},{"merchantSide":{"_0":"expense"}}],
+             "confirmation":{"keyVersion":6,"contexts":[{"accountID":"\(account.id.rawValue)","mcc":5812}]}}
+            """
+        let evidence = """
+            {"categoryID":"\(category.rawValue)","reason":"user","ruleID":"\(rule)",
+             "merchantKeyVersion":6,"userConfirmed":true}
+            """
+        let row = FinanceTransaction(accountID: account.id, bookedAt: day, amount: Money(-1, currency: .byn),
+                                     merchantRaw: "LUNA", mcc: 5812, categoryID: category, source: .imported)
+        try await queue.write { db in
+            try AccountRecord(account).insert(db)
+            try db.execute(sql: """
+                INSERT INTO categoryRules (id, conditions, categoryID, priority, origin, createdAt, updatedAt)
+                VALUES (?, ?, ?, 0, 'user', ?, ?)
+                """, arguments: [rule, conditions, category.rawValue, day, day])
+            var payment = TransactionRecord(row)
+            payment.categoryEvidence = evidence
+            try payment.insert(db)
+        }
+        try queue.close()
+        let database = try AppDatabase.inMemory()
+        try database.restoreBackup(from: file)
+        try await database.writer.read { db in
+            #expect(try CategoryRuleRecord.fetchOne(db, key: rule)?.conditions == conditions)
+            #expect(try TransactionRecord.fetchOne(db, key: row.id.rawValue)?.categoryEvidence == evidence)
+            #expect(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM importAccountHints") == 0)
+            try db.checkForeignKeys()
+        }
+    }
+
     @Test("Старая копия v19 не превращает исходную маску или партию в согласие")
     func oldBackup() async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")

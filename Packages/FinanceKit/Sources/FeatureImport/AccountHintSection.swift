@@ -7,7 +7,9 @@ import SwiftUI
 struct AccountHintSection: View {
     let model: ImportModel
     let plan: ImportPlan
-    @State private var removing: ImportAccountSelection?
+    /// Запоминаем партию при открытии диалога. При перерисовке экрана тот же набор
+    /// реквизитов может уже относиться к другому файлу.
+    @State private var removing: (selection: ImportAccountSelection, batch: UUID)?
 
     var body: some View {
         Section {
@@ -27,7 +29,7 @@ struct AccountHintSection: View {
                             Task { await model.setTarget(.existing(suggested.id)) }
                         }
                     }
-                    Button("Забыть связь", role: .destructive) { removing = selection }
+                    Button("Забыть связь", role: .destructive) { removing = (selection, plan.batchID) }
                 }
                 if model.canRememberAccount {
                     Toggle(isOn: Binding(
@@ -61,7 +63,7 @@ struct AccountHintSection: View {
             get: { removing != nil }, set: { if !$0 { removing = nil } }
         ), titleVisibility: .visible, presenting: removing) { shown in
             Button("Забыть связь", role: .destructive) {
-                Task { await model.forgetAccountHint(shown) }
+                Task { await model.forgetAccountHint(shown.selection, for: shown.batch) }
             }
             Button("Отмена", role: .cancel) {}
         } message: { _ in

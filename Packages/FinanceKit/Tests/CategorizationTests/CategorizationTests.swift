@@ -155,6 +155,19 @@ struct TransactionCategorizerTests {
         #expect(try await withUser.categorize([evroopt()]).first?.categoryID == gifts)
     }
 
+    @Test("При отмене между операциями категоризация не возвращает частичный результат")
+    func interruptCategorization() {
+        let engine = RuleCategorizer(rules: BuiltInRules.all)
+        var checks = 0
+        #expect(throws: CancellationError.self) {
+            _ = try engine.apply(to: [evroopt(), evroopt(), evroopt()]) {
+                checks += 1
+                if checks == 2 { throw CancellationError() }
+            }
+        }
+        #expect(checks == 2)
+    }
+
     @Test("Закреплённая, уже выбранная категория и переводы не меняются")
     func keepsUserChoices() async throws {
         let categorizer = RuleBasedTransactionCategorizer(repository: StubRules())
