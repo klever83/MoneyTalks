@@ -93,6 +93,10 @@ public struct AlfabankParser: StatementParser {
             }
             let original = try StatementAmount.money(cells[3], originalFor: accountCurrency)
             rows.append(ParsedRow(bookedAt: bookedAt, amount: amount, originalAmount: original, description: note))
+            rows[rows.count - 1].pageDetail = note
+            if note != cells[1] {
+                rows[rows.count - 1].pageCard = ParsedRow.PageCard(raw: cells[1], date: postedAt)
+            }
             // Маркер «возврат покупки» мог быть разделён страницами. Старое описание
             // могло распознаться с другой датой, поэтому разбираем обе версии независимо.
             if let previous = table.previousCells[index], let last = rows.indices.last,

@@ -87,8 +87,12 @@ public enum ImportDeduplicator {
     ) rethrows -> Match {
         let keys = try initial ?? fingerprints(for: rows, accountID: accountID, checkCancellation: checkCancellation)
         var result = Match()
+        let comparison = try ReflowedStatement.comparison(
+            rows, accountID: accountID, existing: existing, initial: keys,
+            history: accountHistory, uncertain: &result.uncertain, checkCancellation: checkCancellation
+        )
         let matched = try matchingFingerprints(
-            rows, accountID: accountID, existing: existing, incomplete: incomplete,
+            comparison, accountID: accountID, existing: existing, incomplete: incomplete,
             accountHistory: accountHistory, initial: keys, result: &result, checkCancellation: checkCancellation
         )
         if !result.uncertain.isEmpty {
@@ -236,6 +240,10 @@ public enum ImportDeduplicator {
         let current = try ordered(rows, keys: initial)
         let previousRows = rows.map(previousRow)
         var previous = try fingerprints(for: previousRows, accountID: accountID, checkCancellation: checkCancellation)
+        if rows.contains(where: ReflowedStatement.hasReconstructedBoundary) {
+            // Реальный новый платёж мог занять старый номер при смене порядка.
+            previous = try ordered(previousRows, keys: previous)
+        }
         var selected = rows
         var paired: Set<Int> = []
         var changedStatus: Set<Int> = []
