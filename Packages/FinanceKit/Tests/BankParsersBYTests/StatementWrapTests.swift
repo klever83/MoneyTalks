@@ -289,16 +289,25 @@ struct StatementWrapTests {
     }
 
     @Test("Пропуск зачисления прежним парсером не мешает проведению соседнего холда",
-          arguments: [false, true])
-    func previousSkippedCredit(_ comma: Bool) throws {
+          arguments: [false, true], [false, true])
+    func previousSkippedCredit(_ comma: Bool, exchanged: Bool) throws {
         var pdf = fixture(.bnb, .pageWrap)
         if comma {
             let index = try #require(pdf.pages[1].firstIndex { $0.x == 379 && $0.y == 769 })
             pdf.pages[1][index].text = "12,34"
         }
-        let file = try parse(pdf, bank: .bnb)
+        var file = try parse(pdf, bank: .bnb)
+        if exchanged {
+            file.rows[2].amount = Money(minorUnits: -3510, currency: .byn)
+            file.rows[2].originalAmount = Money(-10, currency: Currency(code: "EUR"))
+        }
         let (account, _, hold) = try previousHold(in: file)
         var pending = hold
+        if exchanged {
+            pending.originalAmount = file.rows[2].originalAmount
+            file.rows[2].amount = Money(minorUnits: -3498, currency: .byn)
+            file.closingBalance = Money(minorUnits: 7735, currency: .byn)
+        }
         pending.note = "Сохранённая заметка"
         let hashes = ImportDeduplicator.fingerprints(for: file.rows, accountID: account.id)
         let north = FinanceTransaction(accountID: account.id, bookedAt: file.rows[0].bookedAt,
@@ -326,7 +335,7 @@ struct StatementWrapTests {
         active.removeAll { $0.id == pending.id }
         active += result.newTransactions
         #expect(active.count == 3)
-        #expect(active.reduce(account.openingBalance.minorUnits) { $0 + $1.amount.minorUnits } == 11_232)
+        #expect(active.reduce(account.openingBalance.minorUnits) { $0 + $1.amount.minorUnits } == (exchanged ? 7735 : 11_232))
         #expect(!plan(active).hasChanges)
     }
 
@@ -915,9 +924,16 @@ struct StatementWrapTests {
     }
 
     @Test("Белинвестбанк не дублирует прежнее зачисление, когда старый импорт пропустил соседа",
-          arguments: [false, true])
-    func previousSkippedNeighbor(_ noReference: Bool) throws {
+          arguments: [false, true], [false, true])
+    func previousSkippedNeighbor(_ noReference: Bool, blocked: Bool) throws {
         var pdf = fixture(.belinvestbank, .pageWrap)
+        if blocked {
+            let first = BelinvestbankParserTests.card().pages[0].filter { $0.y >= 236 && $0.y < 279 }
+            for var word in first {
+                word.y += 95
+                pdf.pages[0].append(word)
+            }
+        }
         for i in pdf.pages.indices {
             pdf.pages[i].removeAll { $0.text == "111111" || (noReference && $0.text == "111112") }
         }
@@ -927,6 +943,7 @@ struct StatementWrapTests {
         let file = try parse(pdf, bank: .belinvestbank)
         try #require(file.rows.count == 3)
         #expect(file.rows[1].description == "EAST PART-EAST" && file.rows[1].bankReference == nil)
+        #expect(file.warnings.contains { !$0.isInformational } == blocked)
         let bank = BankParsersBY.belinvestbank
         // При пропуске строки прежняя версия не вычисляла остатки по цепочке.
         var old = file

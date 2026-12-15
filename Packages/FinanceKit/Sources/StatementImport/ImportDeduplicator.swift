@@ -287,11 +287,13 @@ public enum ImportDeduplicator {
         // импорта, а часть — из нового. Требуем сохранённую операцию
         // с совпадающими реквизитами, одного отпечатка соседа недостаточно.
         func priorIsRecorded(at peer: Int, includingSameStatus: Bool) -> Bool {
-            let old = previous[peer]
-            let opposite = rows[peer].isPending ? String(old.dropFirst()) : "p" + old
-            if includingSameStatus, let item = history.saved[old], compatible(rows[peer], item) {
+            if includingSameStatus, let item = history.saved[previous[peer]], compatible(rows[peer], item) {
                 return true
             }
+            // При новом курсе у холда была другая сумма в валюте счёта.
+            // Его исходный ключ уже найден по сумме в валюте покупки.
+            let old = exchanged[peer] ?? previous[peer]
+            let opposite = rows[peer].isPending ? String(old.dropFirst()) : "p" + old
             return history.saved[opposite].map { compatible(rows[peer], $0) } == true
         }
         for indices in boundaries.values where indices.count >= 2 {
@@ -314,14 +316,17 @@ public enum ImportDeduplicator {
                     return currentIndex[key] != nil && existing.contains(current[index])
                 }
                 if existing.contains(key) || existing.contains(alternate) { return true }
-                guard !incomplete else { return false }
+                // Отдельное предупреждение (например, о заблокированных
+                // суммах) не отменяет проверку двух прочитанных строк.
+                // Снятие и замена холдов по-прежнему запрещены в HoldMatcher
+                // до получения полной выписки.
                 if rows[index].previouslySkippedAmount {
                     return indices.contains { peer in
                         peer != index && !rows[peer].previouslySkippedAmount
                             && priorIsRecorded(at: peer, includingSameStatus: true)
                     }
                 }
-                guard let neighbor = history.saved[current[index]], compatible(rows[index], neighbor) else {
+                guard !incomplete, let neighbor = history.saved[current[index]], compatible(rows[index], neighbor) else {
                     return false
                 }
                 return indices.contains { $0 != index && priorIsRecorded(at: $0, includingSameStatus: false) }
