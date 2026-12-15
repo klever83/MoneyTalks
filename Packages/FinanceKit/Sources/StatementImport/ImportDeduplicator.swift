@@ -455,6 +455,13 @@ public enum ImportDeduplicator {
         }
         for (index, key) in reserved { comparisonKeys[index] = key }
         for index in rows.indices where comparisonKeys[index] != corrected[index] {
+            // Если хотя бы одно описание обозначает банковский канал,
+            // менять имя или номер повтора нельзя. Иначе HoldMatcher принял бы
+            // реконструированный ключ за прямое совпадение и перенёс заметку.
+            if HoldMatcher.isChannel(rows[index].description) || HoldMatcher.isChannel(comparison[index].description) {
+                result.uncertain.insert(index)
+                continue
+            }
             // Повтор с тем же описанием мог только сменить номер. Для него
             // сохраняем штатный поиск по времени, валюте, сумме и продавцу.
             result.previousStatus[corrected[index]] = (
