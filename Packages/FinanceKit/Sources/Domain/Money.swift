@@ -1,9 +1,11 @@
 import Foundation
 
-/// Ошибка операции над суммами, которые нельзя сложить напрямую.
+/// Ошибка расчёта или сохранения денежной суммы.
 public enum MoneyError: Error, Equatable, Sendable {
     /// Сначала указана валюта исходной суммы, затем валюта слагаемого.
     case currencyMismatch(Currency, Currency)
+    /// Сумма, её модуль или точность валюты вне допустимого для хранения диапазона.
+    case outOfRange
 }
 
 /// Денежная сумма со знаком и валютой.
@@ -14,6 +16,12 @@ public enum MoneyError: Error, Equatable, Sendable {
 public struct Money: Hashable, Codable, Sendable {
     public var minorUnits: Int64
     public var currency: Currency
+
+    /// Для хранения нужны оба знака суммы. Модуль Int64.min не помещается в Int64,
+    /// поэтому сравниваем напрямую, без abs или смены знака. Отсутствие суммы допустимо.
+    package static func canStore(_ minorUnits: Int64?) -> Bool {
+        minorUnits != Int64.min
+    }
 
     /// Принимает уже округлённую сумму в минимальных единицах валюты.
     public init(minorUnits: Int64, currency: Currency) {
