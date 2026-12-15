@@ -92,6 +92,8 @@ struct CategoryStatement {
     let set: MerchantSet
     let includeMCC: Bool
     let afterReview: Bool
+    /// Отдельный сценарий не меняет контрольный набор для сравнения версий.
+    var customRows: [CategoryRow]? = nil
 
     var month: Int { afterReview ? 12 : 10 }
     func date(_ row: CategoryRow) -> String { "\(row.day).\(month).2026" }
@@ -110,6 +112,7 @@ struct CategoryStatement {
     }
 
     var rows: [CategoryRow] {
+        if let customRows { return customRows }
         var rows = set.merchants
         guard set == .development, currency == .byn else { return rows }
         switch format {
