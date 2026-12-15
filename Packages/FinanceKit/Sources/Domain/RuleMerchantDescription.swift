@@ -5,8 +5,11 @@ import Foundation
 package struct RuleMerchantDescription {
     private let original: FinanceTransaction
     package let transaction: FinanceTransaction
-    package let isSeparateFee: Bool
-    private let changed: Bool
+    private let feePayment: String?
+
+    /// Только списание может получить категорию комиссии. При возврате её
+    /// описание всё равно определяет канал для сверки с холдом.
+    package var isSeparateFee: Bool { original.amount.isNegative && feePayment != nil }
 
     /// Строка комиссии может содержать имя продавца из покупки. С правилами сверяем
     /// только пометку комиссии. У покупки убираем только известный заголовок,
@@ -14,19 +17,16 @@ package struct RuleMerchantDescription {
     package init(_ item: FinanceTransaction) {
         original = item
         var result = item
-        let marker = Self.feeMarker(in: item)
-        isSeparateFee = marker != nil
-        if let marker {
+        let name = Self.withoutPaymentPrefix(item.merchantRaw)
+        let fee = BankOperation.separateFee(in: name ?? item.merchantRaw)
+        feePayment = fee?.payment
+        if item.amount.isNegative, let marker = fee?.marker {
             result.merchantRaw = marker
             result.merchantNormalized = marker
-            changed = true
-        } else if let name = Self.withoutPaymentPrefix(item.merchantRaw) {
+        } else if let name {
             result.merchantRaw = name
             result.merchantNormalized = item.merchantNormalized == item.merchantRaw
                 ? name : Self.withoutPaymentPrefix(item.merchantNormalized) ?? item.merchantNormalized
-            changed = true
-        } else {
-            changed = false
         }
         transaction = result
     }
@@ -49,22 +49,35 @@ package struct RuleMerchantDescription {
         }
     }
 
-    /// Один допуск для создания правила, сопоставления, запроса истории и анкеты.
-    /// Признак канала проверяем до исключения переводов и снятий, так как
-    /// при сверке холдов для них тоже нужен точный отпечаток. Заголовок
-    /// «CARD PAYMENT» может пересекаться с признаком перевода «PAYMENT FROM».
-    package func identity(originalKey: String? = nil) -> Identity {
-        guard !isSeparateFee else { return .excluded }
+    /// Для категории комиссия самостоятельна. Для сверки холда одинаковая
+    /// комиссия за разные платежи канала требует точного отпечатка.
+    package enum Purpose {
+        case categorization
+        case holdMatching
+    }
+
+    /// Проверяем канал до исключения переводов и снятий. При сверке проверяем
+    /// также платёж за меткой комиссии, не открывая для него обучение.
+    /// Заголовок «CARD PAYMENT» может пересекаться с признаком «PAYMENT FROM»,
+    /// поэтому запрет из исходной строки сохраняется и после её очистки.
+    package func identity(for purpose: Purpose = .categorization, originalKey: String? = nil) -> Identity {
+        guard !isSeparateFee || purpose == .holdMatching else { return .excluded }
         let initial = originalKey ?? MerchantNormalizer.key(original.merchantRaw)
         if let channel = RuleMerchantKey.channel(initial, raw: original.merchantRaw) { return channel }
-        let raw = transaction.merchantRaw
+        let raw: String
+        if purpose == .holdMatching, let feePayment {
+            raw = Self.withoutPaymentPrefix(feePayment) ?? feePayment
+        } else {
+            raw = transaction.merchantRaw
+        }
+        let changed = raw != original.merchantRaw
         let cleaned = changed ? MerchantNormalizer.key(raw) : initial
         if changed, let channel = RuleMerchantKey.channel(cleaned, raw: raw) { return channel }
         if let tail = MerchantNormalizer.possibleChannelAfterPlace(raw),
            let channel = RuleMerchantKey.channel(MerchantNormalizer.key(tail), raw: tail) {
             return channel
         }
-        guard original.allowsMerchantKey, !changed || transaction.allowsMerchantKey else { return .excluded }
+        guard !isSeparateFee, original.allowsMerchantKey, !changed || transaction.allowsMerchantKey else { return .excluded }
 
         var unscoped = RuleMerchantKey.preservingService(cleaned, raw: raw)
         var scoped = unscoped
@@ -110,20 +123,6 @@ package struct RuleMerchantDescription {
             guard MerchantNormalizer.isPaymentContext(context) else { return nil }
             return MerchantNormalizer.withoutPaymentPlace(String(leading) + " " + name)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return nil
-    }
-
-    /// Пометка относится только к списанию. В английских описаниях требуем
-    /// явную метку с двоеточием, чтобы не принять NO FEE за комиссию.
-    private static func feeMarker(in item: FinanceTransaction) -> String? {
-        guard item.amount.isNegative else { return nil }
-        if BankOperation.isSeparateFee(item) {
-            let raw = item.merchantRaw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            return raw.hasPrefix("ОПЛАТА") ? "ОПЛАТА КОМИССИИ" : "КОМИССИЯ"
-        }
-        if let match = item.merchantRaw.prefixMatch(of: /(?i)^\s*(fee|commission)\s*:/) {
-            return match.1.uppercased() + ":"
         }
         return nil
     }

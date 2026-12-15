@@ -245,7 +245,7 @@ public struct MerchantHistory: Sendable {
     ) {
         guard let id = item.categoryID, item.deletedAt == nil, item.kind != .transfer,
               item.transferPairID == nil, !item.isPending || item.hasUserCategoryDecision,
-              let key = key ?? Self.keyBeforeCashMCC(item) else { return }
+              let key = key ?? Self.keyInDecisionContext(item) else { return }
         for form in key.lookupKeys where requested?.contains(form) != false {
             if form != key.current {
                 choices[form, default: [:]][side, default: Observations()].replacements.insert(key.current)
@@ -261,14 +261,20 @@ public struct MerchantHistory: Sendable {
         }
     }
 
-    /// MCC наличных при проведении исключает операцию из обучения. Для запрета
-    /// переноса проверяем, был ли у ручного решения надёжный ключ без этого MCC.
-    /// Сам код остаётся в истории. Каналы и явные снятия по описанию по-прежнему
-    /// не дают ключа, даже если банк не указал MCC.
-    private static func keyBeforeCashMCC(_ item: FinanceTransaction) -> RuleMerchantKey? {
-        guard item.hasUserCategoryDecision, let code = item.mcc, BankOperation.cashMCC.contains(code) else { return nil }
+    /// Исчезнувший MCC может превратить покупку в снятие, взнос или перевод
+    /// по описанию. Появившийся код наличных, наоборот, закрывает прежний ключ.
+    /// Восстанавливаем контекст только для запрета переноса. Копия проходит
+    /// обычные проверки канала, служебных слов и надёжности имени.
+    private static func keyInDecisionContext(_ item: FinanceTransaction) -> RuleMerchantKey? {
+        guard item.hasUserCategoryDecision else { return nil }
         var original = item
-        original.mcc = nil
+        if let code = item.mcc {
+            guard BankOperation.cashMCC.contains(code) else { return nil }
+            original.mcc = nil
+        } else {
+            guard let code = item.confirmedHoldMCC else { return nil }
+            original.mcc = code
+        }
         return RuleMerchantKey(original)
     }
 

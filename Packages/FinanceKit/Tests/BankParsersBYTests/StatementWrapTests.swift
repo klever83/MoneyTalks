@@ -368,6 +368,12 @@ struct StatementWrapTests {
         ("PART-EAST", "BANK CARD PAYMENT KAZ ALMATY INTE RNET 123", nil),
         ("PART-EAST", "GEO TBILISI SMS 123", nil),
         ("Оплата через МОБИЛЬНЫЙ", "БАНК 456", nil),
+        ("Комиссия: MOBILE", "BANK 456", nil),
+        ("Commission: INTERNET", "BANK 456", nil),
+        ("Fee: МОБИЛЬНЫЙ", "БАНК 456", nil),
+        ("MINSK", "Комиссия: MOBILE BANK", nil),
+        ("MINSK", "Оплата комиссии за KAZ ALMATY INTERNET 123", nil),
+        ("Commission: BANK CARD PAYMENT", "KAZ ALMATY INTE RNET 123", nil),
         ("MINSK", "MOB ILE BANK", "MINSK MOBILE BANK"),
         ("MINSK", "Оплатакартой INTERNET 123", "MINSK Оплата картой INTERNET 123"),
         ("MINSK", "MOBI  LE BANK", nil),
@@ -384,8 +390,10 @@ struct StatementWrapTests {
 
     @Test("При переоценке даже прежняя пометка канала запрещает неточную замену", arguments: [false, true])
     func previousOnlyChannel(incomingHold: Bool) throws {
-        try checkChannel(prefix: "Оплата через МОБИЛЬНЫЙ", incomingHold: incomingHold, exchanged: true,
-                         name: "БАНК 456", savedName: "БАНК 456", code: nil, locked: true)
+        for (prefix, name) in [("Оплата через МОБИЛЬНЫЙ", "БАНК 456"), ("Комиссия: MOBILE", "BANK 456")] {
+            try checkChannel(prefix: prefix, incomingHold: incomingHold, exchanged: true,
+                             name: name, savedName: name, code: nil, locked: true)
+        }
     }
 
     @Test("Название услуги и часть банковского бренда не образуют платёжный канал", arguments: [
@@ -469,7 +477,17 @@ struct StatementWrapTests {
         }
     }
 
-    private func checkExactChannelTwins(seconds: Int, reverse: Bool, incoming: String, saved: String) throws {
+    @Test("Одинаковые комиссии с точными отпечатками сохраняют свои заметки без создания наличных",
+          arguments: [0, 60], [false, true])
+    func exactFeeTwins(seconds: Int, reverse: Bool) throws {
+        for name in ["Комиссия: MOBILE BANK", "Commission: INTERNET BANK", "Fee: SMS BANK"] {
+            try checkExactChannelTwins(seconds: seconds, reverse: reverse, incoming: name, saved: name, fee: true)
+        }
+    }
+
+    private func checkExactChannelTwins(
+        seconds: Int, reverse: Bool, incoming: String, saved: String, fee: Bool = false
+    ) throws {
         var file = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
         let bank = BankParsersBY.bnb
         let account = ImportPlanner.proposedAccount(for: file, bank: bank)
@@ -508,7 +526,8 @@ struct StatementWrapTests {
         #expect(plan.statement.warnings.isEmpty)
         #expect(plan.newTransactions.map(\.note) == (reverse ? [] : ["Запись 2", "Запись 3"]))
         #expect(plan.replacedHolds.count == (reverse ? 0 : 2))
-        #expect(plan.walletTransactions.map(\.amount) == (reverse ? [] : Array(repeating: Money(10, currency: Currency(code: "EUR")), count: 2)))
+        let cash = Array(repeating: Money(10, currency: Currency(code: "EUR")), count: 2)
+        #expect(plan.walletTransactions.map(\.amount) == (reverse || fee ? [] : cash))
     }
 
     @Test("Пропуск зачисления прежним парсером не мешает проведению соседнего холда",

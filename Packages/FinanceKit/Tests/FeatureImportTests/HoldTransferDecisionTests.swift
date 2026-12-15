@@ -8,13 +8,13 @@ import Testing
 
 extension ImportModelTests {
     @Test("Проведение без кода сохраняет ограничение MCC холда, повтор остаётся дублем",
-          arguments: [false, true])
-    func postedWithoutCode(answered: Bool) async throws {
+          arguments: [false, true], ["LUNA", "ATM LUNA", "Cash BLR MINSK LUNA", "BANK CARD PAYMENT ATM LUNA"])
+    func postedWithoutCode(answered: Bool, name: String) async throws {
         let rules = GRDBCategoryRuleRepository(database: database)
         let engine = RuleBasedTransactionCategorizer(repository: rules)
         let gifts = FinanceCategory.systemID(for: "gifts")
         let pending = ParsedRow(bookedAt: Self.day, amount: Money(minorUnits: -700, currency: .byn),
-                                description: "LUNA", mcc: 5812, isPending: true)
+                                description: name, mcc: 5812, isPending: true)
         let first = makeModel(FakeParser(rows: [pending]),
                               categorizer: RuleBasedTransactionCategorizer(repository: rules, builtIn: []))
         await first.open(try file("hold.csv", "Холд"))
@@ -23,6 +23,7 @@ extension ImportModelTests {
         let holds = try await transactions.transactions(TransactionQuery())
         let hold = try #require(holds.first)
         let group = try #require(UncategorizedReview.groups(holds).first)
+        try #require(group.merchantKey == "luna")
         let answer = UncategorizedReview.assign(group, to: gifts, always: answered, rules: [])
         try await transactions.saveReview(answer.updated, replacing: holds, rule: answer.rule)
         if let rule = answer.rule { try await rules.delete(rule.id) }
@@ -52,6 +53,7 @@ extension ImportModelTests {
         try #require(model.phase == .done(imported: 1))
         let saved = try await transactions.transactions(TransactionQuery())
         try #require(saved.count == 1)
+        #expect(plan.walletTransactions.isEmpty)
         let row = saved[0]
         #expect(row.mcc == nil && row.fingerprint == fingerprint && !row.isPending)
         #expect(row.categoryID == gifts && row.categoryEvidence == answer.updated.first?.categoryEvidence)
@@ -80,10 +82,16 @@ extension ImportModelTests {
         // За пределами этого счёта известный код холда всё ещё ограничивает перенос.
         var local = target
         local.accountID = copyRow.accountID
-        let current = try #require(AlwaysRule.make(for: copyRow, categoryID: gifts, existing: [old]))
-        #expect(current.confirmation?.contexts == [CategoryRule.Context(local)])
-        let next = RuleCategorizer(rules: [current]).apply(to: [copyRow, local, target])
-        #expect(next.map(\.categoryID) == [gifts, gifts, nil])
+        if name == "LUNA" {
+            let current = try #require(AlwaysRule.make(for: copyRow, categoryID: gifts, existing: [old]))
+            #expect(current.confirmation?.contexts == [CategoryRule.Context(local)])
+            let next = RuleCategorizer(rules: [current]).apply(to: [copyRow, local, target])
+            #expect(next.map(\.categoryID) == [gifts, gifts, nil])
+        } else {
+            // Отсутствие MCC в проведении оставляет признак наличных.
+            // Свидетельство холда ограничивает перенос, но не разрешает новое правило.
+            #expect(AlwaysRule.make(for: copyRow, categoryID: gifts, existing: [old]) == nil)
+        }
         var corrected = copyRow
         corrected.categoryID = FinanceCategory.systemID(for: "groceries")
         corrected.categoryLocked = true
@@ -217,6 +225,45 @@ extension ImportModelTests {
         await second.open(url)
         let repeated = try #require(second.plan?.newTransactions.first { $0.fingerprint == fingerprint })
         #expect(repeated.categoryEvidence == evidence && repeated.mcc == code)
+    }
+
+    @Test("Комиссия канала остаётся расходом даже с MCC наличных, заметка не переходит соседу",
+          arguments: ["Комиссия: MOBILE BANK", "Commission: INTERNET BANK", "Оплата картой Fee: SMS BANK",
+                      "Оплата комиссии за МОБИЛЬНЫЙ БАНК", "Fee: MOBILE BANK на свою карту"], [false, true])
+    func channelFeeImport(name: String, holdFirst: Bool) async throws {
+        let fees = FinanceCategory.systemID(for: "fees")
+        let hold = ParsedRow(bookedAt: Self.day, amount: Money(minorUnits: -120, currency: .byn),
+                             description: name, mcc: 6011, isPending: true)
+        var neighbor = hold
+        neighbor.isPending = false
+        neighbor.bookedAt.addTimeInterval(86_400)
+        for (index, row) in (holdFirst ? [hold, neighbor] : [neighbor, hold]).enumerated() {
+            let model = makeModel(FakeParser(rows: [row]))
+            let observing = Task { await model.observeAccounts() }
+            defer { observing.cancel() }
+            if index > 0 { try await waitUntil { model.accounts.count == 1 } }
+            let url = try file("fee\(index).csv", "Комиссия \(index)")
+            await model.open(url)
+            let plan = try #require(model.plan)
+            let item = try #require(plan.newTransactions.first)
+            #expect(plan.supersededHolds.isEmpty && plan.duplicates == 0)
+            #expect(plan.walletTransactions.isEmpty && plan.links.isEmpty)
+            #expect(item.kind == .expense && item.note.isEmpty)
+            #expect(item.categoryID == fees && item.categoryEvidence?.reason == .bankFee)
+            await model.confirm()
+            try #require(model.phase == .done(imported: 1))
+            var saved = try #require(try await transactions.transactions(TransactionQuery()).first { $0.id == item.id })
+            if row.isPending {
+                saved.note = "За первый платёж"
+                try await transactions.save([saved])
+            }
+            await model.open(url)
+            #expect(model.plan?.duplicates == 1 && model.plan?.newTransactions.isEmpty == true)
+        }
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.count == 2 && saved.allSatisfy { $0.kind == .expense && $0.categoryID == fees })
+        #expect(saved.first { $0.isPending }?.note == "За первый платёж")
+        #expect(saved.first { !$0.isPending }?.note == "")
     }
 
     @Test("MOBILE BANK с MCC 6011 не передаёт решение соседнему платежу без MCC",

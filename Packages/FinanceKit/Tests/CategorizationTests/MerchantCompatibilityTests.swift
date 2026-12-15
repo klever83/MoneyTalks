@@ -184,11 +184,40 @@ extension QuickReviewTests {
         }
     }
 
+    @Test("Проведённое зачисление с подтверждённым MCC не теряется среди кандидатов на возврат",
+          arguments: [500, 1500] as [Int64])
+    func confirmedCredit(amount: Int64) throws {
+        let batch = UUID()
+        let salary = FinanceCategory.systemID(for: "salary")
+        let debit = transaction("LUNA") {
+            $0.importBatchID = batch
+            $0.bookedAt.addTimeInterval(-60)
+        }
+        let credit = transaction("LUNA", minor: amount) {
+            $0.importBatchID = batch
+            $0.categoryID = salary
+            $0.categoryLocked = true
+            $0.retainHoldMCC(5812)
+        }
+        let target = transaction("LUNA", minor: amount, account: otherBank)
+        let rule = CategoryRule(conditions: [.merchantKey("luna"), .merchantSide(.income)],
+                                categoryID: salary, origin: .user)
+        for items in [[debit, credit, target], [target, credit, debit]] {
+            let group = try #require(UncategorizedReview.groups(items, rules: [rule]).first { !$0.isExpense })
+            #expect(group.conflict?.reason == .mcc && group.conflict?.conflictingMCC == 5812)
+            #expect(RuleCategorizer(rules: [rule]).apply(to: items) == items)
+            #expect(AlwaysRule.affected(by: rule, in: items).isEmpty)
+        }
+    }
+
     @Test("Отдельная комиссия определяется по пометке до названия банка", arguments: [
         "Комиссия: БАНК NOVA", "комиссия : BANK NOVA", "Комиссия: NOVA BANK",
         "Комиссия за БАНК NOVA", "Оплата комиссии за BANK NOVA", "Комиссия: MOBILE BANK",
         "Комиссия: BANK CARD PAYMENT WILDBERRIES", "Fee: BANK NOVA", "Commission: NOVA BANK",
-        "Commission: INTERNET BANK", "Fee: МОБИЛЬНЫЙ БАНК",
+        "Commission: INTERNET BANK", "Fee: МОБИЛЬНЫЙ БАНК", "Оплата   комиссии за SMS BANK",
+        "BANK CARD PAYMENT Комиссия: MOBILE BANK", "Оплата картой Fee: INTERNET BANK",
+        "Retail KAZ ALMATY Commission: SMS BANK", "Комиссия: BANK CARD PAYMENT KAZ ALMATY INTERNET 123",
+        "Оплата комиссии: KAZ ALMATY INTERNET 123", "Оплата комиссии за — GEO TBILISI SMS 123",
     ])
     func feeBeforeBank(raw: String) throws {
         let fee = transaction(raw, mcc: 5812)
