@@ -146,10 +146,7 @@ struct TransactionDetailView: View {
                 if isTransfer {
                     LabeledContent("Категория", value: String(localized: "Перевод между счетами"))
                 } else {
-                    TransactionCategoryPicker(
-                        selection: binding.categoryID,
-                        items: model.pickerCategories(kind: side, current: transaction.categoryID)
-                    )
+                    categoryPicker(for: binding, side: side)
                 }
                 DatePicker("Дата", selection: binding.date)
                 TextField("Заметка", text: binding.note, axis: .vertical)
@@ -231,6 +228,15 @@ struct TransactionDetailView: View {
         } message: { offer in
             Text(offer.side.ruleScope(offer.past.count))
         }
+    }
+
+    /// Привязка и список используют один выбор черновика. При смене стороны
+    /// действующая категория сохраняет своё название, а удалённая требует замены или снятия.
+    func categoryPicker(for binding: Binding<Draft>, side: FinanceCategory.Kind?) -> TransactionCategoryPicker {
+        TransactionCategoryPicker(
+            selection: binding.categoryID,
+            items: model.pickerCategories(kind: side, current: binding.categoryID.wrappedValue)
+        )
     }
 
     private var alwaysTitle: String {

@@ -207,6 +207,52 @@ extension TransactionsViewModelTests {
         #expect(UncategorizedReview.isPending(saved) == clear)
     }
 
+    @Test("При смене стороны виден выбор черновика, а удалённая категория требует исправления")
+    func draftCategoryAfterSideChange() async throws {
+        let categories = GRDBCategoryRepository(database: database)
+        let bonus = FinanceCategory(name: "Премия", systemImage: "star", colorHex: "123456", kind: .income)
+        try await categories.save(bonus)
+        let account = try await cardAccount()
+        let item = imported("LUNA", account: account)
+        try await transactions.save([item])
+        let original = try await stored(item)
+        let observing = Task { await model.observe() }
+        defer { observing.cancel() }
+        try await waitUntil { model.categories.contains { $0.id == bonus.id } }
+
+        let editor = TransactionDetailView(model: model, transactionID: original.id)
+        var draft = TransactionDetailView.Draft(original, account: account)
+        func picker() throws -> TransactionCategoryPicker {
+            let edited = try #require(draft.applied())
+            return editor.categoryPicker(
+                for: .init(get: { draft }, set: { draft = $0 }), side: model.review.side(of: edited)
+            )
+        }
+
+        let expense = try picker()
+        try #require(expense.selection == nil && expense.items.contains { $0.category.id == gifts })
+        expense.selection = gifts
+        draft.isExpense = false
+        let income = try picker()
+        #expect(income.selection == gifts && income.unavailableID == nil)
+        #expect(income.items.filter { $0.category.kind == .expense }.map { $0.category.id } == [gifts])
+        try #require(income.items.contains { $0.category.id == bonus.id })
+
+        income.selection = bonus.id
+        try await categories.delete(bonus.id)
+        try await waitUntil { !model.categories.contains { $0.id == bonus.id } }
+        let unavailable = try picker()
+        #expect(unavailable.unavailableID == bonus.id)
+        #expect(!unavailable.items.contains { $0.category.id == gifts })
+        let edited = try #require(draft.applied())
+        await #expect(throws: CategoryError.unavailable) {
+            try await model.save(edited, original: original, account: account)
+        }
+        #expect(try await stored(item) == original)
+        unavailable.selection = nil
+        #expect(draft.categoryID == nil && unavailable.unavailableID == nil)
+    }
+
     @Test("Старую привязку к удалённой категории можно убрать или заменить в редакторе", arguments: [false, true])
     func repairOrphanedCategory(clear: Bool) async throws {
         let categories = GRDBCategoryRepository(database: database)
@@ -224,11 +270,9 @@ extension TransactionsViewModelTests {
         let observing = Task { await model.observe() }
         defer { observing.cancel() }
         try await waitUntil { model.categories.contains { $0.id == gifts } }
-        let items = model.pickerCategories(kind: .expense, current: original.categoryID)
         var draft = TransactionDetailView.Draft(original, account: account)
-        let picker = TransactionCategoryPicker(
-            selection: .init(get: { draft.categoryID }, set: { draft.categoryID = $0 }), items: items
-        )
+        let editor = TransactionDetailView(model: model, transactionID: original.id)
+        let picker = editor.categoryPicker(for: .init(get: { draft }, set: { draft = $0 }), side: .expense)
         #expect(picker.unavailableID == removed.id)
         draft.note = "Исправлено"
         let stale = try #require(draft.applied())

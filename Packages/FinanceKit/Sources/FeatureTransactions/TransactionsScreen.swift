@@ -87,8 +87,9 @@ final class TransactionsViewModel {
         pickerCategories(kind: isExpense ? .expense : .income)
     }
 
-    /// Для спорного зачисления доступны обе стороны. Текущая категория остаётся
-    /// в списке даже после скрытия, пока пользователь сам её не поменяет.
+    /// Для спорного зачисления доступны обе стороны. В `current` передаётся выбор
+    /// черновика, чтобы показать его даже после скрытия категории или смены стороны.
+    /// Удалённых категорий в списке репозитория уже нет.
     func pickerCategories(
         kind: FinanceCategory.Kind?, current: FinanceCategory.ID? = nil
     ) -> [(category: FinanceCategory, depth: Int)] {
