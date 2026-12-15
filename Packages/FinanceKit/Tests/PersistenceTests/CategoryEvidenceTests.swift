@@ -35,6 +35,104 @@ struct CategoryEvidenceTests {
         )
     }
 
+    @Test("Снимок прежнего формата с одним MCC использует имя проведения")
+    func legacyDecisionContext() throws {
+        var posted = purchase("LUNA", category: gifts, locked: true)
+        posted.retainHoldMCC(5812)
+        var record = TransactionRecord(posted)
+        let data = Data(try #require(record.categoryEvidence).utf8)
+        var fields = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        fields["holdMerchant"] = nil
+        record.categoryEvidence = String(decoding: try JSONSerialization.data(withJSONObject: fields), as: UTF8.self)
+        #expect(record.domain == posted)
+        record.categoryID = groceries.rawValue
+        #expect(record.domain.holdDecisionSource == nil)
+    }
+
+    @Test("Запоздалая раскладка сверяет исходную операцию и оставляет независимую заметку",
+          arguments: ["знак", "тип", "сумма", "дата", "имя", "описание", "MCC", "холд", "отказ", "заметка", "отмена правки"])
+    func fillSnapshot(change: String) async throws {
+        let db = try AppDatabase.inMemory()
+        let transactions = GRDBTransactionRepository(database: db)
+        try await GRDBAccountRepository(database: db).save(card)
+        try await transactions.save([purchase("LUNA")])
+        let source = try #require(try await transactions.transactions(TransactionQuery()).first)
+        let suggested = source.applying(CategoryEvidence(categoryID: gifts, reason: .user, ruleID: CategoryRule.ID(),
+                                                         rulesVersion: nil, userConfirmed: false))
+        var actual = source
+        switch change {
+        case "знак": actual.amount = actual.amount.absolute
+        case "тип": actual.kind = .income
+        case "сумма": actual.amount.minorUnits -= 1
+        case "дата": actual.bookedAt.addTimeInterval(60)
+        case "имя": actual.merchantNormalized = "NOVA"
+        case "описание": actual.merchantRaw = "NOVA"
+        case "MCC": actual.mcc = 5812
+        case "холд": actual.isPending = true
+        case "отказ": actual.transferDeclined = true
+        case "отмена правки":
+            actual.merchantNormalized = "NOVA"
+            try await transactions.save([actual])
+            actual = source
+        default: break
+        }
+        actual.note = "Поздняя заметка"
+        try await transactions.save([actual])
+        let unchanged = change == "заметка" || change == "отмена правки"
+        let count = try await transactions.fillCategories([suggested])
+        let after = try #require(try await transactions.transactions(TransactionQuery()).first)
+        let expected = unchanged ? suggested.categoryEvidence : nil
+        #expect(count == (unchanged ? 1 : 0))
+        #expect(after.categoryEvidence == expected)
+        #expect(after.categoryID == expected?.categoryID && after.note == actual.note)
+        #expect(after.amount == actual.amount && after.kind == actual.kind)
+    }
+
+    @Test("Старое превью не заменяет решённую операцию новой строкой с тем же ID")
+    func protectedImportID() async throws {
+        let db = try AppDatabase.inMemory()
+        let transactions = GRDBTransactionRepository(database: db)
+        let imports = GRDBImportRepository(database: db)
+        try await GRDBAccountRepository(database: db).save(card)
+        var row = purchase("LU NA")
+        row.fingerprint = "h:purchase"
+        let stale = row
+        row.categoryID = gifts
+        row.categoryLocked = true
+        row.retainHoldMCC(5812, merchantRaw: "LUNA")
+        try await transactions.save([row])
+        let saved = try await transactions.transactions(TransactionQuery())
+        await #expect(throws: ImportCommitError.transactionChanged) {
+            try await imports.commitImport(accounts: [], transactions: [stale], links: [])
+        }
+        #expect(try await transactions.transactions(TransactionQuery()) == saved)
+        try await transactions.delete(row.id)
+        await #expect(throws: ImportCommitError.transactionChanged) {
+            try await imports.commitImport(accounts: [], transactions: [stale], links: [])
+        }
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+    }
+
+    @Test("Восстановление оборванной пары оставляет новое решение и исходный контекст", arguments: [false, true])
+    func repairPairWithDecision(locked: Bool) async throws {
+        let db = try AppDatabase.inMemory()
+        let transactions = GRDBTransactionRepository(database: db)
+        try await GRDBAccountRepository(database: db).save(card)
+        let evidence = CategoryEvidence(categoryID: gifts, reason: .user, ruleID: CategoryRule.ID(),
+                                        rulesVersion: nil, userConfirmed: true)
+        var chosen = purchase("LU NA").applying(evidence)
+        chosen.categoryLocked = locked
+        chosen.note = "Новое решение"
+        chosen.retainHoldMCC(5812, merchantRaw: "LUNA")
+        chosen.transferPairID = UUID()
+        try await transactions.save([chosen])
+        try await db.writer.write { db in try repairBrokenTransferPairs(in: db) }
+        let saved = try #require(try await transactions.transactions(TransactionQuery()).first)
+        #expect(saved.transferPairID == nil && saved.kind == .expense && saved.note == chosen.note)
+        #expect(saved.categoryID == gifts && saved.categoryEvidence == chosen.categoryEvidence)
+        #expect(saved.holdDecisionSource?.merchantRaw == "LUNA" && saved.historyMCC == 5812)
+    }
+
     @Test("Ошибка второй операции откатывает и правило мерчанта, и первое назначение")
     func rollbackMerchantAnswer() async throws {
         let database = try AppDatabase.inMemory()
@@ -178,7 +276,7 @@ struct CategoryEvidenceTests {
         #expect(builtIn.reason == .merchant && builtIn.rulesVersion == BuiltInRules.version)
     }
 
-    @Test("Повторное «всегда так» обновляет основание с тем же ID правила, а связь переводом его снимает")
+    @Test("Повторное «всегда так» обновляет основание, связь снимает только автоматическое назначение")
     func reapplyAndLink() async throws {
         let database = try AppDatabase.inMemory()
         let transactions = GRDBTransactionRepository(database: database)
@@ -193,10 +291,22 @@ struct CategoryEvidenceTests {
         let saved = try #require(try await transactions.transactions(TransactionQuery()).first)
         #expect(saved.categoryID == gifts && saved.categoryEvidence?.categoryID == gifts)
         #expect(saved.categoryEvidence?.ruleID == rule.id && saved.categoryEvidence?.reason == .user)
+        #expect(saved.categoryEvidence?.userConfirmed == true)
+        await #expect(throws: ImportCommitError.transactionChanged) {
+            try await imports.commitImport(
+                accounts: [], transactions: [], links: [TransferLink(transactionID: payment.id, pairID: UUID())]
+            )
+        }
+        #expect(try await transactions.transactions(TransactionQuery()) == [saved])
+
+        let auto = RuleCategorizer(rules: [changed]).apply(to: [purchase("EVROOPT")])
+        let repeated = try #require(auto.first)
+        try #require(repeated.categoryEvidence?.userConfirmed == false && repeated.categoryID == gifts)
+        try await transactions.save(auto)
         try await imports.commitImport(
-            accounts: [], transactions: [], links: [TransferLink(transactionID: payment.id, pairID: UUID())]
+            accounts: [], transactions: [], links: [TransferLink(transactionID: repeated.id, pairID: UUID())]
         )
-        let linked = try #require(try await transactions.transactions(TransactionQuery()).first)
+        let linked = try #require(try await transactions.transactions(TransactionQuery()).first { $0.id == repeated.id })
         #expect(linked.kind == .transfer && linked.categoryID == nil && linked.categoryEvidence == nil)
     }
 

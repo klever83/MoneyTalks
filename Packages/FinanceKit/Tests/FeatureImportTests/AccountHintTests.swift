@@ -23,11 +23,13 @@ extension ImportModelTests {
 
     /// Отдельный файл и непересекающийся день для каждой загрузки. Останавливаем
     /// подписки до подтверждения, чтобы проверить защиту от устаревшего превью в базе.
-    private func hintPreview(
+    func hintPreview(
         _ day: Int, digits: String? = "0042", source: ImportAccountKey.Source = .card,
-        currency: Currency = .byn, bank: BankInfo? = nil, categorizer: (any TransactionCategorizer)? = nil
+        currency: Currency = .byn, bank: BankInfo? = nil, categorizer: (any TransactionCategorizer)? = nil,
+        rows: [ParsedRow]? = nil
     ) async throws -> ImportModel {
-        let parser = hintParser(day, digits: digits, source: source, currency: currency, bank: bank)
+        var parser = hintParser(day, digits: digits, source: source, currency: currency, bank: bank)
+        if let rows { parser.rows = rows }
         let model = makeModel(parser, categorizer: categorizer)
         var accountStream = accounts.observeAccounts().makeAsyncIterator()
         var history = GRDBImportRepository(database: database).observeBatches().makeAsyncIterator()
@@ -44,7 +46,7 @@ extension ImportModelTests {
     }
 
     /// Явный выбор при импорте одной новой операции.
-    private func remember(_ model: ImportModel, on account: Account) async throws -> UUID {
+    func remember(_ model: ImportModel, on account: Account) async throws -> UUID {
         await model.setTarget(.existing(account.id))
         try #require(!model.rememberAccount && model.canRememberAccount)
         let id = try #require(model.plan?.batchID)

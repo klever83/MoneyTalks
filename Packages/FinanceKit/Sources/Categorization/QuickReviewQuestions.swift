@@ -9,7 +9,7 @@ extension QuickReview {
 
         package var id: String {
             switch self {
-            case .merchant(let group): "merchant-\(group.merchantKey ?? group.title)"
+            case .merchant(let group): "merchant-\(group.snoozeKey ?? group.title)"
             case .channel(let group): "channel-\(group.id)"
             }
         }
@@ -17,6 +17,7 @@ extension QuickReview {
 
     /// Очередь магазинов. Первые два места — по числу списаний, третье — по сумме
     /// оставшихся покупок. Свободные места снова заполняют частые магазины.
+    /// При конфликте каждый счёт и MCC имеют отдельный приоритет и срок пропуска.
     /// Возвраты не увеличивают приоритет, но остаются в исходной группе для записи правила.
     public static func queue(
         _ groups: [UncategorizedReview.Group],
@@ -26,7 +27,7 @@ extension QuickReview {
     ) -> [UncategorizedReview.Group] {
         guard limit > 0 else { return [] }
         var candidates = groups.compactMap { group -> Candidate? in
-            guard group.isExpense, case .merchant(let key) = group.id,
+            guard group.isExpense, let key = group.snoozeKey,
                   (snoozedUntil[key] ?? .distantPast) <= now else { return nil }
             // Когда покупка уже разобрана, возврат доступен в конце очереди.
             guard group.transactions.allSatisfy({ !$0.amount.isNegative || isExpense($0) }) else { return nil }

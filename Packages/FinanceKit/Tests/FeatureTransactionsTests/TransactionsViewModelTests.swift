@@ -328,6 +328,184 @@ struct TransactionsViewModelTests {
         #expect(saved.first { $0.id == payment.id }?.kind == .transfer)
     }
 
+    @Test("Анкета показывает конфликт даже без исходной выписки и сохраняет ответ отдельно")
+    func merchantConflict() async throws {
+        let first = try await cardAccount()
+        let second = Account(name: "Другой банк", kind: .card, currency: .byn, bankID: "test.b")
+        try await accounts.save(second)
+        let source = imported("LUNA", account: first)
+        let original = try #require(AlwaysRule.make(for: source, categoryID: gifts, existing: []))
+        try await rules.save(original)
+        var target = imported("LUNA", account: second)
+        target.mcc = 5812
+        try await transactions.save([target])
+        let observing = Task { await model.observe() }
+        defer { observing.cancel() }
+        try await waitUntil { model.review.count == 1 && !model.categories.isEmpty }
+        let question = try #require(model.review.quickQueue().first)
+        #expect(question.conflict?.reason == .mcc)
+        #expect(question.transactions.map(\.accountID) == [second.id])
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        let available = model.pickerCategories(isExpense: true).map(\.category)
+        #expect(Array(model.review.suggestions(for: question, categories: available).prefix(2)) == [gifts, cafes])
+        #expect(await model.review.assign(question, to: cafes, always: true))
+        try await waitUntil { model.review.count == 0 }
+        let stored = try await rules.rules()
+        #expect(stored.count == 2 && stored.contains(original))
+        let next = RuleCategorizer(rules: stored + BuiltInRules.all).apply(to: [source, target])
+        #expect(next.map(\.categoryID) == [gifts, cafes])
+    }
+
+    @Test("До уведомления базы итог и конфликт следующего счёта учитывают только что сохранённое правило")
+    func merchantConflictBeforeNotification() async throws {
+        let source = try await cardAccount()
+        let first = try await cardAccount()
+        let second = try await cardAccount()
+        let original = try #require(AlwaysRule.make(for: imported("LUNA", account: source), categoryID: gifts, existing: []))
+        try await rules.save(original)
+        var a = imported("BANK CARD PAYMENT LUNA", account: first)
+        var b = imported("LUNA", account: second)
+        a.mcc = 5812
+        b.mcc = 5812
+        try await transactions.save([a, b])
+        let before = try await transactions.transactions(TransactionQuery())
+        let review = model.review
+        let observing = Task { await review.observe() }
+        try await waitUntil { review.isLoaded }
+        observing.cancel()
+        await observing.value
+        #expect(review.merchants.count == 2 && review.merchants.allSatisfy { $0.conflict?.reason == .mcc })
+        let question = try #require(review.merchants.first { $0.transactions.first?.id == a.id })
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        #expect(await review.assign(question, to: cafes, always: true))
+        #expect(review.progress.byCurrency.first?.amountShare == 0.5 && review.count == 1)
+        let next = try #require(review.merchants.first)
+        #expect(next.transactions.map(\.id) == [b.id])
+        #expect(next.conflict?.reason == .categories)
+        #expect(Set(next.conflict?.categories ?? []) == [gifts, cafes])
+
+        // Запоздалый снимок не должен вернуть прежний вопрос или убрать новый ответ.
+        review.receive(before)
+        #expect(review.progress.byCurrency.first?.amountShare == 0.5 && review.count == 1)
+        #expect(review.merchants.first?.conflict == next.conflict)
+        let stored = try await rules.rules()
+        #expect(stored.count == 2 && stored.contains(original))
+        let reloaded = UncategorizedReview.groups(try await transactions.transactions(TransactionQuery()), rules: stored)
+        #expect(reloaded.first?.id == next.id && reloaded.first?.conflict == next.conflict)
+    }
+
+    @Test("Открытая анкета обновляет конфликт и первую подсказку, сохраняя пропуск канала и «Не знаю»")
+    func liveQuestionAfterSkips() async throws {
+        let source = try await cardAccount()
+        let first = try await cardAccount()
+        let second = try await cardAccount()
+        let original = try #require(AlwaysRule.make(for: imported("LUNA", account: source), categoryID: gifts, existing: []))
+        try await rules.save(original)
+        var a = imported("BANK CARD PAYMENT LUNA", account: first, minor: -2000)
+        var b = imported("LUNA", account: second)
+        a.mcc = 5812
+        b.mcc = 5812
+        let skipped = imported("РОМАШКА", account: first, minor: -4000)
+        try await transactions.save([imported("MOBILE BANK", account: first), skipped, a, b])
+        let before = try await transactions.transactions(TransactionQuery())
+        let suite = "QuickReviewTests-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let review = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
+        let observing = Task { await review.observe() }
+        try await waitUntil { review.isLoaded }
+        observing.cancel()
+        await observing.value
+        let session = try #require(await review.startSession())
+        #expect(session.questions.count == 4)
+        guard case .merchant(let later) = session.current else {
+            Issue.record("Первым должен быть самый крупный из одинаково частых магазинов")
+            return
+        }
+        #expect(later.transactions.first?.id == skipped.id)
+        session.skip()
+        let question = try #require(session.current)
+        guard case .merchant(let firstGroup) = question,
+              let initial = review.quickQueue().first(where: { $0.transactions.first?.id == b.id }) else {
+            Issue.record("Не получились две карточки после пропуска")
+            return
+        }
+        #expect(initial.conflict?.reason == .mcc && firstGroup.transactions.first?.id == a.id)
+        #expect(question.id != QuickReview.Question.merchant(initial).id)
+        let categories = try await GRDBCategoryRepository(database: database).categories()
+        #expect(review.suggestions(for: initial, categories: categories).first == gifts)
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        await session.answerMerchant(question.id, categoryID: cafes)
+        for delayed in [false, true] {
+            if delayed { review.receive(before) }
+            guard case .merchant(let next) = session.current else {
+                Issue.record("Потерялся вопрос по второму счёту")
+                return
+            }
+            #expect(session.index == 2 && next.transactions.map(\.id) == [b.id])
+            #expect(next.conflict?.reason == .categories)
+            #expect(review.suggestions(for: next, categories: categories).first == cafes)
+            // Запоздалый выбор и повторное касание не относятся ко второму счёту.
+            await session.answerMerchant(question.id, categoryID: gifts)
+            session.skip(question.id)
+            #expect(session.index == 2)
+        }
+        #expect(review.channels.count == 1 && review.quickQueue().count == 1)
+        session.skip()
+        #expect(session.current?.id == "channel-mobile")
+        session.skip()
+        review.receive(before)
+        #expect(session.current == nil && review.quickQueue().isEmpty)
+        #expect(try await rules.rules().count == 2)
+    }
+
+    @Test("Смена причины вопроса сохраняет его место, новые строки не входят в ответ открытой анкеты")
+    func liveQuestionMembership() async throws {
+        let first = try await cardAccount()
+        let second = try await cardAccount()
+        let channel = imported("MOBILE BANK 123", account: first)
+        var a = imported("LUNA", account: first, minor: -3000)
+        var b = imported("LUNA", account: second, minor: -2000)
+        a.mcc = 5812
+        b.mcc = 5411
+        let other = imported("РОМАШКА", account: second)
+        let review = model.review
+        review.receive([channel, a, b, other])
+        let session = QuickReviewSession(review: review, questions: QuickReview.questions(
+            merchants: review.quickQueue(), channels: review.channels, deferred: []
+        ))
+        #expect(session.questions.count == 4)
+        guard case .merchant(let initial) = session.current else {
+            Issue.record("Нет исходного вопроса LUNA")
+            return
+        }
+        #expect(initial.conflict != nil)
+        let added = imported("MOBILE BANK 456", account: second)
+        review.receive([channel, a, other, added])
+        guard case .merchant(let updated) = session.current else {
+            Issue.record("Вопрос потерялся после изменения операций")
+            return
+        }
+        #expect(updated.conflict == nil && updated.id != initial.id)
+        #expect(updated.transactions.map(\.id) == [a.id])
+        #expect(session.index == 0)
+        review.receive([channel, a, other, added, imported("LUNA", account: first)])
+        #expect(session.index == 2)
+        guard case .merchant(let last) = session.current else {
+            Issue.record("Ожидался вопрос по другому продавцу")
+            return
+        }
+        #expect(last.transactions.map(\.id) == [other.id])
+        review.receive([channel, a, added, imported("LUNA", account: first)])
+        guard case .channel(let payments) = session.current else {
+            Issue.record("Нет вопроса по каналу после изменения операций")
+            return
+        }
+        #expect(session.index == 3 && payments.transactions.map(\.id) == [channel.id])
+        review.receive([added])
+        #expect(session.current == nil)
+    }
+
     @Test("Устаревший ответ не меняет группу, не воскрешает операцию и не создаёт правило", arguments: [false, true])
     func staleAnswer(delete: Bool) async throws {
         let account = try await cardAccount()

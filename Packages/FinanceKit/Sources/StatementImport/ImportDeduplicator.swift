@@ -219,6 +219,8 @@ public enum ImportDeduplicator {
     /// В прежнем импорте хвост первой покупки попадал к следующей. Требуем обе
     /// старые строки на конкретной границе страниц. Считаем повторы после выбора
     /// описаний, иначе следующая идентичная покупка займёт чужой порядковый номер.
+    /// Если хотя бы одно из описаний обозначает канал, восстановленный отпечаток
+    /// не даёт права переносить решение с холда.
     private static func matchingFingerprints(
         _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, incomplete: Bool,
         accountHistory: [FinanceTransaction]?, initial: [String], result: inout Match,
@@ -250,9 +252,9 @@ public enum ImportDeduplicator {
             rows: rows, previousRows: previousRows, accountID: accountID, history: history,
             previous: previous, current: current, existing: existing, checkCancellation: checkCancellation
         )
-        // Подтверждённое соседство не разрешает заменить отпечаток канала.
-        // В resolve прямой дубль по-прежнему имеет приоритет над отсрочкой.
-        defer { result.uncertain.formUnion(exchange.unverifiedChannels) }
+        // Даже подтверждённое соседство не разрешает перенос по слабой паре
+        // или каналу. Прямой дубль по-прежнему имеет приоритет над отсрочкой.
+        defer { result.uncertain.formUnion(exchange.unverifiedHolds) }
         // Номер ожидающей операции мог поменяться ещё до текущей
         // выписки. Для проверки стыка нужен номер из исходной истории.
         for (index, group) in exchange.repeatKeys where rows[index].isPending {
@@ -460,10 +462,13 @@ public enum ImportDeduplicator {
         }
         for (index, key) in reserved { comparisonKeys[index] = key }
         for index in rows.indices where comparisonKeys[index] != corrected[index] {
-            // Если хотя бы одно описание обозначает банковский канал,
-            // менять имя или номер повтора нельзя. Иначе HoldMatcher принял бы
-            // реконструированный ключ за прямое совпадение и перенёс заметку.
-            if HoldMatcher.isChannel(rows[index].description) || HoldMatcher.isChannel(comparison[index].description) {
+            // Отпечаток игнорирует пробелы. В сохранённой строке название
+            // канала могло быть целым, хотя оба разбора PDF разбили слово.
+            let prior = comparisonKeys[index]
+            let opposite = rows[index].isPending ? String(prior.dropFirst()) : "p" + prior
+            if HoldMatcher.isChannel(rows[index].holdCandidate(accountID: accountID))
+                || HoldMatcher.isChannel(previousRows[index].holdCandidate(accountID: accountID))
+                || saved?[opposite].map({ HoldMatcher.isChannel($0) }) == true {
                 result.uncertain.insert(index)
                 continue
             }

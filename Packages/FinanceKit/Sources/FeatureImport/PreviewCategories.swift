@@ -1,4 +1,5 @@
 import Domain
+import Foundation
 
 /// Список для меню строится один раз на превью. Имя уже назначенной категории
 /// (например, у проведённого холда) показываем, даже если её скрыли.
@@ -20,6 +21,15 @@ struct PreviewCategories {
     func category(for transaction: FinanceTransaction) -> FinanceCategory? {
         guard let id = transaction.categoryID else { return nil }
         return all.first { $0.id == id }
+    }
+
+    /// У разового выбора и ответа «Всегда так» один признак для значка и
+    /// VoiceOver. Само срабатывание правила на другой строке ответом не является.
+    static func indicator(for transaction: FinanceTransaction) -> (symbol: String?, label: String) {
+        if transaction.hasUserCategoryDecision {
+            return ("lock.fill", String(localized: "Категория выбрана вручную"))
+        }
+        return (nil, String(localized: "Категория"))
     }
 
     func options(for kind: FinanceTransaction.Kind) -> [Item] {

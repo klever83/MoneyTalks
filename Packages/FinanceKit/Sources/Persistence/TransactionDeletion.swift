@@ -85,6 +85,14 @@ private func releasePartners(
         // Старый ID на удалённой строке не должен разорвать новую пару или стереть её историю.
         if active.count >= 2 && !active.contains(where: { removing.contains($0.id) }) { continue }
         for var partner in active where !removing.contains(partner.id) {
+            // Тип уже изменён независимо от связи. Убираем лишь старый ID:
+            // даже запись прежнего kind очищает снимок закреплённого холда в v16.
+            if partner.kind != FinanceTransaction.Kind.transfer.rawValue {
+                partner.transferPairID = nil
+                partner.updatedAt = now
+                try partner.update(db, columns: ["transferPairID", "updatedAt"])
+                continue
+            }
             // Каскад допустим только при однозначно известной второй стороне.
             let removed = group.count == 2 ? group.first { $0.id != partner.id } : nil
             if let removed, partner.isDependentSide(of: removed) {
@@ -96,6 +104,7 @@ private func releasePartners(
             partner.transferPairID = nil
             partner.updatedAt = now
             try partner.update(db, columns: ["kind", "transferPairID", "updatedAt"])
+            try partner.restoreChannel(in: db)
             if partner.deletedAt == nil { released.append(partner.domain) }
         }
         // Прежний тип нужен только до разрыва связи.

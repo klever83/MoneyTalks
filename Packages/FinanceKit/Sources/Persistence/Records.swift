@@ -183,10 +183,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
         merchantNormalized = transaction.merchantNormalized
         mcc = transaction.mcc
         categoryID = transaction.categoryID?.rawValue
-        categoryEvidence = transaction.categoryEvidence.flatMap { evidence in
-            let encoder = Self.databaseJSONEncoder(for: "categoryEvidence")
-            return (try? encoder.encode(evidence)).map { String(decoding: $0, as: UTF8.self) }
-        }
+        categoryEvidence = Self.encodeDecision(transaction)
         categoryLocked = transaction.categoryLocked
         kind = transaction.kind.rawValue
         transferPairID = transaction.transferPairID
@@ -200,6 +197,62 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
         createdAt = transaction.createdAt
         updatedAt = transaction.updatedAt
         deletedAt = transaction.deletedAt
+    }
+
+    /// Контекст хранится вместе с ответом. Прежний снимок с одним MCC
+    /// читаем с описанием проведения, не угадывая границы слов по отпечатку.
+    /// У разового закрепления может не быть основания автоматического выбора.
+    /// Канал — независимый признак исходной строки, в том числе без ответа.
+    private struct HoldDecision: Codable {
+        let holdChannel: FinanceTransaction.HoldChannel?
+        let categoryID: FinanceCategory.ID?
+        let holdMerchant: String?
+        let holdMCC: Int?
+        let evidence: CategoryEvidence?
+    }
+
+    private static func encodeDecision(_ item: FinanceTransaction) -> String? {
+        func json<T: Encodable>(_ value: T) -> String? {
+            let encoder = databaseJSONEncoder(for: "categoryEvidence")
+            return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) }
+        }
+        let source = item.holdDecisionSource
+        if source != nil || item.holdChannel != nil {
+            return json(HoldDecision(holdChannel: item.holdChannel, categoryID: item.categoryID,
+                                     holdMerchant: source?.merchantRaw, holdMCC: source?.mcc,
+                                     evidence: item.categoryEvidence))
+        }
+        return item.categoryEvidence.flatMap(json)
+    }
+
+    /// Триггер v16 очищает снимок при UPDATE полей закрепления, даже если
+    /// значения те же. При правке заметки и повторе после отката обновляем
+    /// только изменённые поля. При новом закреплении записываем снимок после
+    /// срабатывания триггера в той же транзакции.
+    func saveDecision(in db: Database) throws {
+        let clearsSnapshot = categoryLocked || categoryID == nil || kind == FinanceTransaction.Kind.transfer.rawValue
+        guard clearsSnapshot, let categoryEvidence, let old = try Self.fetchOne(db, key: id) else {
+            try save(db)
+            return
+        }
+        if old.categoryLocked == categoryLocked, old.categoryID == categoryID, old.kind == kind {
+            try updateChanges(db, from: old)
+        } else {
+            var changed = self
+            changed.categoryEvidence = nil
+            try changed.updateChanges(db, from: old)
+            try Self.filter(key: id).updateAll(db, Column("categoryEvidence").set(to: categoryEvidence))
+        }
+    }
+
+    /// Точечная смена типа или удаление категории включает триггер v16.
+    /// В той же транзакции возвращаем только канал, без снятого назначения.
+    func restoreChannel(in db: Database) throws {
+        guard categoryEvidence != nil else { return }
+        var item = domain
+        guard item.holdChannel != nil else { return }
+        item.categoryID = nil
+        try Self.filter(key: id).updateAll(db, Column("categoryEvidence").set(to: Self.encodeDecision(item)))
     }
 
     var domain: FinanceTransaction {
@@ -238,15 +291,55 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
         transaction.supersededByBatchID = supersededByBatchID
         // Дополнительные сведения из повреждённой или незнакомой копии не должны
         // мешать чтению самой операции и её категории.
-        guard let categoryEvidence,
-              let evidence = try? JSONDecoder().decode(CategoryEvidence.self, from: Data(categoryEvidence.utf8)),
-              evidence.categoryID.rawValue == categoryID else { return transaction }
-        return transaction.applying(evidence)
+        guard let categoryEvidence else { return transaction }
+        let data = Data(categoryEvidence.utf8)
+        let decoder = JSONDecoder()
+        if let evidence = try? decoder.decode(CategoryEvidence.self, from: data),
+           evidence.categoryID.rawValue == categoryID {
+            return transaction.applying(evidence)
+        }
+        guard let decision = try? decoder.decode(HoldDecision.self, from: data) else { return transaction }
+        var posted = transaction
+        posted.holdChannel = decision.holdChannel
+        guard let category = decision.categoryID, category.rawValue == categoryID else { return posted }
+        if let evidence = decision.evidence, evidence.categoryID == decision.categoryID {
+            posted = posted.applying(evidence)
+        }
+        if decision.holdMerchant != nil || decision.holdMCC != nil {
+            posted.retainHoldMCC(decision.holdMCC, merchantRaw: decision.holdMerchant)
+            // В прежнем снимке канал можно было узнать только по исходному имени.
+            if posted.holdChannel == nil, let source = posted.holdDecisionSource {
+                posted.retainChannel(from: source)
+            }
+        }
+        return posted
+    }
+}
+
+extension QueryInterfaceRequest where RowDecoder == TransactionRecord {
+    /// Массовая очистка назначений не отменяет запрет обучения на канале.
+    /// Дополнительная запись нужна только для строк с сохранённым каналом.
+    func clearingDecisions(_ db: Database, _ assignments: ColumnAssignment...) throws -> Int {
+        let cursor = try filter(Column("categoryEvidence") != nil).fetchCursor(db)
+        var channels: [TransactionRecord] = []
+        while let record = try cursor.next() {
+            if record.domain.holdChannel != nil { channels.append(record) }
+        }
+        let count = try updateAll(db, assignments)
+        for record in channels { try record.restoreChannel(in: db) }
+        return count
     }
 }
 
 struct CategoryRuleRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
     static let databaseTableName = "categoryRules"
+
+    /// Расширяем JSON условий только при явном ответе, без перезаписи прежних
+    /// правил и операций. Старые версии приложения пропустят незнакомый формат.
+    private struct ConfirmedConditions: Codable {
+        let conditions: [CategoryRule.Condition]
+        let confirmation: CategoryRule.Confirmation
+    }
 
     var id: UUID
     var conditions: String
@@ -259,7 +352,13 @@ struct CategoryRuleRecord: Codable, FetchableRecord, PersistableRecord, Sendable
 
     init(_ rule: CategoryRule, createdAt: Date, updatedAt: Date) throws {
         id = rule.id.rawValue
-        conditions = String(decoding: try JSONEncoder().encode(rule.conditions), as: UTF8.self)
+        let data: Data
+        if let confirmation = rule.confirmation {
+            data = try JSONEncoder().encode(ConfirmedConditions(conditions: rule.conditions, confirmation: confirmation))
+        } else {
+            data = try JSONEncoder().encode(rule.conditions)
+        }
+        conditions = String(decoding: data, as: UTF8.self)
         categoryID = rule.categoryID.rawValue
         priority = rule.priority
         origin = rule.origin.rawValue
@@ -271,15 +370,18 @@ struct CategoryRuleRecord: Codable, FetchableRecord, PersistableRecord, Sendable
     /// `nil`, если условия не читаются (например, записаны более новой версией приложения):
     /// такое правило пропускается, а не роняет категоризацию.
     var domain: CategoryRule? {
-        guard let decoded = try? JSONDecoder().decode([CategoryRule.Condition].self, from: Data(conditions.utf8)) else {
-            return nil
-        }
+        guard let origin = CategoryRule.Origin(rawValue: origin) else { return nil }
+        let data = Data(conditions.utf8)
+        let current = try? JSONDecoder().decode(ConfirmedConditions.self, from: data)
+        guard let decoded = current?.conditions ?? (try? JSONDecoder().decode([CategoryRule.Condition].self, from: data))
+        else { return nil }
         return CategoryRule(
             id: CategoryRule.ID(id),
             conditions: decoded,
             categoryID: FinanceCategory.ID(categoryID),
             priority: priority,
-            origin: CategoryRule.Origin(rawValue: origin) ?? .user
+            origin: origin,
+            confirmation: current?.confirmation
         )
     }
 }

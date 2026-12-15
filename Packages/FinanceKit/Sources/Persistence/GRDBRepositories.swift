@@ -116,21 +116,30 @@ public struct GRDBAccountRepository: AccountRepository {
 /// Собираем счета, на остаток которых могла повлиять запись. При переносе нужны оба
 /// счёта, а при смене категории или заметки полный пересчёт в транзакции не нужен.
 /// Один подготовленный запрос не ограничивает размер выписки числом параметров SQLite.
-private func saveTransactions(_ records: [TransactionRecord], in db: Database) throws -> Set<UUID> {
+/// При повторе импорта тот же ID допустим после отката, освободившего
+/// отпечаток. Активную или удалённую вручную строку нельзя заменить превью.
+/// Вызывающая сторона проверяет итоговые остатки в той же транзакции после
+/// всех замен холдов, когда в сумме уже нет двух версий одной покупки.
+private func saveTransactions(
+    _ records: [TransactionRecord], importing: Bool = false, in db: Database
+) throws -> Set<UUID> {
     struct Previous: Decodable, FetchableRecord {
         let accountID: UUID
         let amountMinor: Int64
         let currencyCode: String
         let active: Bool
+        let hasFingerprint: Bool
     }
     let previous = try db.cachedStatement(sql: """
-        SELECT accountID, amountMinor, currencyCode, deletedAt IS NULL AS active
+        SELECT accountID, amountMinor, currencyCode, deletedAt IS NULL AS active,
+               fingerprint IS NOT NULL AS hasFingerprint
         FROM transactions WHERE id = ?
         """)
     var affected = Set<UUID>()
     for record in records {
         let old = try Previous.fetchOne(previous, arguments: [record.id])
-        try record.save(db)
+        if importing, let old, old.active || old.hasFingerprint { throw ImportCommitError.transactionChanged }
+        try record.saveDecision(in: db)
         if let old {
             if old.accountID == record.accountID, old.amountMinor == record.amountMinor,
                old.currencyCode == record.currencyCode, old.active == (record.deletedAt == nil) { continue }
@@ -245,21 +254,24 @@ public struct GRDBTransactionRepository: TransactionRepository {
     public func fillCategories(_ transactions: [FinanceTransaction]) async throws -> Int {
         guard !transactions.isEmpty else { return 0 }
         let now = Date.now
-        let stillPending = Column("categoryID") == nil
-            && Column("categoryLocked") == false
-            && Column("kind") != FinanceTransaction.Kind.transfer.rawValue
-            && deletedAt == nil
         return try await database.write { db in
             var count = 0
-            let encoder = TransactionRecord.databaseJSONEncoder(for: "categoryEvidence")
             for transaction in transactions {
-                guard let categoryID = transaction.categoryID else { continue }
-                let evidence = try transaction.categoryEvidence.map {
-                    String(decoding: try encoder.encode($0), as: UTF8.self)
-                }
+                guard let categoryID = transaction.categoryID, !transaction.hasUserCategoryDecision,
+                      transaction.kind != .transfer, transaction.transferPairID == nil, transaction.deletedAt == nil,
+                      let current = try TransactionRecord.fetchOne(db, key: transaction.id.rawValue)?.domain
+                else { continue }
+                // Категоризатор дополняет исходную строку только категорией и
+                // основанием. Сверяем её здесь же до UPDATE. Заметка и время её
+                // правки не участвуют ни в подборе правила, ни в распознавании возврата.
+                var original = transaction
+                original.categoryID = nil
+                original.note = current.note
+                original.updatedAt = current.updatedAt
+                guard current == original else { continue }
+                let evidence = TransactionRecord(transaction).categoryEvidence
                 count += try TransactionRecord
                     .filter(key: transaction.id.rawValue)
-                    .filter(stillPending)
                     .updateAll(
                         db,
                         Column("categoryID").set(to: categoryID.rawValue),
@@ -285,7 +297,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
                 .filter(uncategorized)
                 .filter(notTransfer)
                 .filter(notDeclined)
-                .updateAll(
+                .clearingDecisions(
                     db,
                     Column("kind").set(to: FinanceTransaction.Kind.transfer.rawValue),
                     Column("updatedAt").set(to: now)
@@ -413,7 +425,7 @@ public struct GRDBCategoryRepository: CategoryRepository {
             // Операции остаются без категории и без закрепления: правила смогут подобрать новую.
             _ = try TransactionRecord
                 .filter(ids.contains(Column("categoryID")))
-                .updateAll(
+                .clearingDecisions(
                     db,
                     Column("categoryID").set(to: nil),
                     Column("categoryLocked").set(to: false),
@@ -425,16 +437,18 @@ public struct GRDBCategoryRepository: CategoryRepository {
         }
     }
 
-    private static var request: QueryInterfaceRequest<CategoryRecord> {
+    fileprivate static var request: QueryInterfaceRequest<CategoryRecord> {
         CategoryRecord
             .filter(deletedAt == nil)
             .order(Column("kind"), Column("sortOrder"))
     }
 }
 
+/// Повтор того же ответа не меняет дату решения и не вызывает лишний UPDATE.
 private func saveCategoryRule(_ rule: CategoryRule, at now: Date, in db: Database) throws {
-    let createdAt = try CategoryRuleRecord.fetchOne(db, key: rule.id.rawValue)?.createdAt ?? now
-    try CategoryRuleRecord(rule, createdAt: createdAt, updatedAt: now).save(db)
+    let previous = try CategoryRuleRecord.fetchOne(db, key: rule.id.rawValue)
+    if let previous, previous.deletedAt == nil, previous.domain == rule { return }
+    try CategoryRuleRecord(rule, createdAt: previous?.createdAt ?? now, updatedAt: now).save(db)
 }
 
 public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
@@ -445,13 +459,56 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
     }
 
     public func rules() async throws -> [CategoryRule] {
+        try await database.writer.read { db in try Self.rules(in: db) }
+    }
+
+    fileprivate static func rules(in db: Database) throws -> [CategoryRule] {
+        try CategoryRuleRecord
+            .filter(deletedAt == nil)
+            .order(Column("createdAt"))
+            .fetchAll(db)
+            .compactMap(\.domain)
+    }
+
+    /// Для готового снимка операций достаточно двух полей каталога.
+    /// Скрытие категории не меняет сторону прежнего назначения.
+    public func categoryKinds() async throws -> [FinanceCategory.ID: FinanceCategory.Kind] {
         try await database.writer.read { db in
-            try CategoryRuleRecord
-                .filter(deletedAt == nil)
-                .order(Column("createdAt"))
-                .fetchAll(db)
-                .compactMap(\.domain)
+            let rows = try Row.fetchCursor(db, sql: "SELECT id, kind FROM categories WHERE deletedAt IS NULL")
+            var kinds: [FinanceCategory.ID: FinanceCategory.Kind] = [:]
+            while let row = try rows.next() {
+                kinds[FinanceCategory.ID(row["id"])] = FinanceCategory.Kind(rawValue: row["kind"]) ?? .expense
+            }
+            return kinds
         }
+    }
+
+    /// При свёртке одинаковых строк разделяем холды, проведения и основания
+    /// назначения. Иначе автоматическая строка может скрыть личный ответ.
+    /// Проверку снимка категории и прежних ключей оставляем общей проекции истории.
+    public func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory {
+        guard !keys.isEmpty else { return MerchantHistory() }
+        return try await database.writer.read { db in try Self.merchantHistory(for: keys, in: db) }
+    }
+
+    fileprivate static func merchantHistory(for keys: Set<String>, in db: Database) throws -> MerchantHistory {
+        let rows = try Row.fetchCursor(db, sql: """
+            SELECT t.*, c.kind AS categoryKind FROM transactions t
+            JOIN categories c ON c.id = t.categoryID
+            WHERE t.deletedAt IS NULL
+              AND (t.isPending = 0 OR t.categoryLocked = 1 OR t.categoryEvidence IS NOT NULL)
+              AND t.kind != 'transfer' AND t.transferPairID IS NULL AND t.amountMinor != 0
+            GROUP BY t.merchantRaw, t.amountMinor < 0, t.mcc, t.categoryID,
+                     t.isPending, t.categoryLocked, t.categoryEvidence
+            """)
+        var history = MerchantHistory()
+        while let row = try rows.next() {
+            let item = try TransactionRecord(row: row).domain
+            let kind = FinanceCategory.Kind(rawValue: row["categoryKind"]) ?? .expense
+            let side = MerchantHistory.side(of: item, categoryKind: kind)
+            history.record(item, key: RuleMerchantKey(item), side: side, matching: keys)
+        }
+        return history
     }
 
     public func save(_ rule: CategoryRule) async throws {
@@ -519,6 +576,16 @@ public struct GRDBImportRepository: ImportRepository {
                 let activeCount = try CategoryRecord.filter(keys: categoryIDs).filter(deletedAt == nil).fetchCount(db)
                 guard activeCount == categoryIDs.count else { throw ImportCommitError.categoryDeleted }
             }
+            // Наблюдение за справочником не видит решения на другом счёте.
+            // Проверяем правила и историю в той же транзакции до первой записи.
+            if let check = snapshot?.categoryCheck {
+                let rules = try GRDBCategoryRuleRepository.rules(in: db)
+                let catalog = try GRDBCategoryRepository.request.fetchAll(db).map(\.domain)
+                let valid = try check(transactions, rules, catalog) { keys in
+                    try GRDBCategoryRuleRepository.merchantHistory(for: keys, in: db)
+                }
+                guard valid else { throw ImportCommitError.categoriesChanged }
+            }
             // Существующий счёт, которому выписка меняет остаток, обновляем точечно
             // после вставки партии: владелец остатка ссылается на неё внешним ключом.
             let balanceBatch = batchRecord?.previousOpeningBalanceMinor == nil ? nil : batchRecord
@@ -541,9 +608,13 @@ public struct GRDBImportRepository: ImportRepository {
             if let balanceBatch {
                 try balanceBatch.applyOpeningBalance(from: accountRecords, in: db)
             }
-            var affected = try saveTransactions(transactionRecords, in: db)
+            var affected = try saveTransactions(transactionRecords, importing: true, in: db)
             affected.formUnion(accountRecords.map(\.id))
             for link in links {
+                // Проверяем актуальную строку внутри той же транзакции. Признак
+                // прямого ответа может лежать и во вложенном снимке холда.
+                guard let current = try TransactionRecord.fetchOne(db, key: link.transactionID.rawValue),
+                      current.domain.canLinkAutomatically else { throw ImportCommitError.transactionChanged }
                 if let batch {
                     // Если это уже был отдельный перевод, откат должен вернуть именно этот тип.
                     try db.execute(sql: """
@@ -553,7 +624,6 @@ public struct GRDBImportRepository: ImportRepository {
                 }
                 let changed = try TransactionRecord
                     .filter(key: link.transactionID.rawValue)
-                    .filter(deletedAt == nil && Column("transferPairID") == nil && Column("categoryLocked") == false)
                     .updateAll(
                         db,
                         Column("kind").set(to: FinanceTransaction.Kind.transfer.rawValue),
@@ -562,6 +632,7 @@ public struct GRDBImportRepository: ImportRepository {
                         Column("updatedAt").set(to: now)
                     )
                 guard changed == 1 else { throw ImportCommitError.transactionChanged }
+                try current.restoreChannel(in: db)
             }
             for id in supersededHolds {
                 let hold = TransactionRecord.filter(key: id.rawValue)

@@ -112,8 +112,24 @@ struct QuickReviewChannelCard: View {
                 .buttonStyle(.bordered)
                 .disabled(marked == nil)
             }
-            Button("Пропустить") { session.skip() }
+            Button("Пропустить") { session.skip(questionID) }
                 .foregroundStyle(.secondary)
+        }
+        .onChange(of: channel.transactions) { previous, current in
+            // Состав канала мог сократиться, пока открыто подтверждение.
+            // Не отправляем старую сумму и сохраняем выбор по неизменным строкам.
+            let live = Set(current)
+            let changed = Set(previous.filter { !live.contains($0) }.map(\.id))
+            guard !changed.isEmpty else { return }
+            selected.subtract(changed)
+            answers = answers.filter { !changed.contains($0.key) }
+            if let confirmation, !changed.isDisjoint(with: confirmation.answers.keys) {
+                self.confirmation = nil
+            }
+            if pickingCategory {
+                picked = nil
+                pickingCategory = false
+            }
         }
         .sheet(isPresented: $pickingCategory, onDismiss: {
             guard let categoryID = picked else { return }

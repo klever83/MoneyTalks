@@ -52,6 +52,9 @@ private struct Score {
 private struct BankScores {
     let banks: [String: Score]
 
+    /// Ошибки считаются по назначениям, без отказов и усреднения по банкам.
+    var errors: Int { banks.values.reduce(0) { $0 + $1.assigned - $1.correct } }
+
     init(_ samples: [CategorySample]) {
         banks = Dictionary(grouping: samples, by: \.bank).mapValues { rows in
             rows.reduce(into: Score()) { $0.add($1) }
@@ -94,7 +97,9 @@ func categoryReport(_ samples: [CategorySample], set: MerchantSet, includeMCC: B
             let rows = stage.filter { $0.amount.currency == currency }
             let scores = BankScores(rows)
             let count = scores.banks.values.reduce(0) { $0 + $1.count }
-            lines.append("\(after ? "После" : "До") анкеты, \(currency.code), строк \(rows.count), расходов \(count)")
+            let assigned = scores.banks.values.reduce(0) { $0 + $1.assigned }
+            lines.append("\(after ? "После" : "До") анкеты, \(currency.code), строк \(rows.count), расходов \(count), "
+                         + "назначено \(assigned), ошибок \(scores.errors)")
             lines += scores.report()
         }
     }
@@ -114,6 +119,7 @@ extension CategoryImportTests {
             sample("B", -50, "cafes"),
         ])
         #expect(scores.banks["A"]?.count == 4)
+        #expect(scores.errors == 1)
         #expect(scores.mean(\.precision) == Decimal(75) / 100)
         #expect(scores.mean(\.coverage) == Decimal(75) / 100)
         #expect(scores.mean(\.amountCoverage) == Decimal(60) / 100)

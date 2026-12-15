@@ -11,12 +11,12 @@
         }
       }
     },
-    "Вернёмся к этому магазину через 30 дней.": {
+    "Вернёмся к этому вопросу через 30 дней.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "We’ll ask about this store again in 30 days."
+            "value": "We’ll ask this question again in 30 days."
           }
         }
       }
@@ -41,12 +41,12 @@
         }
       }
     },
-    "До пяти вопросов. Категории магазинов запомнятся для следующих выписок. Для платежей через банк отметь нужные операции. Всё остаётся на телефоне.": {
+    "До пяти вопросов. Запомним категории магазинов и переспросим, если данные банков расходятся. Для платежей через банк отметь нужные операции. Всё остаётся на телефоне.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Up to five questions. Store categories will carry over to future statements. For bank payments, select the transactions you want to review. Everything stays on your phone."
+            "value": "Up to five questions. We’ll remember store categories and ask again if the banks provide conflicting information. For bank payments, select the transactions you want to review. Everything stays on your phone."
           }
         }
       }
@@ -548,22 +548,82 @@
         }
       }
     },
-    "Расходы и возвраты на всех счетах. Подходящих операций в истории: %lld.": {
+    "Нужен выбор категории": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Expenses and refunds across all accounts. Matching past transactions: %lld."
+            "value": "Choose a category"
           }
         }
       }
     },
-    "Поступления без возвратов на всех счетах. Подходящих операций в истории: %lld.": {
+    "В правиле — «%@». MCC %@ указывает на «%@». Выбери категорию для этого счёта.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Incoming payments excluding refunds across all accounts. Matching past transactions: %lld."
+            "value": "Your rule says “%@”. MCC %@ suggests “%@”. Choose a category for this account."
+          }
+        }
+      }
+    },
+    "Не удалось подтвердить категорию по коду продавца (MCC). Выбери категорию для этого счёта.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The merchant code (MCC) could not confirm the category. Choose a category for this account."
+          }
+        }
+      }
+    },
+    "У этого продавца встречаются разные категории. Выбери подходящую для этого счёта.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This merchant has different categories. Choose one for this account."
+          }
+        }
+      }
+    },
+    "Изменился способ распознавания названия. Подтверди категорию для этого счёта.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Merchant name matching has changed. Confirm a category for this account."
+          }
+        }
+      }
+    },
+    "По названию нельзя точно определить продавца. Выбор касается только этой операции.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The name is too vague to identify the merchant. Your choice applies only to this transaction."
+          }
+        }
+      }
+    },
+    "Расходы и возвраты. На других счетах правило действует при совпадении продавца и отсутствии противоречий. Подходящих операций в истории — %lld.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expenses and refunds. On other accounts, the rule applies when the merchant matches and there are no conflicts. Matching past transactions: %lld."
+          }
+        }
+      }
+    },
+    "Поступления без возвратов. На других счетах правило действует при совпадении отправителя и отсутствии противоречий. Подходящих операций в истории — %lld.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Incoming payments excluding refunds. On other accounts, the rule applies when the sender matches and there are no conflicts. Matching past transactions: %lld."
           }
         }
       }
@@ -1168,6 +1228,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "This file format is not supported."
+          }
+        }
+      }
+    },
+    "Категории в превью изменились. Проверьте операции и подтвердите импорт ещё раз.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Categories in the preview have changed. Review the transactions and confirm the import again."
           }
         }
       }
@@ -2082,6 +2152,16 @@
         }
       }
     },
+    "Отложены операции с неоднозначным совпадением (%lld). Сверьте их с холдами на счёте перед повторным импортом.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transactions with uncertain matches were deferred (%lld). Check them against pending transactions on the account before importing again."
+          }
+        }
+      }
+    },
     "Отложены операции, похожие на сохранённые холды (%lld). Импортируйте полную выписку без ошибок.": {
       "localizations": {
         "en": {
@@ -2868,16 +2948,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Categorize your spending"
-          }
-        }
-      }
-    },
-    "Банк не пишет, что это за места. Ответь один раз про каждое, дальше MoneyTalks будет раскладывать их сам. Всё остаётся на телефоне.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Choose a category for each merchant. MoneyTalks will remember it for future transactions with that merchant. Your data stays on this device."
           }
         }
       }

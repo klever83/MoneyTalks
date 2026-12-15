@@ -41,21 +41,14 @@ public enum OwnTransfers {
         if let mcc = transaction.mcc, !transferMCC.contains(mcc) { return false }
         let text = transaction.merchantRaw.lowercased()
         // Комиссия за перевод — расход, а не сам перевод.
-        if text.contains("комисс") || text.contains("плата за") { return false }
-        return phrases.contains { text.contains($0) }
+        return phrases.contains { text.contains($0) } && !BankOperation.isFee(text)
     }
 
     /// Операция, которую стоит отметить переводом без пары: не связана, не перевод, категорию
     /// пользователь не выбирал и не убирал, «Это не перевод» не нажимал, не удалена и не холд.
     public static func shouldMark(_ transaction: FinanceTransaction) -> Bool {
-        transaction.deletedAt == nil
-            && !transaction.isPending
-            && transaction.transferPairID == nil
-            && !transaction.transferDeclined
-            && transaction.kind != .transfer
-            && transaction.categoryID == nil
-            && !transaction.categoryLocked
-            && matches(transaction)
+        transaction.canLinkAutomatically && transaction.kind != .transfer
+            && transaction.categoryID == nil && matches(transaction)
     }
 
     /// Подходящая операция становится переводом без пары, остальные возвращаются как есть.

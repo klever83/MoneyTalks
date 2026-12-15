@@ -97,6 +97,79 @@ struct HoldMatcherTests {
         #expect(!HoldMatcher.matches(hold: transaction(-500, "", pending: true), posted: transaction(-500, "")))
     }
 
+    @Test("При изменении границ слов или типа операции для переноса ответа нужен точный отпечаток", arguments: [
+        ("LUNA", "LU NA"), ("AT M LUNA", "ATM LUNA"), ("ATM LUNA", "ATM LUNA"),
+        ("P2 P LUNA", "P2P LUNA"), ("Оплатакартой INTERNET 123", "Оплата картой INTERNET 123"),
+    ])
+    func uncertainDecision(before: String, after: String) {
+        var hold = transaction(-700, before, pending: true, fingerprint: "ph:one")
+        hold.mcc = 5812
+        hold.categoryLocked = true
+        hold.categoryID = FinanceCategory.ID()
+        hold.note = "Только эта покупка"
+        var next = transaction(-700, after, days: 1, fingerprint: "h:two")
+        #expect(HoldMatcher.sameDetails(hold: hold, posted: next))
+        #expect(!HoldMatcher.matches(hold: hold, posted: next))
+        next.fingerprint = nil
+        let plan = HoldMatcher.resolve(new: [next], existing: [hold], statementFingerprints: [], period: nil)
+        #expect(plan.replaced.isEmpty)
+        plan.applyDecisions(to: &next)
+        #expect(next.categoryID == nil && next.note.isEmpty && next.holdDecisionSource == nil)
+
+        var exact = transaction(-700, after, fingerprint: "h:one")
+        #expect(HoldMatcher.matches(hold: hold, posted: exact))
+        exact.mcc = 9999
+        #expect(!HoldMatcher.matches(hold: hold, posted: exact))
+        exact.mcc = nil
+        exact.accountID = Account.ID()
+        #expect(!HoldMatcher.matches(hold: hold, posted: exact))
+    }
+
+    @Test("Результат сверки не заменяет более позднюю категорию и заметку проведения")
+    func independentDecision() throws {
+        var hold = transaction(-700, " LUNA ", pending: true)
+        hold.mcc = 5812
+        hold.categoryLocked = true
+        hold.categoryID = FinanceCategory.ID()
+        hold.note = "Заметка холда"
+        var posted = transaction(-700, "lUna", days: 1)
+        let plan = HoldMatcher.resolve(new: [posted], existing: [hold], statementFingerprints: [], period: nil)
+        try #require(plan.replaced[posted.id] == hold)
+        posted.note = "Новая заметка"
+        var chosen = posted.applying(CategoryEvidence(
+            categoryID: FinanceCategory.ID(), reason: .user, ruleID: CategoryRule.ID(),
+            rulesVersion: nil, userConfirmed: true
+        ))
+        let original = chosen
+        plan.applyDecisions(to: &chosen)
+        #expect(chosen == original)
+        plan.applyDecisions(to: &posted)
+        #expect(posted.categoryID == hold.categoryID && posted.note == original.note)
+    }
+
+    @Test("Утрата разделителя в проведении не разрешает обучение на канале", arguments: [false, true])
+    func holdWasChannel(confirmed: Bool) throws {
+        var hold = transaction(-700, "Оплата картой INTERNET 123", pending: true, fingerprint: "ph:exact")
+        if confirmed {
+            hold.categoryID = FinanceCategory.ID()
+            hold.categoryLocked = true
+        }
+        var posted = transaction(-700, "Оплатакартой INTERNET 123", fingerprint: "h:exact")
+        try #require(HoldMatcher.isChannel(hold) && !HoldMatcher.isChannel(posted))
+        let plan = HoldMatcher.resolve(new: [posted], existing: [hold], statementFingerprints: [], period: nil)
+        plan.applyDecisions(to: &posted)
+        #expect(posted.categoryID == hold.categoryID && posted.categoryLocked == confirmed)
+        #expect(HoldMatcher.isChannel(posted) && RuleMerchantKey(posted) == nil)
+        // В старой выписке буквальное имя совпадает уже с проведением.
+        // Подтверждённое исходное описание всё ещё запрещает неточную пару.
+        let other = transaction(-700, posted.merchantRaw, days: -1, pending: true, fingerprint: "ph:other")
+        let older = HoldMatcher.resolve(new: [other], existing: [posted], statementFingerprints: [], period: nil)
+        #expect(older.alreadyPosted.isEmpty)
+        posted.categoryID = nil
+        #expect(posted.holdDecisionSource == nil && HoldMatcher.isChannel(posted))
+        #expect(RuleMerchantKey(posted) == nil)
+    }
+
     @Test("Равнозначные кандидаты не зависят от порядка строк")
     func ambiguous() {
         let a = transaction(-500, "SHOP", pending: true)
@@ -120,16 +193,31 @@ struct HoldMatcherTests {
         #expect(result.replaced == [first.id: a, second.id: b])
     }
 
+    @Test("Название банка и заголовок оплаты картой сами по себе не означают платёжный канал",
+          arguments: ["LUNA BANK", "BANK CARD PAYMENT LUNA", "Retail KAZ ALMATY BANK CARD PAYMENT LUNA"])
+    func merchantIsNotChannel(_ name: String) {
+        let item = transaction(-700, name)
+        #expect(!HoldMatcher.isChannel(item))
+        #expect(!HoldMatcher.isChannel(item, key: MerchantNormalizer.key(name)))
+    }
+
     @Test("MCC наличных не заменяет точный отпечаток канала в обоих порядках импорта",
-          arguments: ["MOBILE BANK", "INTERNET BANK", "SMS BANK", "Мобильный банк", MerchantNormalizer.bsbDescription],
-          [6010, 6011])
+          arguments: [
+              "MOBILE BANK", "INTERNET BANK", "SMS BANK", "Мобильный банк", MerchantNormalizer.bsbDescription,
+              "MOBILEBANK", "Оплата через INTERNET BANK 123", "Оплата банковской картой INTERNET 123",
+              MerchantNormalizer.bsbDescription + " SMS BANK 321", "Оплата через МОБИЛЬНЫЙ БАНК 456",
+              "Retail KAZ ALMATY Оплата банковской картой INTERNET 123", "Retail GEO TBILISI Оплата картой SMS 456",
+          ], [6010, 6011])
     func channelCashMCC(_ name: String, _ mcc: Int) {
         var hold = transaction(-700, name, pending: true, fingerprint: "ph:hold")
         hold.mcc = mcc
         hold.confirmOwnTransfer()
+        #expect(HoldMatcher.isChannel(hold))
+        #expect(HoldMatcher.isChannel(hold, key: MerchantNormalizer.key(name)))
         var neighbor = transaction(-700, name, days: 1, fingerprint: "h:other")
         for code in [nil, mcc] {
             neighbor.mcc = code
+            #expect(HoldMatcher.isChannel(neighbor))
             let newer = HoldMatcher.resolve(
                 new: [neighbor], existing: [hold], statementFingerprints: ["h:other"], period: nil
             )
@@ -157,14 +245,76 @@ struct HoldMatcherTests {
         #expect(!HoldMatcher.matches(hold: hold, posted: exact))
     }
 
-    @Test("Канал только в одном из описаний требует отпечатка даже при разнице в один пробел")
-    func channelWhitespace() {
-        var compact = transaction(-700, "MOBILEBANK", pending: true)
+    @Test("Канал в любом из описаний требует отпечатка даже при разнице в один пробел", arguments: [
+        ("MOBILEBANK", "MOBILE BANK"),
+        ("Оплатакартой INTERNET 123", "Оплата картой INTERNET 123"),
+        ("Комиссия: Оплатакартой SMS 123", "Комиссия: Оплата картой SMS 123"),
+    ])
+    func channelWhitespace(joined: String, spaced: String) {
+        var compact = transaction(-700, joined, pending: true)
         compact.mcc = 6011
-        #expect(!HoldMatcher.matches(hold: compact, posted: transaction(-700, "MOBILE BANK", days: 1)))
-        var channel = transaction(-700, "MOBILE BANK", pending: true)
+        #expect(!HoldMatcher.matches(hold: compact, posted: transaction(-700, spaced, days: 1)))
+        var channel = transaction(-700, spaced, pending: true)
         channel.mcc = 6011
-        #expect(!HoldMatcher.matches(hold: channel, posted: transaction(-700, "MOBILEBANK", days: 1)))
+        #expect(!HoldMatcher.matches(hold: channel, posted: transaction(-700, joined, days: 1)))
+    }
+
+    @Test("Комиссия за канал требует исходного отпечатка даже при совпадающих реквизитах", arguments: [
+        "Комиссия: MOBILE BANK", "Комиссия за INTERNET BANK 456", "Оплата комиссии за МОБИЛЬНЫЙ БАНК",
+        "Fee: MOBILE BANK", "Commission: INTERNET BANK", "Комиссия: BANK CARD PAYMENT KAZ ALMATY INTERNET 123",
+        "Fee: Оплата картой GEO TBILISI SMS 123", "Commission: KAZ ALMATY INTERNET 123",
+        "Retail KAZ ALMATY Commission: SMS 123", "Оплата картой Fee: INTERNET 123",
+        "BANK CARD PAYMENT GEO TBILISI Комиссия: SMS 456", "Оплата комиссии: KAZ ALMATY INTERNET 123",
+        "Комиссия: Оплата картой GEO TBILISI SMS 123", "Commission: MOB ILE BANK",
+        "Оплата комиссии за — GEO TBILISI SMS 123", "Commission: MOBILE BANK P2P NO FEE",
+    ], [-700, 700] as [Int64])
+    func feeChannel(_ name: String, amount: Int64) {
+        for code: Int? in [nil, 5812, 6011] {
+            var hold = transaction(amount, name, pending: true, fingerprint: "ph:hold")
+            hold.note = "Только для выбранной комиссии"
+            hold.mcc = code
+            let other = transaction(amount, name, days: 1, fingerprint: "h:next")
+            #expect(CashWithdrawals.isFee(name))
+            #expect(HoldMatcher.isChannel(hold))
+            #expect(HoldMatcher.isChannel(hold, key: MerchantNormalizer.key(name)))
+            #expect(HoldMatcher.sameDetails(hold: hold, posted: other))
+            #expect(!HoldMatcher.matches(hold: hold, posted: other))
+            let forward = HoldMatcher.resolve(new: [other], existing: [hold], statementFingerprints: [], period: nil)
+            let reverse = HoldMatcher.resolve(new: [hold], existing: [other], statementFingerprints: [], period: nil)
+            let partial = HoldMatcher.resolve(
+                new: [other], existing: [hold], statementFingerprints: [], period: nil, incomplete: true
+            )
+            #expect(forward.replaced.isEmpty && reverse.alreadyPosted.isEmpty && partial.deferred.isEmpty)
+            var exact = transaction(amount, name, fingerprint: "h:hold")
+            let matched = HoldMatcher.resolve(new: [exact], existing: [hold], statementFingerprints: [], period: nil)
+            matched.applyDecisions(to: &exact)
+            #expect(exact.note == hold.note)
+            if code != nil {
+                exact.mcc = 5411
+                #expect(!HoldMatcher.matches(hold: hold, posted: exact))
+            }
+        }
+    }
+
+    @Test("Комиссия за услугу конкретного банка сама по себе не означает платёжный канал",
+          arguments: ["Комиссия: БАНК NOVA", "Fee: LUNA BANK", "Commission: NOVA INTERNET"])
+    func feeForMerchant(_ name: String) {
+        let hold = transaction(-700, name, pending: true)
+        #expect(!HoldMatcher.isChannel(hold))
+        #expect(HoldMatcher.matches(hold: hold, posted: transaction(-700, name, days: 1)))
+    }
+
+    @Test("Пометка об отсутствии комиссии не мешает узнать канал и перевод на свою карту",
+          arguments: ["NO FEE", "NO   FEE:", "No Commission:", "NO   COMMISSION :"])
+    func channelWithoutFee(_ marker: String) {
+        let name = "\(marker) MOBILE BANK перевод на свою карту"
+        let debit = transaction(-700, name)
+        var credit = transaction(700, "Перевод между своими счетами")
+        credit.accountID = Account.ID()
+        #expect(!CashWithdrawals.isFee(name) && !RuleMerchantDescription(debit).isSeparateFee)
+        #expect(OwnTransfers.matches(debit))
+        #expect(TransferMatcher.pairs(in: [debit, credit]).count == 1)
+        #expect(HoldMatcher.isChannel(debit))
     }
 
     @Test("Снятие без ключа магазина сопоставляется по MCC или по признаку банкомата в описании")

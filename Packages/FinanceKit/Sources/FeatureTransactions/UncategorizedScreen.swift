@@ -19,7 +19,10 @@ final class UncategorizedViewModel {
     private(set) var isLoaded = false
     /// Последний полный снимок подписки. Для доли трат нужны и уже разобранные покупки.
     @ObservationIgnored private var observed: [FinanceTransaction] = []
-    private typealias Answer = (original: FinanceTransaction, saved: FinanceTransaction)
+    /// Правила и стороны категорий для пересчёта по последнему снимку без повторного чтения базы.
+    @ObservationIgnored private var observedRules: [CategoryRule.ID: CategoryRule] = [:]
+    @ObservationIgnored private var categoryKinds: [FinanceCategory.ID: FinanceCategory.Kind] = [:]
+    private typealias Answer = (original: FinanceTransaction, saved: FinanceTransaction, rule: CategoryRule?)
     /// Подтверждённые базой ответы, для которых подписка пока возвращает исходные строки.
     @ObservationIgnored private var confirmed: [FinanceTransaction.ID: Answer] = [:]
     /// Подсказки по тому же мерчанту из других банков: собираются один раз на изменение операций,
@@ -39,24 +42,24 @@ final class UncategorizedViewModel {
         self.defaults = defaults
     }
 
-    /// Мерчанты, отложенные кнопкой «Не знаю»: ключ → до какого момента не спрашивать.
+    /// Сроки пропусков по ключу магазина или отдельного вопроса по счёту и MCC.
     var snoozedUntil: [String: Date] {
         (defaults.dictionary(forKey: Self.snoozeKey) as? [String: Double] ?? [:])
             .mapValues(Date.init(timeIntervalSince1970:))
     }
 
-    /// Очередь анкеты на сейчас: экран анкеты берёт её снимок при открытии.
+    /// При открытии анкеты определяет порядок вопросов с учётом «Не знаю».
+    /// Дальше экран находит актуальную группу в полном списке по операциям.
     func quickQueue(now: Date = .now) -> [UncategorizedReview.Group] {
         QuickReview.queue(groups, snoozedUntil: snoozedUntil, now: now)
     }
 
     /// После импорта подписка может ещё показывать предыдущую выписку. Для новой
-    /// сессии берём свежую историю целиком, включая операции за пределами ленты.
+    /// сессии нужны и операции за пределами ленты, и правила без исходных покупок.
     func startSession(now: Date = .now) async -> QuickReviewSession? {
         do {
             let items = try await transactionRepository.transactions(TransactionQuery())
-            try Task.checkCancellation()
-            if !isLoaded || !confirmed.isEmpty || items != observed { receive(items) }
+            try await receiveWithRules(items)
             let questions = QuickReview.questions(
                 merchants: quickQueue(now: now), channels: channels,
                 deferred: defaults.stringArray(forKey: Self.deferredKey) ?? []
@@ -65,7 +68,7 @@ final class UncategorizedViewModel {
         } catch is CancellationError {
             return nil
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось загрузить операции.")
             return nil
         }
     }
@@ -83,13 +86,15 @@ final class UncategorizedViewModel {
         suggestionIndex.sides.side(of: transaction)
     }
 
+    /// Возвращает варианты из текущего снимка с учётом видимости категорий.
     func suggestions(for group: UncategorizedReview.Group, categories: [FinanceCategory]) -> [FinanceCategory.ID] {
         QuickReview.suggestions(for: group, index: suggestionIndex, categories: categories)
     }
 
-    /// «Не знаю»: мерчант не попадёт в анкету 30 дней. Просроченные отметки заодно чистятся.
+    /// «Не знаю» откладывает вопрос на 30 дней. При конфликте остальные счета
+    /// и коды того же магазина остаются в очереди. Просроченные отметки удаляем.
     func snooze(_ group: UncategorizedReview.Group, now: Date = .now) {
-        guard case .merchant(let key) = group.id else { return }
+        guard let key = group.snoozeKey else { return }
         var stored = (defaults.dictionary(forKey: Self.snoozeKey) as? [String: Double] ?? [:])
             .filter { $0.value > now.timeIntervalSince1970 }
         stored[key] = now.addingTimeInterval(QuickReview.snoozeInterval).timeIntervalSince1970
@@ -134,7 +139,7 @@ final class UncategorizedViewModel {
         do {
             try await transactionRepository.saveReview(transactions, replacing: originals, rule: rule, checking: dependencies)
             for (original, saved) in zip(originals, transactions) {
-                confirmed[original.id] = (original, saved)
+                confirmed[original.id] = (original, saved, rule)
             }
             refresh(afterSave: true)
             return true
@@ -152,14 +157,32 @@ final class UncategorizedViewModel {
     var merchants: [UncategorizedReview.Group] { groups.filter(\.canCreateRule) }
     var singles: [UncategorizedReview.Group] { groups.filter { !$0.canCreateRule } }
 
+    /// Проверяем конфликты по сохранённым правилам, даже если исходную
+    /// выписку откатили. Индекс истории один на весь снимок операций.
     func observe() async {
         do {
             for try await items in transactionRepository.observeTransactions(TransactionQuery()) {
-                receive(items)
+                try await receiveWithRules(items)
             }
+        } catch is CancellationError {
+            return
         } catch {
             errorMessage = String(localized: "Не удалось загрузить операции.")
         }
+    }
+
+    /// Правило может измениться без изменения самих операций. При повторном
+    /// открытии используем прежний индекс только при совпадении всех трёх наборов.
+    private func receiveWithRules(_ items: [FinanceTransaction]) async throws {
+        let kinds = try await ruleRepository.categoryKinds()
+        let rules = try await ruleRepository.rules()
+        try Task.checkCancellation()
+        let byID = Dictionary(uniqueKeysWithValues: rules.map { ($0.id, $0) })
+        guard !isLoaded || !confirmed.isEmpty || items != observed
+                || categoryKinds != kinds || observedRules != byID else { return }
+        categoryKinds = kinds
+        observedRules = byID
+        receive(items)
     }
 
     /// Принимает полный снимок из подписки, включая операции с категорией.
@@ -171,27 +194,32 @@ final class UncategorizedViewModel {
 
     /// Применяет ответ только к точной копии исходной строки. Следующая правка, отмена
     /// перевода или удаление из базы имеют приоритет над уже показанным ответом.
+    /// До уведомления о записи учитываем также сохранённое правило. Иначе следующая
+    /// карточка могла бы потерять конфликт с решением для другого счёта.
     private func refresh(afterSave: Bool = false) {
         var items = observed
+        var rules = observedRules
         if !confirmed.isEmpty {
             var pending: [FinanceTransaction.ID: Answer] = [:]
             for index in items.indices {
                 let item = items[index]
                 guard let answer = confirmed[item.id], item == answer.original else { continue }
                 items[index] = answer.saved
+                if let rule = answer.rule { rules[rule.id] = rule }
                 pending[item.id] = answer
             }
             confirmed = pending
         }
         // Если подписка опередила возврат из saveReview, итог уже пересчитан.
         if afterSave && confirmed.isEmpty { return }
-        suggestionIndex = QuickReview.SuggestionIndex(items)
-        groups = UncategorizedReview.groups(items)
+        suggestionIndex = QuickReview.SuggestionIndex(items, categoryKinds: categoryKinds)
+        groups = UncategorizedReview.groups(items, rules: Array(rules.values), index: suggestionIndex)
         channels = QuickReview.channelGroups(items)
         progress = QuickReview.Progress(items, sides: suggestionIndex.sides)
     }
 
     /// Сохраняет ответ по группе и обновляет итог до перехода к следующей карточке.
+    /// При конфликте другие счета и MCC останутся отдельными вопросами, даже если название совпало.
     @discardableResult
     func assign(_ group: UncategorizedReview.Group, to categoryID: FinanceCategory.ID, always: Bool) async -> Bool {
         do {
@@ -263,7 +291,7 @@ struct UncategorizedScreen: View {
         }
         .sheet(item: $selected) { group in
             let side = group.transactions.first.flatMap { review.side(of: $0) }
-            AssignCategorySheet(group: group, categories: model.pickerCategories(kind: side)) { categoryID, always in
+            AssignCategorySheet(group: group, model: model, categories: model.pickerCategories(kind: side)) { categoryID, always in
                 Task { await review.assign(group, to: categoryID, always: always) }
             }
         }
@@ -277,7 +305,7 @@ struct UncategorizedScreen: View {
 private struct UncategorizedGroupRow: View {
     let group: UncategorizedReview.Group
 
-    private var detail: Text {
+    private var summary: Text {
         if group.transactions.count == 1, let transaction = group.transactions.first {
             Text(transaction.bookedAt, format: .dateTime.day().month().year())
         } else {
@@ -285,8 +313,21 @@ private struct UncategorizedGroupRow: View {
         }
     }
 
+    /// FinanceRow скрывает значок от VoiceOver. Причина выбора остаётся
+    /// в подписи вместе с датой одиночной операции или размером группы.
+    private var detail: Text {
+        if group.conflict != nil {
+            Text("\(Text("Нужен выбор категории")) · \(summary)")
+        } else {
+            summary
+        }
+    }
+
     var body: some View {
-        FinanceRow(title: Text(group.title), detail: detail) {
+        FinanceRow(
+            title: Text(group.title), detail: detail,
+            symbol: group.conflict == nil ? nil : "questionmark.circle"
+        ) {
             ForEach(group.currencyTotals, id: \.currency) { total in
                 if let money = total.money {
                     MoneyText(money)
@@ -298,19 +339,82 @@ private struct UncategorizedGroupRow: View {
     }
 }
 
+/// Одинаковое объяснение в анкете и полном разборе. Показываем счёт и MCC
+/// текущих операций, чтобы человек мог отличить их от прежнего решения.
+struct MerchantConflictNotice: View {
+    let group: UncategorizedReview.Group
+    let model: TransactionsViewModel
+    let conflict: MerchantConflict
+
+    /// Скрытые категории не предлагаем даже в пояснении к прежнему правилу.
+    private var alternatives: [String] {
+        let visible = FinanceCategory.visible(model.categories)
+        return conflict.categories.compactMap { id in visible.first { $0.id == id }?.displayName }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            let names = conflict.reason == .mcc ? alternatives : []
+            // Если категория кода неизвестна или скрыта, в пояснении нет MCC.
+            // Для различения вопросов одного счёта показываем его отдельной строкой.
+            let explainedCode = names.count == 2 ? conflict.conflictingMCC : nil
+            switch conflict.reason {
+            case .mcc:
+                if let code = explainedCode {
+                    Text("В правиле — «\(names[0])». MCC \(String(code)) указывает на «\(names[1])». Выбери категорию для этого счёта.")
+                } else {
+                    Text("Не удалось подтвердить категорию по коду продавца (MCC). Выбери категорию для этого счёта.")
+                }
+            case .categories:
+                Text("У этого продавца встречаются разные категории. Выбери подходящую для этого счёта.")
+            case .ruleScope:
+                // Категория у счетов одна. Различить прежние решения помогают счёт и MCC ниже.
+                Text("Нужен выбор категории")
+            case .weakKey where !group.canCreateRule:
+                Text("По названию нельзя точно определить продавца. Выбор касается только этой операции.")
+            case .weakKey, .keyVersion:
+                // Ненадёжным мог быть только прежний ключ. Новое полное имя
+                // уже позволяет запомнить ответ для этого продавца.
+                Text("Изменился способ распознавания названия. Подтверди категорию для этого счёта.")
+            }
+            if let item = group.transactions.first {
+                if let account = model.account(for: item) { Text(account.name) }
+                if let code = item.mcc, code != explainedCode {
+                    LabeledContent("MCC", value: String(code))
+                }
+            }
+        }
+        .font(.subheadline)
+    }
+}
+
 /// Выбор категории для группы. Касание категории сразу применяет её и закрывает лист.
 private struct AssignCategorySheet: View {
     @Environment(\.dismiss) private var dismiss
     let group: UncategorizedReview.Group
+    let model: TransactionsViewModel
     let categories: [(category: FinanceCategory, depth: Int)]
     let onAssign: (FinanceCategory.ID, Bool) -> Void
     @State private var always = true
 
     private let preview = 3
 
+    /// Варианты конфликта видны первыми, но сам выбор идёт после переключателя
+    /// «Всегда так». Остальные категории остаются в порядке дерева.
+    private var choices: [(category: FinanceCategory, depth: Int)] {
+        guard let ids = group.conflict?.categories, !ids.isEmpty else { return categories }
+        let first = ids.compactMap { id in categories.first { $0.category.id == id } }
+        return first + categories.filter { !ids.contains($0.category.id) }
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                if let conflict = group.conflict {
+                    Section {
+                        MerchantConflictNotice(group: group, model: model, conflict: conflict)
+                    }
+                }
                 Section {
                     ForEach(group.transactions.prefix(preview)) { transaction in
                         HStack {
@@ -344,7 +448,7 @@ private struct AssignCategorySheet: View {
                     }
                 }
                 Section("Категория") {
-                    ForEach(categories, id: \.category.id) { item in
+                    ForEach(choices, id: \.category.id) { item in
                         Button {
                             onAssign(item.category.id, always && group.canCreateRule)
                             dismiss()

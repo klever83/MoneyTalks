@@ -9,6 +9,34 @@ import Testing
 
 @Suite("Категоризация синтетических PDF", .serialized)
 struct CategoryImportTests {
+    @Test("В мини-выписке Белинвестбанка комиссия БАНК NOVA остаётся отдельным расходом без MCC")
+    func bankBrandFee() throws {
+        var pdf = BelinvestbankParserTests.card()
+        let place = try #require(pdf.pages[0].firstIndex { $0.text == "SHOP TEST" })
+        pdf.pages[0][place].text = "БАНК NOVA"
+        pdf.pages[0].removeAll { $0.text == "g MINSK" }
+        let parsed = try BelinvestbankParserTests.parseCard(pdf)
+        let account = Account.ID()
+        let items = parsed.rows.prefix(2).map {
+            FinanceTransaction(accountID: account, bookedAt: $0.bookedAt, amount: $0.amount,
+                               merchantRaw: $0.description, mcc: $0.mcc, source: .imported)
+        }
+        try #require(items.map(\.merchantRaw) == ["БАНК NOVA", "Комиссия: БАНК NOVA"])
+        #expect(items.map(\.mcc) == [5411, nil])
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        let fees = FinanceCategory.systemID(for: "fees")
+        let rule = try #require(AlwaysRule.make(for: items[0], categoryID: gifts, existing: []))
+        let engine = RuleCategorizer(rules: [rule] + BuiltInRules.all)
+        for rows in [items, Array(items.reversed())] {
+            let assigned = engine.apply(to: rows)
+            let purchase = try #require(assigned.first { $0.amount.minorUnits == -2950 })
+            let fee = try #require(assigned.first { $0.amount.minorUnits == -50 })
+            #expect(purchase.categoryID == gifts && purchase.categoryEvidence?.ruleID == rule.id)
+            #expect(fee.categoryID == fees && fee.categoryEvidence?.reason == .bankFee)
+            #expect(AlwaysRule.merchantKey(for: fee) == nil)
+        }
+    }
+
     @Test("Семейства и ключи независимы, в матрице все парсеры")
     func inventory() {
         let dev = MerchantSet.development.merchants
@@ -19,9 +47,9 @@ struct CategoryImportTests {
         #expect(CategoryPDF.allCases.count == 8)
     }
 
-    @Test("Ответ по LUNA важнее MCC следующего банка и не затрагивает KAFE LUNA")
+    @Test("LUNA и MCC 5812 требуют выбора в другом банке в обоих порядках", arguments: [false, true])
     @MainActor
-    func explicitChoice() async throws {
+    func explicitChoice(mccFirst: Bool) async throws {
         let run = try ImportRun()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Choice-\(UUID())")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -32,25 +60,82 @@ struct CategoryImportTests {
             observing.cancel()
             try? FileManager.default.removeItem(at: folder)
         }
-        let first = CategoryStatement(format: .priorCard, currency: .byn, set: .development,
-                                      includeMCC: false, afterReview: false)
-        _ = try await run.load(first, in: folder)
+        func statement(_ hasMCC: Bool, after: Bool = false) -> CategoryStatement {
+            CategoryStatement(format: hasMCC ? .belarusbank : .priorCard, currency: .byn, set: .development,
+                              includeMCC: hasMCC, afterReview: after)
+        }
+        func luna(_ rows: [FinanceTransaction]) -> [FinanceTransaction] {
+            rows.filter { [-1284, 312].contains($0.amount.minorUnits) }
+        }
+        let firstID = try await run.load(statement(mccFirst), in: folder)
         let prior = try await run.transactions.transactions(TransactionQuery())
-        let queue = QuickReview.queue(UncategorizedReview.groups(prior))
-        let luna = try #require(queue.first { $0.id == .merchant("luna") })
         let gifts = FinanceCategory.systemID(for: "gifts")
-        let answer = UncategorizedReview.assign(luna, to: gifts, always: true, rules: [])
-        let rule = try #require(answer.rule)
-        try await run.transactions.save(answer.updated, with: rule)
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        let rule: CategoryRule
+        if mccFirst {
+            // С MCC покупка уже получила кафе. Пользователь меняет её в карточке
+            // и явно выбирает «всегда так», не переписывая прошлый возврат.
+            var purchase = try #require(luna(prior).first { $0.amount.isNegative })
+            #expect(purchase.mcc == 5812 && purchase.categoryID == cafes)
+            purchase.categoryID = gifts
+            purchase.categoryLocked = true
+            rule = try #require(AlwaysRule.make(for: purchase, categoryID: gifts, existing: []))
+            try await run.transactions.save([purchase], with: rule)
+        } else {
+            let queue = QuickReview.queue(UncategorizedReview.groups(prior))
+            let group = try #require(queue.first { $0.id == .merchant("luna") })
+            let answer = UncategorizedReview.assign(group, to: gifts, always: true, rules: [])
+            rule = try #require(answer.rule)
+            try await run.transactions.save(answer.updated, with: rule)
+        }
+        let original = try await run.transactions.transactions(TransactionQuery())
+        #expect(luna(original).count == 2)
+        #expect(luna(original).first { $0.amount.isNegative }?.categoryID == gifts)
 
-        let next = CategoryStatement(format: .belarusbank, currency: .byn, set: .development,
-                                     includeMCC: true, afterReview: false)
-        let id = try await run.load(next, in: folder)
-        let saved = try await run.transactions.transactions(TransactionQuery()).filter { $0.importBatchID == id }
-        let bare = saved.filter { [-1284, 312].contains($0.amount.minorUnits) }
+        // load также открывает тот же файл второй раз и проверяет все дубликаты.
+        let id = try await run.load(statement(!mccFirst), in: folder)
+        let all = try await run.transactions.transactions(TransactionQuery())
+        let saved = all.filter { $0.importBatchID == id }
+        let bare = luna(saved)
         let cafe = saved.filter { abs($0.amount.minorUnits) == 701 }
-        #expect(bare.count == 2 && bare.allSatisfy { $0.mcc == 5812 && $0.categoryID == gifts })
-        #expect(cafe.count == 3 && cafe.allSatisfy { $0.categoryID == FinanceCategory.systemID(for: "cafes") })
+        #expect(bare.count == 2 && bare.allSatisfy { $0.mcc == (mccFirst ? nil : 5812) })
+        #expect(bare.allSatisfy { $0.categoryID == nil && $0.categoryEvidence == nil && !$0.categoryLocked })
+        #expect(cafe.count == 3 && cafe.allSatisfy { $0.categoryID == cafes })
+        #expect(try await CategoryBackfill.run(transactions: run.transactions, categorizer: run.categorizer) == 0)
+        let rules = try await run.rules.rules()
+        #expect(rules == [rule])
+        let queue = QuickReview.queue(UncategorizedReview.groups(all, rules: rules))
+        let question = try #require(queue.first { $0.merchantKey == "luna" })
+        #expect(Set(question.transactions) == Set(bare))
+        #expect(question.conflict?.reason == .mcc)
+        #expect(question.conflict?.conflictingMCC == 5812)
+        let catalog = try await run.categories.categories()
+        let hints = QuickReview.suggestions(for: question, transactions: all, categories: catalog)
+        #expect(Array(hints.prefix(2)) == [gifts, cafes])
+        let answer = UncategorizedReview.assign(question, to: cafes, always: true, rules: rules)
+        let otherRule = try #require(answer.rule)
+        #expect(rule.id != otherRule.id)
+        try await run.transactions.saveReview(answer.updated, replacing: question.transactions, rule: otherRule)
+
+        // Следующий месяц и повтор каждого PDF после выбора проверяют обе стороны.
+        for hasMCC in [mccFirst, !mccFirst] {
+            let batch = try await run.load(statement(hasMCC, after: true), in: folder)
+            let rows = try await run.transactions.transactions(TransactionQuery()).filter { $0.importBatchID == batch }
+            let expected = hasMCC == mccFirst ? rule : otherRule
+            #expect(luna(rows).count == 2)
+            #expect(luna(rows).allSatisfy { $0.categoryID == expected.categoryID && $0.categoryEvidence?.ruleID == expected.id })
+            #expect(luna(rows).allSatisfy { $0.categoryEvidence?.userConfirmed == false })
+            if !hasMCC {
+                let mobile = rows.filter { $0.merchantRaw.contains("MOBILE BANK") }
+                #expect(mobile.count == 3 && mobile.allSatisfy { $0.categoryID == nil })
+            }
+        }
+        let final = try await run.transactions.transactions(TransactionQuery())
+        #expect(Set(final.filter { $0.importBatchID == firstID }) == Set(original))
+        #expect(Set(try await run.rules.rules()) == [rule, otherRule])
+        #expect(luna(final.filter { $0.importBatchID == id }).allSatisfy {
+            $0.categoryID == cafes && $0.categoryEvidence?.userConfirmed == true
+        })
     }
 
     @Test("A→B и B→A до и после анкеты", arguments: MerchantSet.allCases, [true, false])

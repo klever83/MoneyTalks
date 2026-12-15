@@ -193,8 +193,8 @@ final class TransactionsViewModel {
             let category = categories.first { $0.id == categoryID }
             guard let side = MerchantSides(all).side(of: edited),
                   category == nil || category?.kind == side,
-                  let rule = AlwaysRule.make(key: key, side: side, categoryID: categoryID, existing: rules) else { return nil }
-            let past = AlwaysRule.affected(by: rule, in: all, existing: rules)
+                  let rule = AlwaysRule.make(for: [edited], side: side, categoryID: categoryID, existing: rules) else { return nil }
+            let past = AlwaysRule.affected(by: rule, in: all, existing: rules, categoryKinds: categoryKinds)
             return AlwaysOffer(
                 rule: rule,
                 merchant: key.capitalized(with: Locale(identifier: "ru_BY")),
@@ -206,6 +206,11 @@ final class TransactionsViewModel {
             errorMessage = String(localized: "Операция сохранена, но не удалось подобрать правило категории.")
             return nil
         }
+    }
+
+    /// В проверке прежних назначений участвуют и скрытые категории.
+    private var categoryKinds: [FinanceCategory.ID: FinanceCategory.Kind] {
+        Dictionary(uniqueKeysWithValues: categories.map { ($0.id, $0.kind) })
     }
 
     /// «Всегда так»: сохраняет правило и, если попросили, меняет категорию прошлых операций мерчанта.
@@ -221,14 +226,10 @@ final class TransactionsViewModel {
             let shown = Set(offer.past.map(\.id))
             let past = AlwaysRule.affected(
                 by: offer.rule, in: try await transactionRepository.transactions(TransactionQuery()),
-                existing: try await ruleRepository.rules()
+                existing: try await ruleRepository.rules(), categoryKinds: categoryKinds
             )
             let matching = past.filter { shown.contains($0.id) }
-            let updated = matching.map { transaction in
-                transaction.applying(CategoryEvidence(
-                    categoryID: offer.rule.categoryID, reason: .user, ruleID: offer.rule.id, rulesVersion: nil
-                ))
-            }
+            let updated = matching.map { $0.applying(offer.rule.evidence(userConfirmed: true)) }
             try await transactionRepository.saveReview(updated, replacing: matching, rule: offer.rule)
         } catch TransactionReviewError.changed {
             errorMessage = String(localized: "Операции изменились. Откройте список заново.")
@@ -239,10 +240,14 @@ final class TransactionsViewModel {
 
     /// «Это не перевод» для перевода без пары: операция возвращается в доходы и расходы,
     /// правила раскладывают её заново, а без подходящего правила она попадает в «Без категории».
+    /// Результат пересчёта актуален только для показанной версии перевода.
     func undoTransfer(_ transaction: FinanceTransaction) async {
         guard let restored = QuickReview.undoTransfer(transaction) else { return }
         do {
-            try await transactionRepository.save(try await categorizer.categorize([restored]))
+            let updated = try await categorizer.categorize([restored])
+            try await transactionRepository.saveReview(updated, replacing: [transaction], rule: nil)
+        } catch TransactionReviewError.changed {
+            errorMessage = String(localized: "Операции изменились. Откройте список заново.")
         } catch {
             errorMessage = String(localized: "Не удалось снять отметку о переводе.")
         }
