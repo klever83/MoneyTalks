@@ -155,6 +155,34 @@ struct TransactionCategorizerTests {
         #expect(try await withUser.categorize([evroopt()]).first?.categoryID == gifts)
     }
 
+    @Test("При отмене между операциями категоризация не возвращает частичный результат")
+    func interruptCategorization() {
+        let engine = RuleCategorizer(rules: BuiltInRules.all)
+        var checks = 0
+        #expect(throws: CancellationError.self) {
+            _ = try engine.apply(to: [evroopt(), evroopt(), evroopt()]) {
+                checks += 1
+                if checks == 2 { throw CancellationError() }
+            }
+        }
+        #expect(checks == 2)
+    }
+
+    @Test("Отмена прерывает и импорт по правилу продавца, и повторную раскладку всей истории",
+          arguments: [false, true])
+    func cancelledMerchantCategorization(completeHistory: Bool) async throws {
+        let source = evroopt { $0.categoryID = gifts }
+        let rule = try #require(AlwaysRule.make(for: source, categoryID: gifts, existing: []))
+        let categorizer = RuleBasedTransactionCategorizer(repository: StubRules([rule]))
+        let target = evroopt()
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            if completeHistory { return try await categorizer.categorizeHistory([source, target]) }
+            return try await categorizer.categorize([target])
+        }
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+
     @Test("Закреплённая, уже выбранная категория и переводы не меняются")
     func keepsUserChoices() async throws {
         let categorizer = RuleBasedTransactionCategorizer(repository: StubRules())

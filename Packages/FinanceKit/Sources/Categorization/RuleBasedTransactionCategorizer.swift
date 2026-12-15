@@ -21,6 +21,7 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
     /// Читаем историю при возможном переносе на новый счёт, MCC или после
     /// изменения ключа. У прежних версий даже на своём счёте мог совпасть другой сервис.
     /// Встроенные назначения сами по себе такой проверки и обучения не запускают.
+    /// Отмена прерывает импорт и повторную раскладку без частичного результата.
     public func categorize(_ transactions: [FinanceTransaction]) async throws -> [FinanceTransaction] {
         try await categorize(transactions, completeHistory: false)
     }
@@ -31,8 +32,10 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
     }
 
     private func categorize(_ transactions: [FinanceTransaction], completeHistory: Bool) async throws -> [FinanceTransaction] {
+        try Task.checkCancellation()
         guard transactions.contains(where: Self.needsCategory) else { return transactions }
         var userRules = try await repository.rules().filter { $0.origin == .user }
+        try Task.checkCancellation()
         let visible: Set<FinanceCategory.ID>?
         var kinds: [FinanceCategory.ID: FinanceCategory.Kind] = [:]
         if let categories {
@@ -47,19 +50,22 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
                 kinds = try await repository.categoryKinds()
             }
         }
+        try Task.checkCancellation()
         var history = MerchantHistory()
         if !completeHistory {
-            let keys = Self.transferKeys(for: transactions, rules: userRules)
+            let keys = try Self.transferKeys(for: transactions, rules: userRules)
             if !keys.isEmpty { history = try await repository.merchantHistory(for: keys) }
         }
         // Скрытая категория по MCC не должна уступать слабому совпадению в названии.
-        return RuleCategorizer(rules: userRules + builtIn, history: history)
-            .apply(to: transactions, visible: visible, categoryKinds: kinds)
+        try Task.checkCancellation()
+        return try RuleCategorizer(rules: userRules + builtIn, history: history).apply(
+            to: transactions, visible: visible, categoryKinds: kinds, checkCancellation: Task.checkCancellation
+        )
     }
 
     /// Правило может совпасть по прежнему имени, а его MCC и категория храниться
     /// под общим ключом покупок и возвратов. Запрашиваем обе формы за одно чтение.
-    private static func transferKeys(for transactions: [FinanceTransaction], rules: [CategoryRule]) -> Set<String> {
+    private static func transferKeys(for transactions: [FinanceTransaction], rules: [CategoryRule]) throws -> Set<String> {
         var byKey: [String: [CategoryRule]] = [:]
         for rule in rules {
             guard let key = rule.merchantKey else { continue }
@@ -67,8 +73,9 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
         }
         guard !byKey.isEmpty else { return [] }
         var result = Set<String>()
-        for item in transactions where needsCategory(item) {
-            guard let key = RuleMerchantKey(item) else { continue }
+        for item in transactions {
+            try Task.checkCancellation()
+            guard needsCategory(item), let key = RuleMerchantKey(item) else { continue }
             for form in key.lookupKeys {
                 guard let candidates = byKey[form], candidates.contains(where: {
                     $0.keyVersion != RuleMerchantKey.version || !$0.confirmed(for: item)
@@ -104,20 +111,24 @@ extension MerchantSides {
 public extension RuleCategorizer {
     /// Назначает совместимую категорию только ожидающим операциям. Для проверки
     /// использует исходный снимок, чтобы порядок новых строк не влиял на результат.
+    /// - Parameter checkCancellation: прерывает сбор истории и подбор категорий между операциями.
     func apply(
         to transactions: [FinanceTransaction], visible: Set<FinanceCategory.ID>? = nil,
-        categoryKinds: [FinanceCategory.ID: FinanceCategory.Kind] = [:]
-    ) -> [FinanceTransaction] {
+        categoryKinds: [FinanceCategory.ID: FinanceCategory.Kind] = [:],
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> [FinanceTransaction] {
         let sides = MerchantSides(transactions)
         var engine = self
         if rules.contains(where: { $0.merchantKey != nil }) {
             for item in transactions where item.categoryID != nil {
+                try checkCancellation?()
                 guard let side = sides.historySide(of: item, categoryKinds: categoryKinds),
                       let key = RuleMerchantKey(item) else { continue }
                 engine.history.record(item, key: key, side: side)
             }
         }
-        return transactions.map { transaction in
+        return try transactions.map { transaction in
+            try checkCancellation?()
             guard RuleBasedTransactionCategorizer.needsCategory(transaction), let side = sides.side(of: transaction),
                   let suggestion = engine.suggest(for: transaction, side: side),
                   visible?.contains(suggestion.categoryID) != false else { return transaction }

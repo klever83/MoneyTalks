@@ -39,6 +39,23 @@ struct HoldMatcherTests {
         #expect(resolution.cancelled.isEmpty && resolution.alreadyPosted.isEmpty)
     }
 
+    @Test("Отмена прерывает сравнение холдов и проведений в обоих направлениях даже без совпадений",
+          arguments: [false, true], [false, true])
+    func interruptMatching(older: Bool, incomplete: Bool) {
+        let holds = (0..<128).map { _ in transaction(-500, "Магазин", pending: true) }
+        let posted = (0..<128).map { _ in transaction(-500, "Кафе") }
+        var checks = 0
+        #expect(throws: CancellationError.self) {
+            _ = try HoldMatcher.resolve(
+                new: older ? holds : posted, existing: older ? posted : holds,
+                statementFingerprints: [], period: nil, incomplete: incomplete
+            ) {
+                checks += 1
+                if checks == 10 { throw CancellationError() }
+            }
+        }
+    }
+
     @Test("Сумма в валюте счёта при проведении изменилась: холд узнаётся по сумме покупки")
     func originalAmount() {
         let euro = Money(minorUnits: -1_000, currency: Currency(code: "EUR"))
@@ -104,8 +121,12 @@ struct HoldMatcherTests {
     }
 
     @Test("MCC наличных не заменяет точный отпечаток канала в обоих порядках импорта",
-          arguments: ["MOBILE BANK", "INTERNET BANK", "SMS BANK", "Мобильный банк", MerchantNormalizer.bsbDescription],
-          [6010, 6011])
+          arguments: [
+              "MOBILE BANK", "INTERNET BANK", "SMS BANK", "Мобильный банк", MerchantNormalizer.bsbDescription,
+              "MOBILEBANK", "Оплата через INTERNET BANK 123", "Оплата банковской картой INTERNET 123",
+              MerchantNormalizer.bsbDescription + " SMS BANK 321", "Оплата через МОБИЛЬНЫЙ БАНК 456",
+              "Retail KAZ ALMATY Оплата банковской картой INTERNET 123", "Retail GEO TBILISI Оплата картой SMS 456",
+          ], [6010, 6011])
     func channelCashMCC(_ name: String, _ mcc: Int) {
         var hold = transaction(-700, name, pending: true, fingerprint: "ph:hold")
         hold.mcc = mcc
@@ -140,14 +161,17 @@ struct HoldMatcherTests {
         #expect(!HoldMatcher.matches(hold: hold, posted: exact))
     }
 
-    @Test("Канал только в одном из описаний требует отпечатка даже при разнице в один пробел")
-    func channelWhitespace() {
-        var compact = transaction(-700, "MOBILEBANK", pending: true)
+    @Test("Канал в любом из описаний требует отпечатка даже при разнице в один пробел", arguments: [
+        ("MOBILEBANK", "MOBILE BANK"),
+        ("Оплатакартой INTERNET 123", "Оплата картой INTERNET 123"),
+    ])
+    func channelWhitespace(joined: String, spaced: String) {
+        var compact = transaction(-700, joined, pending: true)
         compact.mcc = 6011
-        #expect(!HoldMatcher.matches(hold: compact, posted: transaction(-700, "MOBILE BANK", days: 1)))
-        var channel = transaction(-700, "MOBILE BANK", pending: true)
+        #expect(!HoldMatcher.matches(hold: compact, posted: transaction(-700, spaced, days: 1)))
+        var channel = transaction(-700, spaced, pending: true)
         channel.mcc = 6011
-        #expect(!HoldMatcher.matches(hold: channel, posted: transaction(-700, "MOBILEBANK", days: 1)))
+        #expect(!HoldMatcher.matches(hold: channel, posted: transaction(-700, joined, days: 1)))
     }
 
     @Test("Снятие без ключа магазина сопоставляется по MCC или по признаку банкомата в описании")

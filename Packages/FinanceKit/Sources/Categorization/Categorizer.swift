@@ -56,7 +56,7 @@ public struct RuleCategorizer: Categorizer {
 
     /// Подбирает категорию по признакам одиночной операции, включая направление платежа.
     ///
-    /// Для целой выписки используйте `apply(to:visible:categoryKinds:)`. Он учитывает
+    /// Для целой выписки используйте `apply(to:visible:categoryKinds:checkCancellation:)`. Он учитывает
     /// связанные покупки при определении стороны неявного возврата и сохраняет
     /// закреплённый пользователем выбор.
     public func suggest(for transaction: FinanceTransaction) -> CategorySuggestion? {
