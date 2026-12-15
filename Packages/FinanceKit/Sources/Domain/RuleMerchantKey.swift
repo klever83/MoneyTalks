@@ -121,6 +121,13 @@ package struct RuleMerchantKey: Sendable {
         return names
     }()
 
+    /// PDF может разбить слово пробелами. Собираем только полное название
+    /// известного канала на границах слов, пока начало есть в том же словаре.
+    /// Префикс сам по себе не доказывает наличие канала.
+    private static let channelPrefixes = Set(channelNames.keys.flatMap { name in
+        name.indices.dropFirst().map { String(name[..<$0]) }
+    })
+
     private static let bsbKey = MerchantNormalizer.key(MerchantNormalizer.bsbDescription)
     private static let bsbPrefix = bsbKey + " "
     private static let bsbWords = words(MerchantNormalizer.bsbDescription)
@@ -142,13 +149,20 @@ package struct RuleMerchantKey: Sendable {
             guard tokens.starts(with: bsbWords) else { return bsbKey }
             tokens = tokens.dropFirst(bsbWords.count)
         }
-        var previous: Substring?
-        for word in tokens {
-            if let channel = channelNames[String(word)] { return channel }
-            if let previous, let channel = channelNames[String(previous + word)] { return channel }
-            previous = word
+        for start in tokens.indices {
+            var label = ""
+            for fragment in tokens[start...] {
+                label += fragment
+                if let channel = channelNames[label] { return channel }
+                if !channelPrefixes.contains(label) { break }
+            }
         }
-        return MerchantNormalizer.channelKeys.contains(name) ? name : nil
+        if MerchantNormalizer.channelKeys.contains(name) { return name }
+        // Без банковской пометки допускаем только целый остаток строки.
+        // Например, «A1 INTERNET» не является каналом.
+        guard name.contains(" ") else { return nil }
+        let joined = name.filter { !$0.isWhitespace }
+        return MerchantNormalizer.channelKeys.contains(joined) ? joined : nil
     }
 
     /// Если за описанием БСБ мог стоять магазин, потерянный при удалении места,

@@ -121,6 +121,9 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
     public var note: String
     public var source: Source
     public var importBatchID: UUID?
+    /// Партия, которая заменила или сняла холд. Действующие операции и
+    /// операции, удалённые вручную, не доказывают такую связь.
+    package var supersededByBatchID: UUID?
     public var fingerprint: String?
     /// Операция ещё в обработке у банка (холд): при проведении следующий импорт заменит её проведённой.
     /// В остатке счёта учитывается, как и проведённая.

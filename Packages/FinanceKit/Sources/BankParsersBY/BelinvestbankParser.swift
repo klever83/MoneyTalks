@@ -67,33 +67,46 @@ public struct BelinvestbankParser: StatementParser {
         let boundaries = TableExtractor.columnBoundaries(for: Array(lines[headerIndex..<headerEnd]), minGap: 5)
         guard boundaries.count == Self.columnCount - 1 else { throw .missingTableHeader }
 
-        // На каждой странице таблица начинается с первой операции и идёт до номера страницы или итогов.
-        let tableLines = layout.pages.flatMap { page -> [TextLine] in
-            guard let start = page.lines.firstIndex(where: Self.startsWithDate) else { return [] }
-            let rest = page.lines[start...]
-            let end = rest.firstIndex { line in
-                line.words.first.map { ["Стр.", "Приход:", "Расход:"].contains($0.text) } ?? false
-            } ?? page.lines.endIndex
-            return Array(page.lines[start..<end])
-        }
-        let table = TableExtractor.rows(tableLines, boundaries: boundaries) { cells in
-            cells[0].firstMatch(of: /^\d{4}-\d{2}-\d{2}/) != nil
+        // На следующем листе до первой даты может продолжаться «Место проведения».
+        var table = PagedStatementTable(descriptionColumn: 6)
+        for (index, page) in layout.pages.enumerated() {
+            let first = page.lines.firstIndex(where: Self.startsWithDate) ?? page.lines.endIndex
+            let prefix = page.lines[..<first]
+            var start = page.lines.startIndex
+            if prefix.contains(where: { $0.words.contains { $0.text == "Карточки" } }) {
+                start = prefix.lastIndex(where: { $0.text == "операции" }).map { $0 + 1 } ?? first
+            }
+            let body = page.lines[start...].prefix { line in
+                !["Стр.", "Приход:", "Расход:"].contains(line.words.first?.text ?? "")
+            }
+            // Старая версия начинала каждый лист с даты и отбрасывала весь текст над ней.
+            table.append(Array(body), pageIndex: index, page: page, boundaries: boundaries,
+                         previousIncludedPrefix: false) { cells in
+                cells[0].firstMatch(of: /^\d{4}-\d{2}-\d{2}/) != nil
+            }
         }
 
         var rows: [ParsedRow] = []
-        var warnings: [ParseWarning] = []
+        var warnings = table.warnings
         var blocked = 0
         var skippedOperation = false
         /// Остаток после операции и её полная сумма (с комиссией), по порядку выписки.
         var chain: [(balance: Decimal, total: Decimal)] = []
-        for (index, cells) in table.enumerated() {
+        // Обе версии пропускают блокировки. Если они стоят первыми на
+        // новом листе, парой для сверки остаётся ближайшая проведённая операция.
+        var afterBlocked: [Int] = []
+        for (index, cells) in table.rows.enumerated() {
             if cells[10].replacingOccurrences(of: " ", with: "").hasPrefix("ЗАБЛОКИРОВ") {
+                if let before = table.previousCells[index - 1], let current = table.previousCells[index] {
+                    afterBlocked.append(contentsOf: current.boundaries.filter(before.boundaries.contains))
+                }
                 blocked += 1
                 continue
             }
+            defer { afterBlocked.removeAll() }
             guard let bookedAt = Self.dateTime(cells[0]),
                   let (amount, fee) = Self.amountAndFee(cells[8], currency: accountCurrency),
-                  let balance = Self.decimal(cells[9])
+                  let balance = Self.balance(cells[9], currency: accountCurrency)
             else {
                 skippedOperation = true
                 warnings.append(ParseWarning(
@@ -107,11 +120,12 @@ public struct BelinvestbankParser: StatementParser {
                 ? place
                 : [type, place].filter { !$0.isEmpty }.joined(separator: " ")
             var original: Money?
-            if let operation = Self.money(cells[7]), operation.currency != accountCurrency {
+            if let operation = StatementAmount.money(cells[7]), operation.currency != accountCurrency {
                 original = operation
             }
             // Код авторизации повторяется со временем, поэтому в паре с моментом операции.
             let reference = cells[3].isEmpty ? nil : "\(Int64(bookedAt.timeIntervalSince1970))/\(cells[3])"
+            let first = rows.count
             rows.append(ParsedRow(
                 bookedAt: bookedAt,
                 amount: Money(amount, currency: accountCurrency),
@@ -127,6 +141,25 @@ public struct BelinvestbankParser: StatementParser {
                     description: "Комиссия: \(description)",
                     bankReference: reference.map { "\($0)/fee" }
                 ))
+            }
+            // При отсутствии кода авторизации отпечаток зависит от текста
+            // места. Сопоставляем и отдельную комиссию той же операции.
+            let previous = table.previousCells[index]
+            let breaks = afterBlocked + (previous?.boundaries ?? [])
+            if !breaks.isEmpty {
+                let oldPlace = previous?.text ?? place
+                let values = previous?.values ?? cells
+                let old = type == "Покупка" ? oldPlace
+                    : [type, oldPlace].filter { !$0.isEmpty }.joined(separator: " ")
+                // Перенос у разделителя, пробелы в числе и десятичная
+                // запятая не проходили проверку суммы в прежней версии.
+                let skipped = values[8].wholeMatch(of: /-?\d+(?:\.\d+)?\/-?\d+(?:\.\d+)?(?: [A-Z]{3})?/) == nil
+                    || values[9].wholeMatch(of: /-?\d+(?:\.\d+)?(?: [A-Z]{3})?/) == nil
+                for offset in first..<rows.count {
+                    rows[offset].previouslySkippedAmount = skipped
+                    rows[offset].previousPageBreaks = breaks
+                    rows[offset].previousPageDescription = offset == first ? old : "Комиссия: \(old)"
+                }
             }
             chain.append((balance, amount - abs(fee)))
         }
@@ -178,27 +211,20 @@ public struct BelinvestbankParser: StatementParser {
                            hour: match.4, minute: match.5, second: match.6)
     }
 
-    /// `-1.15/0.00 BYN`: сумма и комиссия в валюте счёта.
+    /// В ячейке «сумма/комиссия» перевод строки рядом с косой чертой становится пробелом.
     private static func amountAndFee(_ text: String, currency: Currency) -> (Decimal, Decimal)? {
-        guard let match = text.wholeMatch(of: /(-?\d+(?:\.\d+)?)\/(-?\d+(?:\.\d+)?)(?: ([A-Z]{3}))?/),
+        guard let match = text.wholeMatch(of: /([-0-9., ]+?) ?\/ ?([-0-9., ]+?)(?: ([A-Z]{3}))?/),
               match.3.map({ String($0) == currency.code }) ?? true,
-              let amount = AmountParser.decimal(from: String(match.1)),
-              let fee = AmountParser.decimal(from: String(match.2))
+              let amount = StatementAmount.decimal(String(match.1)),
+              let fee = StatementAmount.decimal(String(match.2))
         else { return nil }
         return (amount, fee)
     }
 
-    /// `32.51 BYN` или `24.46`
-    private static func decimal(_ text: String) -> Decimal? {
-        guard let match = text.wholeMatch(of: /(-?\d+(?:\.\d+)?)(?: [A-Z]{3})?/) else { return nil }
-        return AmountParser.decimal(from: String(match.1))
-    }
-
-    /// `-1.15 BYN`
-    private static func money(_ text: String) -> Money? {
-        guard let match = text.wholeMatch(of: /(-?\d+(?:\.\d+)?) ([A-Z]{3})/),
-              let value = AmountParser.decimal(from: String(match.1))
-        else { return nil }
-        return Money(value, currency: Currency(code: String(match.2)))
+    /// «32.51 BYN» или «24.46».
+    private static func balance(_ text: String, currency: Currency) -> Decimal? {
+        guard let match = text.wholeMatch(of: /([-0-9., ]+)(?: ([A-Z]{3}))?/),
+              match.2.map({ String($0) == currency.code }) ?? true else { return nil }
+        return StatementAmount.decimal(String(match.1))
     }
 }

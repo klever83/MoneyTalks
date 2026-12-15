@@ -121,6 +121,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
     var note: String
     var source: String
     var importBatchID: UUID?
+    var supersededByBatchID: UUID?
     var fingerprint: String?
     var isPending: Bool
     var createdAt: Date
@@ -150,6 +151,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
         note = transaction.note
         source = transaction.source.rawValue
         importBatchID = transaction.importBatchID
+        supersededByBatchID = transaction.supersededByBatchID
         fingerprint = transaction.fingerprint
         isPending = transaction.isPending
         createdAt = transaction.createdAt
@@ -204,7 +206,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
                 currency: Currency(code: originalCurrencyCode, minorUnitDigits: originalCurrencyDigits ?? 2)
             )
         }
-        let transaction = FinanceTransaction(
+        var transaction = FinanceTransaction(
             id: FinanceTransaction.ID(id),
             accountID: Account.ID(accountID),
             bookedAt: bookedAt,
@@ -228,6 +230,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
             updatedAt: updatedAt,
             deletedAt: deletedAt
         )
+        transaction.supersededByBatchID = supersededByBatchID
         // Дополнительные сведения из повреждённой или незнакомой копии не должны
         // мешать чтению самой операции и её категории.
         guard let categoryEvidence else { return transaction }

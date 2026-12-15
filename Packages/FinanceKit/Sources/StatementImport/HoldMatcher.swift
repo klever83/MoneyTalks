@@ -54,11 +54,9 @@ public enum HoldMatcher {
         return false
     }
 
-    /// Проверяет счёт, знак, сумму в валюте счёта или покупки, дату в пределах окна
-    /// и описание. Два известных MCC должны совпадать.
-    /// Если хотя бы одна строка относится к банковскому каналу, нужен точный отпечаток
-    /// без префикса холда. Это требование действует и при MCC наличных, и без кода.
-    static func matches(hold: FinanceTransaction, posted: FinanceTransaction) -> Bool {
+    /// Эти признаки достаточны, чтобы отложить возможный дубль.
+    /// Для замены холда дополнительно нужен положительный результат `matches`.
+    static func sameDetails(hold: FinanceTransaction, posted: FinanceTransaction) -> Bool {
         guard hold.accountID == posted.accountID,
               hold.amount.isNegative == posted.amount.isNegative
         else { return false }
@@ -75,9 +73,23 @@ public enum HoldMatcher {
             row.merchantRaw.lowercased().filter { !$0.isWhitespace }
         }
         let merchant = description(hold)
-        guard !merchant.isEmpty, merchant == description(posted) else { return false }
+        return !merchant.isEmpty && merchant == description(posted)
+    }
+
+    /// Проверяет счёт, знак, сумму в валюте счёта или покупки, дату в пределах окна
+    /// и описание. Два известных MCC должны совпадать.
+    /// Если хотя бы одна строка относится к банковскому каналу, нужен точный отпечаток
+    /// без префикса холда. Это требование действует и при MCC наличных, и без кода.
+    /// Для строк из `exactOnly` после переноса между страницами также нужен точный отпечаток.
+    static func matches(
+        hold: FinanceTransaction, posted: FinanceTransaction, exactOnly: Set<FinanceTransaction.ID> = []
+    ) -> Bool {
+        guard sameDetails(hold: hold, posted: posted) else { return false }
         // Отпечаток учитывает номер повтора даже у канала или числового названия.
         if let fingerprint = posted.fingerprint, hold.fingerprint == "p" + fingerprint { return true }
+        // Для прежнего описания на стыке листов соседний холд не подходит
+        // ни для замены, ни для отсрочки проведения в неполной выписке.
+        guard !exactOnly.contains(hold.id), !exactOnly.contains(posted.id) else { return false }
 
         // Разные пробелы могут дать разные ключи при одинаковом описании выше.
         // У канала MCC 6010/6011 не позволяет отличить два платежа на одну сумму.
@@ -96,6 +108,7 @@ public enum HoldMatcher {
     ///     выписка всё ещё показывает в обработке, не отменён.
     ///   - period: период выписки.
     ///   - incomplete: отложить возможные проведения при пропусках в выписке.
+    ///   - exactOnly: строки на стыках листов, которые нельзя связать с соседним холдом по близости дат.
     ///   - checkCancellation: прерывает сверку в обоих направлениях без частичного результата.
     public static func resolve(
         new: [FinanceTransaction],
@@ -103,6 +116,7 @@ public enum HoldMatcher {
         statementFingerprints: Set<String>,
         period: DateInterval?,
         incomplete: Bool = false,
+        exactOnly: Set<FinanceTransaction.ID> = [],
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> Resolution {
         var resolution = Resolution()
@@ -119,12 +133,12 @@ public enum HoldMatcher {
             for item in posted {
                 let possible = try holds.contains { hold in
                     try checkCancellation?()
-                    return matches(hold: hold, posted: item)
+                    return matches(hold: hold, posted: item, exactOnly: exactOnly)
                 }
                 if possible { resolution.deferred.insert(item.id) }
             }
         } else {
-            for (hold, transaction) in try pairs(holds, posted, checkCancellation: checkCancellation) {
+            for (hold, transaction) in try pairs(holds, posted, exactOnly: exactOnly, checkCancellation: checkCancellation) {
                 resolution.replaced[transaction.id] = hold
             }
         }
@@ -144,7 +158,7 @@ public enum HoldMatcher {
             !$0.isPending && $0.deletedAt == nil && $0.source == .imported && !inStatement($0)
         }
         let newHolds = new.filter(\.isPending)
-        let prior = try pairs(newHolds, savedPosted, checkCancellation: checkCancellation)
+        let prior = try pairs(newHolds, savedPosted, exactOnly: exactOnly, checkCancellation: checkCancellation)
         resolution.alreadyPosted = Set(prior.map(\.hold.id))
         return resolution
     }
@@ -155,6 +169,7 @@ public enum HoldMatcher {
     /// Отмену проверяем и для неподходящих кандидатов, пока список пар ещё пуст.
     static func pairs(
         _ holds: [FinanceTransaction], _ posted: [FinanceTransaction],
+        exactOnly: Set<FinanceTransaction.ID> = [],
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [(hold: FinanceTransaction, posted: FinanceTransaction)] {
         struct Edge {
@@ -166,7 +181,7 @@ public enum HoldMatcher {
         for (h, hold) in holds.enumerated() {
             for (p, transaction) in posted.enumerated() {
                 if p.isMultiple(of: 64) { try checkCancellation?() }
-                guard matches(hold: hold, posted: transaction) else { continue }
+                guard matches(hold: hold, posted: transaction, exactOnly: exactOnly) else { continue }
                 let exact = transaction.fingerprint.map { hold.fingerprint == "p" + $0 } ?? false
                 let distance = exact ? -1 : abs(transaction.bookedAt.timeIntervalSince(hold.bookedAt))
                 edges.append(Edge(hold: h, posted: p, distance: distance))
@@ -193,5 +208,16 @@ public enum HoldMatcher {
             }
         }
         return result
+    }
+}
+
+extension ParsedRow {
+    /// Кандидат для сверки до создания операции. Описание, знак и MCC берём
+    /// из той же версии строки. Без отпечатка нельзя подтвердить платёж канала.
+    func holdCandidate(accountID: Account.ID, fingerprint: String? = nil) -> FinanceTransaction {
+        FinanceTransaction(
+            accountID: accountID, bookedAt: bookedAt, amount: amount, originalAmount: originalAmount,
+            merchantRaw: description, mcc: mcc, source: .imported, fingerprint: fingerprint, isPending: isPending
+        )
     }
 }
