@@ -4,6 +4,19 @@ import GRDB
 
 private let deletedAt = Column("deletedAt")
 
+private extension AccountRecord {
+    /// При полной записи сохраняем исходный регистр того же кода валюты.
+    /// Триггер истории сравнивает строки буквально и считает замену byn на BYN сменой валюты.
+    /// Изменения суммы, кода или точности по-прежнему снимают привязку к партии.
+    func savePreservingCurrencyCode(_ db: Database) throws {
+        var record = self
+        record.currencyCode = try String.fetchOne(db, sql: """
+            SELECT currencyCode FROM accounts WHERE id = ? AND currencyCode COLLATE NOCASE = ?
+            """, arguments: [id, currencyCode]) ?? currencyCode
+        try record.save(db)
+    }
+}
+
 public struct GRDBAccountRepository: AccountRepository {
     private let database: AppDatabase
 
@@ -28,7 +41,7 @@ public struct GRDBAccountRepository: AccountRepository {
         let record = AccountRecord(account)
         guard record.hasValidAmounts else { throw MoneyError.outOfRange }
         try await database.write { db in
-            try record.save(db)
+            try record.savePreservingCurrencyCode(db)
             if record.deletedAt == nil { _ = try record.currentBalance(in: db) }
         }
     }
@@ -44,6 +57,8 @@ public struct GRDBAccountRepository: AccountRepository {
     }
 
     /// Читаем счёт, проверяем остаток и записываем изменённые столбцы в одной транзакции.
+    /// Сравниваем обе версии после одинакового преобразования в доменную модель.
+    /// Тогда при переименовании нормализация кода валюты не попадёт в список изменений.
     /// Удалённую или исчезнувшую строку нельзя создать повторно через старую форму.
     public func update(_ edit: AccountEdit) async throws {
         try await database.write { db in
@@ -56,7 +71,7 @@ public struct GRDBAccountRepository: AccountRepository {
             var updated = try edit.applying(to: current, balance: balance)
             guard updated != current else { return }
             updated.updatedAt = .now
-            try AccountRecord(updated).updateChanges(db, from: record)
+            try AccountRecord(updated).updateChanges(db, from: AccountRecord(current))
         }
     }
 
@@ -498,7 +513,7 @@ public struct GRDBImportRepository: ImportRepository {
             // после вставки партии: владелец остатка ссылается на неё внешним ключом.
             let balanceBatch = batchRecord?.previousOpeningBalanceMinor == nil ? nil : batchRecord
             for record in accountRecords where record.id != balanceBatch?.accountID {
-                try record.save(db)
+                try record.savePreservingCurrencyCode(db)
             }
             // После счетов: у партии внешний ключ на счёт, а счёт может быть новым.
             try batchRecord?.insert(db)

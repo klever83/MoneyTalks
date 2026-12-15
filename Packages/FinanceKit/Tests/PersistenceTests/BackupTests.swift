@@ -295,8 +295,21 @@ final class BackupTests: Sendable {
         let accounts = GRDBAccountRepository(database: restored)
         try await imports.commitImport(batch: batch, accounts: [corrected], transactions: [], links: [])
         #expect(try await accounts.observeBalances().first { _ in true }?[card.id] == corrected.openingBalance)
+
+        let loaded = try #require(try await accounts.observeAccounts().first { _ in true }?.first)
+        let same = loaded.openingBalance
+        try await accounts.update(AccountEdit(original: loaded, name: "Зарплатная", kind: loaded.kind, balance: (same, same)))
+        let (storedCode, owner) = try await restored.writer.read { db in
+            (try String.fetchOne(db, sql: "SELECT currencyCode FROM accounts"),
+             try UUID.fetchOne(db, sql: "SELECT openingBalanceBatchID FROM accounts"))
+        }
+        #expect(storedCode == code)
+        #expect(owner == batch.id)
         try await imports.rollback(batch.id)
         #expect(try await accounts.observeBalances().first { _ in true }?[card.id] == .zero(.byn))
+        let renamed = try #require(try await accounts.observeAccounts().first { _ in true }?.first)
+        #expect(renamed.name == "Зарплатная")
+        #expect(renamed.openingBalance == .zero(.byn))
     }
 
     @Test("Копия на границе диапазона восстанавливается после точного пересчёта тысячных",

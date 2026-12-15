@@ -314,6 +314,14 @@
 замен остатка, поэтому отдельная миграция не нужна. Откат исправления сохраняет
 операции, учитывает более поздний импорт и не отменяет ручную правку.
 
+В старой копии код валюты может быть записан как `byn`. Доменная модель
+читает его как `BYN`, а триггер v15 сравнивает строки буквально. При правке
+из формы сравниваем две доменные версии счёта. При полной записи и импорте
+сохраняем исходный регистр того же кода. Так переименование и смена типа
+сохраняют `openingBalanceBatchID`, и откат возвращает прежнюю сумму.
+Ручная смена суммы, валюты или её точности по-прежнему снимает привязку.
+Уже утраченную связь по совпадению сумм не восстанавливаем.
+
 У `Int64.min` модуль выходит за диапазон `Int64`. Такой остаток нельзя
 предлагать даже при верном равенстве сумм. GRDB до записи применяет те же
 ограничения, что и при восстановлении, в том числе к обоим остаткам партии.
@@ -348,6 +356,7 @@ SQLite может вернуть `REAL` при сложении и прерва�
 [Повтор, конфликты, копия и оба порядка отката](../Packages/FinanceKit/Tests/FeatureImportTests/OpeningBalanceCorrectionTests.swift) ·
 [Условия предложения](../Packages/FinanceKit/Tests/StatementImportTests/ImportPlannerTests.swift) ·
 [Границы сумм и восстановление](../Packages/FinanceKit/Tests/PersistenceTests/BackupTests.swift) ·
+[История остатка после правок](../Packages/FinanceKit/Tests/PersistenceTests/OpeningBalanceHistoryTests.swift) ·
 [Запуск и проверка пар переводов](../Packages/FinanceKit/Tests/PersistenceTests/BackupRecoveryTests.swift) ·
 [Повтор PDF Беларусбанка и сверка стыков](../Packages/FinanceKit/Tests/BankParsersBYTests/StatementWrapTests.swift).
 
