@@ -601,12 +601,24 @@ final class ImportModel {
         }
     }
 
+    /// Правка и зависимые от неё подсказки появляются в превью одновременно.
+    /// Изменение подсказки само по себе не закрепляет категорию и не создаёт правило.
     func setCategory(_ categoryID: FinanceCategory.ID?, for id: FinanceTransaction.ID) {
         guard phase == .preview, !isPlanning, var plan,
               let index = plan.newTransactions.firstIndex(where: { $0.id == id })
         else { return }
         let edit = PreviewCategoryEdit(categoryID: categoryID, originalHold: plan.replacedHoldByTransactionID[id])
         guard edit.apply(to: &plan.newTransactions[index], categories: categories) else { return }
+        if let refresh = plan.snapshot.refreshCategories {
+            do {
+                plan.newTransactions = try refresh(plan.newTransactions)
+            } catch is CancellationError {
+                return
+            } catch {
+                invalidatePreview()
+                return
+            }
+        }
         categoryEdits[id] = edit
         self.plan = plan
     }
@@ -923,14 +935,6 @@ final class ImportModel {
                 checkCancellation: Task.checkCancellation
             )
             try Task.checkCancellation()
-            // Категории по правилам. Переводы не категоризуются; снятая в превью связь
-            // снова делает операции расходом и доходом, и они получают категорию при пересчёте.
-            plan.newTransactions = try await categorizer.categorizeForImport(
-                plan.newTransactions, snapshot: &plan.snapshot
-            )
-            try Task.checkCancellation()
-            plan.walletTransactions = try await categorizer.categorize(plan.walletTransactions)
-            try Task.checkCancellation()
             let categories = PreviewCategories(try await categoryRepository.categories())
             try Task.checkCancellation()
             // Пересчёт из-за изменения справочника не должен незаметно
@@ -955,6 +959,14 @@ final class ImportModel {
                     edit.apply(to: &plan.newTransactions[index], categories: categories)
                 }
             }
+            // Учитываем правки до подбора правил, в том числе при повторном
+            // расчёте после смены связи перевода или обновления справочника.
+            plan.newTransactions = try await categorizer.categorizeForImport(
+                plan.newTransactions, snapshot: &plan.snapshot
+            )
+            try Task.checkCancellation()
+            plan.walletTransactions = try await categorizer.categorize(plan.walletTransactions)
+            try Task.checkCancellation()
             // У ручной операции нет отпечатка. Если она сдвинула начало истории,
             // прежнее согласие на замену остатка или на пересечение больше не действует.
             if let before = previous, before.account.id == plan.account.id,

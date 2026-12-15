@@ -289,6 +289,11 @@ public struct ImportSnapshot: Sendable {
     ) throws -> Bool
     package var categoryCheck: CategoryCheck?
 
+    /// Пересчитывает подсказки после правки в превью по тому же снимку правил и истории.
+    /// Принимает банковские строки в исходном порядке, без проводок кошелька.
+    /// Проверка при записи дополнительно учитывает изменения за пределами превью.
+    package var refreshCategories: (@Sendable ([FinanceTransaction]) throws -> [FinanceTransaction])?
+
     /// Счёт до пересчёта начального остатка. Для нового счёта значение равно `nil`.
     public let account: Account?
     /// Собственные отпечатки всего счёта, включая удалённые строки и даты вне выписки.

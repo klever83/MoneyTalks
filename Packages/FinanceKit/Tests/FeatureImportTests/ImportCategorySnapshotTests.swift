@@ -7,6 +7,104 @@ import StatementImport
 import Testing
 
 extension ImportModelTests {
+    @Test("Правка в превью ограничивает старое правило в обе стороны, отказ от категории отменяет ограничение",
+          arguments: [false, true], [false, true])
+    func conflictingEditInPreview(reversed: Bool, clear: Bool) async throws {
+        let rules = GRDBCategoryRuleRepository(database: database)
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        let rule = CategoryRule(conditions: [.merchantKey("luna")], categoryID: gifts, origin: .user)
+        try await rules.save(rule)
+        let amount = Money(minorUnits: -700, currency: .byn)
+        let one = ParsedRow(bookedAt: Self.day, amount: amount, description: "LUNA", mcc: 5812)
+        let two = ParsedRow(bookedAt: Self.day.addingTimeInterval(60), amount: amount, description: "LUNA")
+        let rows: [ParsedRow] = reversed ? [two, one] : [one, two]
+        let model = makeModel(FakeParser(rows: rows))
+        await model.open(try file())
+        let before = try #require(model.plan)
+        let first = try #require(before.newTransactions.first { $0.mcc != nil })
+        let second = try #require(before.newTransactions.first { $0.mcc == nil })
+        try #require(second.categoryID == gifts)
+        model.setCategory(cafes, for: first.id)
+        let updated = try #require(model.plan?.newTransactions.first { $0.id == second.id })
+        #expect(updated.categoryID == nil && updated.categoryEvidence == nil && !updated.categoryLocked)
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+        if clear { model.setCategory(nil, for: first.id) }
+        let current = try #require(model.plan?.newTransactions.first { $0.id == second.id })
+        let expected = clear ? gifts : nil
+        #expect(current.categoryID == expected)
+        await model.confirm()
+        try #require(model.phase == .done(imported: 2))
+        let saved = try await transactions.transactions(TransactionQuery())
+        let manual = try #require(saved.first { $0.id == first.id })
+        #expect(manual.categoryLocked && manual.categoryID == (clear ? nil : cafes))
+        #expect(saved.first { $0.id == second.id }?.categoryID == expected)
+        #expect(try await rules.rules() == [rule])
+    }
+
+    @Test("Пересчёт связи кошелька сохраняет конфликт, а явное снятие категории возвращает подсказку")
+    func replanAfterCategoryEdit() async throws {
+        let rules = GRDBCategoryRuleRepository(database: database)
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        try await rules.save(CategoryRule(conditions: [.merchantKey("luna")], categoryID: gifts, origin: .user))
+        let amount = Money(minorUnits: -700, currency: .byn)
+        let one = ParsedRow(bookedAt: Self.day, amount: amount, description: "LUNA", mcc: 5812)
+        let two = ParsedRow(bookedAt: Self.day.addingTimeInterval(60), amount: amount, description: "LUNA")
+        let cash = ParsedRow(bookedAt: Self.day, amount: amount, description: "ATM BLR")
+        let model = makeModel(FakeParser(rows: [one, two, cash]))
+        await model.open(try file())
+        let before = try #require(model.plan)
+        let link = try #require(before.links.first)
+        let first = before.newTransactions[0].id
+        try #require(before.newTransactions[1].categoryID == gifts)
+        model.setCategory(cafes, for: first)
+        await model.setIncluded(false, link: link)
+        let edited = try #require(model.plan)
+        #expect(edited.newTransactions[0].categoryID == cafes && edited.newTransactions[0].categoryLocked)
+        #expect(edited.newTransactions[1].categoryID == nil)
+        model.setCategory(nil, for: first)
+        #expect(model.plan?.newTransactions[1].categoryID == gifts)
+        await model.setIncluded(true, link: link)
+        #expect(model.plan?.newTransactions[1].categoryID == gifts)
+        model.setCategory(cafes, for: first)
+        #expect(model.plan?.newTransactions[1].categoryID == nil)
+        await model.confirm()
+        try #require(model.phase == .done(imported: 3))
+        let saved = try await transactions.transactions(TransactionQuery())
+        let manual = try #require(saved.first { $0.id == first })
+        let other = try #require(saved.first { $0.id == before.newTransactions[1].id })
+        #expect(manual.categoryLocked && manual.categoryID == cafes)
+        #expect(!other.categoryLocked && other.categoryID == nil && other.categoryEvidence == nil)
+    }
+
+    @Test("Хранилище отвергает показанное до правки автоназначение и при неизменных правилах")
+    func staleCategoryInsideBatch() async throws {
+        let rules = GRDBCategoryRuleRepository(database: database)
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        let rule = CategoryRule(conditions: [.merchantKey("luna")], categoryID: gifts, origin: .user)
+        try await rules.save(rule)
+        let amount = Money(minorUnits: -230, currency: .byn)
+        let one = ParsedRow(bookedAt: Self.day, amount: amount, description: "LUNA", mcc: 5812)
+        let two = ParsedRow(bookedAt: Self.day.addingTimeInterval(60), amount: amount, description: "LUNA")
+        let model = makeModel(FakeParser(rows: [one, two]))
+        await model.open(try file())
+        var plan = try #require(model.plan)
+        try #require(plan.newTransactions[1].categoryID == gifts)
+        plan.newTransactions[0].categoryID = cafes
+        plan.newTransactions[0].categoryLocked = true
+        let batch = ImportBatch(id: plan.batchID, accountID: plan.account.id, bankName: plan.bank.name,
+                                fileName: "Синтетика", fileHash: nil, transactionCount: 2,
+                                createdAccount: plan.isNewAccount)
+        let repo = GRDBImportRepository(database: database)
+        await #expect(throws: ImportCommitError.categoriesChanged) {
+            try await repo.commitImport(batch: batch, accounts: plan.accountsToSave, transactions: plan.transactionsToSave,
+                                        links: [], supersededHolds: [], snapshot: plan.snapshot)
+        }
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+    }
+
     @Test("Пока превью открыто, подтверждение в другом банке отменяет старую подсказку",
           arguments: [false, true])
     func staleMerchantPreview(alterRule: Bool) async throws {
