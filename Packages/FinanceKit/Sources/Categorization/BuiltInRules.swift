@@ -25,7 +25,8 @@ public enum BuiltInRules {
     /// 10: перенос подтверждённых решений с проверкой MCC и версии ключа.
     /// 11: разделение магазинов и банковских сервисов, проверка прежних ключей возвратов.
     /// 12: заголовок карточной покупки и пометка отдельной комиссии отделены от имени.
-    public static let version = 12
+    /// 13: проезд, автомойки и виды торговых точек без MCC.
+    public static let version = 13
 
     public static let all: [CategoryRule] = merchantRules + mccRules + keywordRules
 
@@ -185,7 +186,7 @@ public enum BuiltInRules {
         ("groceries", [5411...5411, 5422...5422, 5441...5441, 5451...5451, 5462...5462, 5499...5499]),
         ("cafes", [5811...5814]),
         ("taxi", [4121...4121]),
-        ("transport", [4111...4112, 4131...4131, 4784...4784, 4789...4789, 5541...5542, 5983...5983, 7523...7523]),
+        ("transport", [4111...4112, 4131...4131, 4784...4784, 4789...4789, 5541...5542, 5983...5983, 7523...7523, 7542...7542]),
         ("housing", [4900...4900, 6513...6513]),
         ("telecom", [4812...4816]),
         ("subscriptions", [4899...4899, 5815...5815, 5817...5818]),
@@ -223,12 +224,19 @@ public enum BuiltInRules {
             "KAFE", "CAFE", "КАФЕ", "MINI-KAFE", "RESTORAN", "RESTAURANT", "РЕСТОРАН", "REST.", "BAR", "БАР",
             "GASTROBAR", "PIZZA", "PIZZERIA", "PIZZERIYA", "PITSTSERIYA", "ПИЦЦЕРИЯ", "SUSHI", "СУШИ",
             "BUFET", "БУФЕТ", "STOLOVAYA", "СТОЛОВАЯ", "BURGER", "KONDITERSKAYA",
+            "BISTRO", "БИСТРО", "SHAURMA", "ШАУРМА",
         ]),
         ("groceries", [
             "SUPERMARKET", "СУПЕРМАРКЕТ", "UNIVERSAM", "УНИВЕРСАМ", "GASTRONOM", "ГАСТРОНОМ", "PRODUKTY", "ПРОДУКТЫ",
             "KONDITERSKIY",
         ]),
-        ("transport", ["AZS", "AAZS", "MAZS", "АЗС"]),
+        // Платёжный сервис сам по себе не указывает на поездку. У фразы
+        // проверяем обе границы. Одинокая «мойка» тоже неоднозначна.
+        ("transport", [
+            "AZS", "AAZS", "MAZS", "АЗС", "TRANSPORT PAYBYCARD",
+            "AVTOMOYKA", "AVTOMOIKA", "АВТОМОЙКА",
+        ]),
+        ("home", ["STROYMARKET", "СТРОЙМАРКЕТ"]),
         ("health", ["DENT", "KLINIKA", "КЛИНИКА", "MEDICAL"]),
         ("travel", ["HOTEL", "ОТЕЛЬ", "HOSTEL", "ХОСТЕЛ", "SUITES", "AIRLINES"]),
         ("sport", ["GYM"]),

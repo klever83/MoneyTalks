@@ -222,6 +222,19 @@
 [PR #141](https://github.com/klever83/MoneyTalks/pull/141) ·
 [Задача #109](https://github.com/klever83/MoneyTalks/issues/109).
 
+## 2026-12-15 · Назначение платежа без MCC
+
+Если выписка не даёт код продавца, для проезда используем полное сочетание
+`TRANSPORT PAYBYCARD`. Название платёжного сервиса встречается у разных получателей.
+Для автомойки, бистро и строймаркета проверяем целые слова. Такие признаки уступают
+подтверждённому правилу и известному MCC. Код 7542 относится к автомойкам
+по [справочнику Visa](https://www.visa.com/vcom-assets/content/dam/VCOM/download/merchants/visa-merchant-data-standards-manual.pdf#page=94).
+
+[Проверяем одинаковые расходы в восьми форматах](../Packages/FinanceKit/Tests/BankParsersBYTests/MerchantTypeImportTests.swift)
+отдельно от контрольной выборки. Новая версия справочника запускает повторную
+обработку истории. [Проверки защиты ручных решений](../Packages/FinanceKit/Tests/CategorizationTests/MerchantTypeTests.swift)
+и [задача #176](https://github.com/klever83/MoneyTalks/issues/176).
+
 ## 2026-12-15 · Совместимость с прежними описаниями в PDF
 
 Хвост названия на следующей странице меняет отпечаток, а значит может вернуть в историю
