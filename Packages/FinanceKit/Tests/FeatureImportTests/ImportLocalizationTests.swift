@@ -36,6 +36,73 @@ extension ImportModelTests {
         #expect(model.plan == nil)
     }
 
+    @Test("Перевод между одноимёнными счетами разных банков показывает подписи в порядке движения денег",
+          arguments: [false, true], [false, true])
+    func accountTitlesTransfer(incoming: Bool, foreign: Bool) async throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "test.bank",
+                           maskedNumber: "1234", createdAt: Self.day)
+        let other = Account(name: card.name, kind: .card, currency: foreign ? .usd : .byn, bankID: "other.bank",
+                            maskedNumber: "1234", createdAt: Self.day)
+        let unrelated = Account(name: card.name, kind: .card, currency: .eur, createdAt: Self.day.addingTimeInterval(-1))
+        for item in [card, other, unrelated] { try await accounts.save(item) }
+        let amount = Money(minorUnits: incoming ? 300 : -300, currency: .byn)
+        let original = Money(minorUnits: incoming ? 100 : -100, currency: .usd)
+        try await transactions.save([FinanceTransaction(
+            accountID: other.id, bookedAt: Self.day, amount: (foreign ? original : amount).negated,
+            merchantRaw: "Перевод", source: .imported
+        )])
+        let row = ParsedRow(bookedAt: Self.day, amount: amount, originalAmount: foreign ? original : nil,
+                            description: "Перевод")
+        let model = makeModel(FakeParser(rows: [row]))
+        await model.open(try file())
+        let plan = try #require(model.plan)
+        let link = try #require(plan.links.first)
+        let titles = PreviewAccountTitles(model.targetAccounts, proposed: model.proposedAccount,
+                                          allAccounts: model.accounts, plan: plan)
+        let (from, to) = incoming ? (other, card) : (card, other)
+        #expect(titles[card] != titles[other])
+        let pair = PreviewAccountTitles([card, other], proposed: model.proposedAccount)
+        #expect(titles[card] == pair[card] && titles[other] == pair[other])
+        #expect(titles.title(for: link) == "\(titles[from]) → \(titles[to])")
+        #expect(Set(titles.accounts.map(\.id)) == Set(model.targetAccounts.map(\.id)))
+        #expect(titles.accounts.count == (foreign ? 1 : 2))
+        #expect(model.target == .existing(card.id))
+    }
+
+    @Test("Новый кошелёк различим в переводе и не попадает в выбор получателя", arguments: [false, true])
+    func accountTitlesWallet(sameName: Bool) async throws {
+        if sameName {
+            try await accounts.save(Account(name: "Наличные", kind: .card, currency: .byn,
+                                            bankID: "test.bank", maskedNumber: "1234"))
+        }
+        let cash = ParsedRow(bookedAt: Self.day, amount: Money(minorUnits: -500, currency: .byn),
+                             description: "ATM BLR MINSK 1")
+        let model = makeModel(FakeParser(rows: [cash]))
+        await model.open(try file())
+        let plan = try #require(model.plan)
+        let wallet = try #require(plan.newWallets.first)
+        let link = try #require(plan.links.first)
+        let titles = PreviewAccountTitles(model.targetAccounts, proposed: model.proposedAccount,
+                                          allAccounts: model.accounts, plan: plan)
+        #expect(!titles.accounts.contains { $0.id == wallet.id })
+        #expect(titles[plan.account] != titles[wallet])
+        #expect(titles.title(for: link) == "\(titles[plan.account]) → \(titles[wallet])")
+        if !sameName {
+            #expect(titles[plan.account] == "Новый: \(plan.account.name)" && model.target == .new)
+            return
+        }
+
+        await model.setIncluded(false, link: link)
+        let updated = try #require(model.plan)
+        let excluded = try #require(updated.links.first)
+        try #require(excluded.isExcluded && updated.newWallets.isEmpty)
+        let after = PreviewAccountTitles(model.targetAccounts, proposed: model.proposedAccount,
+                                         allAccounts: model.accounts, plan: updated)
+        #expect(after[plan.account] != after[wallet])
+        #expect(after.title(for: excluded) == "\(after[plan.account]) → \(after[wallet])")
+        #expect(model.target == .existing(plan.account.id))
+    }
+
     #if os(macOS)
     /// SwiftPM запускает тесты без ресурсов приложения. Компилируем тот же каталог,
     /// выбираем язык явно и не меняем AppleLanguages процесса или системы.
@@ -95,6 +162,38 @@ extension ImportModelTests {
         #expect(!titles[invalid].contains("••") && !titles[invalid].contains("12345678"))
         #expect(titles[named].components(separatedBy: "•• 1234").count == 2)
         #expect(PreviewAccountTitles([first], proposed: second)[first] == "Карта")
+    }
+
+    @Test("После добавления масок, дат и номеров подписи остаются разными, включая имена пользователя и новый счёт")
+    func accountTitlesCollisions() throws {
+        let (ru, en) = try importBundles()
+        let locale = Locale(identifier: "ru_BY")
+        let date = Self.day.formatted(.dateTime.day().month().year().hour().minute().locale(locale))
+        func card(_ name: String, _ seconds: TimeInterval, _ digits: String? = nil) -> Account {
+            Account(name: name, kind: .card, currency: .byn, maskedNumber: digits,
+                    createdAt: Self.day.addingTimeInterval(seconds))
+        }
+        let cards = [card("Карта", 0, "0042"), card("Карта", 1, "5678"),
+                     card("Карта •• 0042", 2, "0042"), card("Карта •• 0042", 3, "0042")]
+        let proposed = card("Карта", 4)
+        for (bundle, number, created, new) in [(ru, "№", "создан", "Новый"), (en, "#", "created", "New")] {
+            let base = "Карта •• 0042 · \(created) \(date)"
+            let manual = [card("\(number)1 · \(base)", 5), card("\(number)2 · \(base)", 6)]
+            let conflict = card("\(new): Карта", 7)
+            for accounts in [cards, cards + manual + [conflict]] {
+                let titles = PreviewAccountTitles(accounts, proposed: proposed, bundle: bundle, locale: locale)
+                let reversed = PreviewAccountTitles(accounts.reversed(), proposed: proposed, bundle: bundle, locale: locale)
+                let visible = accounts + [proposed]
+                #expect(Set(visible.map { titles[$0] }).count == visible.count)
+                #expect(visible.map { titles[$0] } == visible.map { reversed[$0] })
+                #expect(titles[proposed] == "\(new): Карта")
+                if accounts.contains(conflict) {
+                    #expect(titles[conflict] != titles[proposed])
+                    #expect(manual.map { titles[$0] } == manual.map(\.name))
+                    #expect(titles[cards[0]] == "\(number)3 · \(base)")
+                }
+            }
+        }
     }
 
     @Test("Все причины предупреждений переводятся, а язык и регион выбираются независимо")

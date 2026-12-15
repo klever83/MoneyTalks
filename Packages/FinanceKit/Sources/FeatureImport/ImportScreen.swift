@@ -306,7 +306,10 @@ struct ImportPreviewView: View {
     @Environment(\.locale) private var locale
 
     var body: some View {
-        let titles = PreviewAccountTitles(model.targetAccounts, proposed: model.proposedAccount, locale: locale)
+        let titles = PreviewAccountTitles(
+            model.targetAccounts, proposed: model.proposedAccount, allAccounts: model.accounts,
+            plan: model.target == .choose ? nil : plan, locale: locale
+        )
         List {
             Section {
                 LabeledContent("Банк", value: plan.bank.displayName)
@@ -377,7 +380,7 @@ struct ImportPreviewView: View {
 
             if model.target != .choose { review(titles: titles) }
             ImportWarnings(warnings: plan.statement.warnings)
-            if model.target != .choose { operations }
+            if model.target != .choose { operations(titles: titles) }
         }
         .task(id: model.postingQuery) { await model.observePostingMatches() }
     }
@@ -461,7 +464,8 @@ struct ImportPreviewView: View {
     }
 
     /// До явного выбора счёта не показываем временный расчёт для нового счёта.
-    @ViewBuilder private var operations: some View {
+    /// Для переводов используем те же подписи, что и при выборе получателя.
+    @ViewBuilder private func operations(titles: PreviewAccountTitles) -> some View {
         Group {
             if !plan.links.isEmpty {
                 Section {
@@ -470,7 +474,7 @@ struct ImportPreviewView: View {
                             get: { !link.isExcluded },
                             set: { included in Task { await model.setIncluded(included, link: link) } }
                         )) {
-                            LinkRow(link: link, accounts: model.accounts, newAccount: plan.account, newWallets: plan.newWallets)
+                            LinkRow(link: link, titles: titles)
                         }
                     }
                 } header: {
@@ -493,19 +497,13 @@ struct ImportPreviewView: View {
 
 private struct LinkRow: View {
     let link: ImportLink
-    let accounts: [Account]
-    let newAccount: Account
-    let newWallets: [Account]
-
-    private func name(_ id: Account.ID) -> String {
-        (accounts + [newAccount] + newWallets).first { $0.id == id }?.name ?? String(localized: "Наличные")
-    }
+    let titles: PreviewAccountTitles
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             (link.kind == .cash ? Text("Снятие наличных") : Text("Перевод"))
                 .font(.subheadline.weight(.semibold))
-            Text("\(name(link.outgoing.accountID)) → \(name(link.incoming.accountID))")
+            Text(titles.title(for: link))
                 .font(.caption)
             HStack {
                 Text(link.outgoing.bookedAt, format: .dateTime.day().month())
