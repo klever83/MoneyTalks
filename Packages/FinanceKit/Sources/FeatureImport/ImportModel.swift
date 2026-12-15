@@ -782,7 +782,8 @@ final class ImportModel {
         } catch ImportCommitError.stalePreview {
             invalidatePreview()
         } catch {
-            guard current == generation else { return }
+            // perform проверяет идентификатор задачи до извлечения
+            // результата. Ошибка отменённой задачи сюда не попадёт.
             phase = .failed(Self.message(for: error, during: .preview))
         }
     }
