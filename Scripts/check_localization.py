@@ -194,6 +194,19 @@ def bundled(app, table, language):
     return values
 
 
+def load_catalog(path):
+    """Xcode и json.loads могут выбрать разные переводы, если в объекте повторился ключ."""
+    def unique_keys(pairs):
+        values = {}
+        for key, value in pairs:
+            if key in values:
+                raise ValueError(f"{path.name} — повторный ключ {key!r}")
+            values[key] = value
+        return values
+
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
+
+
 def check_table(table, keys, catalog, resources):
     if catalog.get("sourceLanguage") != "ru":
         yield f"{table} — исходный язык должен быть ru."
@@ -271,7 +284,7 @@ def main(derived_data):
     if not pdf_names:
         issues.append("Не найдено название типа документа PDF в Info.plist.")
     for table, keys in (("Localizable", swift_keys | categories | banks), ("InfoPlist", {FACE_ID} | pdf_names)):
-        catalog = json.loads(Path(f"MoneyTalks/{table}.xcstrings").read_text(encoding="utf-8"))
+        catalog = load_catalog(Path(f"MoneyTalks/{table}.xcstrings"))
         resources = {lang: bundled(app, table, lang) for lang in ("ru", "en")}
         issues.extend(check_table(table, keys, catalog, resources))
     for issue in issues:
@@ -285,5 +298,5 @@ if __name__ == "__main__":
         sys.exit("Укажите путь к DerivedData после сборки с SWIFT_EMIT_LOC_STRINGS=YES.")
     try:
         sys.exit(main(Path(sys.argv[1])))
-    except (OSError, json.JSONDecodeError, plistlib.InvalidFileException) as error:
+    except (OSError, ValueError, plistlib.InvalidFileException) as error:
         sys.exit(f"Не удалось прочитать данные локализации — {error}")
