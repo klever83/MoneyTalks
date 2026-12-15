@@ -1,20 +1,31 @@
 import Foundation
 
+/// Ошибка операции над суммами, которые нельзя сложить напрямую.
 public enum MoneyError: Error, Equatable, Sendable {
+    /// Сначала указана валюта исходной суммы, затем валюта слагаемого.
     case currencyMismatch(Currency, Currency)
 }
 
-/// Сумма в минимальных единицах валюты. Никаких `Double`.
+/// Денежная сумма со знаком и валютой.
+///
+/// `Money(minorUnits: 125, currency: .byn)` представляет 1,25 BYN.
+/// `Money(125, currency: .byn)` принимает целые рубли и хранит 12 500 копеек.
+/// При чтении из базы передавайте сохранённые минимальные единицы напрямую.
 public struct Money: Hashable, Codable, Sendable {
     public var minorUnits: Int64
     public var currency: Currency
 
+    /// Принимает уже округлённую сумму в минимальных единицах валюты.
     public init(minorUnits: Int64, currency: Currency) {
         self.minorUnits = minorUnits
         self.currency = currency
     }
 
-    /// Создаёт сумму из десятичного значения с округлением до минимальной единицы (половина — от нуля).
+    /// Переводит десятичное значение в минимальные единицы валюты.
+    /// На середине между двумя значениями округляет от нуля. Например,
+    /// 12,345 BYN даёт 1 235 копеек, а −12,345 BYN даёт −1 235 копеек.
+    ///
+    /// - Precondition: После округления число минимальных единиц помещается в `Int64`.
     public init(_ value: Decimal, currency: Currency) {
         var scaled = value * Money.scale(for: currency)
         var rounded = Decimal()
@@ -23,10 +34,12 @@ public struct Money: Hashable, Codable, Sendable {
         self.currency = currency
     }
 
+    /// Создаёт начальное значение для суммирования в выбранной валюте.
     public static func zero(_ currency: Currency) -> Money {
         Money(minorUnits: 0, currency: currency)
     }
 
+    /// Значение в основных единицах валюты с учётом её точности.
     public var decimalValue: Decimal {
         Decimal(minorUnits) / Money.scale(for: currency)
     }
@@ -36,6 +49,10 @@ public struct Money: Hashable, Codable, Sendable {
     public var negated: Money { Money(minorUnits: -minorUnits, currency: currency) }
     public var absolute: Money { Money(minorUnits: abs(minorUnits), currency: currency) }
 
+    /// Складывает две суммы в одной валюте без пересчёта по курсу.
+    ///
+    /// - Precondition: Сумма минимальных единиц помещается в `Int64`.
+    /// - Throws: ``MoneyError/currencyMismatch(_:_:)``, если валюты различаются.
     public func adding(_ other: Money) throws(MoneyError) -> Money {
         guard other.currency == currency else {
             throw .currencyMismatch(currency, other.currency)
@@ -43,7 +60,11 @@ public struct Money: Hashable, Codable, Sendable {
         return Money(minorUnits: minorUnits + other.minorUnits, currency: currency)
     }
 
-    /// Пересчёт по курсу: `rate` — сколько единиц `target` стоит одна единица текущей валюты.
+    /// Пересчитывает сумму по переданному курсу и округляет в целевой валюте.
+    /// Если валюты совпадают, возвращает исходную сумму и игнорирует курс.
+    ///
+    /// - Parameter rate: Число единиц `target` за одну единицу исходной валюты.
+    ///   Для котировки за 100 единиц предварительно разделите её на 100.
     public func converted(to target: Currency, rate: Decimal) -> Money {
         if target == currency { return self }
         return Money(decimalValue * rate, currency: target)

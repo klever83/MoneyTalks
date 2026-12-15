@@ -59,3 +59,50 @@ public extension Account {
         return account
     }
 }
+
+/// Правка из открытой формы. Поля, которые пользователь не менял, берём из базы.
+public struct AccountEdit: Sendable {
+    /// Снимок при открытии или после явного подтверждения новых данных в форме.
+    public let original: Account
+    private let name: String?
+    private let kind: Account.Kind?
+    /// Остаток до первого ввода и желаемая сумма. При переименовании сверка операций не нужна.
+    public let balance: (from: Money, to: Money)?
+
+    /// Пустое поле и повтор показанной суммы не считаются исправлением остатка.
+    public init(original: Account, name: String, kind: Account.Kind, balance: (from: Money, to: Money)? = nil) {
+        self.original = original
+        self.name = name == original.name ? nil : name
+        self.kind = kind == original.kind ? nil : kind
+        self.balance = balance.flatMap { $0.from == $0.to ? nil : $0 }
+    }
+
+    /// Совместимы независимые изменения. Остаток зависит и от начальной суммы, и от операций.
+    /// Смена валюты или удаление всегда требуют выхода из старого редактора.
+    public func conflicts(with current: Account, balance currentBalance: Money?) -> Bool {
+        guard current.id == original.id, original.deletedAt == nil, current.deletedAt == nil,
+              current.currency == original.currency else { return true }
+        if let name, current.name != original.name, current.name != name { return true }
+        if let kind, current.kind != original.kind, current.kind != kind { return true }
+        guard let balance else { return false }
+        return current.openingBalance != original.openingBalance || currentBalance != balance.from
+            || balance.from.currency != current.currency || balance.to.currency != current.currency
+    }
+
+    /// Применяет правку целиком к свежей строке. Репозиторий вызывает внутри транзакции записи.
+    public func applying(to current: Account, balance currentBalance: Money?) throws -> Account {
+        guard !conflicts(with: current, balance: currentBalance) else { throw AccountEditError.changed }
+        var result = current
+        if let name { result.name = name }
+        if let kind { result.kind = kind }
+        if let balance {
+            result = try result.withCurrentBalance(balance.to, current: balance.from)
+        }
+        return result
+    }
+}
+
+/// Правка или подтверждение удаления относится к устаревшим данным.
+public enum AccountEditError: Error, Equatable, Sendable {
+    case changed
+}

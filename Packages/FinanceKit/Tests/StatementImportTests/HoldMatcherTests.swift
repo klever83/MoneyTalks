@@ -103,6 +103,62 @@ struct HoldMatcherTests {
         #expect(result.replaced == [first.id: a, second.id: b])
     }
 
+    @Test("MCC наличных не заменяет точный отпечаток канала в обоих порядках импорта",
+          arguments: ["MOBILE BANK", "INTERNET BANK", "SMS BANK", "Мобильный банк", MerchantNormalizer.bsbDescription],
+          [6010, 6011])
+    func channelCashMCC(_ name: String, _ mcc: Int) {
+        var hold = transaction(-700, name, pending: true, fingerprint: "ph:hold")
+        hold.mcc = mcc
+        hold.confirmOwnTransfer()
+        var neighbor = transaction(-700, name, days: 1, fingerprint: "h:other")
+        for code in [nil, mcc] {
+            neighbor.mcc = code
+            let newer = HoldMatcher.resolve(
+                new: [neighbor], existing: [hold], statementFingerprints: ["h:other"], period: nil
+            )
+            let older = HoldMatcher.resolve(
+                new: [hold], existing: [neighbor], statementFingerprints: ["ph:hold"], period: nil
+            )
+            let partial = HoldMatcher.resolve(
+                new: [neighbor], existing: [hold], statementFingerprints: ["h:other"], period: nil, incomplete: true
+            )
+            #expect(newer.replaced.isEmpty)
+            #expect(older.alreadyPosted.isEmpty)
+            #expect(partial.deferred.isEmpty)
+        }
+
+        // Отсутствие MCC не мешает совпадению, но два разных кода несовместимы.
+        var exact = transaction(-700, name, fingerprint: "h:hold")
+        #expect(HoldMatcher.matches(hold: hold, posted: exact))
+        let repeated = HoldMatcher.resolve(
+            new: [hold], existing: [exact], statementFingerprints: ["ph:hold"], period: nil
+        )
+        #expect(repeated.alreadyPosted == [hold.id])
+        exact.mcc = mcc
+        #expect(HoldMatcher.matches(hold: hold, posted: exact))
+        exact.mcc = 5411
+        #expect(!HoldMatcher.matches(hold: hold, posted: exact))
+    }
+
+    @Test("Канал только в одном из описаний требует отпечатка даже при разнице в один пробел")
+    func channelWhitespace() {
+        var compact = transaction(-700, "MOBILEBANK", pending: true)
+        compact.mcc = 6011
+        #expect(!HoldMatcher.matches(hold: compact, posted: transaction(-700, "MOBILE BANK", days: 1)))
+        var channel = transaction(-700, "MOBILE BANK", pending: true)
+        channel.mcc = 6011
+        #expect(!HoldMatcher.matches(hold: channel, posted: transaction(-700, "MOBILEBANK", days: 1)))
+    }
+
+    @Test("Снятие без ключа магазина сопоставляется по MCC или по признаку банкомата в описании")
+    func cashWithoutMerchant() {
+        var numeric = transaction(-700, "123", pending: true)
+        numeric.mcc = 6011
+        #expect(HoldMatcher.matches(hold: numeric, posted: transaction(-700, "123", days: 1)))
+        let atm = transaction(-700, "ATM 123", pending: true)
+        #expect(HoldMatcher.matches(hold: atm, posted: transaction(-700, "ATM 123", days: 1)))
+    }
+
     @Test("Числовой продавец с тем же отпечатком не удваивает списание в обоих порядках импорта")
     func numericMerchant() {
         var hold = transaction(-500, "777", pending: true, fingerprint: "ph:777")

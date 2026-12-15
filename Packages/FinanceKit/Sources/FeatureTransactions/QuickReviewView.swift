@@ -3,65 +3,43 @@ import DesignSystem
 import Domain
 import SwiftUI
 
-/// Анкета «что это за место?»: по карточке на мерчанта, ответ в одно касание.
-///
-/// Очередь фиксируется при открытии, чтобы карточки не прыгали, пока ответы сохраняются.
-/// Каждый ответ по мерчанту сохраняется сразу как правило «всегда так»: анкету можно закрыть
-/// в любой момент, сделанное не теряется.
+/// Короткий разбор после импорта или из списка «Без категории».
+/// Каждый успешный ответ уже в базе, поэтому анкету можно закрыть между вопросами.
 struct QuickReviewView: View {
     @Environment(\.dismiss) private var dismiss
     let model: TransactionsViewModel
     @AppStorage("quickReview.introSeen") private var introSeen = false
-    @State private var steps: [Step]?
-    @State private var index = 0
-    @State private var startShare: Double?
-    @State private var chips: [FinanceCategory] = []
-    @State private var pickingCategoryFor: Step?
-    /// Канал, для которого ждём подтверждения «Переводы на свои карты».
-    @State private var confirmingTransfers: QuickReview.ChannelGroup?
-
-    @State private var choosingRows = false
-    @State private var selectedRows: Set<FinanceTransaction.ID> = []
-    @State private var saving = false
+    @State private var session: QuickReviewSession?
+    @State private var loadFailed = false
+    @State private var pickingCategory = false
+    @State private var picked: FinanceCategory.ID?
 
     private var review: UncategorizedViewModel { model.review }
-
-    enum Step: Identifiable {
-        case channel(QuickReview.ChannelGroup)
-        case merchant(UncategorizedReview.Group)
-
-        var id: String {
-            switch self {
-            case .channel(let channel):
-                return "channel-\(channel.id)"
-            case .merchant(let group):
-                guard case .merchant(let key) = group.id else { return "merchant" }
-                return "merchant-\(key)"
-            }
-        }
-    }
 
     var body: some View {
         NavigationStack {
             Group {
                 if !introSeen {
                     intro
-                } else if steps == nil {
-                    ProgressView()
-                } else if let steps, index < steps.count {
-                    VStack(alignment: .leading, spacing: 16) {
-                        ProgressView(value: Double(index), total: Double(steps.count))
-                        Text("\(index + 1) из \(steps.count)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        ScrollView {
-                            card(for: steps[index])
+                } else if let session {
+                    if let question = session.current {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ProgressView(value: Double(session.index), total: Double(session.questions.count))
+                            Text("\(session.index + 1) из \(session.questions.count)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            card(question, session: session)
+                                .id(question.id)
                         }
+                        .padding()
+                        .disabled(session.saving)
+                    } else {
+                        QuickReviewSummary(session: session)
                     }
-                    .padding()
-                    .disabled(saving)
+                } else if loadFailed {
+                    Button("Повторить") { Task { await load() } }
                 } else {
-                    done
+                    ProgressView()
                 }
             }
             .navigationTitle("Разбор трат")
@@ -70,278 +48,129 @@ struct QuickReviewView: View {
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Закрыть") { dismiss() }.disabled(saving)
+                    Button("Закрыть") { dismiss() }.disabled(session?.saving == true)
                 }
             }
         }
-        .interactiveDismissDisabled(saving)
-        .onAppear(perform: start)
-        .onChange(of: review.isLoaded) { start() }
-        .onChange(of: index) { updateChips() }
-        .sheet(item: $pickingCategoryFor) { step in
-            CategoryListSheet(categories: model.pickerCategories(isExpense: true)) { categoryID in
-                answer(step, with: categoryID)
-            }
-        }
-        .confirmationDialog(
-            "Это переводы на свои карты?",
-            isPresented: Binding(get: { confirmingTransfers != nil }, set: { if !$0 { confirmingTransfers = nil } }),
-            titleVisibility: .visible,
-            presenting: confirmingTransfers
-        ) { channel in
-            Button("Да, это переводы") {
-                persist { await review.markAsTransfers(channel) }
-            }
-            Button("Отмена", role: .cancel) {}
-        } message: { channel in
-            Text(review.transfersSummary(channel))
-        }
+        .interactiveDismissDisabled(session?.saving == true)
+        .task(id: introSeen) { if introSeen { await load() } }
         .errorAlert(Binding(get: { review.errorMessage }, set: { review.errorMessage = $0 }))
     }
 
-    // MARK: - Экраны
+    private func load() async {
+        guard session == nil else { return }
+        loadFailed = false
+        session = await review.startSession()
+        loadFailed = session == nil
+    }
 
     private var intro: some View {
         ContentUnavailableView {
             Label("Разложим траты по категориям", systemImage: "square.grid.2x2")
         } description: {
-            Text("Банк не пишет, что это за места. Ответь один раз про каждое, дальше MoneyTalks будет раскладывать их сам. Всё остаётся на телефоне.")
+            Text("До пяти вопросов. Категории магазинов запомнятся для следующих выписок. Для платежей через банк отметь нужные операции. Всё остаётся на телефоне.")
         } actions: {
             Button("Начать") { introSeen = true }
                 .buttonStyle(.borderedProminent)
         }
     }
 
-    private var done: some View {
-        ContentUnavailableView {
-            Label(
-                review.count == 0 ? String(localized: "Всё разложено") : String(localized: "Готово"),
-                systemImage: "checkmark.circle"
-            )
-        } description: {
-            if let share = review.progress?.categorizedShare {
-                if let startShare, startShare < share {
-                    Text("Разобрано \(percent(share)) трат, было \(percent(startShare)).")
-                } else {
-                    Text("Разобрано \(percent(share)) трат.")
-                }
-            }
-            if review.count > 0 {
-                Text("Без категории осталось операций: \(review.count)")
-            }
-        } actions: {
-            Button("Готово") { dismiss() }
-                .buttonStyle(.borderedProminent)
-        }
-    }
-
     @ViewBuilder
-    private func card(for step: Step) -> some View {
-        switch step {
+    private func card(_ question: QuickReview.Question, session: QuickReviewSession) -> some View {
+        switch question {
         case .merchant(let group):
-            VStack(alignment: .leading, spacing: 16) {
-                header(title: group.merchantKey?.capitalized ?? group.title, count: group.transactions.count, totals: group.totals)
-                samples(group.transactions)
-                Text(FinanceCategory.Kind.expense.ruleScope(group.transactions.count))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Text("Что это за место?")
-                    .font(.headline)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150))], spacing: 8) {
-                    ForEach(chips) { category in
-                        Button {
-                            answer(step, with: category.id)
-                        } label: {
-                            Label(category.displayName, systemImage: category.systemImage)
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
+            let categories = model.pickerCategories(isExpense: true)
+            let visible = categories.map(\.category)
+            let suggestions = review.suggestions(for: group, categories: visible)
+            let chips = suggestions.compactMap { id in visible.first { $0.id == id } }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ReviewHeader(
+                        title: group.merchantKey?.capitalized ?? group.title,
+                        count: group.transactions.count, totals: group.currencyTotals
+                    )
+                    ForEach(group.transactions.prefix(2)) { item in
+                        Text(item.merchantRaw)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
                     }
-                }
-                Button("Другая категория…") { pickingCategoryFor = step }
-                Button("Не знаю") {
-                    review.snooze(group)
-                    next()
-                }
-                .foregroundStyle(.secondary)
-                Text("Ответ запомнится для следующих выписок.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-        case .channel(let channel):
-            VStack(alignment: .leading, spacing: 16) {
-                header(title: channel.title, count: channel.transactions.count, totals: channel.totals)
-                Text("Банк указал только канал платежа. Ответ изменит текущие операции. Для будущих платежей правило не создаётся.")
-                if choosingRows {
-                    LazyVStack(alignment: .leading) {
-                        ForEach(channel.transactions) { item in
-                            Toggle(isOn: Binding(
-                                get: { selectedRows.contains(item.id) },
-                                set: { on in
-                                    if on { selectedRows.insert(item.id) } else { selectedRows.remove(item.id) }
-                                }
-                            )) { paymentRow(item) }
+                    Text("Что это за место?")
+                        .font(.headline)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150))], spacing: 8) {
+                        ForEach(chips) { category in
+                            Button {
+                                Task { await session.answerMerchant(question.id, categoryID: category.id) }
+                            } label: {
+                                Label(category.displayName, systemImage: category.systemImage)
+                                    .frame(maxWidth: .infinity, minHeight: 36)
+                            }
+                            .buttonStyle(.bordered)
                         }
                     }
-                } else {
-                    ForEach(channel.transactions.prefix(2)) { item in paymentRow(item) }
-                    Button("Разные — выбрать операции") { choosingRows = true }
-                }
-                if let target = choosingRows ? channel.selecting(selectedRows) : channel {
-                    if choosingRows {
-                        header(title: String(localized: "Выбрано"), count: target.transactions.count, totals: target.totals)
-                    }
-                    channelActions(target)
-                }
-                Button("Пропустить") { next() }
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private func paymentRow(_ item: FinanceTransaction) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text(item.bookedAt, format: .dateTime.day().month().year().hour().minute())
-                Spacer()
-                MoneyText(item.amount)
-            }
-            if let account = model.account(for: item) {
-                Text(account.name).font(.subheadline)
-            }
-            Text(item.merchantRaw)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    @ViewBuilder
-    private func channelActions(_ target: QuickReview.ChannelGroup) -> some View {
-        Button {
-            confirmingTransfers = target
-        } label: {
-            VStack(alignment: .leading) {
-                Text("Переводы на свои карты")
-                Text("Не попадут в доходы и расходы")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .buttonStyle(.bordered)
-        if let people = transfersToPeople {
-            Button {
-                answer(.channel(target), with: people.id)
-            } label: {
-                VStack(alignment: .leading) {
-                    Text("Переводы другим людям")
-                    Text("Расход в категории «\(people.displayName)»")
+                    Button("Другая") { pickingCategory = true }
+                        .disabled(categories.isEmpty)
+                    Text(FinanceCategory.Kind.expense.ruleScope(group.transactions.count))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Text("Ответ запомнится для следующих выписок.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button("Не знаю") { session.skip() }
+                        .foregroundStyle(.secondary)
+                    Text("Вернёмся к этому магазину через 30 дней.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .buttonStyle(.bordered)
-        }
-        Button {
-            pickingCategoryFor = .channel(target)
-        } label: {
-            VStack(alignment: .leading) {
-                Text("Оплата или что-то одно")
-                Text("Назначить категорию")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            .sheet(isPresented: $pickingCategory, onDismiss: {
+                guard let categoryID = picked else { return }
+                picked = nil
+                Task { await session.answerMerchant(question.id, categoryID: categoryID) }
+            }) {
+                CategoryListSheet(categories: categories) { picked = $0 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        case .channel(let channel):
+            QuickReviewChannelCard(model: model, session: session, channel: channel, questionID: question.id)
         }
-        .buttonStyle(.bordered)
-    }
-
-    private func header(title: String, count: Int, totals: [Money]) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.title2.bold())
-            HStack {
-                Text("Операций: \(count)")
-                Spacer()
-                ForEach(totals, id: \.currency) { total in
-                    MoneyText(total)
-                }
-            }
-            .foregroundStyle(.secondary)
-        }
-    }
-
-    /// Строки из выписки: город и точка часто подсказывают, что это за место.
-    private func samples(_ transactions: [FinanceTransaction]) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            ForEach(transactions.prefix(2)) { transaction in
-                Text(transaction.merchantRaw)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-        }
-    }
-
-    // MARK: - Действия
-
-    private func start() {
-        guard steps == nil, review.isLoaded else { return }
-        startShare = review.progress?.categorizedShare
-        steps = Array((review.channels.map(Step.channel) + review.quickQueue().map(Step.merchant)).prefix(QuickReview.defaultLimit))
-        updateChips()
-    }
-
-    private func answer(_ step: Step, with categoryID: FinanceCategory.ID) {
-        persist {
-            switch step {
-            case .merchant(let group):
-                return await review.assign(group, to: categoryID, always: true)
-            case .channel(let channel):
-                return await review.assign(channel, to: categoryID)
-            }
-        }
-    }
-
-    private func persist(_ action: @escaping @MainActor () async -> Bool) {
-        guard !saving else { return }
-        saving = true
-        Task { @MainActor in
-            defer { saving = false }
-            if await action() { next() }
-        }
-    }
-
-    private func next() {
-        choosingRows = false
-        selectedRows.removeAll()
-        index += 1
-    }
-
-    private func updateChips() {
-        guard let steps, index < steps.count, case .merchant(let group) = steps[index] else {
-            chips = []
-            return
-        }
-        let allowed = model.pickerCategories(isExpense: group.isExpense).map(\.category)
-        let ids = review.suggestions(for: group, categories: allowed)
-        chips = ids.compactMap { id in allowed.first { $0.id == id } }
-    }
-
-    /// Системная категория «Переводы людям», если она видна: ответ для платежей через приложение банка.
-    private var transfersToPeople: FinanceCategory? {
-        let id = FinanceCategory.systemID(for: "transfers_people")
-        return model.pickerCategories(isExpense: true).map(\.category).first { $0.id == id }
-    }
-
-    private func percent(_ share: Double) -> String {
-        share.formatted(.percent.precision(.fractionLength(0)))
     }
 }
 
-/// Полный список категорий для «Другая категория…».
-private struct CategoryListSheet: View {
+/// Суммы располагаются вертикально, чтобы код валюты и длинные числа помещались и на iPhone.
+struct ReviewHeader: View {
+    let title: String
+    let count: Int
+    let totals: [ReviewTotal]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.title2.bold())
+            Text("Операций: \(count)").foregroundStyle(.secondary)
+            ForEach(totals, id: \.currency) { total in
+                Text(total.reviewAmount).monospacedDigit()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Код ISO однозначен и в локалях, где несколько валют обозначаются одним символом.
+private func formattedReviewAmount(_ value: Decimal, in currency: Currency) -> String {
+    value.formatted(.number.precision(.fractionLength(currency.minorUnitDigits))) + " " + currency.code
+}
+
+extension Money {
+    /// Сумма отдельной операции в карточке канала.
+    var reviewAmount: String { formattedReviewAmount(decimalValue, in: currency) }
+}
+
+extension ReviewTotal {
+    /// Сумма группы или остатка со всеми разрядами независимо от диапазона Money.
+    var reviewAmount: String { formattedReviewAmount(decimalValue, in: currency) }
+}
+
+/// Видимые категории расходов для кнопок «Другая» и «Оплата».
+struct CategoryListSheet: View {
     @Environment(\.dismiss) private var dismiss
     let categories: [(category: FinanceCategory, depth: Int)]
     let onPick: (FinanceCategory.ID) -> Void

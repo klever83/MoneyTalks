@@ -65,7 +65,7 @@ public struct AlfabankParser: StatementParser {
             ).map(Self.joiningAmounts)
         }
         guard let boundaries = Self.columnBoundaries(lines, table: pages.flatMap({ $0 })) else {
-            throw .missingColumn("Шапка таблицы")
+            throw .missingTableHeader
         }
         var table = PagedStatementTable(descriptionColumn: 1, centerColumn: 0)
         for (index, page) in layout.pages.enumerated() {
@@ -80,11 +80,15 @@ public struct AlfabankParser: StatementParser {
             guard let postedAt = BYDate.date(cells[0]),
                   let amount = StatementAmount.money(cells[2]), amount.currency == accountCurrency
             else {
-                warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
+                warnings.append(ParseWarning(
+                    reason: .unreadableTransaction(number: index + 1, details: cells.joined(separator: " | "))
+                ))
                 continue
             }
             guard let (bookedAt, note) = Self.cardDetails(cells[1], postedAt: postedAt) else {
-                warnings.append(ParseWarning(line: nil, message: "Неверная дата операции №\(index + 1): \(cells[1].prefix(8))"))
+                warnings.append(ParseWarning(
+                    reason: .invalidDate(number: index + 1, value: String(cells[1].prefix(8)))
+                ))
                 continue
             }
             var original: Money?
@@ -103,18 +107,12 @@ public struct AlfabankParser: StatementParser {
         }
 
         if layout.uncertainWords > 0 {
-            warnings.append(ParseWarning(
-                line: nil,
-                message: "Положение части текста в PDF определено неточно (\(layout.uncertainWords)): проверьте описания операций"
-            ))
+            warnings.append(ParseWarning(reason: .uncertainText(words: layout.uncertainWords)))
         }
         if let opening, let closing {
             let total = rows.reduce(opening) { $0 + $1.amount.decimalValue }
             if total != closing {
-                warnings.append(ParseWarning(
-                    line: nil,
-                    message: "Сумма операций не сходится с балансом выписки: ожидалось \(closing), получилось \(total)"
-                ))
+                warnings.append(ParseWarning(reason: .balanceMismatch(expected: closing, actual: total)))
             }
         } else {
             warnings.append(BankParsersBY.noCheckWarning)

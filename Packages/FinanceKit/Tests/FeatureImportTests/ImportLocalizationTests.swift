@@ -1,0 +1,198 @@
+import Domain
+@testable import FeatureImport
+import Foundation
+import StatementImport
+import Testing
+
+extension ImportModelTests {
+    @Test("Отмена выбора файла не показывает ошибку, а отказ в доступе объясняется без системного пути")
+    func pickerErrors() async throws {
+        let model = makeModel()
+        for error in [CancellationError(), CocoaError(.userCancelled), URLError(.cancelled)] as [any Error] {
+            model.filePickerFailed(error)
+            #expect(model.errorMessage == nil)
+        }
+        let denied = CocoaError(.fileReadNoPermission, userInfo: [NSLocalizedDescriptionKey: "PRIVATE/test.csv"])
+        model.filePickerFailed(denied)
+        #expect(model.errorMessage == "Нет доступа к выписке. Проверьте разрешения и выберите файл ещё раз.")
+        #expect(model.phase == .idle)
+        await model.open(folder.appendingPathComponent("нет-файла.csv"))
+        #expect(model.phase == .failed("Файл выписки не найден. Выберите его ещё раз."))
+        await model.open(try file("broken.pdf", "not a PDF"))
+        #expect(model.phase == .failed("Не удалось открыть PDF."))
+    }
+
+    @Test("Если не разобрана ни одна строка CSV, сохраняются причины, номера строк и данные")
+    func emptyCSVWithWarnings() async throws {
+        let warnings = [
+            ParseWarning(line: 2, reason: .unreadableRow("30.02.2026;МАГАЗИН 50%;-10,15")),
+            ParseWarning(line: 3, reason: .unreadableAmount),
+        ]
+        let model = makeModel(FakeParser(rows: [], warnings: warnings))
+        await model.open(try file("test.csv", "Дата;Описание;Сумма\n30.02.2026;МАГАЗИН 50%;-10,15\n01.03.2026;SHOP;?\n"))
+        #expect(model.phase == .failed("Нет операций для импорта.", warnings: warnings))
+        #expect(warnings[0].localizedMessage() == "Строка 2: Не удалось разобрать операцию: 30.02.2026;МАГАЗИН 50%;-10,15")
+        #expect(warnings[1].localizedMessage() == "Строка 3: Не удалось разобрать сумму операции")
+        #expect(model.plan == nil)
+    }
+
+    #if os(macOS)
+    /// SwiftPM запускает тесты без ресурсов приложения. Компилируем тот же каталог,
+    /// выбираем язык явно и не меняем AppleLanguages процесса или системы.
+    private func importBundles() throws -> (ru: Bundle, en: Bundle) {
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let catalog = directory.appendingPathComponent("../../../../MoneyTalks/Localizable.xcstrings").standardizedFileURL
+        let tool = Process()
+        tool.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        tool.arguments = ["xcstringstool", "compile", catalog.path, "--output-directory", folder.path]
+        try tool.run()
+        tool.waitUntilExit()
+        try #require(tool.terminationStatus == 0)
+        let ru = try #require(Bundle(url: folder.appendingPathComponent("ru.lproj")))
+        let en = try #require(Bundle(url: folder.appendingPathComponent("en.lproj")))
+        return (ru, en)
+    }
+
+    @Test("Все причины предупреждений переводятся, а язык и регион выбираются независимо")
+    func localizedWarnings() throws {
+        let (ru, en) = try importBundles()
+        // В UTC ещё 30 октября, в Минске уже 31 октября.
+        let date = Date(timeIntervalSince1970: 1_793_394_000)
+        let us = Locale(identifier: "en_US")
+        let by = Locale(identifier: "ru_BY")
+        let cases: [(ParseWarning.Reason, String)] = [
+            (.unreadableTransaction(number: 7, details: "A | 12,00"), "transaction #7: A | 12,00"),
+            (.unreadableRow("SHOP;12,00"), "transaction: SHOP;12,00"),
+            (.invalidDate(number: 5, value: "30.02"), "transaction #5: 30.02"),
+            (.invalidDates(number: 6, posted: "31.04", booked: "01.05"), "invalid date: 31.04 | 01.05"),
+            (.unreadableAmount, "transaction amount"),
+            (.unreadableOriginalAmount(number: 3), "original currency for transaction #3"),
+            (.uncertainColumns(number: 2, currency: "CCY", mcc: "MCC"), "“CCY” and “MCC”"),
+            (.uncertainText(words: 4), "word count: 4"),
+            (.missingHeader(page: 2), "page 2"),
+            (.noReconciliation, "no balances or totals"),
+            (.balanceMismatch(expected: 12, actual: 10), "Expected 12, calculated 10"),
+            (.closingMismatch(expected: 10, actual: 8), "Expected 10, calculated 8"),
+            (.runningBalanceMismatch(previous: 10, change: -1, balance: 8), "Adding -1 to 10 does not give 8"),
+            (.turnoverMismatch(income: 1, expense: 2, actualIncome: 3, actualExpense: 4),
+             "income of 1 and expenses of 2. The calculated amounts are 3 and 4"),
+            (.creditsMismatch(credited: 1, debited: 2, actualCredit: 3, actualDebit: 4),
+             "credits of 1 and debits of 2. The calculated amounts are 3 and 4"),
+            (.debitsMismatch(debited: 2, credited: 1, actualDebit: 4, actualCredit: 3),
+             "debits of 2 and credits of 1. The calculated amounts are 4 and 3"),
+            (.principalRepayment, "Principal repayment"),
+            (.overdraftRepayments(count: 2), "Skipped: 2"),
+            (.settledOverdraft(count: 6), "Skipped: 6"),
+            (.outstandingOverdraft(net: -12), "(-12)"),
+            (.commission(amount: -2, description: "SHOP"), "cashback of -2"),
+            (.otherCurrencies(selected: "BYN", skippedCount: 3, skipped: ["USD", "EUR"]),
+             "The BYN section is selected for import. Skipped: 3 in USD, EUR"),
+            (.blockedAmounts(count: 2, periodEnd: nil), "not imported (2)"),
+            (.blockedAmounts(count: 3, periodEnd: date), "starting on 10/31/2026"),
+            (.pendingTransactions(count: 4, earliest: date), "pending: 4"),
+            (.deferredHolds(count: 5), "deferred (5)"),
+            (.unassignedFragment(page: 4), "Page 4."),
+            (.deferredTransactions(count: 2), "deferred (2)"),
+        ]
+        for (reason, fragment) in cases {
+            let warning = ParseWarning(reason: reason)
+            let russian = warning.localizedMessage(bundle: ru, locale: by)
+            let english = warning.localizedMessage(bundle: en, locale: us)
+            #expect(russian == warning.message)
+            #expect(english.contains(fragment))
+            #expect(!english.contains(/[А-Яа-яЁё]/))
+        }
+        let pending = ParseWarning(reason: .pendingTransactions(count: 1, earliest: date), isInformational: true)
+        #expect(pending.localizedMessage(bundle: en, locale: by).contains("starting on 31.10.2026"))
+        #expect(pending.localizedMessage(bundle: ru, locale: us).contains("начиная с 10/31/2026"))
+        #expect(pending.isInformational)
+    }
+
+    @Test("Сверка сохраняет копейки у предельных сумм при смене языка и региона")
+    func largeAmounts() throws {
+        let (ru, en) = try importBundles()
+        let limit = Decimal(Int64.max) / 100
+        let warning = ParseWarning(reason: .balanceMismatch(expected: limit, actual: limit - Decimal(1) / 100))
+        for bundle in [ru, en] {
+            for id in ["en_US", "ru_US", "en_BY", "ru_BY"] {
+                let locale = Locale(identifier: id)
+                let grouping = try #require(locale.groupingSeparator)
+                let decimal = try #require(locale.decimalSeparator)
+                let text = warning.localizedMessage(bundle: bundle, locale: locale)
+                    .replacingOccurrences(of: grouping, with: "")
+                #expect(text.contains("92233720368547758\(decimal)07"))
+                #expect(text.contains("92233720368547758\(decimal)06"))
+            }
+        }
+    }
+
+    @Test("Оригинальные заголовки, значения, проценты и описания никогда не становятся ключами перевода")
+    func verbatimFields() throws {
+        let (ru, en) = try importBundles()
+        let field = "Сумма"
+        let value = "Кафе %@ 50% «Обзор»"
+        let error = ParseError.invalidValue(line: 17, field: field, value: value)
+        #expect(ImportModel.message(for: error, bundle: en) == "Could not read the statement: line 17, Сумма “\(value)”.")
+        #expect(ImportModel.message(for: error, bundle: ru) == "Не удалось разобрать выписку: строка 17, Сумма «\(value)».")
+        let header = ParseError.missingColumn("Шапка таблицы")
+        #expect(ImportModel.message(for: header, bundle: en) == "Could not read the statement: “Шапка таблицы” not found.")
+        #expect(ImportModel.message(for: ParseError.missingTableHeader, bundle: en).contains("table header is missing"))
+        let warning = ParseWarning(line: 12, reason: .commission(amount: Decimal(-15) / 10, description: value))
+        let english = warning.localizedMessage(bundle: en, locale: Locale(identifier: "ru_BY"))
+        let russian = warning.localizedMessage(bundle: ru, locale: Locale(identifier: "en_US"))
+        #expect(english == "Line 12: The fee or cashback of -1,5 was not recorded separately. Check the amount for “\(value)”.")
+        #expect(russian == "Строка 12: Комиссия/Money-back -1.5 не выделена в отдельную операцию: проверьте сумму «\(value)»")
+        let columns = ParseWarning(reason: .uncertainColumns(number: 1, currency: "Валюта", mcc: "МСС"))
+        #expect(columns.localizedMessage(bundle: en).contains("“Валюта” and “МСС”"))
+        let row = ParseWarning(line: 2, reason: .unreadableRow(value))
+        #expect(row.localizedMessage(bundle: en) == "Line 2: Could not read the transaction: \(value)")
+    }
+
+    @Test("PDF, CSV, системные ошибки и сохранение получают свои причины на обоих языках")
+    func localizedFailures() throws {
+        let (ru, en) = try importBundles()
+        let failures: [(any Error, String, String)] = [
+            (PDFStatementReader.Failure.unreadable, "открыть PDF", "open the PDF"),
+            (PDFStatementReader.Failure.locked, "защищён паролем", "password-protected"),
+            (PDFStatementReader.Failure.noText, "это скан", "looks like a scan"),
+            (PDFStatementReader.Failure.rotatedPage, "повёрнутые страницы", "rotated pages"),
+            (ParseError.unsupportedFormat, "для этого банка", "match the bank"),
+            (ParseError.missingTableHeader, "Шапка таблицы", "table header"),
+            (ParseError.missingTableColumns, "Колонки таблицы", "table columns"),
+            (ImportFileError.unsupported, "не поддерживается", "not supported"),
+            (ImportFileError.unreadable, "Сохраните CSV", "Save the CSV"),
+            (CocoaError(.fileReadNoPermission), "Нет доступа", "denied"),
+            (CocoaError(.fileReadNoSuchFile), "не найден", "could not be found"),
+            (CocoaError(.fileReadCorruptFile), "повреждён", "damaged"),
+            (ImportCommitError.categoryDeleted, "категорий удалили", "category was deleted"),
+            (ImportCommitError.stalePreview, "Операции изменились", "Transactions changed"),
+            (ImportCommitError.transactionChanged, "Операции изменились", "Transactions changed"),
+        ]
+        for (error, russian, english) in failures {
+            #expect(ImportModel.message(for: error, bundle: ru).contains(russian))
+            #expect(ImportModel.message(for: error, bundle: en).contains(english))
+        }
+        let technical = NSError(domain: "SQL", code: 1, userInfo: [NSLocalizedDescriptionKey: "PRIVATE/test.csv"])
+        let actions: [ImportModel.Action] = [
+            .readFile, .pickFile, .parse, .preview, .comparePostings, .commit, .history, .accounts, .categories,
+            .rollback, .restoreCategories, .deleteAccount,
+        ]
+        for bundle in [ru, en] {
+            let messages = actions.map { ImportModel.message(for: technical, during: $0, bundle: bundle) }
+            #expect(Set(messages).count == actions.count)
+            for message in messages {
+                #expect(!message.contains("PRIVATE"))
+                #expect(message.contains(/[А-Яа-яЁё]/) == (bundle == ru))
+            }
+        }
+        #expect(ImportModel.message(for: technical, during: .comparePostings, bundle: ru)
+            == "Не удалось сверить платежи. Выберите файл ещё раз.")
+        #expect(ImportModel.message(for: technical, during: .comparePostings, bundle: en)
+            == "Could not compare payments. Select the file again.")
+        for error in [ImportCommitError.outOfSpace, CocoaError(.fileWriteOutOfSpace)] as [any Error] {
+            #expect(ImportModel.message(for: error, during: .commit, bundle: en).contains("enough space"))
+            #expect(ImportModel.message(for: error, during: .commit, bundle: ru).contains("Не хватает места"))
+        }
+    }
+    #endif
+}

@@ -47,8 +47,11 @@ public struct ImportScreen: View {
                     isPresented: $isPickingFile,
                     allowedContentTypes: model.allowedContentTypes
                 ) { result in
-                    if case let .success(url) = result {
+                    switch result {
+                    case let .success(url):
                         Task { await model.open(url, source: .picker) }
+                    case let .failure(error):
+                        model.filePickerFailed(error)
                     }
                 }
         }
@@ -117,18 +120,34 @@ public struct ImportScreen: View {
                 }
                 Button("Импортировать ещё") { model.reset() }
             }
-        case let .failed(message):
-            ContentUnavailableView {
-                Label("Не получилось", systemImage: "exclamationmark.triangle")
-            } description: {
-                Text(message)
-            } actions: {
-                if incomingFile != nil {
-                    Button("Импортировать ещё") { model.reset() }
-                } else {
-                    Button("Выбрать другой файл") { isPickingFile = true }
+        case let .failed(message, warnings):
+            if warnings.isEmpty {
+                ContentUnavailableView {
+                    Label("Не получилось", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(message)
+                } actions: {
+                    retryButton
+                }
+            } else {
+                List {
+                    Section {
+                        Text(message).font(.headline)
+                        retryButton
+                    }
+                    ImportWarnings(warnings: warnings)
                 }
             }
+        }
+    }
+
+    /// Повтор доступен до списка ошибок, в том числе при крупном шрифте.
+    @ViewBuilder
+    private var retryButton: some View {
+        if incomingFile != nil {
+            Button("Импортировать ещё") { model.reset() }
+        } else {
+            Button("Выбрать другой файл") { isPickingFile = true }
         }
     }
 
@@ -256,6 +275,23 @@ private struct BatchRow: View {
             }
         }
         .font(.subheadline)
+    }
+}
+
+/// Список для превью и ошибки разбора. Одинаковые предупреждения из разных
+/// мест документа должны оставаться отдельными строками в исходном порядке.
+private struct ImportWarnings: View {
+    let warnings: [ParseWarning]
+
+    var body: some View {
+        if !warnings.isEmpty {
+            Section("Предупреждения") {
+                ForEach(warnings.indices, id: \.self) { index in
+                    Label(warnings[index].localizedMessage(), systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
     }
 }
 
@@ -391,14 +427,7 @@ struct ImportPreviewView: View {
                 }
             }
 
-            if !plan.statement.warnings.isEmpty {
-                Section("Предупреждения") {
-                    ForEach(plan.statement.warnings, id: \.self) { warning in
-                        Label(warning.message, systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.orange)
-                    }
-                }
-            }
+            ImportWarnings(warnings: plan.statement.warnings)
 
             if !plan.links.isEmpty {
                 Section {
@@ -441,7 +470,7 @@ private struct LinkRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(link.kind == .cash ? "Снятие наличных" : "Перевод")
+            (link.kind == .cash ? Text("Снятие наличных") : Text("Перевод"))
                 .font(.subheadline.weight(.semibold))
             Text("\(name(link.outgoing.accountID)) → \(name(link.incoming.accountID))")
                 .font(.caption)

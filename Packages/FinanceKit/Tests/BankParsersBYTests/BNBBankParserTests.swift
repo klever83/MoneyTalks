@@ -382,6 +382,17 @@ struct BNBBankParserTests {
         ])
     }
 
+    @Test("Только уведомление о загруженном холде информационное, расхождение остатка сохраняет обе суммы")
+    func warningReasons() throws {
+        let statement = try Self.parse(Self.statement(closing: "40.28"))
+        let pending = try #require(statement.rows.first { $0.isPending })
+        let expected = ParseWarning(
+            reason: .pendingTransactions(count: 1, earliest: pending.bookedAt), isInformational: true
+        )
+        let mismatch = ParseWarning(reason: .closingMismatch(expected: Decimal(4028) / 100, actual: Decimal(3587) / 100))
+        #expect(statement.warnings == [expected, mismatch])
+    }
+
     @Test("Отрицательный остаток со знаком через пробел читается, сверка выполняется")
     func negativeBalance() throws {
         let statement = try Self.parse(Self.statement(opening: "- 14.13", closing: "- 28.26"))

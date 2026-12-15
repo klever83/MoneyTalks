@@ -20,10 +20,11 @@ extension ImportModelTests {
         let model = makeModel(FakeParser(formats: [.pdf], rows: Self.rows))
         for name in ["table.csv", "table.txt", "table.xlsx"] {
             await model.open(try file(name))
-            guard case let .failed(message) = model.phase else {
+            guard case let .failed(message, warnings) = model.phase else {
                 Issue.record("Ожидалась ошибка для \(name)")
                 continue
             }
+            #expect(warnings.isEmpty)
             #expect(!message.contains("CSV"))
             #expect(model.bankOptions.isEmpty)
             #expect(model.plan == nil)

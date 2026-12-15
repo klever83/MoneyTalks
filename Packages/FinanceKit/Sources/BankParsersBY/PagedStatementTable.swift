@@ -83,10 +83,7 @@ struct PagedStatementTable {
                 }
             }
             if !attached {
-                warnings.append(ParseWarning(
-                    line: nil,
-                    message: "Страница \(pageIndex + 1): неясно, к какой операции относится фрагмент перед первой датой. Проверьте описания."
-                ))
+                warnings.append(ParseWarning(reason: .unassignedFragment(page: pageIndex + 1)))
             }
         }
 

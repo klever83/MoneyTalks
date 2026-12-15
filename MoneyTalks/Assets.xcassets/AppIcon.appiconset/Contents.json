@@ -1,6 +1,31 @@
 {
   "images" : [
     {
+      "filename" : "MoneyTalks-Light.png",
+      "idiom" : "universal",
+      "platform" : "ios",
+      "size" : "1024x1024"
+    },
+    {
+      "appearances" : [
+        {
+          "appearance" : "luminosity",
+          "value" : "dark"
+        }
+      ],
+      "filename" : "MoneyTalks-Dark.png",
+      "idiom" : "universal",
+      "platform" : "ios",
+      "size" : "1024x1024"
+    },
+    {
+      "appearances" : [
+        {
+          "appearance" : "luminosity",
+          "value" : "tinted"
+        }
+      ],
+      "filename" : "MoneyTalks-Tint.png",
       "idiom" : "universal",
       "platform" : "ios",
       "size" : "1024x1024"
