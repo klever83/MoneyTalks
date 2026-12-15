@@ -172,7 +172,7 @@ final class ImportModelTests {
         }
 
         func observeBatches() -> AsyncThrowingStream<[ImportBatch], any Error> { base.observeBatches() }
-        func batch(fileHash: String) async throws -> ImportBatch? { try await base.batch(fileHash: fileHash) }
+        func batches(fileHash: String) async throws -> [ImportBatch] { try await base.batches(fileHash: fileHash) }
         func rollback(_ id: UUID) async throws -> [FinanceTransaction] { try await base.rollback(id) }
     }
 
