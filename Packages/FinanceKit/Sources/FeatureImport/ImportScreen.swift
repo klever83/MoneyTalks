@@ -340,7 +340,9 @@ private struct ImportWarnings: View {
     }
 }
 
-/// Превью: счёт, итоги, предупреждения, найденные переводы и операции.
+/// Показывает счёт, итоги, предупреждения, найденные переводы и операции.
+/// При явной замене начального остатка показываем обе суммы у переключателя.
+/// Покупка могла предшествовать выписке, которая учитывает её по проведению.
 struct ImportPreviewView: View {
     let model: ImportModel
     let plan: ImportPlan
@@ -381,7 +383,7 @@ struct ImportPreviewView: View {
                     .font(.footnote)
                     .foregroundStyle(.orange)
                 }
-                if plan.hasChanges && plan.updatesOpeningBalance && !plan.onlyOpeningBalance {
+                if plan.hasChanges && plan.updatesOpeningBalance && plan.proposedOpeningBalance == nil {
                     Text("Выписка начинается раньше операций счёта: начальный остаток счёта возьмётся из неё.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)

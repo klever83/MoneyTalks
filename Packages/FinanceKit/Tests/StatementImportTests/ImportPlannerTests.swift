@@ -266,6 +266,38 @@ struct ImportPlannerTests {
         #expect(plan.newTransactions[2].kind == .expense)
     }
 
+    @Test("Остаток по проведению требует полного периода, при пересечении ждём согласия даже до выбора пары",
+          arguments: ["valid", "missing", "pending", "outside", "noPeriod", "warning", "otherBank", "ordinary"])
+    func postingBalance(_ variant: String) {
+        let usePosting = variant != "ordinary"
+        let parserBank = BankInfo(id: bank.id, name: bank.name, country: "BY",
+                                  hasOverlappingFormats: true, usesPostingDatesForBalance: usePosting)
+        let account = Account(name: "Карта", kind: .card, currency: .byn,
+                              bankID: variant == "otherBank" ? "by.other" : bank.id)
+        let period = DateInterval(start: start, duration: 86_399)
+        var first = row(-500, "Магазин", hours: -48)
+        first.postedAt = period.start
+        var second = row(-200, "Аптека")
+        second.postedAt = variant == "outside" ? period.end.addingTimeInterval(1) : period.end
+        if variant == "missing" { second.postedAt = nil }
+        if variant == "pending" { second.isPending = true }
+        let statement = ParsedStatement(
+            accountHint: AccountHint(currency: .byn), period: variant == "noPeriod" ? nil : period,
+            openingBalance: Money(minorUnits: 1_000, currency: .byn),
+            closingBalance: Money(minorUnits: 300, currency: .byn), rows: [first, second],
+            warnings: variant == "warning" ? [ParseWarning(reason: .unreadableAmount)] : []
+        )
+        let plan = ImportPlanner.plan(
+            statement: statement, bank: parserBank, account: account, isNewAccount: false,
+            existingFingerprints: [], existingAccounts: [account], earliestTransactionDate: period.end,
+            recentTransactions: [], walletName: "Наличные"
+        )
+        #expect(plan.newTransactions.count == 2)
+        #expect(plan.proposedOpeningBalance?.minorUnits == (variant == "valid" ? 1_000 : nil))
+        #expect(plan.updatesOpeningBalance == !usePosting)
+        #expect(plan.account.openingBalance.minorUnits == (usePosting ? 0 : 1_000))
+    }
+
     @Test("Более ранняя выписка в существующий счёт задаёт его начальный остаток")
     func earlierStatementUpdatesOpeningBalance() {
         var statement = statement
