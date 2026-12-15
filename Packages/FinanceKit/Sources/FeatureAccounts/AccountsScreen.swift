@@ -96,17 +96,21 @@ final class AccountsViewModel {
         }
     }
 
-    /// Новый счёт: введённый остаток становится начальным, операций у счёта ещё нет.
-    func add(name: String, kind: Account.Kind, currency: Currency, balance: Decimal?) async {
+    /// У нового счёта введённый остаток становится начальным. Форма закрывается только после записи.
+    func add(name: String, kind: Account.Kind, currency: Currency, balance: Decimal?) async -> Bool {
+        let name = AccountDraft.normalizedName(name)
+        guard !name.isEmpty else { return false }
         let opening = balance.flatMap { Money(exactly: $0, currency: currency) }
         guard balance == nil || opening != nil else {
             errorMessage = AmountInput.invalidMessage
-            return
+            return false
         }
         do {
             try await repository.save(Account(name: name, kind: kind, currency: currency, openingBalance: opening))
+            return true
         } catch {
             errorMessage = String(localized: "Не удалось сохранить счёт.")
+            return false
         }
     }
 
@@ -270,8 +274,8 @@ public struct AccountsScreen: View {
                 }
             }
             .sheet(isPresented: $isAdding) {
-                AddAccountForm { name, kind, currency, balance in
-                    Task { await model.add(name: name, kind: kind, currency: currency, balance: balance) }
+                NavigationStack {
+                    AddAccountForm(model: model)
                 }
             }
             .sheet(item: $editing) { account in
@@ -299,7 +303,7 @@ public struct AccountsScreen: View {
             } message: { snapshot in
                 Text("Счёт «\(snapshot.account.name)» и все его операции будут удалены.")
             }
-            .errorAlert(editing == nil ? $model.errorMessage : .constant(nil))
+            .errorAlert(editing == nil && !isAdding ? $model.errorMessage : .constant(nil))
             .task(id: model.accountRetry) { await model.observe() }
             .task(id: model.balanceRetry) { await model.observeBalances() }
             .task(id: scenePhase) { await updateRateDay() }
@@ -412,61 +416,90 @@ private struct BalanceField: View {
     }
 }
 
-private struct AddAccountForm: View {
+/// Одна форма для «Счетов» и первого запуска. В стеке «Обзора» отменой служит кнопка «Назад».
+package struct AddAccountForm: View {
+    @State private var model: AccountsViewModel
+    @State private var isSaving = false
+    private let isSheet: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var kind: Account.Kind = .card
-    @State private var currency: Currency = .byn
+    @State private var currency: Currency
     @State private var balanceText = ""
 
-    let onSave: (String, Account.Kind, Currency, Decimal?) -> Void
+    /// При создании из «Счетов» используем модель списка и прежнее начальное значение валюты.
+    init(model: AccountsViewModel) {
+        _model = State(initialValue: model)
+        _currency = State(initialValue: .byn)
+        isSheet = true
+    }
+
+    /// На первом запуске предлагаем основную валюту. Правка в форме относится только к счёту.
+    package init(repository: any AccountRepository, currency: Currency) {
+        _model = State(initialValue: AccountsViewModel(repository: repository))
+        _currency = State(initialValue: currency)
+        isSheet = false
+    }
 
     private var balance: Decimal? {
         AmountInput.parse(balanceText, allowsNegative: true, currency: currency)
     }
 
     private var canSave: Bool {
-        !name.trimmingCharacters(in: .whitespaces).isEmpty && (balanceText.isEmpty || balance != nil)
+        !AccountDraft.normalizedName(name).isEmpty && (balanceText.isEmpty || balance != nil)
     }
 
-    var body: some View {
-        NavigationStack {
-            Form {
-                TextField("Название", text: $name)
-                Picker("Тип", selection: $kind) {
-                    ForEach(Account.Kind.allCases, id: \.self) { kind in
-                        Text(kind.title).tag(kind)
-                    }
-                }
-                Picker("Валюта", selection: $currency) {
-                    ForEach(Currency.supported) { currency in
-                        Text(currency.code).tag(currency)
-                    }
-                }
-                Section {
-                    BalanceField(title: "Остаток", text: $balanceText)
-                    if !balanceText.isEmpty && balance == nil {
-                        Text(AmountInput.invalidMessage).foregroundStyle(.red)
-                    }
-                } footer: {
-                    Text("Сколько сейчас на счёте. Можно оставить пустым и задать позже.")
+    package var body: some View {
+        Form {
+            TextField("Название", text: $name)
+            Picker("Тип", selection: $kind) {
+                ForEach(Account.Kind.allCases, id: \.self) { kind in
+                    Text(kind.title).tag(kind)
                 }
             }
-            .navigationTitle("Новый счёт")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Отмена") { dismiss() }
+            Picker("Валюта", selection: $currency) {
+                ForEach(Currency.supported) { currency in
+                    Text(currency.code).tag(currency)
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Сохранить") {
-                        guard canSave else { return }
-                        onSave(name.trimmingCharacters(in: .whitespaces), kind, currency, balance)
-                        dismiss()
-                    }
-                    .disabled(!canSave)
+            }
+            Section {
+                BalanceField(title: "Остаток", text: $balanceText)
+                if !balanceText.isEmpty && balance == nil {
+                    Text(AmountInput.invalidMessage).foregroundStyle(.red)
                 }
+            } footer: {
+                Text("Сколько сейчас на счёте. Можно оставить пустым и задать позже.")
             }
         }
+        .disabled(isSaving)
+        .navigationTitle("Новый счёт")
+        .toolbar {
+            if isSheet {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Отмена") { dismiss() }
+                        .disabled(isSaving)
+                }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Сохранить") {
+                    guard !isSaving, canSave else { return }
+                    isSaving = true
+                    Task { [name, kind, currency, balance] in
+                        let saved = await model.add(
+                            name: name, kind: kind, currency: currency, balance: balance
+                        )
+                        isSaving = false
+                        if saved { dismiss() }
+                    }
+                }
+                .disabled(isSaving || !canSave)
+            }
+        }
+        .interactiveDismissDisabled(isSaving)
+        #if os(iOS)
+        .navigationBarBackButtonHidden(isSaving)
+        #endif
+        .errorAlert($model.errorMessage)
     }
 }
 

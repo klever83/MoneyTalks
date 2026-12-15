@@ -1,9 +1,32 @@
+import Domain
 import Foundation
 import GRDB
 
 /// Точка входа в SQLite-базу приложения: открывает файл и прогоняет миграции.
 public final class AppDatabase: Sendable {
     let writer: any DatabaseWriter
+
+    /// Все репозитории одного запуска вкладок делят право записи в эту базу.
+    package let session = DatabaseSession()
+
+    /// После подтверждённой замены используем тот же открытый пул с новым допуском.
+    /// Старые репозитории навсегда связаны со своим завершённым сеансом.
+    package func afterRestore() -> AppDatabase {
+        AppDatabase(restored: writer)
+    }
+
+    private init(restored writer: any DatabaseWriter) {
+        self.writer = writer
+    }
+
+    /// На главном акторе только выдаём и возвращаем допуск. Саму транзакцию
+    /// выполняет асинхронная очередь GRDB. Пока она идёт, замена недоступна.
+    @MainActor
+    func write<T: Sendable>(_ updates: @Sendable (Database) throws -> T) async throws -> T {
+        guard session.beginWrite() else { throw CancellationError() }
+        defer { session.endWrite() }
+        return try await writer.write(updates)
+    }
 
     /// После миграций исправляет старые связи переводов в отдельной транзакции.
     /// Если удаление зависимой стороны выводит остаток за допустимые пределы,
@@ -63,6 +86,33 @@ public final class AppDatabase: Sendable {
     /// База в памяти для тестов и SwiftUI-превью.
     public static func inMemory() throws -> AppDatabase {
         try AppDatabase(DatabaseQueue())
+    }
+
+    /// Проверяет историю в одном снимке, независимо от выбранного месяца и видимости счетов.
+    /// Учитываем удалённые строки и правки системных категорий. Служебные даты,
+    /// порядок добавления при миграции и кэш курсов не являются пользовательскими данными.
+    package func observeUserHistory() -> AsyncThrowingStream<Bool, any Error> {
+        let defaults = Dictionary(uniqueKeysWithValues: SystemCategories.all.map { ($0.id.rawValue, $0) })
+        return stream(ValueObservation.tracking { db in
+            guard let hasHistory = try Bool.fetchOne(db, sql: """
+                SELECT EXISTS(SELECT 1 FROM accounts)
+                    OR EXISTS(SELECT 1 FROM transactions)
+                    OR EXISTS(SELECT 1 FROM importBatches)
+                    OR EXISTS(SELECT 1 FROM categoryRules)
+                """) else { throw CocoaError(.fileReadCorruptFile) }
+            if hasHistory { return true }
+
+            // Сравниваем с тем же справочником, из которого миграции создают категории.
+            // Чтение останавливается на первой пользовательской категории или правке.
+            let categories = try CategoryRecord.fetchCursor(db)
+            while let row = try categories.next() {
+                guard let original = defaults[row.id], row.systemKey == original.systemKey,
+                      row.deletedAt == nil, !row.isHidden, row.parentID == original.parentID?.rawValue,
+                      row.colorHex == original.colorHex, row.systemImage == original.systemImage
+                else { return true }
+            }
+            return false
+        })
     }
 
     /// Оборачивает `ValueObservation` в `AsyncThrowingStream`, чтобы наружу не торчали типы GRDB.
