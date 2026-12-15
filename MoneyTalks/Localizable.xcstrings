@@ -4778,16 +4778,6 @@
         }
       }
     },
-    "Выберите счёт": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Choose an account"
-          }
-        }
-      }
-    },
     "%@ · создан %@": {
       "localizations": {
         "en": {
