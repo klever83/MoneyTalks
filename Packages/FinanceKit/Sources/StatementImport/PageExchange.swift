@@ -74,13 +74,14 @@ struct PageExchange {
 
     static func resolve(
         rows: [ParsedRow], previousRows: [ParsedRow], accountID: Account.ID, history: History,
-        previous: [String], current: [String], existing: Set<String>
-    ) -> Self {
+        previous: [String], current: [String], existing: Set<String>,
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> Self {
         var result = Self()
         let saved = history.saved
-        result.repeatKeys = repeatedHolds(
+        result.repeatKeys = try repeatedHolds(
             rows: rows, previousRows: previousRows, previous: previous, current: current,
-            saved: saved, existing: existing, accountID: accountID
+            saved: saved, existing: existing, accountID: accountID, checkCancellation: checkCancellation
         )
         for (index, group) in result.repeatKeys where !rows[index].isPending {
             if let key = group[index] {
@@ -110,6 +111,7 @@ struct PageExchange {
         }
         var reordered: Set<String> = []
         for (index, row) in rows.enumerated() {
+            try checkCancellation?()
             guard let item = saved[alternate(index)] else { continue }
             let wrongCode = item.mcc != nil && row.mcc != nil && row.mcc != item.mcc
             let wrongAmount = item.originalAmount != nil && row.originalAmount != nil
@@ -164,6 +166,7 @@ struct PageExchange {
         let boundary = Set(boundaries)
         var options: [Int: [Option]] = [:]
         for (index, row) in rows.enumerated() {
+            try checkCancellation?()
             let atBreak = boundary.contains(index)
             guard atBreak || (row.previousPageDescription == nil && !existing.contains(current[index])) else { continue }
             var group = byAmount[row.amount] ?? []
@@ -181,6 +184,7 @@ struct PageExchange {
             old.bookedAt = previousRows[index].bookedAt
             old.fingerprint = previous[index]
             for item in group where item.isPending != row.isPending {
+                try checkCancellation?()
                 guard let fingerprint = item.fingerprint else { continue }
                 func matches(_ candidate: FinanceTransaction) -> Bool {
                     HoldMatcher.matches(hold: row.isPending ? candidate : item, posted: row.isPending ? item : candidate)
@@ -201,7 +205,7 @@ struct PageExchange {
             }
         }
         result.candidates = options.mapValues { $0.map(\.key) }
-        result.assigned = assign(&options)
+        result.assigned = try assign(&options, checkCancellation: checkCancellation)
         for index in boundaries {
             if let choice = result.assigned[index] {
                 if choice.legacy {
@@ -225,8 +229,9 @@ struct PageExchange {
     /// и исходным суммам. Если нет единственного распределения, оставляем обычную сверку.
     private static func repeatedHolds(
         rows: [ParsedRow], previousRows: [ParsedRow], previous: [String], current: [String],
-        saved: [String: FinanceTransaction], existing: Set<String>, accountID: Account.ID
-    ) -> [Int: [Int: String]] {
+        saved: [String: FinanceTransaction], existing: Set<String>, accountID: Account.ID,
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> [Int: [Int: String]] {
         // Банк может сдвинуть время проведения. Проверяем его в окне
         // HoldMatcher только после подбора операций с одним описанием.
         func merchant(_ name: String) -> String {
@@ -236,14 +241,21 @@ struct PageExchange {
         // Строки могли совпадать до исправления описания, после него
         // либо в обеих версиях. Каждую связанную группу сверяем один раз,
         // чтобы разные стыки не назначили один холд разным покупкам.
-        var old = Dictionary(grouping: indices) { merchant(previousRows[$0].description) }
-        var fresh = Dictionary(grouping: indices) { merchant(rows[$0].description) }
+        var old = try Dictionary(grouping: indices) { index in
+            try checkCancellation?()
+            return merchant(previousRows[index].description)
+        }
+        var fresh = try Dictionary(grouping: indices) { index in
+            try checkCancellation?()
+            return merchant(rows[index].description)
+        }
         var visited = Set<Int>()
         var repeated: [[Int]] = []
         for seed in indices where rows[seed].previousPageDescription != nil && visited.insert(seed).inserted {
             var component = [seed]
             var cursor = 0
             while cursor < component.count {
+                try checkCancellation?()
                 let current = component[cursor]
                 cursor += 1
                 let before = old.removeValue(forKey: merchant(previousRows[current].description)) ?? []
@@ -273,6 +285,7 @@ struct PageExchange {
             }) else { continue }
             var options: [Int: [Option]] = [:]
             for index in remaining {
+                try checkCancellation?()
                 let row = previousRows[index]
                 let posted = FinanceTransaction(
                     accountID: accountID, bookedAt: row.bookedAt, amount: row.amount,
@@ -280,6 +293,7 @@ struct PageExchange {
                     source: .imported
                 )
                 for item in holds[merchant(row.description)] ?? [] {
+                    try checkCancellation?()
                     guard let key = item.fingerprint, key.hasPrefix("ph:"), existing.contains(key),
                           !row.isPending || (row.amount == item.amount && row.bookedAt == item.bookedAt),
                           HoldMatcher.matches(hold: item, posted: posted) else { continue }
@@ -290,7 +304,7 @@ struct PageExchange {
             // холдов не должна мешать сверке прежних покупок.
             let count = options.count
             guard count > 0, Set(options.values.flatMap { $0.map(\.key) }).count == count else { continue }
-            let pairs = assign(&options)
+            let pairs = try assign(&options, checkCancellation: checkCancellation)
             guard pairs.count == count else { continue }
             let keys = pairs.mapValues { String($0.key.dropFirst()) }
             for index in indices where rows[index].previousPageDescription != nil {
@@ -306,9 +320,12 @@ struct PageExchange {
     /// холд не может достаться двум строкам. Расстояние помогает выбрать строку
     /// для одного холда, но не один из нескольких прежних холдов для переноса
     /// личной заметки. При неоднозначности сохраняем варианты для отсрочки.
-    private static func assign(_ options: inout [Int: [Option]]) -> [Int: Option] {
+    private static func assign(
+        _ options: inout [Int: [Option]], checkCancellation: (() throws -> Void)?
+    ) rethrows -> [Int: Option] {
         var result: [Int: Option] = [:]
         while !options.isEmpty {
+            try checkCancellation?()
             let singles = options.compactMapValues { $0.count == 1 ? $0.first : nil }
             // Если один платёж подходит только одному холду, сохраняем его
             // раньше точного совпадения соседа с несколькими альтернативами.

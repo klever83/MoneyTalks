@@ -32,9 +32,13 @@ public enum ImportDeduplicator {
     }
 
     /// Отпечатки для всех строк выписки с учётом повторов.
-    public static func fingerprints(for rows: [ParsedRow], accountID: Account.ID) -> [String] {
+    /// Проверка отмены перед каждой строкой позволяет не хешировать остаток большой выписки.
+    public static func fingerprints(
+        for rows: [ParsedRow], accountID: Account.ID, checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> [String] {
         var seen: [String: Int] = [:]
-        return rows.map { row in
+        return try rows.map { row in
+            try checkCancellation?()
             let base = fingerprint(for: row, accountID: accountID, occurrence: 0)
             let occurrence = seen[base, default: 0]
             seen[base] = occurrence + 1
@@ -42,13 +46,16 @@ public enum ImportDeduplicator {
         }
     }
 
-    /// Делит строки на новые и уже импортированные.
+    /// Делит строки на новые и уже импортированные. При отмене не возвращает неполную выборку.
     public static func split(
         _ rows: [ParsedRow],
         accountID: Account.ID,
-        existing: Set<String>
-    ) -> (new: [(row: ParsedRow, fingerprint: String)], duplicates: [ParsedRow]) {
-        let result = resolve(rows, accountID: accountID, existing: existing)
+        existing: Set<String>,
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> (new: [(row: ParsedRow, fingerprint: String)], duplicates: [ParsedRow]) {
+        let result = try resolve(
+            rows, accountID: accountID, existing: existing, checkCancellation: checkCancellation
+        )
         return (result.new, result.duplicates)
     }
 
@@ -73,19 +80,23 @@ public enum ImportDeduplicator {
     /// Отпечатки, по которым нашли дубли, нужны также для сверки сохранённых холдов.
     static func resolve(
         _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, incomplete: Bool = false,
-        accountHistory: [FinanceTransaction]? = nil
-    ) -> Match {
+        accountHistory: [FinanceTransaction]? = nil,
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> Match {
         var result = Match()
-        let matched = matchingFingerprints(
+        let matched = try matchingFingerprints(
             rows, accountID: accountID, existing: existing, incomplete: incomplete,
-            accountHistory: accountHistory, result: &result
+            accountHistory: accountHistory, result: &result, checkCancellation: checkCancellation
         )
         if !result.uncertain.isEmpty {
-            for group in repeatGroups(containing: result.uncertain, in: rows, accountID: accountID) {
+            for group in try repeatGroups(
+                containing: result.uncertain, in: rows, accountID: accountID, checkCancellation: checkCancellation
+            ) {
                 result.uncertain.formUnion(group)
             }
         }
         for (index, fingerprint) in matched.enumerated() {
+            if index.isMultiple(of: 64) { try checkCancellation?() }
             if existing.contains(fingerprint) {
                 result.duplicates.append(rows[index])
             } else if result.uncertain.contains(index) {
@@ -109,11 +120,13 @@ public enum ImportDeduplicator {
     /// сдвинуться номер повтора. Откладываем всю связанную группу, учитывая
     /// оба описания. Каждый ключ и каждую строку обходим не более одного раза.
     private static func repeatGroups(
-        containing seeds: Set<Int>, in rows: [ParsedRow], accountID: Account.ID
-    ) -> [[Int]] {
+        containing seeds: Set<Int>, in rows: [ParsedRow], accountID: Account.ID,
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> [[Int]] {
         guard !seeds.isEmpty else { return [] }
         var groups: [String: [Int]] = [:]
-        let keys = rows.enumerated().map { index, row in
+        let keys = try rows.enumerated().map { index, row in
+            try checkCancellation?()
             let current = fingerprint(for: row, accountID: accountID, occurrence: 0)
             let previous = row.previousPageDescription == nil
                 ? current : fingerprint(for: previousRow(row), accountID: accountID, occurrence: 0)
@@ -144,12 +157,14 @@ public enum ImportDeduplicator {
     /// сохраняет номер, подтверждённый MCC и валютной суммой. Переставляем
     /// только имеющиеся номера внутри одной группы, не меняя сами операции.
     private static func alignRepeats(
-        _ rows: [ParsedRow], keys: [String], accountID: Account.ID, history: PageExchange.History
-    ) -> [String] {
+        _ rows: [ParsedRow], keys: [String], accountID: Account.ID, history: PageExchange.History,
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> [String] {
         let live = history.saved
         guard !live.isEmpty else { return keys }
-        let groups = Dictionary(grouping: rows.indices) {
-            fingerprint(for: rows[$0], accountID: accountID, occurrence: 0)
+        let groups = try Dictionary(grouping: rows.indices) { index in
+            try checkCancellation?()
+            return fingerprint(for: rows[index], accountID: accountID, occurrence: 0)
         }
         var result = keys
         for indices in groups.values where indices.count > 1 {
@@ -157,6 +172,7 @@ public enum ImportDeduplicator {
             var available = Set(indices)
             var remaining = Set(indices)
             for slot in indices {
+                try checkCancellation?()
                 guard let item = live[keys[slot]] else { continue }
                 // MCC в проведении может появиться позже. Если холд и
                 // его замена в этой партии однозначны, для сверки можно
@@ -167,8 +183,9 @@ public enum ImportDeduplicator {
                    indices.filter({ live[keys[$0]]?.importBatchID == batch }).count == 1 {
                     // В одной партии могут быть и другие проведения.
                     // Они не меняют число подходящих холдов этой покупки.
-                    let candidates = holds.filter { hold in
-                        indices.contains { index in
+                    let candidates = try holds.filter { hold in
+                        try checkCancellation?()
+                        return indices.contains { index in
                             let old = previousRow(rows[index])
                             var candidate = item
                             candidate.merchantRaw = old.description
@@ -201,19 +218,22 @@ public enum ImportDeduplicator {
     /// описаний, иначе следующая идентичная покупка займёт чужой порядковый номер.
     private static func matchingFingerprints(
         _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, incomplete: Bool,
-        accountHistory: [FinanceTransaction]?, result: inout Match
-    ) -> [String] {
-        let initial = fingerprints(for: rows, accountID: accountID)
+        accountHistory: [FinanceTransaction]?, result: inout Match,
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> [String] {
+        let initial = try fingerprints(for: rows, accountID: accountID, checkCancellation: checkCancellation)
         guard !existing.isEmpty, rows.contains(where: { $0.previousPageDescription != nil }),
               !initial.allSatisfy(existing.contains) else { return initial }
         let history = PageExchange.History(accountHistory ?? [], accountID: accountID, existing: existing)
-        func ordered(_ items: [ParsedRow], keys: [String]? = nil) -> [String] {
-            let keys = keys ?? fingerprints(for: items, accountID: accountID)
-            return alignRepeats(items, keys: keys, accountID: accountID, history: history)
+        func ordered(_ items: [ParsedRow], keys: [String]? = nil) throws -> [String] {
+            let keys = try keys ?? fingerprints(for: items, accountID: accountID, checkCancellation: checkCancellation)
+            return try alignRepeats(
+                items, keys: keys, accountID: accountID, history: history, checkCancellation: checkCancellation
+            )
         }
-        let current = ordered(rows, keys: initial)
+        let current = try ordered(rows, keys: initial)
         let previousRows = rows.map(previousRow)
-        var previous = fingerprints(for: previousRows, accountID: accountID)
+        var previous = try fingerprints(for: previousRows, accountID: accountID, checkCancellation: checkCancellation)
         var selected = rows
         var paired: Set<Int> = []
         var changedStatus: Set<Int> = []
@@ -224,9 +244,9 @@ public enum ImportDeduplicator {
                 boundaries[page, default: []].append(index)
             }
         }
-        let exchange = PageExchange.resolve(
+        let exchange = try PageExchange.resolve(
             rows: rows, previousRows: previousRows, accountID: accountID, history: history,
-            previous: previous, current: current, existing: existing
+            previous: previous, current: current, existing: existing, checkCancellation: checkCancellation
         )
         // Номер ожидающей операции мог поменяться ещё до текущей
         // выписки. Для проверки стыка нужен номер из исходной истории.
@@ -297,6 +317,7 @@ public enum ImportDeduplicator {
             return history.saved[opposite].map { compatible(rows[peer], $0) } == true
         }
         for indices in boundaries.values where indices.count >= 2 {
+            try checkCancellation?()
             if !ambiguousExchange.isDisjoint(with: indices) {
                 result.uncertain.formUnion(indices)
                 continue
@@ -350,17 +371,19 @@ public enum ImportDeduplicator {
             }
         }
         guard !paired.isEmpty || !changedStatus.isEmpty else { return current }
-        var corrected = ordered(selected)
+        var corrected = try ordered(selected)
         // После замены холда одна строка пары уже записана с новым описанием,
         // соседняя — со старым. Проверяем всю серию повторов в обоих вариантах.
         let mixed = paired.filter { existing.contains(current[$0]) && current[$0] != previous[$0] }
         if !mixed.isEmpty {
             var preferred = selected
             for index in mixed { preferred[index] = rows[index] }
-            let candidate = ordered(preferred)
+            let candidate = try ordered(preferred)
             // Независимые покупки на разных стыках могли быть сохранены
             // разными версиями приложения. Не сравниваем всю выписку одним числом.
-            for group in repeatGroups(containing: Set(mixed), in: rows, accountID: accountID) {
+            for group in try repeatGroups(
+                containing: Set(mixed), in: rows, accountID: accountID, checkCancellation: checkCancellation
+            ) {
                 let before = group.filter { existing.contains(corrected[$0]) }.count
                 let after = group.filter { existing.contains(candidate[$0]) }.count
                 guard after > before,
@@ -384,9 +407,9 @@ public enum ImportDeduplicator {
         let active = saved.map { Set($0.keys) }
         var comparison = selected
         if let active {
-            reservePendingRepeats(
+            try reservePendingRepeats(
                 rows: selected, previous: previousRows, changed: changedStatus, accountID: accountID,
-                existing: existing, active: active, corrected: &corrected
+                existing: existing, active: active, corrected: &corrected, checkCancellation: checkCancellation
             )
         }
         // При смене порядка и курса положение в строке больше не определяет
@@ -425,7 +448,7 @@ public enum ImportDeduplicator {
         }
         // Перенумеровываем и соседние одинаковые покупки. Иначе при подмене
         // одного описания две строки могут получить один отпечаток холда.
-        var comparisonKeys = fingerprints(for: comparison, accountID: accountID)
+        var comparisonKeys = try fingerprints(for: comparison, accountID: accountID, checkCancellation: checkCancellation)
         var reserved = exchange.comparisonKeys(for: confirmed)
         for (index, key) in repeatKeys where !rows[index].isPending {
             reserved[index] = key
@@ -446,8 +469,9 @@ public enum ImportDeduplicator {
     /// в истории есть вся группа, а оставшиеся холды ещё действуют.
     private static func reservePendingRepeats(
         rows: [ParsedRow], previous: [ParsedRow], changed: Set<Int>, accountID: Account.ID,
-        existing: Set<String>, active: Set<String>, corrected: inout [String]
-    ) {
+        existing: Set<String>, active: Set<String>, corrected: inout [String],
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows {
         guard rows.contains(where: \.isPending) else { return }
         var original = rows
         var groups: [String: [Int]] = [:]
@@ -458,6 +482,7 @@ public enum ImportDeduplicator {
         }
         guard !groups.isEmpty else { return }
         for index in original.indices where original[index].isPending {
+            try checkCancellation?()
             let base = fingerprint(for: original[index], accountID: accountID, occurrence: 0)
             groups[base]?.append(index)
         }

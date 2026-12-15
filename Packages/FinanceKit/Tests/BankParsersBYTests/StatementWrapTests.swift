@@ -156,6 +156,27 @@ struct StatementWrapTests {
         return try parser.parse(document)
     }
 
+    @Test("Отмена во время сверки прежних описаний не возвращает часть строк")
+    func cancelPreviousVersion() throws {
+        let rows = try parse(fixture(.bnb, .pageWrap), bank: .bnb).rows
+        let account = Account.ID()
+        let current = ImportDeduplicator.fingerprints(for: rows, accountID: account)
+        let first = try #require(current.first)
+        let existing: Set<String> = [first]
+        var checks = 0
+        // Даём вычислить все текущие отпечатки. Прерываем следующий проход
+        // по прежним описаниям, пока результат ещё не сформирован.
+        #expect(throws: CancellationError.self) {
+            _ = try ImportDeduplicator.split(rows, accountID: account, existing: existing) {
+                checks += 1
+                if checks == rows.count + 2 { throw CancellationError() }
+            }
+        }
+        let next = ImportDeduplicator.split(rows, accountID: account, existing: existing)
+        #expect(next.duplicates.count == 1)
+        #expect(next.new.map { $0.fingerprint } == Array(current.dropFirst()))
+    }
+
     @Test("При переносе сверяем старые отпечатки только парой",
           arguments: [Bank.alfabank, .bnb, .belarusbank])
     func previousVersion(_ bank: Bank) throws {

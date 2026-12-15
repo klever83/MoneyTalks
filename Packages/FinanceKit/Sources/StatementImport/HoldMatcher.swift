@@ -89,15 +89,18 @@ public enum HoldMatcher {
     ///   - statementFingerprints: отпечатки всех строк выписки, включая дубли: холд, который
     ///     выписка всё ещё показывает в обработке, не отменён.
     ///   - period: период выписки.
-    ///   - incomplete: в неполной выписке откладываем возможные проведения без замены холдов.
+    ///   - incomplete: отложить возможные проведения при пропусках в выписке.
+    ///   - exactOnly: строки на стыках листов, которые нельзя связать с соседним холдом по близости дат.
+    ///   - checkCancellation: прерывает сверку в обоих направлениях без частичного результата.
     public static func resolve(
         new: [FinanceTransaction],
         existing: [FinanceTransaction],
         statementFingerprints: Set<String>,
         period: DateInterval?,
         incomplete: Bool = false,
-        exactOnly: Set<FinanceTransaction.ID> = []
-    ) -> Resolution {
+        exactOnly: Set<FinanceTransaction.ID> = [],
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> Resolution {
         var resolution = Resolution()
         // Одна выписка не показывает одну операцию дважды: холд, который она всё ещё показывает
         // в обработке, не проведён её же строками (соседняя поездка в метро на ту же сумму — другая операция).
@@ -109,11 +112,15 @@ public enum HoldMatcher {
         if incomplete {
             // Отсутствующая строка может изменить выбор ближайшей пары.
             // Отложим все возможные проведения, не выбирая победителя.
-            for item in posted where holds.contains(where: { matches(hold: $0, posted: item, exactOnly: exactOnly) }) {
-                resolution.deferred.insert(item.id)
+            for item in posted {
+                let possible = try holds.contains { hold in
+                    try checkCancellation?()
+                    return matches(hold: hold, posted: item, exactOnly: exactOnly)
+                }
+                if possible { resolution.deferred.insert(item.id) }
             }
         } else {
-            for (hold, transaction) in pairs(holds, posted, exactOnly: exactOnly) {
+            for (hold, transaction) in try pairs(holds, posted, exactOnly: exactOnly, checkCancellation: checkCancellation) {
                 resolution.replaced[transaction.id] = hold
             }
         }
@@ -133,17 +140,20 @@ public enum HoldMatcher {
             !$0.isPending && $0.deletedAt == nil && $0.source == .imported && !inStatement($0)
         }
         let newHolds = new.filter(\.isPending)
-        resolution.alreadyPosted = Set(pairs(newHolds, savedPosted, exactOnly: exactOnly).map(\.hold.id))
+        let prior = try pairs(newHolds, savedPosted, exactOnly: exactOnly, checkCancellation: checkCancellation)
+        resolution.alreadyPosted = Set(prior.map(\.hold.id))
         return resolution
     }
 
     /// Точное совпадение отпечатков (без признака холда) учитывает кратность
     /// одинаковых покупок. Затем берём ближайшие по времени пары. При равном
     /// расстоянии не переносим данные на произвольно выбранную строку.
+    /// Отмену проверяем и для неподходящих кандидатов, пока список пар ещё пуст.
     static func pairs(
         _ holds: [FinanceTransaction], _ posted: [FinanceTransaction],
-        exactOnly: Set<FinanceTransaction.ID> = []
-    ) -> [(hold: FinanceTransaction, posted: FinanceTransaction)] {
+        exactOnly: Set<FinanceTransaction.ID> = [],
+        checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> [(hold: FinanceTransaction, posted: FinanceTransaction)] {
         struct Edge {
             var hold: Int
             var posted: Int
@@ -152,6 +162,7 @@ public enum HoldMatcher {
         var edges: [Edge] = []
         for (h, hold) in holds.enumerated() {
             for (p, transaction) in posted.enumerated() {
+                if p.isMultiple(of: 64) { try checkCancellation?() }
                 guard matches(hold: hold, posted: transaction, exactOnly: exactOnly) else { continue }
                 let exact = transaction.fingerprint.map { hold.fingerprint == "p" + $0 } ?? false
                 let distance = exact ? -1 : abs(transaction.bookedAt.timeIntervalSince(hold.bookedAt))
@@ -161,8 +172,10 @@ public enum HoldMatcher {
         var usedHolds = Set<Int>()
         var usedPosted = Set<Int>()
         var result: [(FinanceTransaction, FinanceTransaction)] = []
+        try checkCancellation?()
         let groups = Dictionary(grouping: edges, by: \.distance)
         for distance in groups.keys.sorted() {
+            try checkCancellation?()
             let available = (groups[distance] ?? []).filter {
                 !usedHolds.contains($0.hold) && !usedPosted.contains($0.posted)
             }
