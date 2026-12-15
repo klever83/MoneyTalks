@@ -103,8 +103,9 @@ struct ImportAccountHintTests {
         }
     }
 
-    @Test("Копия восстанавливает только подтверждённый выбор. Подмена валюты не заменяет рабочую базу")
-    func restore() async throws {
+    @Test("Подмена валюты или исходной маски в подсказке не заменяет рабочую базу",
+          arguments: ["currency", "digits"])
+    func restore(change: String) async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
         defer { try? FileManager.default.removeItem(at: file) }
         let database = try AppDatabase.inMemory()
@@ -125,7 +126,11 @@ struct ImportAccountHintTests {
             }
         }
         try await queue.write { db in
-            try db.execute(sql: "UPDATE importAccountHints SET currencyCode = 'USD'")
+            if change == "digits" {
+                try db.execute(sql: "UPDATE importAccountHints SET digits = '7777'")
+            } else {
+                try db.execute(sql: "UPDATE importAccountHints SET currencyCode = 'USD'")
+            }
         }
         try queue.close()
         #expect(throws: BackupError.notBackup) { try database.restoreBackup(from: file) }

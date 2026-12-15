@@ -100,17 +100,23 @@ public enum ImportPlanner {
     /// При совпадающих масках порядок счетов не разрешает неоднозначность. Для двух форматов
     /// нужна отдельная проверка происхождения маски и сохранённой подсказки в превью.
     public static func matchAccount(for hint: AccountHint, bank: BankInfo, among accounts: [Account]) -> Account? {
-        guard hint.source == nil else { return nil }
+        let matches = matchingAccounts(for: hint, bank: bank, among: accounts)
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    /// Превью различает отсутствие подходящего счёта и несколько совпадений.
+    /// У форматов без номера (например, «Оплати») сравниваем банк и валюту.
+    package static func matchingAccounts(for hint: AccountHint, bank: BankInfo, among accounts: [Account]) -> [Account] {
+        guard hint.source == nil else { return [] }
         let candidates = accounts.filter { account in
             account.deletedAt == nil && account.kind != .cash
                 && account.bankID == bank.id
                 && (hint.currency == nil || account.currency == hint.currency)
         }
         if let digits = hint.maskedNumber.map(lastDigits), !digits.isEmpty {
-            let matches = candidates.filter { $0.maskedNumber.map(lastDigits) == digits }
-            return matches.count == 1 ? matches[0] : nil
+            return candidates.filter { $0.maskedNumber.map(lastDigits) == digits }
         }
-        return candidates.count == 1 ? candidates[0] : nil
+        return candidates
     }
 
     /// Новый счёт по выписке: «Приорбанк •• 4321».

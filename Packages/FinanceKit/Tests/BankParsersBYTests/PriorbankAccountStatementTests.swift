@@ -141,6 +141,52 @@ struct PriorbankAccountStatementTests {
         return try PriorbankParser().parse(document)
     }
 
+    /// Варьируем шапку вымышленного документа, не меняя строки операций.
+    private func contract(_ suffix: String, currency: String = "BYN", numeric: String? = nil) -> PDFFixture {
+        var pdf = Self.statement()
+        pdf.pages[0].removeAll { $0.text.hasPrefix("Код валюты") }
+        for index in pdf.pages[0].indices {
+            pdf.pages[0][index].text = pdf.pages[0][index].text
+                .replacingOccurrences(of: " в BYN ", with: " в \(currency) ")
+                .replacingOccurrences(of: "1234933", with: suffix)
+        }
+        if let numeric {
+            pdf.pages[0].append(.init(text: "Код валюты - \(numeric)", x: 47, y: 86))
+        }
+        return pdf
+    }
+
+    @Test("Без строки кода валюты четыре цифры договора остаются перед кодом из типа договора",
+          arguments: [("1234", "BYN", "933"), ("5674", "BYN", "933"), ("0042", "USD", "840"),
+                      ("0101", "EUR", "978"), ("0024", "RUB", "643")])
+    func contractCurrencySuffix(digits: String, currency: String, numeric: String) throws {
+        var pdf = contract(digits + numeric, currency: currency)
+        // В подвале встречается чужой код. К шапке он отношения не имеет.
+        if currency == "USD" { pdf.text("Код валюты - 933", x: 45, y: 155) }
+        let statement = try parse(pdf)
+        #expect(statement.rows.count == 9)
+        #expect(statement.accountHint.currency == Currency(code: currency))
+        #expect(statement.accountHint.maskedNumber == digits)
+        #expect(statement.accountKey(for: BankParsersBY.priorbank)?.digits == digits)
+    }
+
+    @Test("При противоречии в шапке или ненадёжном окончании доступны только операции",
+          arguments: [("1234840", nil), ("1234840", "840"), ("1234933", "000"),
+                      ("1234933", "9331"), ("1234978", "933"), ("12AB933", "933")] as [(String, String?)])
+    func contractWithoutReliableKey(suffix: String, numeric: String?) throws {
+        let statement = try parse(contract(suffix, numeric: numeric))
+        #expect(statement.rows.count == 9)
+        #expect(statement.accountHint.source == .account && statement.accountHint.maskedNumber == nil)
+        #expect(statement.accountKey(for: BankParsersBY.priorbank) == nil)
+    }
+
+    @Test("Неоднозначный тип договора не подсказывает счёт по первому коду валюты")
+    func ambiguousContractCurrency() throws {
+        let statement = try parse(contract("1234933", currency: "BYN и в USD"))
+        #expect(statement.rows.count == 9 && statement.accountHint.maskedNumber == nil)
+        #expect(statement.accountKey(for: BankParsersBY.priorbank) == nil)
+    }
+
     @Test("Выписка по счёту определяется как Приорбанк, а не Беларусбанк")
     func detection() throws {
         let document = try document(Self.statement())

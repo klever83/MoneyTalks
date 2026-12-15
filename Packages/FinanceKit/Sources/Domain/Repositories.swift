@@ -292,7 +292,8 @@ public protocol ImportRepository: Sendable {
     func forgetAccountHint(_ selection: ImportAccountSelection) async throws
     /// Неоткаченные партии, новые сверху.
     func observeBatches() -> AsyncThrowingStream<[ImportBatch], any Error>
-    /// Неоткаченная партия с тем же файлом, если он уже импортирован.
+    /// Последняя действующая партия с тем же содержимым файла для любого банка.
+    /// Откат и мягкое удаление счёта исключают партию из выбора получателя.
     func batch(fileHash: String) async throws -> ImportBatch?
     /// Откатывает партию одной транзакцией базы. Её операции удаляются и перестают учитываться
     /// при дедупликации, поэтому выписку можно загрузить заново. Это касается и операций партии,

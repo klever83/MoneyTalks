@@ -4568,12 +4568,22 @@
         }
       }
     },
-    "По последним цифрам нельзя определить счёт. Выберите его в списке выше.": {
+    "Файл уже загружен, но прежний счёт недоступен. При выборе другого счёта платежи могут повториться.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The last digits don’t identify the account. Choose one from the list above."
+            "value": "This file was already imported, but the original account is unavailable. Choosing another account may duplicate payments."
+          }
+        }
+      }
+    },
+    "Выберите счёт из списка или создайте новый.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose an account from the list or create a new one."
           }
         }
       }

@@ -109,8 +109,9 @@ extension AppDatabase {
         }
     }
 
-    /// Проверка SQLite не проверяет Swift-типы. Декодируем по одной записи,
-    /// чтобы не держать в памяти всю историю операций.
+    /// Проверяем Swift-типы по одной записи и согласованность подсказки с партией.
+    /// Маска нового счёта обязана совпасть с исходной. У ранее созданного счёта
+    /// карта и договор могут отличаться, если пользователь явно подтвердил связь.
     private static func validateRecords(_ db: Database) throws {
         func decode<T: FetchableRecord & TableRecord>(_ type: T.Type) throws {
             let cursor = try T.fetchCursor(db)
@@ -154,7 +155,8 @@ extension AppDatabase {
             JOIN accounts a ON a.id = b.accountID
             WHERE b.rolledBackAt IS NOT NULL OR a.deletedAt IS NOT NULL OR a.kind = 'cash'
                 OR a.bankID IS NOT h.bankID OR a.currencyCode != h.currencyCode OR a.currencyDigits != 2
-                OR (b.createdAccount = 1 AND b.createdAccountSource IS NOT h.source)
+                OR (b.createdAccount = 1 AND (b.createdAccountSource IS NOT h.source
+                    OR a.maskedNumber IS NOT ('•• ' || h.digits)))
             LIMIT 1
             """) == nil else { throw BackupError.notBackup }
     }

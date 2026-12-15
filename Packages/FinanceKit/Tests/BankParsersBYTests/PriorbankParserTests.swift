@@ -90,6 +90,44 @@ struct PriorbankParserTests {
         ])
     }
 
+    @Test("Реквизиты перевода не создают и не заменяют маску карты в шапке", arguments: [false, true])
+    func cardInPaymentDetails(header: Bool) throws {
+        var pdf = Self.statement()
+        if !header { pdf.pages[0].removeAll { $0.text.hasPrefix("Карта:") } }
+        let row = try #require(pdf.pages[0].firstIndex { $0.text.hasPrefix("CH Payment") })
+        pdf.pages[0][row].text = "Перевод Карта: ........9876"
+        let statement = try parse(pdf)
+        #expect(statement.rows.contains { $0.description == "Перевод Карта: ........9876" })
+        #expect(statement.accountHint.maskedNumber == (header ? "4321" : nil))
+        #expect(statement.accountKey(for: BankParsersBY.priorbank)?.digits == (header ? "4321" : nil))
+    }
+
+    @Test("Отдельная строка с картой после начала операций не заменяет отсутствующую шапку")
+    func cardBelowHeader() throws {
+        var pdf = Self.statement()
+        pdf.pages[0].removeAll { $0.text.hasPrefix("Карта:") }
+        pdf.text("Карта: ........4321", x: 56, y: 126)
+        let statement = try parse(pdf)
+        #expect(statement.accountHint.maskedNumber == nil && statement.rows.count == 6)
+    }
+
+    @Test("Перенос детали перевода в колонке описания не скрывает карту из шапки")
+    func cardInContinuation() throws {
+        var pdf = Self.statement()
+        pdf.text("Карта: ........9876", x: 154, y: 100)
+        let statement = try parse(pdf)
+        #expect(statement.accountHint.maskedNumber == "4321")
+        #expect(statement.rows.last?.description.hasSuffix("Карта: ........9876") == true)
+    }
+
+    @Test("Два поля карты в шапке не дают ключ даже при разном выравнивании")
+    func twoCardsInHeader() throws {
+        var pdf = Self.statement()
+        pdf.pages[0].append(.init(text: "Карта: ........4321", x: 65, y: 126))
+        let statement = try parse(pdf)
+        #expect(statement.rows.count == 6 && statement.accountHint.maskedNumber == nil)
+    }
+
     @Test("Две карты в контракте не определяют одну маску, даже при совпадающем окончании",
           arguments: ["4321", "9876"])
     func multipleCards(digits: String) throws {

@@ -47,10 +47,7 @@ public struct PriorbankParser: StatementParser {
         var otherCurrencies: [String] = []
         var otherCurrencyRows = 0
         var inOtherCurrency = false
-        let text = layout.text
-        let cardNumber = text.contains("Выписка по контракту") && text.matches(of: /Карта:/).count == 1
-            ? text.firstMatch(of: /Карта: \.+([0-9]{4})(?=\s|$)/).map { String($0.1) }
-            : nil
+        let cardNumber = Self.cardNumber(in: layout)
         var period: DateInterval?
         var opening: Decimal?
         var closing: Decimal?
@@ -175,6 +172,33 @@ public struct PriorbankParser: StatementParser {
             rows: rows,
             warnings: warnings
         )
+    }
+
+    /// Извлекаем номер только из шапки первой страницы. Перевод может содержать
+    /// «Карта:» в описании, в том числе на отдельной строке в колонке операции.
+    /// Второй заголовок карты на том же поле документа делает выбор неоднозначным.
+    private static func cardNumber(in layout: TextLayout) -> String? {
+        guard let page = layout.pages.first else { return nil }
+        let header = page.lines.prefix { line in
+            let text = line.text
+            return !text.hasPrefix("Операции по") && !text.hasPrefix("Заблокированные суммы")
+                && !text.contains("Дата транзакции") && !text.hasPrefix("Всего ")
+                && !text.contains(/^\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}/)
+        }
+        let text = header.map(\.text).joined(separator: "\n")
+        guard text.contains("Выписка по контракту"), text.matches(of: /Карта:/).count == 1,
+              let match = text.firstMatch(of: /Карта: \.+([0-9]{4})(?=\s|$)/),
+              let label = header.lazy.flatMap(\.words).first(where: { $0.text == "Карта:" }) else { return nil }
+        // Дальше проверяем только наличие ещё одного заголовка в той же колонке.
+        // В описании перевода строка начинается правее, под колонкой «Операция».
+        for (index, page) in layout.pages.enumerated() {
+            let body = page.lines.dropFirst(index == 0 ? header.count : 0)
+            if body.contains(where: { line in
+                guard let first = line.words.first, first.text == "Карта:" else { return false }
+                return first.frame.minX < label.frame.maxX && label.frame.minX < first.frame.maxX
+            }) { return nil }
+        }
+        return String(match.1)
     }
 
     // MARK: - Строка операции

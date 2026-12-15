@@ -354,6 +354,46 @@ extension ImportModelTests {
         #expect(model.suggestedAccount?.id == account.id && model.target == .existing(account.id))
     }
 
+    @Test("Копия сохраняет подтверждённую карту с другой маской у ранее созданного счёта")
+    func differentAccountHintInBackup() async throws {
+        let first = try await hintPreview(1, digits: "1122", source: .account)
+        let account = try #require(first.plan?.account)
+        await first.confirm()
+        try #require(first.phase == .done(imported: 1))
+        _ = try await remember(hintPreview(2, digits: "0042"), on: account)
+        let backup = GRDBBackupService(database: database)
+        let url = folder.appendingPathComponent("prior.sqlite")
+        try await backup.exportBackup(to: url)
+        let shown = try await hintPreview(3)
+        await shown.forgetAccountHint(try #require(shown.accountSelection), for: try #require(shown.plan?.batchID))
+        #expect(try await hintPreview(3).suggestedAccount == nil)
+        try await backup.restoreBackup(from: url)
+        let restored = try await hintPreview(3)
+        #expect(restored.suggestedAccount?.id == account.id)
+        #expect(restored.suggestedAccount?.maskedNumber == "•• 1122")
+        #expect(restored.accountSelection?.key.digits == "0042")
+        #expect(try await transactions.transactions(TransactionQuery()).count == 2)
+    }
+
+    @Test("Без надёжного ключа даже первый счёт Приорбанка создаётся только по явному выбору",
+          arguments: [ImportAccountKey.Source.card, .account])
+    func missingPriorbankKey(source: ImportAccountKey.Source) async throws {
+        let model = try await hintPreview(1, digits: nil, source: source)
+        #expect(model.target == .choose && !model.canConfirm && !model.canRememberAccount)
+        await model.confirm()
+        try #require(model.phase == .preview)
+        await model.setTarget(.new)
+        #expect(model.plan?.account.maskedNumber == nil)
+        model.setRememberAccount(true, for: try #require(model.plan?.account.id))
+        #expect(!model.rememberAccount && model.canConfirm)
+        await model.confirm()
+        #expect(model.phase == .done(imported: 1))
+        let exact = try await hintPreview(1, digits: nil, source: source)
+        #expect(exact.previousFileAccount != nil && exact.plan?.duplicates == 1)
+        let next = try await hintPreview(2, digits: nil, source: source)
+        #expect(next.target == .choose && next.suggestedAccount == nil)
+    }
+
     @Test("Полный номер и некорректная маска не дают подсказки",
           arguments: [nil, "", "123", "12345", "0000000000000042", "•• 0042", "00A2", "００４２"] as [String?])
     func unsafeAccountHint(digits: String?) async throws {

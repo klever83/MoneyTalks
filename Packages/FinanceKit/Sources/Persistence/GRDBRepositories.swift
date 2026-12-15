@@ -530,7 +530,8 @@ public struct GRDBImportRepository: ImportRepository {
         }
     }
 
-    /// Повторяем проверки в той же транзакции, что и запись, до возможного upsert счёта.
+    /// Повторяем проверки до записи счёта. Параллельное превью могло уже сохранить
+    /// этот же файл на другом счёте, даже когда у банка только один формат выписок.
     private static func validate(
         _ snapshot: ImportSnapshot, batch: ImportBatch, accounts: [Account],
         transactions: [FinanceTransaction], in db: Database
@@ -549,6 +550,13 @@ public struct GRDBImportRepository: ImportRepository {
         } else if snapshot.rememberAccount {
             throw ImportCommitError.stalePreview
         }
+        if let hash = batch.fileHash, let previous = try latestBatch(fileHash: hash, in: db),
+           previous.bankName == batch.bankName, previous.accountID != batch.accountID,
+           live.contains(where: {
+               $0.id == previous.accountID && $0.kind != .cash && $0.currency == (snapshot.account ?? target)?.currency
+           }) {
+            throw ImportCommitError.stalePreview
+        }
         if let accepted = snapshot.acceptedOverlap {
             guard let period = batch.period, let currency = (snapshot.account ?? target)?.currency else {
                 throw ImportCommitError.stalePreview
@@ -556,14 +564,6 @@ public struct GRDBImportRepository: ImportRepository {
             let batches = try ImportBatchRecord
                 .filter(Column("rolledBackAt") == nil && Column("bankName") == batch.bankName)
                 .fetchAll(db).map(\.domain)
-            // Партия из одних решений не входит в пересечения по периоду.
-            // Если другое превью успело сохранить тот же файл, проверяем и его счёт.
-            if let hash = batch.fileHash,
-               let previous = batches.filter({ $0.fileHash == hash }).max(by: { $0.importedAt < $1.importedAt }),
-               previous.accountID != batch.accountID,
-               live.contains(where: { $0.id == previous.accountID && $0.kind != .cash && $0.currency == currency }) {
-                throw ImportCommitError.stalePreview
-            }
             let current = ImportBatch.overlaps(in: batches, accounts: live, bankName: batch.bankName,
                                                currency: currency, period: period)
             guard Set(current.map(\.id)) == accepted else { throw ImportCommitError.stalePreview }
@@ -636,15 +636,20 @@ public struct GRDBImportRepository: ImportRepository {
         })
     }
 
+    /// Точный файл учитываем и для партий, состоящих только из решений о повторах.
     public func batch(fileHash: String) async throws -> ImportBatch? {
-        try await database.writer.read { db in
-            try ImportBatchRecord
-                .filter(Column("fileHash") == fileHash && Column("rolledBackAt") == nil)
-                .filter(sql: Self.liveAccountsFilter)
-                .order(Column("importedAt").desc)
-                .fetchOne(db)?
-                .domain
-        }
+        try await database.writer.read { db in try Self.latestBatch(fileHash: fileHash, in: db) }
+    }
+
+    /// Превью и транзакция записи должны одинаково исключать откаты и удалённые счета.
+    /// При равном времени порядок однозначно задаёт идентификатор партии.
+    private static func latestBatch(fileHash: String, in db: Database) throws -> ImportBatch? {
+        try ImportBatchRecord
+            .filter(Column("fileHash") == fileHash && Column("rolledBackAt") == nil)
+            .filter(sql: liveAccountsFilter)
+            .order(Column("importedAt").desc, Column("id").desc)
+            .fetchOne(db)?
+            .domain
     }
 
     /// Партии удалённых счетов не показываются и не считаются повтором: их операции удалены вместе со счётом.

@@ -323,7 +323,11 @@ struct ImportPreviewView: View {
                 }
                 if let batch = model.alreadyImported {
                     Label {
-                        Text("Этот файл уже импортирован \(batch.importedAt, format: .dateTime.day().month().year()). Повторные операции отсеются как дубли.")
+                        if model.previousFileAccount == nil {
+                            Text("Файл уже загружен, но прежний счёт недоступен. При выборе другого счёта платежи могут повториться.")
+                        } else {
+                            Text("Этот файл уже импортирован \(batch.importedAt, format: .dateTime.day().month().year()). Повторные операции отсеются как дубли.")
+                        }
                     } icon: {
                         Image(systemName: "exclamationmark.triangle")
                     }
@@ -343,6 +347,8 @@ struct ImportPreviewView: View {
             }
 
             Section("Счёт") {
+                let recipients = model.targetAccounts
+                let byName = Dictionary(grouping: recipients, by: \.name)
                 Picker("Счёт", selection: Binding(
                     get: { model.target },
                     set: { target in Task { await model.setTarget(target) } }
@@ -353,9 +359,8 @@ struct ImportPreviewView: View {
                     if let proposed = model.proposedAccount {
                         Text("Новый: \(proposed.name)").tag(ImportModel.Target.new)
                     }
-                    ForEach(model.targetAccounts) { account in
-                        if plan.statement.accountHint.source != nil,
-                           model.targetAccounts.contains(where: { $0.id != account.id && $0.name == account.name }) {
+                    ForEach(recipients) { account in
+                        if (byName[account.name]?.count ?? 0) > 1 {
                             Text("\(account.name) · создан \(account.createdAt, format: .dateTime.day().month().year().hour().minute())")
                                 .tag(ImportModel.Target.existing(account.id))
                         } else {
@@ -365,6 +370,10 @@ struct ImportPreviewView: View {
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
+                if model.target == .choose {
+                    Label("Выберите счёт из списка или создайте новый.", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
             }
 
             if plan.statement.accountHint.source != nil {

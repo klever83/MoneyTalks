@@ -46,11 +46,6 @@ struct AccountHintSection: View {
             } else {
                 Text("Не удалось определить одну маску и валюту. Запоминание недоступно.")
             }
-            if model.target == .choose {
-                Label("По последним цифрам нельзя определить счёт. Выберите его в списке выше.",
-                      systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
-            }
         } header: {
             Text("Подсказка для следующих выписок")
         } footer: {
