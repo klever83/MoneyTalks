@@ -258,6 +258,109 @@ final class BackupTests: Sendable {
         #expect(try await transactions.transactions(TransactionQuery()) == rows)
     }
 
+    @Test("В копии счёта byn тысяча тысячных и сто копеек взаимно погашаются", arguments: ["byn", "BYN"])
+    func mixedAccountPrecision(code: String) async throws {
+        let source = try AppDatabase.inMemory()
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        try await source.writer.write { db in
+            var account = AccountRecord(card)
+            account.currencyCode = code
+            try account.insert(db)
+            for (amount, digits) in [(Int64(-1_000), 3), (100, 2)] {
+                let currency = Currency(code: "BYN", minorUnitDigits: digits)
+                let row = FinanceTransaction(
+                    accountID: card.id, bookedAt: Date(timeIntervalSince1970: 1_000),
+                    amount: Money(minorUnits: amount, currency: currency), merchantRaw: "Тест", source: .manual
+                )
+                try TransactionRecord(row).insert(db)
+            }
+        }
+        let file = folder.appendingPathComponent("mixed.sqlite")
+        try source.exportBackup(to: file)
+        let restored = try AppDatabase.inMemory()
+        try restored.restoreBackup(from: file)
+        for db in [source, restored] {
+            let balances = try await GRDBAccountRepository(database: db).observeBalances().first { _ in true }
+            #expect(balances?[card.id] == Money.zero(.byn))
+        }
+
+        // Повторная выписка меняет только начальный остаток восстановленного счёта.
+        var corrected = card
+        corrected.openingBalance = Money(1, currency: .byn)
+        let batch = ImportBatch(
+            id: UUID(), accountID: card.id, bankName: "Банк", fileName: "Повтор", transactionCount: 0,
+            previousOpeningBalanceMinor: 0, appliedOpeningBalanceMinor: 100
+        )
+        let imports = GRDBImportRepository(database: restored)
+        let accounts = GRDBAccountRepository(database: restored)
+        try await imports.commitImport(batch: batch, accounts: [corrected], transactions: [], links: [])
+        #expect(try await accounts.observeBalances().first { _ in true }?[card.id] == corrected.openingBalance)
+
+        let loaded = try #require(try await accounts.observeAccounts().first { _ in true }?.first)
+        let same = loaded.openingBalance
+        try await accounts.update(AccountEdit(original: loaded, name: "Зарплатная", kind: loaded.kind, balance: (same, same)))
+        let (storedCode, owner) = try await restored.writer.read { db in
+            (try String.fetchOne(db, sql: "SELECT currencyCode FROM accounts"),
+             try UUID.fetchOne(db, sql: "SELECT openingBalanceBatchID FROM accounts"))
+        }
+        #expect(storedCode == code)
+        #expect(owner == batch.id)
+        try await imports.rollback(batch.id)
+        #expect(try await accounts.observeBalances().first { _ in true }?[card.id] == .zero(.byn))
+        let renamed = try #require(try await accounts.observeAccounts().first { _ in true }?.first)
+        #expect(renamed.name == "Зарплатная")
+        #expect(renamed.openingBalance == .zero(.byn))
+    }
+
+    @Test("Копия на границе диапазона восстанавливается после точного пересчёта тысячных",
+          arguments: [Int64.max, -Int64.max])
+    func scaledBalanceLimit(limit: Int64) async throws {
+        let (source, card) = try await seeded()
+        try await source.writer.write { db in
+            try db.execute(sql: "UPDATE accounts SET openingBalanceMinor = ?", arguments: [limit - limit.signum()])
+            try db.execute(sql: "UPDATE transactions SET amountMinor = ?, currencyDigits = 3", arguments: [10 * limit.signum()])
+        }
+        let file = folder.appendingPathComponent("limit.sqlite")
+        try source.exportBackup(to: file)
+        let restored = try AppDatabase.inMemory()
+        try restored.restoreBackup(from: file)
+        let accounts = GRDBAccountRepository(database: restored)
+        let balances = try await accounts.observeBalances().first { _ in true }
+        #expect(balances?[card.id]?.minorUnits == limit)
+        let extra = FinanceTransaction(
+            accountID: card.id, bookedAt: Date(timeIntervalSince1970: 2_000),
+            amount: Money(minorUnits: limit.signum(), currency: .byn), merchantRaw: "Тест", source: .manual
+        )
+        let payments = GRDBTransactionRepository(database: restored)
+        let before = try await payments.transactions(TransactionQuery())
+        await #expect(throws: MoneyError.outOfRange) { try await payments.save([extra]) }
+        var changed = try #require(before.first)
+        changed.amount.currency = .byn
+        await #expect(throws: MoneyError.outOfRange) { try await payments.save([changed]) }
+        #expect(try await payments.transactions(TransactionQuery()) == before)
+    }
+
+    @Test("Дробь копейки или испорченная точность не заменяет рабочую базу",
+          arguments: ["3", "-1", "5", "2.5", "не число", "9223372036854775807"])
+    func invalidBalancePrecision(digits: String) async throws {
+        let (source, _) = try await seeded()
+        // SQLite сам приводит целочисленные строки к INTEGER. При трёх знаках
+        // масштаб корректен, но одна тысячная не представима в копейках.
+        try await source.writer.write { db in
+            try db.execute(sql: "UPDATE transactions SET amountMinor = 1, currencyDigits = ?", arguments: [digits])
+        }
+        let accounts = GRDBAccountRepository(database: source)
+        await #expect(throws: MoneyError.outOfRange) {
+            _ = try await accounts.observeBalances().first { _ in true }
+        }
+        let file = folder.appendingPathComponent("fraction.sqlite")
+        try source.exportBackup(to: file)
+        let (target, previous) = try await seeded()
+        #expect(throws: BackupError.notBackup) { try target.restoreBackup(from: file) }
+        let rows = try await GRDBTransactionRepository(database: target).transactions(TransactionQuery())
+        #expect(rows.map(\.accountID) == [previous.id])
+    }
+
     @Test("Копия с переполнением текущего остатка не заменяет рабочую базу",
           arguments: [1, -1, -2] as [Int64])
     func incompatibleCurrentBalance(amount: Int64) async throws {
@@ -342,6 +445,7 @@ final class BackupTests: Sendable {
         "DROP TABLE exchangeRates",
         "CREATE UNIQUE INDEX grdb_legacy ON accounts(currencyCode)",
         "CREATE UNIQUE INDEX pragma_legacy ON accounts(currencyCode)",
+        "UPDATE accounts SET kind = 'invalid'",
         "UPDATE accounts SET currencyDigits = -1",
         "UPDATE transactions SET currencyDigits = 99999",
         "UPDATE transactions SET originalCurrencyDigits = -1",

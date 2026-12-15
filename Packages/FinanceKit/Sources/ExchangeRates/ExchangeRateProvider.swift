@@ -15,8 +15,9 @@ public struct NBRBExchangeRateProvider: ExchangeRateProvider {
         self.session = session
     }
 
+    /// Для одного кода курс равен единице при любой точности минимальной единицы.
     public func rate(from: Currency, to: Currency, on date: Date) async throws -> Decimal {
-        if from == to { return 1 }
+        if from.code == to.code { return 1 }
         let fromInBYN = try await bynRate(for: from, on: date)
         let toInBYN = try await bynRate(for: to, on: date)
         return fromInBYN / toInBYN
@@ -29,7 +30,7 @@ public struct NBRBExchangeRateProvider: ExchangeRateProvider {
 
     /// Сколько BYN стоит одна единица валюты на день `yyyy-MM-dd`.
     public func bynRate(for currency: Currency, day: String) async throws -> Decimal {
-        if currency == .byn { return 1 }
+        if currency.code == Currency.byn.code { return 1 }
         let (data, response) = try await session.data(from: Self.url(for: currency, day: day))
         // На неизвестную валюту или день без курса API отвечает 404 с пустым телом.
         if let http = response as? HTTPURLResponse, http.statusCode != 200 {
@@ -51,6 +52,8 @@ public struct NBRBExchangeRateProvider: ExchangeRateProvider {
         return components.url!
     }
 
+    /// Принимает только положительную котировку и масштаб. Если Decimal
+    /// потерял значащие цифры при чтении или делении, курс не попадает в кэш.
     static func decodeRate(from data: Data) throws -> Decimal {
         struct Response: Decodable {
             let scale: Int
@@ -62,6 +65,35 @@ public struct NBRBExchangeRateProvider: ExchangeRateProvider {
             }
         }
         let response = try JSONDecoder().decode(Response.self, from: data)
-        return response.officialRate / Decimal(response.scale)
+        guard response.scale > 0, let digits = rootRateDigits(in: data),
+              response.officialRate.hasExactRateDigits(digits) else { throw URLError(.cannotParseResponse) }
+        let scale = Decimal(response.scale)
+        let rate = response.officialRate / scale
+        guard rate.isFinite, rate > 0, rate * scale == response.officialRate else {
+            throw URLError(.cannotParseResponse)
+        }
+        return rate
+    }
+
+    /// После проверки JSONDecoder нужны только исходные цифры корневой котировки.
+    /// Строки пропускаем целиком, чтобы кавычки и скобки в тексте не меняли
+    /// глубину объекта. Одноимённые поля вложенных объектов нас не интересуют.
+    private static func rootRateDigits(in data: Data) -> Substring? {
+        let json = String(decoding: data, as: UTF8.self)
+        let token = /"Cur_OfficialRate"\s*:\s*([0-9]+(?:\.[0-9]+)?)|"(?:\\.|[^"\\])*"|[{}]/
+        var depth = 0
+        var digits: Substring?
+        for match in json.matches(of: token) {
+            switch match.0 {
+            case "{": depth += 1
+            case "}": depth -= 1
+            default:
+                if depth == 1, let coefficient = match.1 {
+                    guard digits == nil else { return nil }
+                    digits = coefficient
+                }
+            }
+        }
+        return digits
     }
 }

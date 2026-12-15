@@ -55,8 +55,8 @@ extension TransactionsViewModelTests {
         let analytics = GRDBAnalyticsRepository(database: database)
         var summaries = analytics.observeSummaries([period], convertingTo: nil).makeAsyncIterator()
         let summary = try #require(try await summaries.next()?.first)
-        #expect(summary.incomeExpense(in: .byn).expense.minorUnits == 2300)
-        #expect(summary.expenses(in: .byn).first { $0.categoryID == nil }?.amount.minorUnits == 800)
+        #expect(summary.incomeExpense(in: .byn)?.expense.minorUnits == 2300)
+        #expect(summary.expenses(in: .byn)?.first { $0.categoryID == nil }?.amount.minorUnits == 800)
 
         let restarted = UncategorizedViewModel(transactions: transactions, rules: rules)
         let observing = Task { await restarted.observe() }

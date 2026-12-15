@@ -51,7 +51,7 @@ struct CashWithdrawalsTests {
     }
 
     @Test("Снятие становится переводом в кошелёк, в расходы не попадает")
-    func pairsWithWallet() {
+    func pairsWithWallet() throws {
         let wallet = Account.ID()
         let withdrawal = transaction(-10_000, "Выдача наличных", mcc: 6011)
         let coffee = transaction(-500, "Кофе", mcc: 5814)
@@ -65,7 +65,7 @@ struct CashWithdrawalsTests {
         #expect(side.kind == .transfer)
         #expect(side.transferPairID != nil && side.transferPairID == result.transactions[0].transferPairID)
         #expect(side.fingerprint == "cash:h:1")
-        #expect(Totals.byCurrency(result.transactions + result.walletTransactions)[.byn]?.expense.minorUnits == 500)
+        #expect(try Totals.byCurrency(result.transactions + result.walletTransactions)[.byn]?.expense.minorUnits == 500)
     }
 
     @Test("Снятие в другой валюте кладёт в кошелёк эту валюту")

@@ -33,6 +33,38 @@ struct AccountEditTests {
         return try #require(values?[card.id])
     }
 
+    @Test("Изменение только точности операции перепроверяет остаток и отменяется при потере доли копейки")
+    func editOnlyPrecision() async throws {
+        let mills = Currency(code: "BYN", minorUnitDigits: 3)
+        var row = operation(0.01)
+        try await transactions.save([row])
+        let before = try await transactions.transactions(TransactionQuery())
+        row.amount.currency = mills
+        await #expect(throws: MoneyError.outOfRange) { try await transactions.save([row]) }
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+        #expect(try await balance().minorUnits == 7_001)
+
+        row.amount = Money(minorUnits: 10, currency: .byn)
+        try await transactions.save([row])
+        row.amount.currency = mills
+        try await transactions.save([row])
+        #expect(try await balance().minorUnits == 7_001)
+    }
+
+    @Test("Доли копейки складываются до проверки, удаление одной из них не оставляет дробный остаток")
+    func fractionalPostings() async throws {
+        let mills = Currency(code: "BYN", minorUnitDigits: 3)
+        let fine = Currency(code: "BYN", minorUnitDigits: 4)
+        let debit = operation(-0.001, currency: mills)
+        let refund = operation(0.001, currency: fine)
+        await #expect(throws: MoneyError.outOfRange) { try await transactions.save([debit]) }
+        try await transactions.save([debit, refund])
+        #expect(try await balance() == Money(70, currency: .byn))
+        await #expect(throws: MoneyError.outOfRange) { try await transactions.delete(refund.id) }
+        #expect(try await balance() == Money(70, currency: .byn))
+        #expect(try await transactions.transactions(TransactionQuery()).count == 3)
+    }
+
     @Test("При переименовании и смене типа старый снимок не возвращает 70 вместо 65 BYN")
     func staleMetadata() async throws {
         let opened = try await account()
@@ -123,6 +155,8 @@ struct AccountEditTests {
         external.currency = currency
         external.openingBalance = Money(65, currency: currency)
         try await accounts.save(external)
+        // Прежний расход в 30 BYN входит в остаток с новой точностью, но не в остаток USD.
+        #expect(try await balance() == Money(currency.code == "BYN" ? 35 : 65, currency: currency))
         let latest = try await account()
         let edit = AccountEdit(original: opened, name: "Новая", kind: .current)
         await #expect(throws: AccountEditError.changed) { try await accounts.update(edit) }

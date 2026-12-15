@@ -39,6 +39,47 @@ extension CategoryEvidenceTests {
         #expect(try await RuleBasedTransactionCategorizer(repository: rules).categorize([target]) == [target])
     }
 
+    @Test("Смена одной точности при ответе за холд сохраняет или отменяет всё решение вместе с правилом",
+          arguments: [false, true])
+    func reviewAtDifferentPrecision(exact: Bool) async throws {
+        let db = try AppDatabase.inMemory()
+        let accounts = GRDBAccountRepository(database: db)
+        let transactions = GRDBTransactionRepository(database: db)
+        let rules = GRDBCategoryRuleRepository(database: db)
+        try await accounts.save(card)
+        var posted = purchase("LUNA", category: groceries, locked: true)
+        posted.amount.minorUnits = exact ? -100 : -101
+        posted.fingerprint = "h:purchase"
+        posted.retainHoldMCC(5812, merchantRaw: "Lu Na")
+        try await transactions.save([posted])
+        let original = try #require(try await transactions.transactions(TransactionQuery()).first)
+
+        // Код и число минимальных единиц прежние. В точности счёта только
+        // −0,100 BYN даёт целое число копеек, а −0,101 BYN должно отменить ответ.
+        var answer = original
+        answer.amount.currency = Currency(code: "BYN", minorUnitDigits: 3)
+        answer.categoryID = gifts
+        let rule = try #require(AlwaysRule.make(for: answer, categoryID: gifts, existing: []))
+        if exact {
+            try await transactions.saveReview([answer], replacing: [original], rule: rule)
+        } else {
+            await #expect(throws: MoneyError.outOfRange) {
+                try await transactions.saveReview([answer], replacing: [original], rule: rule)
+            }
+        }
+        let stored = try #require(try await transactions.transactions(TransactionQuery()).first)
+        #expect(stored.categoryID == (exact ? gifts : groceries) && stored.categoryLocked)
+        #expect(stored.amount == (exact ? answer.amount : original.amount))
+        #expect(stored.holdDecisionSource?.merchantRaw == "Lu Na" && stored.confirmedHoldMCC == 5812)
+        #expect(stored.fingerprint == posted.fingerprint)
+        let expectedRules: [CategoryRule] = exact ? [rule] : []
+        #expect(try await rules.rules() == expectedRules)
+        var balances = accounts.observeBalances().makeAsyncIterator()
+        let balance = try await balances.next()?[card.id]
+        #expect(balance == Money(minorUnits: exact ? -10 : -101, currency: .byn))
+        if !exact { #expect(stored == original) }
+    }
+
     @Test("Сначала заменяем холд, затем проверяем остаток с учётом всех партий и исправления")
     func holdReplacementAtBalanceLimit() async throws {
         let db = try AppDatabase.inMemory()
