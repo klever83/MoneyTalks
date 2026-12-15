@@ -346,15 +346,15 @@ struct MerchantConflictNotice: View {
     let model: TransactionsViewModel
     let conflict: MerchantConflict
 
-    /// Скрытые категории не предлагаем даже в пояснении к прежнему правилу.
-    private var alternatives: [String] {
-        let visible = FinanceCategory.visible(model.categories)
+    /// В пояснении называем только варианты, доступные в списке выбора этой группы.
+    var alternatives: [String] {
+        let visible = model.pickerCategories(isExpense: group.isExpense).map(\.category)
         return conflict.categories.compactMap { id in visible.first { $0.id == id }?.displayName }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            let names = conflict.reason == .mcc ? alternatives : []
+            let names = alternatives
             // Если категория кода неизвестна или скрыта, в пояснении нет MCC.
             // Для различения вопросов одного счёта показываем его отдельной строкой.
             let explainedCode = names.count == 2 ? conflict.conflictingMCC : nil
@@ -367,6 +367,9 @@ struct MerchantConflictNotice: View {
                 }
             case .categories:
                 Text("У этого продавца встречаются разные категории. Выбери подходящую для этого счёта.")
+                if !names.isEmpty {
+                    Text(names.joined(separator: " · ")).fontWeight(.medium)
+                }
             case .ruleScope:
                 // Категория у счетов одна. Различить прежние решения помогают счёт и MCC ниже.
                 Text("Нужен выбор категории")

@@ -228,10 +228,19 @@ public struct MerchantHistory: Sendable {
 
     public init() {}
 
-    /// У возврата без пометки банка может не сохраниться исходная покупка.
-    /// Расходная категория уже связывает такое зачисление со стороной покупок.
+    /// Ручной выбор и прямой ответ в анкете определяют сторону категории даже
+    /// вопреки пометке банка. Автоназначение не отменяет признаки возврата.
     package static func side(of item: FinanceTransaction, categoryKind: FinanceCategory.Kind) -> FinanceCategory.Kind {
-        categoryKind == .expense ? .expense : (item.holdDecisionSource ?? item).merchantSide
+        item.hasUserCategoryDecision ? categoryKind : compatibilitySide(of: item, categorySide: categoryKind)
+    }
+
+    /// MCC возврата ограничивает перенос на покупки даже при явном выборе дохода.
+    /// Пометку банка читаем из исходного холда, если при проведении изменились
+    /// границы слов. Без пометки и исходной покупки связь даёт расходная категория.
+    package static func compatibilitySide(
+        of item: FinanceTransaction, categorySide: FinanceCategory.Kind
+    ) -> FinanceCategory.Kind {
+        categorySide == .expense ? .expense : (item.holdDecisionSource ?? item).merchantSide
     }
 
     /// Проверяем оба описания независимо. Отпечаток разрешает заменить холд,
@@ -260,8 +269,9 @@ public struct MerchantHistory: Sendable {
         }
     }
 
-    /// Для прежних форм учитываем только смену смысла. Категорию и MCC
-    /// связываем с проверенным ключом, сохраняя запрет на обучение по каналу.
+    /// Для прежних форм учитываем только смену смысла. У каждого проверенного
+    /// ключа отдельно сохраняем сторону категории и сторону ограничения по MCC.
+    /// Платёжный канал по-прежнему не даёт ключа для обучения.
     private mutating func observe(
         _ item: FinanceTransaction, category id: FinanceCategory.ID, key: RuleMerchantKey,
         side: FinanceCategory.Kind, matching requested: Set<String>?
@@ -273,9 +283,10 @@ public struct MerchantHistory: Sendable {
             }
             choices[form, default: [:]][side, default: Observations()].categories.insert(id)
             if let mcc = item.historyMCC {
-                choices[form, default: [:]][side, default: Observations()].codes.insert(mcc)
+                let codeSide = Self.compatibilitySide(of: item, categorySide: side)
+                choices[form, default: [:]][codeSide, default: Observations()].codes.insert(mcc)
                 if item.hasUserCategoryDecision {
-                    choices[form, default: [:]][side, default: Observations()].confirmedCodes.insert(mcc)
+                    choices[form, default: [:]][codeSide, default: Observations()].confirmedCodes.insert(mcc)
                 }
             }
         }

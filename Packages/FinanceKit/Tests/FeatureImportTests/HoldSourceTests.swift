@@ -40,6 +40,50 @@ extension ImportModelTests {
         return try #require(try await transactions.transactions(TransactionQuery(accountID: plan.account.id)).first)
     }
 
+    @Test("При потере пробела в пометке возврата ручной доход и MCC холда учитываются раздельно")
+    func refundMarkerAfterPosting() async throws {
+        let amount = Money(minorUnits: 500, currency: .byn)
+        let pending = ParsedRow(bookedAt: Self.day, amount: amount, description: "REFUND LUNA",
+                                mcc: 5812, isPending: true)
+        _ = try await importRow(pending, name: "Холд возврата")
+        var hold = try #require(try await transactions.transactions(TransactionQuery()).first)
+        let salary = FinanceCategory.systemID(for: "salary")
+        hold.categoryID = salary
+        hold.categoryLocked = true
+        try await transactions.save([hold])
+
+        let row = ParsedRow(bookedAt: Self.day, amount: amount, description: "REFUNDLUNA")
+        let plan = try await importRow(row, name: "Проведение возврата")
+        try #require(plan.replacedHolds.map(\.id) == [hold.id])
+        let posted = try #require(try await transactions.transactions(TransactionQuery()).first)
+        #expect(posted.merchantRaw == row.description && posted.mcc == nil)
+        #expect(posted.holdDecisionSource?.merchantRaw == hold.merchantRaw && posted.historyMCC == 5812)
+        #expect(posted.categoryID == salary && posted.categoryLocked && !posted.canLinkAutomatically)
+
+        let rules = GRDBCategoryRuleRepository(database: database)
+        let postedKey = try #require(AlwaysRule.merchantKey(for: posted))
+        #expect(postedKey != "luna")
+        let history = try await rules.merchantHistory(for: ["luna", postedKey])
+        for key in ["luna", postedKey] {
+            #expect(history.categories(for: key, side: .income) == [salary])
+            #expect(history.categories(for: key, side: .expense).isEmpty)
+            #expect(history.codes(for: key, side: .expense, onlyConfirmed: true) == [5812])
+            #expect(history.codes(for: key, side: .income, onlyConfirmed: false).isEmpty)
+        }
+        let target = FinanceTransaction(accountID: Account.ID(), bookedAt: Self.day, amount: amount.negated,
+                                        merchantRaw: "LUNA", source: .imported)
+        let rule = CategoryRule(conditions: [.merchantKey("luna"), .merchantSide(.expense)],
+                                categoryID: FinanceCategory.systemID(for: "groceries"), origin: .user)
+        try await rules.save(rule)
+        let engine = RuleBasedTransactionCategorizer(repository: rules)
+        #expect(try await engine.categorize([target]) == [target])
+        let items = [posted, target]
+        #expect(try await engine.categorizeHistory(items) == items)
+        let index = QuickReview.SuggestionIndex(items, categoryKinds: try await rules.categoryKinds())
+        let group = try #require(UncategorizedReview.groups(items, rules: [rule], index: index).first)
+        #expect(group.conflict?.reason == .mcc && group.conflict?.conflictingMCC == 5812)
+    }
+
     @Test("При смене пробелов в проведении MCC ограничивает перенос по имени холда",
           arguments: [false, true], [" LUNA", "L unA", "LU NA", "lun A", "LUNA ", "l\tu\u{a0}N  a", "lUnA"])
     func originalMerchantAfterPosting(always: Bool, name: String) async throws {

@@ -588,12 +588,42 @@
         }
       }
     },
+    "Зачисление": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Credit"
+          }
+        }
+      }
+    },
     "Возврат": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
             "value": "Refund"
+          }
+        }
+      }
+    },
+    "Возврат уменьшает расходы на %@. В доходах эта сумма не учитывается.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This refund reduces expenses by %@ and is excluded from income."
+          }
+        }
+      }
+    },
+    "Сейчас сумма входит в доходы. Чтобы учесть возврат, выбери категорию расхода.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This amount currently counts as income. To record a refund, choose an expense category."
           }
         }
       }
