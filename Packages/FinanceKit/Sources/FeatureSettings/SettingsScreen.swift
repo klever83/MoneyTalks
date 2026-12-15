@@ -13,9 +13,10 @@ public struct SettingsScreen<Categories: View>: View {
     private let onRestore: @MainActor (RestoreEvent) -> Void
 
     /// Пока меняется база, корневой экран откладывает первый запуск и обработку входящих файлов.
+    /// При успехе он пересоздаёт вкладки с новыми репозиториями и показывает итог замены.
     public init(
         lock: AppLock, backup: any BackupService,
-        onRestore: @escaping @MainActor (RestoreEvent) -> Void = { _ in },
+        onRestore: @escaping @MainActor (RestoreEvent) -> Void,
         @ViewBuilder categories: @escaping () -> Categories
     ) {
         self.onRestore = onRestore

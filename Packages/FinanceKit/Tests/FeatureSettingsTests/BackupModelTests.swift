@@ -8,11 +8,17 @@ import Testing
 @Suite("Резервная копия: модель экрана")
 struct BackupModelTests {
     actor FakeBackup: BackupService {
+        let session = DatabaseSession()
         var exported: URL?
         var restored: [URL] = []
         let error: BackupError?
 
-        init(error: BackupError? = nil) { self.error = error }
+        private let validate: @Sendable () async throws -> Void
+
+        init(error: BackupError? = nil, validate: @escaping @Sendable () async throws -> Void = {}) {
+            self.error = error
+            self.validate = validate
+        }
 
         func exportBackup(to url: URL) async throws {
             exported = url
@@ -21,6 +27,7 @@ struct BackupModelTests {
         }
 
         func restoreBackup(from url: URL) async throws {
+            try await validate()
             restored.append(url)
             if let error { throw error }
         }
@@ -91,6 +98,55 @@ struct BackupModelTests {
         #expect(events.isEmpty)
         await model.restore(from: url)
         #expect(events == [.started, fails ? .failed : .succeeded])
+    }
+
+    @Test("Отмена ждёт решения службы и не выдаёт отказ за уже зафиксированную замену",
+          arguments: [false, true])
+    func cancelDuringValidation(committed: Bool) async throws {
+        defaults.set(2, forKey: SettingsKey.categorizedWithRulesVersion)
+        let (started, signal) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+        let service = FakeBackup {
+            await withCheckedContinuation { signal.yield($0) }
+            if !committed { try Task.checkCancellation() }
+        }
+        var events: [RestoreEvent] = []
+        let model = BackupModel(
+            mode: .settings(service), lock: AppLock(defaults: defaults), defaults: defaults,
+            onRestore: { events.append($0) }
+        )
+        let task = Task {
+            defer { signal.finish() }
+            await model.restore(from: url)
+        }
+        var iterator = started.makeAsyncIterator()
+        let resume = try #require(await iterator.next())
+        task.cancel()
+        #expect(!service.session.canWrite && !model.canStart && events == [.started])
+        resume.resume()
+        await task.value
+        #expect(events == [.started, committed ? .succeeded : .failed])
+        #expect(service.session.canWrite == !committed)
+        #expect(model.canStart == !committed && !model.isWorking)
+        #expect(defaults.integer(forKey: SettingsKey.categorizedWithRulesVersion) == (committed ? 0 : 2))
+        #expect(await service.restored == (committed ? [url] : []))
+        if !committed { #expect(model.message == nil) }
+    }
+
+    @Test("Нет замены по запоздалому нажатию при занятой базе или отменённой задаче")
+    func deferredConfirmation() async throws {
+        let service = FakeBackup()
+        let model = settings(service)
+        model.finishImport(.success([url]))
+        let selected = try #require(model.pendingRestore)
+        try #require(service.session.beginWrite())
+        #expect(model.canStart && !model.canRestore)
+        await model.restore(from: selected)
+        service.session.endWrite()
+        let task = Task { await model.restore(from: selected) }
+        task.cancel()
+        await task.value
+        #expect(await service.restored.isEmpty)
+        #expect(model.canStart && service.session.canWrite && model.message == nil)
     }
 
     @Test("Старое окно после блокировки не может закрыть новый экспорт")

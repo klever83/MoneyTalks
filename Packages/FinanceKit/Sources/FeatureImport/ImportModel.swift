@@ -68,7 +68,7 @@ final class ImportModel {
 
     /// Позднее появление старого превью не подтверждает показ следующей выписки.
     func didPresent(_ id: UUID, visible: Bool) {
-        guard visible, resultID == id else { return }
+        guard visible, session.canWrite, resultID == id else { return }
         finishIncoming()
     }
 
@@ -95,6 +95,8 @@ final class ImportModel {
     private let accountRepository: any AccountRepository
     private let transactionRepository: any TransactionRepository
     private let importRepository: any ImportRepository
+    /// Старый экран после замены базы не может подтвердить импорт или забрать файл из очереди.
+    private var session: DatabaseSession { importRepository.session }
     private let categoryRepository: any CategoryRepository
     private let categorizer: any TransactionCategorizer
 
@@ -302,8 +304,11 @@ final class ImportModel {
 
     /// Откат импорта целиком (см. `ImportRepository.rollback`). Операциям других выписок, с которых
     /// снят перевод, категория проставляется заново по правилам: при связи она была стёрта.
+    /// Замена базы недоступна вплоть до завершения категоризации и удаления счёта.
     /// - Parameter deleteAccount: удалить и счёт, созданный этим импортом.
     func rollback(_ batch: ImportBatch, deleteAccount: Bool = false) async {
+        guard !Task.isCancelled, session.beginWrite() else { return }
+        defer { session.endWrite() }
         var action = Action.rollback
         do {
             let released = try await importRepository.rollback(batch.id)
@@ -369,6 +374,8 @@ final class ImportModel {
 
     /// Ручной выбор заменяет прежнюю работу. Запрос из «Файлов» ждёт свободного экрана.
     /// URL не определяет содержимое. Отпечаток вычисляется из тех же байтов, что идут в превью.
+    /// При потере доступа отзываем разрешение без ожидания файловой операции.
+    /// Ошибка отозванного чтения тоже оставляет запрос для следующей попытки.
     /// - Parameter canRead: проверяет активную вкладку, блокировку и готовность базы.
     /// - Parameter onFinish: снимает только показанный или явно отменённый запрос.
     func open(
@@ -378,9 +385,9 @@ final class ImportModel {
     ) async {
         guard !Task.isCancelled, source == .picker || phase == .idle else { return }
         // Наблюдение срабатывает синхронно при потере доступа, ещё до перерисовки SwiftUI.
-        let access = Mutex(true)
-        guard withObservationTracking({ canRead() }, onChange: {
-            access.withLock { $0 = false }
+        let access = Atomic(true)
+        guard withObservationTracking({ session.canWrite && canRead() }, onChange: {
+            access.store(false, ordering: .releasing)
         }) else { return }
         reset()
         phase = .working
@@ -415,7 +422,7 @@ final class ImportModel {
                     ? .failed(String(localized: "Банк этой выписки пока не поддерживается."))
                     : .choosingBank
             }
-        } catch is CancellationError {
+        } catch where error is CancellationError || !access.load(ordering: .acquiring) {
             reset(consuming: false)
         } catch {
             // До закрытия ошибки ещё можно восстановить непрочитанную копию при перезапуске.
@@ -485,8 +492,9 @@ final class ImportModel {
 
     /// Общее условие для кнопки и записи. После ухода с вкладки расчёт может быть
     /// уже отменён, а отклонённый план ещё требует обновления.
+    /// При восстановлении даже план нового счёта без пересечений недействителен.
     var canConfirm: Bool {
-        phase == .preview && !isPlanning && !needsCategoryRecovery
+        session.canWrite && phase == .preview && !isPlanning && !needsCategoryRecovery
             && plan?.hasChanges == true && !overlapBlocksImport
     }
 
@@ -494,8 +502,10 @@ final class ImportModel {
     /// В том числе разрешена партия только с решениями, без движения денег.
     /// Результат записи относится только к той партии, которую подтвердили.
     /// Если категорию удалили, уход с вкладки сохраняет правки до обновления превью.
+    /// Повторно проверяем допуск после нажатия и удерживаем до публикации результата.
     func confirm() async {
-        guard !Task.isCancelled, canConfirm, let plan else { return }
+        guard !Task.isCancelled, canConfirm, let plan, session.beginWrite() else { return }
+        defer { session.endWrite() }
         var snapshot = plan.snapshot
         if plan.bank.hasOverlappingFormats {
             snapshot.acceptedOverlap = Set(overlaps.map(\.id))
@@ -535,7 +545,7 @@ final class ImportModel {
                 supersededHolds: plan.supersededHolds,
                 snapshot: snapshot
             )
-            guard batchID == plan.batchID else { return }
+            guard session.canWrite, batchID == plan.batchID else { return }
             phase = .done(imported: plan.newTransactions.count)
         } catch where batchID != plan.batchID {
             return
@@ -578,10 +588,12 @@ final class ImportModel {
 
     // MARK: - Внутреннее
 
-    /// Забираем действие один раз, даже при повторном появлении вкладки.
+    /// Забираем действие один раз. После начала восстановления старому экрану
+    /// нельзя снимать запрос, который будет показан с восстановленными данными.
     private func finishIncoming() {
         let file = currentFile
         currentFile = nil
+        guard session.canWrite else { return }
         file?.finish()
     }
 

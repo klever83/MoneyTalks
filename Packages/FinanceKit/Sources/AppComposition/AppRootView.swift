@@ -72,6 +72,8 @@ public struct AppRootView: View {
     @State private var navigation = TabNavigation()
     @State private var firstLaunch = FirstLaunch()
     @State private var historyRetry = 0
+    /// Подтверждение замены переживает пересоздание вкладок, включая настройки.
+    @State private var showsRestored = false
     /// Анкета разбора трат, открытая с экрана импорта.
     @State private var isQuickReviewPresented = false
 
@@ -114,7 +116,16 @@ public struct AppRootView: View {
                 .accessibilityHidden(lock.isLocked)
             case let .ready(dependencies):
                 tabs(dependencies)
+                    .id(ObjectIdentifier(dependencies.database))
+                    .disabled(!dependencies.database.session.canWrite)
+                    .allowsHitTesting(dependencies.database.session.canWrite)
             }
+        }
+        .alert("Данные восстановлены из копии.", isPresented: Binding(
+            get: { showsRestored && !lock.isLocked },
+            set: { if !$0 { showsRestored = false } }
+        )) {
+            Button("OK", role: .cancel) {}
         }
         .onOpenURL { navigation.receive($0) }
         // Одна блокировка на весь запуск, включая сбой, повтор и восстановление.
@@ -155,9 +166,11 @@ public struct AppRootView: View {
         }
     }
 
-    /// При восстановлении не начинаем импорт на основании прежних данных.
-    private var canOpen: Bool { lock.canInteract && !firstLaunch.isRestoring }
+    /// Входящая выписка ждёт окончания замены и закрытия сообщения, которое скрывает превью.
+    private var canOpen: Bool { lock.canInteract && !firstLaunch.isRestoring && !showsRestored }
 
+    /// При отмене проверки сохраняем вкладки с их черновиками. Только успешная
+    /// замена создаёт новые экраны с правом записи в восстановленную базу.
     private func tabs(_ dependencies: Dependencies) -> some View {
         TabView(selection: $navigation.selectedTab) {
             Tab("Обзор", systemImage: "chart.pie", value: .overview) {
@@ -184,7 +197,7 @@ public struct AppRootView: View {
                     categorizer: dependencies.categorizer,
                     canReadFiles: { canOpen && navigation.showsImport },
                     incomingFile: lock.nextFile(in: $navigation.incomingFiles) {
-                        navigation.didResume && !firstLaunch.isRestoring
+                        navigation.didResume && canOpen
                     },
                     onReviewCategories: {
                         navigation.selectedTab = .transactions
@@ -200,7 +213,14 @@ public struct AppRootView: View {
                 )
             }
             Tab("Настройки", systemImage: "gearshape", value: .settings) {
-                SettingsScreen(lock: lock, backup: dependencies.backup, onRestore: firstLaunch.handleRestore) {
+                SettingsScreen(lock: lock, backup: dependencies.backup, onRestore: { event in
+                    firstLaunch.handleRestore(event)
+                    guard event == .succeeded else { return }
+                    // Закрываем старые формы, превью и сообщения. Очередь из «Файлов» живёт выше вкладок.
+                    isQuickReviewPresented = false
+                    launch = .ready(Dependencies(database: dependencies.database.afterRestore()))
+                    showsRestored = true
+                }) {
                     CategoriesScreen(repository: dependencies.categories, rules: dependencies.categoryRules)
                 }
             }
@@ -221,6 +241,7 @@ public struct AppRootView: View {
         guard categorizedWithRulesVersion < BuiltInRules.version else { return }
         do {
             try await CategoryBackfill.run(transactions: dependencies.transactions, categorizer: dependencies.categorizer)
+            guard !Task.isCancelled, dependencies.database.session.canWrite else { return }
             categorizedWithRulesVersion = BuiltInRules.version
         } catch {
             // Не критично: операции останутся без категории до следующего запуска.

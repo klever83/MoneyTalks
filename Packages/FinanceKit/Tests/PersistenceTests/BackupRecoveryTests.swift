@@ -27,6 +27,14 @@ extension BackupTests {
         #expect(throws: BackupError.notBackup) { try AppDatabase.recover(from: invalid, in: live) }
         #expect(try Data(contentsOf: url) == broken)
 
+        // Даже после проверки исправного кандидата отмена до обмена сохраняет исходный файл.
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try AppDatabase.recover(from: file, in: live)
+        }
+        await #expect(throws: CancellationError.self) { _ = try await cancelled.value }
+        #expect(try Data(contentsOf: url) == broken)
+
         let restored = try AppDatabase.recover(from: file, in: live)
         let transactions = try await GRDBTransactionRepository(database: restored).transactions(TransactionQuery())
         #expect(transactions.map(\.accountID) == [account.id])

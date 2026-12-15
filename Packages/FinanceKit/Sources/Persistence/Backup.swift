@@ -11,13 +11,16 @@ extension AppDatabase {
     }
 
     /// SQLite заменяет данные одной транзакцией. К моменту её начала проверка уже завершена.
+    /// После проверки ещё можно отменить замену. После начала транзакции ждём её итог.
     func restoreBackup(from url: URL) throws {
+        try Task.checkCancellation()
         let files = FileManager.default
         let folder = files.temporaryDirectory.appendingPathComponent("restore-\(UUID())", isDirectory: true)
         try Self.prepareDirectory(folder)
         defer { try? files.removeItem(at: folder) }
         let source = try Self.validatedBackup(from: url, at: folder.appendingPathComponent(Self.databaseName))
         defer { try? source.close() }
+        try Task.checkCancellation()
         try source.backup(to: writer)
 
         // Замена уже зафиксирована. Ошибка уведомления не должна сообщать о неудачном
@@ -151,6 +154,9 @@ extension AppDatabase {
 
 /// Резервные копии базы приложения.
 public struct GRDBBackupService: BackupService {
+    /// Подтверждение замены закрывает запись во всех репозиториях приложения.
+    public var session: DatabaseSession { database.session }
+
     private let database: AppDatabase
 
     public init(database: AppDatabase) {
@@ -162,8 +168,8 @@ public struct GRDBBackupService: BackupService {
         try await Task.detached(priority: .userInitiated) { try database.exportBackup(to: url) }.value
     }
 
+    /// Проверка идёт вне главного актора с отменой вызывающей задачи.
     public func restoreBackup(from url: URL) async throws {
-        let database = database
-        try await Task.detached(priority: .userInitiated) { try database.restoreBackup(from: url) }.value
+        try database.restoreBackup(from: url)
     }
 }

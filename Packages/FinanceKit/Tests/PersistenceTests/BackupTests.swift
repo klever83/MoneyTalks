@@ -88,6 +88,42 @@ final class BackupTests: Sendable {
         #expect(try await transactions.transactions(TransactionQuery()).count == 2)
     }
 
+    @Test("Проверка копии блокирует и другие записи, после замены пишут только новые репозитории")
+    func staleRepositories() async throws {
+        let (database, account) = try await seeded()
+        let service = GRDBBackupService(database: database)
+        let old = GRDBAccountRepository(database: database)
+        let file = folder.appendingPathComponent("empty.sqlite")
+        try AppDatabase.inMemory().exportBackup(to: file)
+        try #require(await service.session.beginRestore())
+        await #expect(throws: CancellationError.self) { try await old.delete(account.id) }
+        #expect(try await old.deletedAccountIDs().isEmpty)
+        try await service.restoreBackup(from: file)
+        await service.session.endRestore(replaced: true)
+        let restored = database.afterRestore()
+        let current = GRDBAccountRepository(database: restored)
+        await #expect(throws: CancellationError.self) { try await old.save(account) }
+        #expect(try await current.observeAccounts().first { _ in true }?.isEmpty == true)
+        try await current.save(account)
+        #expect(try await current.observeAccounts().first { _ in true }?.first?.id == account.id)
+        #expect(await restored.session.canRestore)
+        #expect(await !service.session.canRestore)
+    }
+
+    @Test("Отменённая задача службы не заменяет живую базу проверенной копией")
+    func cancelledRestore() async throws {
+        let (target, account) = try await seeded()
+        let file = folder.appendingPathComponent("empty.sqlite")
+        try AppDatabase.inMemory().exportBackup(to: file)
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await GRDBBackupService(database: target).restoreBackup(from: file)
+        }
+        await #expect(throws: CancellationError.self) { try await task.value }
+        let rows = try await GRDBTransactionRepository(database: target).transactions(TransactionQuery())
+        #expect(rows.map(\.accountID) == [account.id])
+    }
+
     @Test("Восстановленный кэш не выдаёт числовой префикс испорченной строки за курс")
     func malformedCachedRates() async throws {
         let source = try AppDatabase.inMemory()

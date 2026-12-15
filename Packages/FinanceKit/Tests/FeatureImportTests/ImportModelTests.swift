@@ -5,6 +5,7 @@ import Foundation
 import Observation
 import Persistence
 import StatementImport
+import Synchronization
 import Testing
 
 /// Парсер-заглушка: содержимое файла не читает и отдаёт заданные строки.
@@ -54,15 +55,16 @@ final class ImportModelTests {
         try? FileManager.default.removeItem(at: folder)
     }
 
-    /// В тестах чередования задач можно приостановить категоризацию после поиска пар.
+    /// В тестах чередования задач можно задержать категоризацию или запись партии.
     func makeModel(
-        _ parser: FakeParser = FakeParser(rows: rows), categorizer: (any TransactionCategorizer)? = nil
+        _ parser: FakeParser = FakeParser(rows: rows), categorizer: (any TransactionCategorizer)? = nil,
+        imports: (any ImportRepository)? = nil
     ) -> ImportModel {
         ImportModel(
             registry: ParserRegistry(parsers: [parser]),
             accounts: accounts,
             transactions: transactions,
-            imports: GRDBImportRepository(database: database),
+            imports: imports ?? GRDBImportRepository(database: database),
             categories: GRDBCategoryRepository(database: database),
             categorizer: categorizer ?? RuleBasedTransactionCategorizer(repository: GRDBCategoryRuleRepository(database: database))
         )
@@ -109,6 +111,85 @@ final class ImportModelTests {
         #expect(model.target == .existing(try #require(model.accounts.first).id))
         #expect(model.plan?.newTransactions.isEmpty == true)
         #expect(model.plan?.duplicates == 2)
+    }
+
+    @Test("Начатое восстановление исключает подтверждение открытой выписки и ложный успех")
+    func restoreDuringPreview() async throws {
+        let backup = folder.appendingPathComponent("empty.sqlite")
+        try await GRDBBackupService(database: AppDatabase.inMemory()).exportBackup(to: backup)
+        let model = makeModel()
+        let service = GRDBBackupService(database: database)
+        let url = try file()
+        await model.open(url)
+        try #require(model.canConfirm && model.target == .new)
+        // Нажатие уже поставлено в очередь, обработчик ещё не запущен.
+        let confirmation = Task { await model.confirm() }
+        try #require(service.session.beginRestore())
+        #expect(!model.canConfirm)
+        await confirmation.value
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+        try await service.restoreBackup(from: backup)
+        service.session.endRestore(replaced: true)
+        #expect(model.phase != .done(imported: 2))
+        #expect(!model.canConfirm)
+        await model.confirm()
+        #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+    }
+
+    @Test("Отмена проверки возвращает право подтвердить ту же партию без повторного открытия")
+    func resumePreviewAfterCancellation() async throws {
+        let model = makeModel()
+        await model.open(try file())
+        let batch = try #require(model.plan?.batchID)
+        let service = GRDBBackupService(database: database)
+        try #require(service.session.beginRestore())
+        await model.confirm()
+        #expect(!model.canConfirm && model.phase == .preview)
+        service.session.endRestore(replaced: false)
+        try #require(model.canConfirm && model.plan?.batchID == batch)
+        await model.confirm()
+        #expect(model.phase == .done(imported: 2))
+        #expect(try await transactions.transactions(TransactionQuery()).count == 2)
+    }
+
+    /// Позволяет запросить восстановление, пока подтверждение ожидает ответа репозитория.
+    private struct PausedImport: ImportRepository {
+        let base: GRDBImportRepository
+        let release: AsyncStream<Void>
+        var session: DatabaseSession { base.session }
+
+        func commitImport(
+            batch: ImportBatch?, accounts: [Account], transactions: [FinanceTransaction],
+            links: [TransferLink], supersededHolds: [FinanceTransaction.ID], snapshot: ImportSnapshot?
+        ) async throws {
+            for await _ in release { break }
+            try await base.commitImport(
+                batch: batch, accounts: accounts, transactions: transactions, links: links,
+                supersededHolds: supersededHolds, snapshot: snapshot
+            )
+        }
+
+        func observeBatches() -> AsyncThrowingStream<[ImportBatch], any Error> { base.observeBatches() }
+        func batch(fileHash: String) async throws -> ImportBatch? { try await base.batch(fileHash: fileHash) }
+        func rollback(_ id: UUID) async throws -> [FinanceTransaction] { try await base.rollback(id) }
+    }
+
+    @Test("Пока подтверждение ожидает репозиторий, замена базы не начинается")
+    func restoreDuringConfirmation() async throws {
+        let (release, resume) = AsyncStream<Void>.makeStream()
+        defer { resume.finish() }
+        let imports = PausedImport(base: GRDBImportRepository(database: database), release: release)
+        let model = makeModel(imports: imports)
+        await model.open(try file())
+        try #require(model.canConfirm)
+        let confirmation = Task { await model.confirm() }
+        try await waitUntil { model.phase == .working }
+        let service = GRDBBackupService(database: database)
+        #expect(!service.session.beginRestore())
+        resume.finish()
+        await confirmation.value
+        #expect(model.phase == .done(imported: 2) && service.session.canRestore)
+        #expect(try await transactions.transactions(TransactionQuery()).count == 2)
     }
 
     @Test("Удаление, смена валюты и изменение остатка после превью отменяют весь импорт",
@@ -520,6 +601,39 @@ final class ImportModelTests {
 
     @Observable fileprivate final class ReadAccess {
         var unlocked = true
+    }
+
+    @Test("Отзыв доступа на главном потоке не ждёт медленную порцию и отбрасывает её результат",
+          arguments: [false, true])
+    func revokeDuringRead(fails: Bool) async throws {
+        let model = makeModel()
+        var inbox = try makeInbox()
+        let copy = inbox.reserve(try file("Documents/Inbox/bank.csv"))
+        let access = ReadAccess()
+        let calls = Mutex(0)
+        let release = DispatchSemaphore(value: 0)
+        inbox.readChunk = { _ in
+            let count = calls.withLock { $0 += 1; return $0 }
+            guard count == 1 else { return nil }
+            // Сигнал посылает только главный поток после синхронного отзыва доступа.
+            if release.wait(timeout: .now() + 2) == .timedOut {
+                Issue.record("Блокировка ждала окончания файлового ввода-вывода")
+            }
+            if fails { throw CocoaError(.fileReadUnknown) }
+            return Data("A".utf8)
+        }
+        let opening = Task {
+            await model.open(copy, source: .openIn, inbox: inbox, canRead: { access.unlocked }) {
+                Issue.record("Непоказанная выписка должна остаться в очереди")
+            }
+        }
+        try await waitUntil { calls.withLock { $0 } == 1 }
+        access.unlocked = false
+        release.signal()
+        await opening.value
+        #expect(calls.withLock { $0 } == 1)
+        #expect(model.phase == .idle && model.plan == nil)
+        #expect(inbox.pending() == [copy])
     }
 
     @Test("Блокировка после допуска к чтению сохраняет запрос до следующей разблокировки")

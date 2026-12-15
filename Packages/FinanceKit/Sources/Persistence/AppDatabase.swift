@@ -1,9 +1,32 @@
+import Domain
 import Foundation
 import GRDB
 
 /// Точка входа в SQLite-базу приложения: открывает файл и прогоняет миграции.
 public final class AppDatabase: Sendable {
     let writer: any DatabaseWriter
+
+    /// Все репозитории одного запуска вкладок делят право записи в эту базу.
+    package let session = DatabaseSession()
+
+    /// После подтверждённой замены используем тот же открытый пул с новым допуском.
+    /// Старые репозитории навсегда связаны со своим завершённым сеансом.
+    package func afterRestore() -> AppDatabase {
+        AppDatabase(restored: writer)
+    }
+
+    private init(restored writer: any DatabaseWriter) {
+        self.writer = writer
+    }
+
+    /// На главном акторе только выдаём и возвращаем допуск. Саму транзакцию
+    /// выполняет асинхронная очередь GRDB. Пока она идёт, замена недоступна.
+    @MainActor
+    func write<T: Sendable>(_ updates: @Sendable (Database) throws -> T) async throws -> T {
+        guard session.beginWrite() else { throw CancellationError() }
+        defer { session.endWrite() }
+        return try await writer.write(updates)
+    }
 
     public init(_ writer: any DatabaseWriter) throws {
         self.writer = writer

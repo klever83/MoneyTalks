@@ -86,33 +86,33 @@ package struct StatementInbox: Sendable {
         }
     }
 
-    /// Каждая операция открытия и чтения выполняется под тем же замком, что и отзыв
-    /// допуска. При блокировке может закончиться только уже начатая порция.
-    func read(_ url: URL, fromInbox: Bool, access: borrowing Mutex<Bool>) throws -> Data {
-        func checked<T: Sendable>(_ operation: () throws -> T) throws -> T {
-            try access.withLock { allowed in
-                guard allowed, !Task.isCancelled else { throw CancellationError() }
-                return try operation()
-            }
+    /// Порционное чтение. В тесте медленный поставщик может задержать одну порцию.
+    var readChunk: @Sendable (FileHandle) throws -> Data? = { try $0.read(upToCount: 64 * 1024) }
+
+    /// Перед открытием и каждой порцией проверяем отзыв. Главный поток не ждёт
+    /// поставщика файла. Уже начатый вызов может завершиться, его результат отбрасываем.
+    func read(_ url: URL, fromInbox: Bool, access: borrowing Atomic<Bool>) throws -> Data {
+        func checkAccess() throws {
+            guard access.load(ordering: .acquiring), !Task.isCancelled else { throw CancellationError() }
         }
 
         guard url.isFileURL, !url.path.contains("\0"), !fromInbox || !isInboxPath(url) else {
             throw CocoaError(.fileReadNoPermission)
         }
-        let scoped = try checked { url.startAccessingSecurityScopedResource() }
+        try checkAccess()
+        let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let fd = try checked {
-            let fd = Darwin.open(path(url), O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
-            guard fd >= 0 else {
-                switch errno {
-                case ENOENT, ENOTDIR: throw CocoaError(.fileReadNoSuchFile)
-                case EPERM, EACCES, ELOOP: throw CocoaError(.fileReadNoPermission)
-                default: throw CocoaError(.fileReadUnknown)
-                }
+        try checkAccess()
+        let fd = Darwin.open(path(url), O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
+        guard fd >= 0 else {
+            switch errno {
+            case ENOENT, ENOTDIR: throw CocoaError(.fileReadNoSuchFile)
+            case EPERM, EACCES, ELOOP: throw CocoaError(.fileReadNoPermission)
+            default: throw CocoaError(.fileReadUnknown)
             }
-            return fd
         }
         defer { close(fd) }
+        try checkAccess()
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
             throw CocoaError(.fileReadUnknown)
@@ -123,13 +123,18 @@ package struct StatementInbox: Sendable {
         }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         var data = Data()
-        while let part = try checked({ try file.read(upToCount: 64 * 1024) }), !part.isEmpty {
+        while true {
+            try checkAccess()
+            let part = try readChunk(file)
+            try checkAccess()
+            guard let part, !part.isEmpty else { break }
             data.append(part)
         }
         if let expected, fstat(fd, &info) != 0 || identity(info) != expected {
             throw CocoaError(.fileReadUnknown)
         }
-        return try checked { data }
+        try checkAccess()
+        return data
     }
 
     /// Сначала выводим запрос из очереди. Даже если unlink не удался, после перезапуска
