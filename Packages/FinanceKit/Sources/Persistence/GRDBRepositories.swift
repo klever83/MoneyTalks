@@ -115,16 +115,18 @@ public struct GRDBAccountRepository: AccountRepository {
 
 /// Собираем счета, на остаток которых могла повлиять запись. При переносе нужны оба
 /// счёта, а при смене категории или заметки полный пересчёт в транзакции не нужен.
+/// Смена точности меняет сумму даже при прежнем amountMinor и требует проверки остатка.
 /// Один подготовленный запрос не ограничивает размер выписки числом параметров SQLite.
 private func saveTransactions(_ records: [TransactionRecord], in db: Database) throws -> Set<UUID> {
     struct Previous: Decodable, FetchableRecord {
         let accountID: UUID
         let amountMinor: Int64
         let currencyCode: String
+        let currencyDigits: Int
         let active: Bool
     }
     let previous = try db.cachedStatement(sql: """
-        SELECT accountID, amountMinor, currencyCode, deletedAt IS NULL AS active
+        SELECT accountID, amountMinor, currencyCode, currencyDigits, deletedAt IS NULL AS active
         FROM transactions WHERE id = ?
         """)
     var affected = Set<UUID>()
@@ -133,7 +135,8 @@ private func saveTransactions(_ records: [TransactionRecord], in db: Database) t
         try record.save(db)
         if let old {
             if old.accountID == record.accountID, old.amountMinor == record.amountMinor,
-               old.currencyCode == record.currencyCode, old.active == (record.deletedAt == nil) { continue }
+               old.currencyCode == record.currencyCode, old.currencyDigits == record.currencyDigits,
+               old.active == (record.deletedAt == nil) { continue }
             affected.insert(old.accountID)
         }
         affected.insert(record.accountID)
@@ -739,6 +742,8 @@ public struct GRDBImportRepository: ImportRepository {
 }
 
 private extension ImportBatchRecord {
+    /// При повторе выписки регистр кода в копии может отличаться от доменного.
+    /// Точность счёта и прежний остаток должны совпадать с подтверждёнными в превью.
     func applyOpeningBalance(from accounts: [AccountRecord], in db: Database) throws {
         guard let account = accounts.first(where: { $0.id == accountID }),
               appliedOpeningBalanceMinor == nil || appliedOpeningBalanceMinor == account.openingBalanceMinor
@@ -754,7 +759,8 @@ private extension ImportBatchRecord {
         // Если после превью остаток изменился, отменяем весь импорт, включая запись истории.
         try db.execute(sql: """
             UPDATE accounts SET openingBalanceMinor = ?, openingBalanceBatchID = ?, updatedAt = ?
-            WHERE id = ? AND openingBalanceMinor = ? AND currencyCode = ? AND currencyDigits = ? AND deletedAt IS NULL
+            WHERE id = ? AND openingBalanceMinor = ? AND currencyCode COLLATE NOCASE = ?
+                AND currencyDigits = ? AND deletedAt IS NULL
             """, arguments: [
                 account.openingBalanceMinor, id, account.updatedAt, accountID,
                 previousOpeningBalanceMinor, account.currencyCode, account.currencyDigits,
