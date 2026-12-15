@@ -158,6 +158,48 @@ extension ImportModelTests {
         #expect(group.conflict?.reason == .mcc && group.conflict?.conflictingMCC == 5812)
     }
 
+    @Test("Значок и подпись VoiceOver отличают оба ручных решения от автоназначения", arguments: [false, true])
+    func postedCategoryIndicator(always: Bool) async throws {
+        let hold = try await answerHold("LUNA", code: 5812, always: always)
+        let plan = try await importRow(ParsedRow(bookedAt: Self.day, amount: hold.amount, description: "LU NA"),
+                                       name: "Проведение")
+        let posted = try #require(plan.newTransactions.first)
+        let confirmed = PreviewCategories.indicator(for: posted)
+        #expect(confirmed.symbol == "lock.fill")
+        #expect(confirmed.label == String(localized: "Категория выбрана вручную"))
+        let row = FinanceTransaction(accountID: hold.accountID, bookedAt: Self.day,
+                                     amount: hold.amount, merchantRaw: "LUNA", source: .imported)
+        let auto = row.applying(CategoryEvidence(categoryID: try #require(hold.categoryID), reason: .user,
+                                                 ruleID: CategoryRule.ID(), rulesVersion: nil, userConfirmed: false))
+        let applied = PreviewCategories.indicator(for: auto)
+        #expect(applied.symbol == nil)
+        #expect(applied.label == String(localized: "Категория"))
+    }
+
+    @Test("После удаления правила анкета видит конфликт под исходным именем холда",
+          arguments: ["LU NA", "l u n a", "lUna"])
+    func reviewSourceConflict(name: String) async throws {
+        let hold = try await answerHold("LUNA", code: 5812, always: true)
+        let row = ParsedRow(bookedAt: Self.day, amount: hold.amount, description: name)
+        _ = try await importRow(row, name: "Проведение")
+        let posted = try #require(try await transactions.transactions(TransactionQuery()).first)
+        let a = FinanceTransaction(accountID: Account.ID(), bookedAt: Self.day,
+                                   amount: hold.amount, merchantRaw: "LUNA", source: .imported)
+        var b = a
+        b.id = FinanceTransaction.ID()
+        b.accountID = Account.ID()
+        let expected = Set([FinanceCategory.systemID(for: "gifts"), FinanceCategory.systemID(for: "cafes")])
+        for rows in [[posted, a, b], [b, a, posted]] {
+            let groups = UncategorizedReview.groups(rows)
+            #expect(groups.count == 2)
+            for group in groups {
+                #expect(group.transactions.count == 1)
+                #expect(group.conflict?.reason == .categories)
+                #expect(Set(group.conflict?.categories ?? []) == expected)
+            }
+        }
+    }
+
     @Test("Ответ анкеты по холду не становится переводом при импорте встречной суммы",
           arguments: [false, true])
     func protectedPosting(otherFirst: Bool) async throws {

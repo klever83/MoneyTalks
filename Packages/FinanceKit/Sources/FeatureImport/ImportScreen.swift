@@ -562,6 +562,7 @@ private struct PreviewRow: View {
 
     private var categoryMenu: some View {
         let name = model.categories.category(for: transaction)?.displayName ?? String(localized: "Без категории")
+        let indicator = PreviewCategories.indicator(for: transaction)
         return Menu {
             Button("Без категории") { model.setCategory(nil, for: transaction.id) }
             ForEach(model.categories.options(for: transaction.kind), id: \.category.id) { item in
@@ -573,8 +574,8 @@ private struct PreviewRow: View {
             }
         } label: {
             HStack(spacing: 4) {
-                if transaction.categoryLocked {
-                    Image(systemName: "lock.fill")
+                if let symbol = indicator.symbol {
+                    Image(systemName: symbol)
                 }
                 Text(name)
                 Image(systemName: "chevron.up.chevron.down")
@@ -584,7 +585,7 @@ private struct PreviewRow: View {
             .contentShape(Rectangle())
         }
         .font(.subheadline)
-        .accessibilityLabel(transaction.categoryLocked ? Text("Категория выбрана вручную") : Text("Категория"))
+        .accessibilityLabel(Text(indicator.label))
         .accessibilityValue(Text(name))
     }
 }

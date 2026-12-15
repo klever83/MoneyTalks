@@ -156,14 +156,23 @@ public enum QuickReview {
             frequentIncome = Self.frequent(income)
         }
 
-        /// После отката выписки могут остаться только правила. Сверяем решение
-        /// для каждой строки с историей и MCC, не добавляя его в историю.
+        /// Проверяем историю отдельно от списка подсказок. Проведение со слабым
+        /// именем ограничивает исходного продавца даже после удаления правила,
+        /// но не увеличивает частоту назначений по этому имени.
         func conflicts(
             including answers: [FinanceTransaction.ID: CategoryRule]
         ) -> [UncategorizedReview.Group.ID: MerchantConflict] {
-            byMerchant.compactMapValues { items in
-                var categories = Set<FinanceCategory.ID>()
-                var unknownCode: Int?
+            var result: [UncategorizedReview.Group.ID: MerchantConflict] = [:]
+            for (group, items) in byMerchant {
+                let key: String
+                let side: FinanceCategory.Kind
+                switch group {
+                case .merchant(let name): (key, side) = (name, .expense)
+                case .income(let name): (key, side) = (name, .income)
+                case .choice, .single: continue
+                }
+                var categories = history.categories(for: key, side: side)
+                var codes = history.codes(for: key, side: side, onlyConfirmed: false)
                 var contexts = Set<CategoryRule.Context>()
                 var sharedScope: Set<CategoryRule.Context>?
                 for item in items {
@@ -179,24 +188,24 @@ public enum QuickReview {
                             }
                         }
                     }
-                    guard let code = item.historyMCC else { continue }
+                    if let code = item.historyMCC { codes.insert(code) }
+                }
+                var unknown = false
+                for code in codes {
                     if let id = BuiltInRules.category(forMCC: code) { categories.insert(id) }
-                    else { unknownCode = code }
+                    else { unknown = true }
                 }
                 if categories.count > 1 {
-                    return MerchantConflict(.categories, categories.sorted { $0.rawValue < $1.rawValue })
+                    result[group] = MerchantConflict(.categories, categories.sorted { $0.rawValue < $1.rawValue })
+                } else if unknown, codes.count > 1 || items.contains(where: { $0.historyMCC == nil }) {
+                    // Неизвестный MCC совместим лишь с самим собой.
+                    result[group] = MerchantConflict(.mcc, [])
+                } else if let sharedScope, !contexts.isSubset(of: sharedScope) {
+                    // При расширении набора прежнее узкое решение сохранит приоритет.
+                    result[group] = MerchantConflict(.ruleScope, Array(categories))
                 }
-                // Неизвестный MCC совместим лишь с самим собой, даже в группе со строкой без кода.
-                if let unknownCode, items.contains(where: { $0.historyMCC != unknownCode }) {
-                    return MerchantConflict(.mcc, [])
-                }
-                // По тем же счетам можно заменить правило, по части — уточнить.
-                // При расширении набора прежнее узкое решение сохранит приоритет.
-                if let sharedScope, !contexts.isSubset(of: sharedScope) {
-                    return MerchantConflict(.ruleScope, Array(categories))
-                }
-                return nil
             }
+            return result
         }
 
         /// Категории по числу операций, самые частые первыми.
