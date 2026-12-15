@@ -2292,6 +2292,16 @@
         }
       }
     },
+    "Проверьте сумму и число знаков после запятой.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the amount and the number of decimal places."
+          }
+        }
+      }
+    },
     "Не удалось сохранить операцию.": {
       "localizations": {
         "en": {

@@ -300,6 +300,25 @@ struct AccountsViewModelTests {
         #expect(edited.openingBalance == Money(minorUnits: 9_550, currency: .byn))
     }
 
+    @Test("Недопустимый остаток не сохраняется при создании и правке счёта")
+    func outOfRangeBalance() async throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let model = AccountsViewModel(repository: Snapshot(accounts: [], balances: [:]))
+        let text = "184467440737095516.17"
+        let value = try #require(Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")))
+        for amount in [value, -value] {
+            model.errorMessage = nil
+            await model.add(name: "Карта", kind: .card, currency: .byn, balance: amount)
+            #expect(model.errorMessage != nil)
+        }
+        let current = Money(50, currency: .byn)
+        var draft = AccountDraft(card)
+        draft.setBalanceText("-" + text, current: current)
+        #expect(draft.edit == nil)
+        draft.setBalanceText("-12,34", current: current)
+        #expect(draft.edit?.balance?.to.minorUnits == -1_234)
+    }
+
     @Test("Начальный остаток сохраняется при прежнем значении или пустом поле")
     func keepsOpeningBalance() throws {
         let account = Account(name: "Карта", kind: .card, currency: .byn, openingBalance: Money(minorUnits: 10_000, currency: .byn))

@@ -46,11 +46,11 @@ struct TransactionDetailView: View {
 
         /// Операция с правками или `nil`, если сумма не разбирается или название пустое.
         func applied(to transaction: FinanceTransaction) -> FinanceTransaction? {
-            guard let value = AmountInput.parse(amountText), value != 0 else { return nil }
+            guard let magnitude = AmountInput.money(amountText, currency: transaction.amount.currency),
+                  !magnitude.isZero else { return nil }
             let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
             var result = transaction
-            let magnitude = Money(value, currency: transaction.amount.currency)
             result.amount = isExpense ? magnitude.negated : magnitude
             result.merchantNormalized = trimmed
             result.categoryID = categoryID
@@ -109,6 +109,10 @@ struct TransactionDetailView: View {
                         Text(transaction.amount.currency.code)
                             .foregroundStyle(.secondary)
                     }
+                }
+                if !isTransfer, !binding.wrappedValue.amountText.isEmpty,
+                   AmountInput.money(binding.wrappedValue.amountText, currency: transaction.amount.currency) == nil {
+                    Text(AmountInput.invalidMessage).foregroundStyle(.red)
                 }
                 if let original = transaction.originalAmount {
                     LabeledContent("В валюте покупки") { MoneyText(original) }
