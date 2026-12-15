@@ -122,7 +122,7 @@ public struct BelarusbankParser: StatementParser {
             let currencyCode = cell(.currency)
             if currencyCode.wholeMatch(of: /[A-Z]{3}/) != nil, currencyCode != accountCurrency.code,
                let amount = StatementAmount.wrappedDecimal(cell(.amount)) {
-                original = Money(sign * abs(amount), currency: Currency(code: currencyCode))
+                original = try StatementAmount.checked(sign * abs(amount), currency: Currency(code: currencyCode))
             }
             if card == nil, let match = cell(.card).firstMatch(of: /(\d{4})$/) {
                 card = String(match.1)
@@ -130,7 +130,7 @@ public struct BelarusbankParser: StatementParser {
             let description = [cell(.name), cell(.place)].filter { !$0.isEmpty }.joined(separator: " ")
             rows.append(ParsedRow(
                 bookedAt: bookedAt,
-                amount: Money(sign * abs(magnitude), currency: accountCurrency),
+                amount: try StatementAmount.checked(sign * abs(magnitude), currency: accountCurrency),
                 originalAmount: original,
                 description: description,
                 mcc: Int(cell(.mcc))
@@ -157,8 +157,8 @@ public struct BelarusbankParser: StatementParser {
         return ParsedStatement(
             accountHint: AccountHint(maskedNumber: card, currency: accountCurrency),
             period: period,
-            openingBalance: opening.map { Money($0, currency: accountCurrency) },
-            closingBalance: closing.map { Money($0, currency: accountCurrency) },
+            openingBalance: try StatementAmount.balance(opening, currency: accountCurrency),
+            closingBalance: try StatementAmount.balance(closing, currency: accountCurrency),
             rows: rows,
             warnings: warnings
         )

@@ -107,7 +107,7 @@ enum PriorbankAccountStatement {
             let row = ParsedRow(
                 bookedAt: bookedAt,
                 postedAt: bookedAt,
-                amount: Money(credit - debit, currency: currency),
+                amount: try StatementAmount.checked(credit - debit, currency: currency),
                 description: draft.description
             )
             parsed.append((row, draft.isTechnicalOverdraft))
@@ -148,8 +148,8 @@ enum PriorbankAccountStatement {
         return ParsedStatement(
             accountHint: AccountHint(maskedNumber: account.map { maskedNumber(iban: $0, numericCode: numericCode) }, currency: currency),
             period: period,
-            openingBalance: opening.map { Money($0, currency: currency) },
-            closingBalance: closing.map { Money($0, currency: currency) },
+            openingBalance: try StatementAmount.balance(opening, currency: currency),
+            closingBalance: try StatementAmount.balance(closing, currency: currency),
             rows: rows,
             warnings: warnings
         )
@@ -291,8 +291,13 @@ enum PriorbankAccountStatement {
         return values[values.count - 1] - values[values.count - 2]
     }
 
-    /// Суммы вида `1,972.11` и `-12.30`.
+    /// В остатках и оборотах встречается «1,972.11». Проверяем всю ячейку,
+    /// иначе у числа без группировки «1972.11» можно прочитать только «972.11».
     private static func amounts(in text: String) -> [Decimal] {
-        text.matches(of: /-?\d{1,3}(?:,\d{3})*\.\d{2}/).compactMap { AmountParser.decimal(from: String($0.output)) }
+        text.split(whereSeparator: \.isWhitespace).compactMap { part in
+            guard part.wholeMatch(of: /-?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)\.[0-9]+/) != nil
+            else { return nil }
+            return AmountParser.decimal(from: String(part))
+        }
     }
 }

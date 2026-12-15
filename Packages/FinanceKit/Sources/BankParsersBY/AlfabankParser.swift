@@ -78,7 +78,7 @@ public struct AlfabankParser: StatementParser {
         var warnings = table.warnings
         for (index, cells) in table.rows.enumerated() {
             guard let postedAt = BYDate.date(cells[0]),
-                  let amount = StatementAmount.money(cells[2]), amount.currency == accountCurrency
+                  let amount = try StatementAmount.money(cells[2]), amount.currency == accountCurrency
             else {
                 warnings.append(ParseWarning(
                     reason: .unreadableTransaction(number: index + 1, details: cells.joined(separator: " | "))
@@ -92,7 +92,7 @@ public struct AlfabankParser: StatementParser {
                 continue
             }
             var original: Money?
-            if let operation = StatementAmount.money(cells[3]), operation.currency != accountCurrency {
+            if let operation = try StatementAmount.money(cells[3]), operation.currency != accountCurrency {
                 original = operation
             }
             rows.append(ParsedRow(bookedAt: bookedAt, amount: amount, originalAmount: original, description: note))
@@ -124,8 +124,8 @@ public struct AlfabankParser: StatementParser {
         return ParsedStatement(
             accountHint: AccountHint(maskedNumber: card, currency: accountCurrency),
             period: period,
-            openingBalance: opening.map { Money($0, currency: accountCurrency) },
-            closingBalance: closing.map { Money($0, currency: accountCurrency) },
+            openingBalance: try StatementAmount.balance(opening, currency: accountCurrency),
+            closingBalance: try StatementAmount.balance(closing, currency: accountCurrency),
             rows: rows,
             warnings: warnings
         )

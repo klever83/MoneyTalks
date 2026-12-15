@@ -146,6 +146,8 @@ public enum ParseError: Error, Equatable, Sendable {
     case missingTableHeader
     /// Набор колонок в шапке не соответствует ожидаемому.
     case missingTableColumns
+    /// Сумму из выписки нельзя сохранить без потери точности или смены знака.
+    case amountOutOfRange
     /// Буквальный заголовок из формата банка, включая исходное написание.
     case missingColumn(String)
     /// Номер строки, название поля и его значение передаются без перевода.

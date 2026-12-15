@@ -120,7 +120,7 @@ public struct BelinvestbankParser: StatementParser {
                 ? place
                 : [type, place].filter { !$0.isEmpty }.joined(separator: " ")
             var original: Money?
-            if let operation = StatementAmount.money(cells[7]), operation.currency != accountCurrency {
+            if let operation = try StatementAmount.money(cells[7]), operation.currency != accountCurrency {
                 original = operation
             }
             // Код авторизации повторяется со временем, поэтому в паре с моментом операции.
@@ -128,7 +128,7 @@ public struct BelinvestbankParser: StatementParser {
             let first = rows.count
             rows.append(ParsedRow(
                 bookedAt: bookedAt,
-                amount: Money(amount, currency: accountCurrency),
+                amount: try StatementAmount.checked(amount, currency: accountCurrency),
                 originalAmount: original,
                 description: description,
                 mcc: Int(cells[5]),
@@ -137,7 +137,7 @@ public struct BelinvestbankParser: StatementParser {
             if fee != 0 {
                 rows.append(ParsedRow(
                     bookedAt: bookedAt,
-                    amount: Money(-abs(fee), currency: accountCurrency),
+                    amount: try StatementAmount.checked(-abs(fee), currency: accountCurrency),
                     description: "Комиссия: \(description)",
                     bankReference: reference.map { "\($0)/fee" }
                 ))
@@ -193,8 +193,8 @@ public struct BelinvestbankParser: StatementParser {
         return ParsedStatement(
             accountHint: AccountHint(maskedNumber: card, currency: accountCurrency),
             period: period,
-            openingBalance: opening.map { Money($0, currency: accountCurrency) },
-            closingBalance: closing.map { Money($0, currency: accountCurrency) },
+            openingBalance: try StatementAmount.balance(opening, currency: accountCurrency),
+            closingBalance: try StatementAmount.balance(closing, currency: accountCurrency),
             rows: rows,
             warnings: warnings
         )
