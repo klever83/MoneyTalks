@@ -31,7 +31,7 @@ extension TransactionsViewModelTests {
         #expect(await review.markAsTransfers(selected))
         #expect(review.channels.first?.transactions.map(\.id) == [other.id])
         #expect(review.count == 3)
-        #expect(review.progress?.categorizedShare == 4.0 / 23)
+        #expect(review.progress.byCurrency.first?.amountShare == 4.0 / 23)
 
         let beforeLuna = try await transactions.transactions(TransactionQuery())
         // При повторном открытии пропускаем оставшийся платёж канала.
@@ -40,14 +40,14 @@ extension TransactionsViewModelTests {
         #expect(await review.assign(luna, to: groceries, always: true))
         #expect(review.quickQueue().isEmpty)
         #expect(review.count == 1)
-        #expect(review.progress?.categorizedShare == 15.0 / 23)
+        #expect(review.progress.byCurrency.first?.amountShare == 15.0 / 23)
         #expect(review.singles.first?.transactions.first?.id == other.id)
 
         // Запоздалый снимок уже содержит перевод, но ещё не содержит ответ по LUNA.
         review.receive(beforeLuna)
         #expect(review.quickQueue().isEmpty)
         #expect(review.count == 1)
-        #expect(review.progress?.categorizedShare == 15.0 / 23)
+        #expect(review.progress.byCurrency.first?.amountShare == 15.0 / 23)
         #expect(await review.assign(luna, to: gifts, always: true) == false)
         #expect(try await rules.rules().map(\.categoryID) == [groceries])
 
@@ -85,13 +85,13 @@ extension TransactionsViewModelTests {
         review.snooze(group)
         #expect(review.quickQueue().isEmpty)
         #expect(review.count == 1)
-        #expect(review.progress?.categorizedShare == 0)
+        #expect(review.progress.byCurrency.first?.amountShare == 0)
         review.errorMessage = nil
         let retry = try #require(review.merchants.first)
         #expect(await review.assign(retry, to: groceries, always: true))
         #expect(review.errorMessage == nil)
         #expect(review.count == 0)
-        #expect(review.progress?.categorizedShare == 1)
+        #expect(review.progress.byCurrency.first?.amountShare == 1)
     }
 
     @Test("Перевод без пары получает свою подпись и значок, отмена возвращает платёж в разбор")
@@ -103,7 +103,7 @@ extension TransactionsViewModelTests {
         let channel = try #require(review.channels.first)
         #expect(await review.markAsTransfers(channel))
         #expect(review.count == 0)
-        #expect(review.progress == nil)
+        #expect(review.progress.byCurrency.isEmpty)
         let transfer = try #require(try await transactions.transactions(TransactionQuery()).first)
         let row = TransactionRow(transaction: transfer, category: nil)
         #expect(row.subtitle == String(localized: "Перевод"))
@@ -114,7 +114,7 @@ extension TransactionsViewModelTests {
         let restored = try #require(review.channels.first?.transactions.first)
         #expect(restored.id == transfer.id)
         #expect(review.count == 1)
-        #expect(review.progress?.categorizedShare == 0)
+        #expect(review.progress.byCurrency.first?.amountShare == 0)
         let restoredRow = TransactionRow(transaction: restored, category: nil)
         #expect(restoredRow.subtitle == String(localized: "Без категории"))
         #expect(restoredRow.systemImage == "questionmark.circle")

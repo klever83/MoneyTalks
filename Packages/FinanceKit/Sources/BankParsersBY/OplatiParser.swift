@@ -57,7 +57,7 @@ public struct OplatiParser: StatementParser {
         }
         guard let currency else { throw .missingColumn("Валюта кошелька") }
         guard let header = lines.first(where: { line in line.words.contains { $0.text == "Приход" } }) else {
-            throw .missingColumn("Шапка таблицы")
+            throw .missingTableHeader
         }
         var boundaries: [CGFloat] = []
         for title in Self.headerStarts {
@@ -83,7 +83,9 @@ public struct OplatiParser: StatementParser {
                   cells[6].isEmpty || cells[6] == currency.code,
                   let value = income ?? expense.map({ -$0 }), (income == nil) != (expense == nil)
             else {
-                warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
+                warnings.append(ParseWarning(
+                    reason: .unreadableTransaction(number: index + 1, details: cells.joined(separator: " | "))
+                ))
                 continue
             }
             let description = Self.description(type: cells[2], details: cells[7])
@@ -96,19 +98,15 @@ public struct OplatiParser: StatementParser {
         }
 
         if layout.uncertainWords > 0 {
-            warnings.append(ParseWarning(
-                line: nil,
-                message: "Положение части текста в PDF определено неточно (\(layout.uncertainWords)): проверьте описания операций"
-            ))
+            warnings.append(ParseWarning(reason: .uncertainText(words: layout.uncertainWords)))
         }
         if let totals {
             let credited = rows.map(\.amount.decimalValue).filter { $0 > 0 }.reduce(0, +)
             let debited = -rows.map(\.amount.decimalValue).filter { $0 < 0 }.reduce(0, +)
             if credited != totals.income || debited != totals.expense {
-                warnings.append(ParseWarning(
-                    line: nil,
-                    message: "Сумма операций не сходится с оборотами выписки: приход \(totals.income) и расход \(totals.expense), получилось \(credited) и \(debited)"
-                ))
+                warnings.append(ParseWarning(reason: .turnoverMismatch(
+                    income: totals.income, expense: totals.expense, actualIncome: credited, actualExpense: debited
+                )))
             }
         } else {
             warnings.append(BankParsersBY.noCheckWarning)

@@ -136,7 +136,7 @@ final class OverviewViewModel {
                 previousMissing = missing
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось загрузить данные для обзора.")
         }
     }
 
@@ -160,7 +160,7 @@ final class OverviewViewModel {
                 categories = items
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось загрузить категории.")
         }
     }
 }

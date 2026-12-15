@@ -24,10 +24,27 @@ public enum HoldMatcher {
         public var alreadyPosted: Set<FinanceTransaction.ID> = []
         /// Возможные проведения в неполном документе, включая неоднозначные пары.
         package var deferred: Set<FinanceTransaction.ID> = []
+
+        /// Переносит решения только на проведение, найденное при сопоставлении.
+        /// Автоматические правила не делают холд переводом. Перевод без пары у холда
+        /// означает явный выбор пользователя. Отказ от него тоже сохраняется.
+        func applyDecisions(to posted: inout FinanceTransaction) {
+            guard let hold = replaced[posted.id] else { return }
+            posted.note = hold.note
+            posted.transferDeclined = hold.transferDeclined
+            if hold.kind == .transfer, hold.transferPairID == nil, !hold.transferDeclined {
+                posted.confirmOwnTransfer()
+            } else if hold.categoryLocked {
+                posted.categoryID = hold.categoryID
+                posted.categoryLocked = true
+            }
+        }
     }
 
-    /// Проведённая операция подходит холду: тот же знак, та же сумма в валюте счёта или в валюте
-    /// покупки, дата в окне и то же описание. Суммы и даты без продавца недостаточно.
+    /// Проверяет счёт, знак, сумму в валюте счёта или покупки, дату в пределах окна
+    /// и описание. Два известных MCC должны совпадать.
+    /// Если хотя бы одна строка относится к банковскому каналу, нужен точный отпечаток
+    /// без префикса холда. Это требование действует и при MCC наличных, и без кода.
     static func matches(hold: FinanceTransaction, posted: FinanceTransaction) -> Bool {
         guard hold.accountID == posted.accountID,
               hold.amount.isNegative == posted.amount.isNegative
@@ -46,13 +63,20 @@ public enum HoldMatcher {
         }
         let merchant = description(hold)
         guard !merchant.isEmpty, merchant == description(posted) else { return false }
-        // Числовой идентификатор торговой точки может терять все слова в ключе.
-        // Одинаковый отпечаток строки уже учитывает дату, сумму и повтор покупки.
+        // Отпечаток учитывает номер повтора даже у канала или числового названия.
         if let fingerprint = posted.fingerprint, hold.fingerprint == "p" + fingerprint { return true }
+
+        // Разные пробелы могут дать разные ключи при одинаковом описании выше.
+        // У канала MCC 6010/6011 не позволяет отличить два платежа на одну сумму.
         let key = MerchantNormalizer.key(hold.merchantRaw)
-        return (!key.isEmpty && !MerchantNormalizer.channelKeys.contains(key)) || CashWithdrawals.isCashOperation(hold)
+        let postedKey = hold.merchantRaw == posted.merchantRaw ? key : MerchantNormalizer.key(posted.merchantRaw)
+        guard !MerchantNormalizer.channelKeys.contains(key),
+              !MerchantNormalizer.channelKeys.contains(postedKey) else { return false }
+        return !key.isEmpty || CashWithdrawals.isCashOperation(hold)
     }
 
+    /// В обоих порядках импорта и при отложенной сверке неполной выписки
+    /// связывает банковский канал только по точному отпечатку.
     /// - Parameters:
     ///   - new: новые операции выписки (после отсева дублей).
     ///   - existing: сохранённые неудалённые операции счёта вокруг дат выписки (с запасом `window`).
