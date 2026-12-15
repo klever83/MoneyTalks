@@ -131,6 +131,46 @@
         }
       }
     },
+    "Порядок платежей": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Payment order"
+          }
+        }
+      }
+    },
+    "Сначала новые": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Newest first"
+          }
+        }
+      }
+    },
+    "Сначала крупные": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Largest first"
+          }
+        }
+      }
+    },
+    "Платежи сгруппированы по валюте. В каждой валюте сначала крупные суммы.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Payments are grouped by currency, with the largest amounts first in each currency."
+          }
+        }
+      }
+    },
     "Отметить все": {
       "localizations": {
         "en": {
