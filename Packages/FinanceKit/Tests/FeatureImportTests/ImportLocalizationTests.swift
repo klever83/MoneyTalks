@@ -119,7 +119,10 @@ extension ImportModelTests {
             #expect(titles.accounts.map(\.id) == [first.id, second.id])
             #expect(choices.map { titles[$0] } == choices.map { initial[$0] })
             #expect(titles[usd] != first.name)
-            #expect(Set((choices + others).map { titles[$0] }).count == choices.count + others.count)
+            let accounts: [Account] = choices + others
+            let names: [String] = accounts.map { titles[$0] }
+            let uniqueCount = Set(names).count
+            #expect(uniqueCount == accounts.count)
             #expect(model.target == .existing(target.id) && plan.account.id == target.id)
             for link in plan.links {
                 let other = try #require(others.first { $0.id == link.incoming.accountID })
