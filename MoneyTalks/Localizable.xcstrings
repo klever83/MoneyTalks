@@ -4428,6 +4428,36 @@
         }
       }
     },
+    "Итоги за месяц недоступны. Сумма выходит за допустимый диапазон.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Monthly totals are unavailable. An amount is outside the supported range."
+          }
+        }
+      }
+    },
+    "Диаграмма недоступна. Сумма расходов по категориям выходит за допустимый диапазон.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The chart is unavailable. Total spending across categories is outside the supported range."
+          }
+        }
+      }
+    },
+    "График недоступен. Сумма за один из прошлых месяцев выходит за допустимый диапазон.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The chart is unavailable. An amount for a previous month is outside the supported range."
+          }
+        }
+      }
+    },
     "Итоги за месяц неполные. Без курсов %@ часть операций не учтена.": {
       "localizations": {
         "en": {

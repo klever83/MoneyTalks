@@ -23,8 +23,9 @@ public struct RateTable: Sendable {
     /// Код валюты → курсы по дням, дни по возрастанию.
     private var byCurrency: [String: [(day: String, rate: Decimal)]] = [:]
 
+    /// Как и в кэше НБ РБ, некорректный курс считаем пропуском для дозагрузки.
     public init(_ rates: [ExchangeRateKey: Decimal]) {
-        for (key, rate) in rates {
+        for (key, rate) in rates where rate.isFinite && rate > 0 {
             byCurrency[key.currency.code, default: []].append((key.day, rate))
         }
         for code in byCurrency.keys {
@@ -52,9 +53,8 @@ public struct RateTable: Sendable {
 
 /// Пересчёт итогов в основную валюту по курсу НБ РБ на день операции (#10).
 public enum CurrencyConversion {
-    /// - Parameters:
-    ///   - totals: итоги в основной валюте пересчёта не требуют и идут как есть.
-    ///   - daily: итоги в других валютах по дням.
+    /// Складывает итоги в основной валюте с дневными итогами остальных валют.
+    /// Если результат непредставим, отмечает основную валюту в overflowCurrencies.
     public static func summary(
         interval: DateInterval,
         base: Currency,
@@ -62,42 +62,61 @@ public enum CurrencyConversion {
         daily: [DailyCategoryTotal],
         rates: RateTable
     ) -> PeriodSummary {
-        struct Key: Hashable {
-            var categoryID: FinanceCategory.ID?
-            var side: FinanceCategory.Kind
+        let sums = CategoryGroup.sums(totals, in: base)
+        var dailySums: [CategoryGroup: Int128] = [:]
+        for item in daily {
+            let key = CategoryGroup(categoryID: item.categoryID, side: item.side, currency: item.amount.currency, day: item.day)
+            dailySums[key, default: 0] += Int128(item.amount.minorUnits)
         }
-        var sums: [Key: Int64] = [:]
-        for total in totals where total.amount.currency == base {
-            sums[Key(categoryID: total.categoryID, side: total.side), default: 0] += total.amount.minorUnits
-        }
+        return summary(interval: interval, base: base, sums: sums, dailySums: dailySums, rates: rates)
+    }
+
+    /// Широкие суммы из SQL. Даже при ошибке ищем все пропущенные курсы,
+    /// чтобы загрузка точного курса на день могла восстановить отчёт.
+    package static func summary(
+        interval: DateInterval, base: Currency, sums: [CategoryGroup: Int128],
+        dailySums: [CategoryGroup: Int128], rates: RateTable
+    ) -> PeriodSummary {
+        var converted: [CategoryGroup: Money.ConversionSum] = [:]
+        var overflow = false
         var isApproximate = false
         var unconverted = Set<Currency>()
         var missing = Set<ExchangeRateKey>()
-        for item in daily {
-            let currency = item.amount.currency
-            let source = rates.rate(for: currency, on: item.day)
-            let target = rates.rate(for: base, on: item.day)
+        for (item, units) in dailySums {
+            guard let day = item.day else {
+                overflow = true
+                continue
+            }
+            let currency = item.currency
+            let source = rates.rate(for: currency, on: day)
+            let target = rates.rate(for: base, on: day)
             if currency != .byn, source?.isExact != true {
-                missing.insert(ExchangeRateKey(currency: currency, day: item.day))
+                missing.insert(ExchangeRateKey(currency: currency, day: day))
             }
             if base != .byn, target?.isExact != true {
-                missing.insert(ExchangeRateKey(currency: base, day: item.day))
+                missing.insert(ExchangeRateKey(currency: base, day: day))
             }
-            guard let source, let target, target.rate != 0 else {
-                // Курса нет совсем: операцию не во что пересчитать, итог неполный.
+            guard let source, let target else {
                 unconverted.insert(source == nil ? currency : base)
                 continue
             }
             if !source.isExact || !target.isExact { isApproximate = true }
-            let converted = item.amount.converted(to: base, rate: source.rate / target.rate)
-            sums[Key(categoryID: item.categoryID, side: item.side), default: 0] += converted.minorUnits
+            let key = CategoryGroup(categoryID: item.categoryID, side: item.side, currency: base)
+            converted[key, default: Money.ConversionSum()].add(
+                units, from: currency, to: base, sourceRate: source.rate, targetRate: target.rate
+            )
         }
-        let result = sums
-            .map { key, minor in CategoryTotal(categoryID: key.categoryID, side: key.side, amount: Money(minorUnits: minor, currency: base)) }
-            .sorted { ($0.side.rawValue, $0.categoryID?.description ?? "") < ($1.side.rawValue, $1.categoryID?.description ?? "") }
+        var sums = sums
+        for (key, sum) in converted {
+            guard let units = sum.minorUnits(adding: sums[key, default: 0]) else {
+                overflow = true
+                continue
+            }
+            sums[key] = units
+        }
         return PeriodSummary(
-            interval: interval, totals: result, isApproximate: isApproximate,
-            unconvertedCurrencies: unconverted, missingRates: missing
+            interval: interval, sums: sums, isApproximate: isApproximate,
+            unconvertedCurrencies: unconverted, missingRates: missing, overflowCurrencies: overflow ? [base] : []
         )
     }
 }

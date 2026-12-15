@@ -55,6 +55,7 @@ struct CurrencyConversionTests {
             rates: RateTable([:])
         )
         #expect(summary.totals.isEmpty && !summary.isApproximate)
+        #expect(summary.incomeExpense(in: .usd) == nil && summary.expenses(in: .usd) == nil)
         #expect(summary.unconvertedCurrencies == [.usd])
         #expect(summary.missingRates == [key(.usd, "2026-10-06")])
     }
@@ -92,5 +93,101 @@ struct CurrencyConversionTests {
         // 2 USD + 32 BYN / 3,2 + 10 EUR × 3,52 / 3,2 = 2 + 10 + 11 = 23 USD.
         #expect(summary.totals == [CategoryTotal(categoryID: food, side: .income, amount: Money(minorUnits: 2_300, currency: .usd))])
         #expect(!summary.isApproximate)
+    }
+
+    private func daily(_ units: Int64, currency: Currency = .usd, day: String = "2026-10-05") -> DailyCategoryTotal {
+        DailyCategoryTotal(categoryID: food, side: .income, amount: Money(minorUnits: units, currency: currency), day: day)
+    }
+
+    @Test("Граница проверяется после округления до копейки в обе стороны", arguments: [
+        (Int64(1), "9223372036854775807.49", Optional(Int64.max)),
+        (1, "9223372036854775807.5", nil),
+        (-1, "9223372036854775808.49", .some(.min)),
+        (-1, "9223372036854775808.5", nil),
+        (1, "1e90", nil),
+    ])
+    func roundedLimits(units: Int64, text: String, expected: Int64?) throws {
+        let rate = try #require(Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")))
+        let result = CurrencyConversion.summary(
+            interval: interval, base: .byn, totals: [], daily: [daily(units)],
+            rates: RateTable([key(.usd, "2026-10-05"): rate])
+        )
+        #expect(result.incomeExpense(in: .byn)?.income.minorUnits == expected)
+        #expect(result.overflowCurrencies.contains(.byn) == (expected == nil))
+    }
+
+    @Test("Кросс-курс округляет точную половину от нуля, учитывает разрядность и длинные курсы")
+    func exactRatio() throws {
+        for units: Int64 in [-3, 3] {
+            let result = CurrencyConversion.summary(
+                interval: interval, base: .eur, totals: [], daily: [daily(units)],
+                rates: RateTable([key(.usd, "2026-10-05"): 1, key(.eur, "2026-10-05"): 6])
+            )
+            #expect(result.incomeExpense(in: .eur)?.income.minorUnits == units.signum())
+        }
+        func rounded(
+            _ units: Int128, from: Currency, to: Currency, sourceRate: Decimal, targetRate: Decimal
+        ) -> Int128? {
+            var sum = Money.ConversionSum()
+            sum.add(units, from: from, to: to, sourceRate: sourceRate, targetRate: targetRate)
+            return sum.minorUnits()
+        }
+        let whole = Currency(code: "JPY", minorUnitDigits: 0)
+        #expect(rounded(1, from: whole, to: .usd, sourceRate: 1, targetRate: 6) == 17)
+        #expect(rounded(-50, from: .usd, to: whole, sourceRate: 1, targetRate: 1) == -1)
+        let rate = try #require(Decimal(string: "12345678901234567890123456789012345678"))
+        let units = Int128(Int64.max)
+        #expect(rounded(units, from: .usd, to: .eur, sourceRate: rate, targetRate: rate) == units)
+    }
+
+    @Test("Переполнение отдельного дня и суммы с основной валютой устраняется возвратом")
+    func convertedRefund() {
+        let native = CategoryTotal(categoryID: food, side: .income, amount: Money(minorUnits: 1, currency: .byn))
+        let rows = [daily(.max), daily(-Int64.max + 1, day: "2026-10-06")]
+        let rates = RateTable([key(.usd, "2026-10-05"): 2, key(.usd, "2026-10-06"): 2])
+        for daily in [rows, Array(rows.reversed())] {
+            let result = CurrencyConversion.summary(interval: interval, base: .byn, totals: [native], daily: daily, rates: rates)
+            #expect(result.incomeExpense(in: .byn)?.income.minorUnits == 3)
+        }
+        let failed = CurrencyConversion.summary(
+            interval: interval, base: .byn, totals: [native], daily: [daily(Int64.max / 2 + 1)], rates: rates
+        )
+        #expect(failed.totals.isEmpty && failed.overflowCurrencies == [.byn])
+        #expect(failed.incomeExpense(in: .byn) == nil)
+    }
+
+    @Test("Допустимые по отдельности итоги превышают границу вместе с основной валютой")
+    func nativePlusConverted() {
+        let native = CategoryTotal(categoryID: food, side: .income, amount: Money(minorUnits: .max, currency: .byn))
+        let rates = RateTable([key(.usd, "2026-10-05"): 1, key(.usd, "2026-10-06"): 1])
+        let failed = CurrencyConversion.summary(
+            interval: interval, base: .byn, totals: [native], daily: [daily(1)], rates: rates
+        )
+        #expect(failed.overflowCurrencies == [.byn] && failed.incomeExpense(in: .byn) == nil)
+        let restored = CurrencyConversion.summary(
+            interval: interval, base: .byn, totals: [native], daily: [daily(1), daily(-1, day: "2026-10-06")], rates: rates
+        )
+        #expect(restored.incomeExpense(in: .byn)?.income.minorUnits == .max)
+    }
+
+    @Test("Даже пересчёты за пределами Int128 могут взаимно погаситься до копейки")
+    func veryLargeRefund() throws {
+        let huge = try #require(Decimal(string: "1e90"))
+        let rates = RateTable([key(.usd, "2026-10-05"): huge, key(.usd, "2026-10-06"): huge])
+        let native = CategoryTotal(categoryID: food, side: .income, amount: Money(minorUnits: 1, currency: .byn))
+        let rows = [daily(.max), daily(-Int64.max, day: "2026-10-06")]
+        let result = CurrencyConversion.summary(interval: interval, base: .byn, totals: [native], daily: rows, rates: rates)
+        #expect(result.incomeExpense(in: .byn)?.income.minorUnits == 1)
+    }
+
+    @Test("Ошибка суммы сохраняет запрос точного курса, неверный курс не превращается в нулевой итог")
+    func rateRecovery() {
+        let rates = RateTable([key(.usd, "2026-10-04"): 3, key(.eur, "2026-10-05"): 0])
+        let summary = CurrencyConversion.summary(
+            interval: interval, base: .byn, totals: [], daily: [daily(.max), daily(100, currency: .eur)], rates: rates
+        )
+        #expect(summary.overflowCurrencies == [.byn] && summary.isApproximate)
+        #expect(summary.missingRates == [key(.usd, "2026-10-05"), key(.eur, "2026-10-05")])
+        #expect(summary.unconvertedCurrencies == [.eur])
     }
 }

@@ -80,33 +80,45 @@ final class OverviewViewModel {
         return currencies.first ?? .byn
     }
 
-    var totals: IncomeExpense {
-        current?.incomeExpense(in: currency) ?? IncomeExpense(currency: currency)
+    /// Переполнение относится к конкретной валюте и месяцу, а не ко всей подписке.
+    var isMonthOverflow: Bool { current?.overflowCurrencies.contains(currency) == true }
+
+    /// Различаем отсутствие курсов и переполнение в прошлых месяцах.
+    var hasHistoryOverflow: Bool {
+        let selected = currency
+        return summaries.dropLast().contains { $0.overflowCurrencies.contains(selected) }
     }
 
-    /// Изменение расходов к прошлому месяцу.
+    /// Не подменяем ошибку, ожидание данных или отсутствие всех курсов нулями.
+    var totals: IncomeExpense? { current?.incomeExpense(in: currency) }
+
+    /// Сравниваем только два полных и представимых месяца.
     var expenseChange: Double? {
-        guard let previous, !isMonthIncomplete, previous.unconvertedCurrencies.isEmpty else { return nil }
-        return Totals.change(current: totals.expense, previous: previous.incomeExpense(in: currency).expense)
+        guard let totals, let previous, !isMonthIncomplete, previous.unconvertedCurrencies.isEmpty,
+              let prior = previous.incomeExpense(in: currency) else { return nil }
+        return Totals.change(current: totals.expense, previous: prior.expense)
     }
 
-    var slices: [ExpenseSlice] {
-        ExpenseBreakdown.slices(current?.expenses(in: currency) ?? [])
+    /// Диаграмма может быть недоступна даже при корректных чистых расходах.
+    var breakdown: ExpenseBreakdown? {
+        guard let current, totals != nil else { return nil }
+        return ExpenseBreakdown(current.totals, currency: currency)
     }
 
-    /// Сумма срезов диаграммы: от неё считаются доли, поэтому она и стоит в центре.
-    /// Может быть больше чистых расходов, если в какой-то категории возвраты перекрыли покупки.
-    var slicesTotal: Money {
-        Money(minorUnits: slices.reduce(Int64(0)) { $0 + $1.amount.minorUnits }, currency: currency)
-    }
-
-    /// За месяц нет ни одной операции: тогда уместно предложить импорт.
+    /// Ошибочный и ещё не загруженный месяцы не считаем пустыми.
     var isMonthEmpty: Bool {
-        current?.totals.isEmpty != false && !isMonthIncomplete
+        current?.currencies.isEmpty == true && !isMonthIncomplete
     }
 
-    var history: [(month: Date, expense: Money)] {
-        summaries.map { ($0.interval.start, $0.incomeExpense(in: currency).expense) }
+    /// При отсутствии суммы не рисуем ряд с пропуском, похожим на нулевой расход.
+    var history: [(month: Date, expense: Money)]? {
+        let selected = currency
+        var values: [(Date, Money)] = []
+        for summary in summaries {
+            guard let totals = summary.incomeExpense(in: selected) else { return nil }
+            values.append((summary.interval.start, totals.expense))
+        }
+        return values
     }
 
     var isCurrentMonth: Bool {
@@ -122,7 +134,9 @@ final class OverviewViewModel {
         month = shifted
     }
 
+    /// Новый период или режим не должен показывать итоги предыдущей подписки.
     func observeSummaries() async {
+        summaries = []
         let months = Totals.months(endingAt: month, count: Self.historyLength, calendar: calendar)
         var previousMissing: Set<ExchangeRateKey> = []
         do {
@@ -206,38 +220,37 @@ public struct AnalyticsScreen: View {
                 }
 
                 Section {
-                    summary
+                    if model.isMonthOverflow {
+                        Text("Итоги за месяц недоступны. Сумма выходит за допустимый диапазон.")
+                    } else if let totals = model.totals {
+                        summary(totals)
+                    }
                     if !model.missingRates.isEmpty {
                         rateNotice
                     }
                 }
 
-                if model.slices.isEmpty && model.isMonthIncomplete {
-                    Section {
-                        ContentUnavailableView("Для диаграммы нужны курсы валют", systemImage: "chart.pie")
-                    }
-                } else if model.slices.isEmpty {
-                    Section {
-                        FinanceEmptyState(
-                            Text("Расходов нет"),
-                            systemImage: "chart.pie",
-                            description: model.isMonthEmpty
-                                ? Text("Импортируйте выписку или добавьте операцию — здесь появятся траты по категориям")
-                                : Text("В этом месяце расходов нет")
-                        )
-                    }
-                } else {
-                    Section("По категориям") {
-                        donut
-                        ForEach(model.slices) { slice in
-                            SliceRow(slice: slice, category: model.category(for: slice))
+                if !model.isMonthOverflow {
+                    if let breakdown = model.breakdown {
+                        categories(breakdown)
+                    } else if model.totals != nil {
+                        Section {
+                            Text("Диаграмма недоступна. Сумма расходов по категориям выходит за допустимый диапазон.")
                         }
+                    } else if model.isMonthIncomplete {
+                        missingChartRates
                     }
-                }
 
-                if model.history.contains(where: { $0.expense.minorUnits > 0 }) {
-                    Section("Расходы по месяцам") {
-                        historyChart
+                    if let history = model.history {
+                        if history.contains(where: { $0.expense.minorUnits > 0 }) {
+                            Section("Расходы по месяцам") {
+                                historyChart(history)
+                            }
+                        }
+                    } else if model.hasHistoryOverflow {
+                        Section("Расходы по месяцам") {
+                            Text("График недоступен. Сумма за один из прошлых месяцев выходит за допустимый диапазон.")
+                        }
                     }
                 }
             }
@@ -289,10 +302,10 @@ public struct AnalyticsScreen: View {
         .font(.subheadline)
     }
 
-    private var summary: some View {
+    private func summary(_ totals: IncomeExpense) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Расходы").font(.subheadline).foregroundStyle(.secondary)
-            Text(model.totals.expense.formatted())
+            Text(totals.expense.formatted())
                 .font(.largeTitle.bold())
                 .monospacedDigit()
             if let change = model.expenseChange {
@@ -303,14 +316,44 @@ public struct AnalyticsScreen: View {
                     .foregroundStyle(change > 0 ? Color.orange : Color.income)
             }
             Divider()
-            LabeledContent("Доходы") { MoneyText(model.totals.income) }
-            LabeledContent("Баланс") { MoneyText(model.totals.balance) }
+            LabeledContent("Доходы") { MoneyText(totals.income) }
+            LabeledContent("Баланс") { MoneyText(totals.balance) }
         }
         .padding(.vertical, 4)
     }
 
-    private var donut: some View {
-        Chart(model.slices) { slice in
+    private var missingChartRates: some View {
+        Section {
+            ContentUnavailableView("Для диаграммы нужны курсы валют", systemImage: "chart.pie")
+        }
+    }
+
+    @ViewBuilder
+    private func categories(_ breakdown: ExpenseBreakdown) -> some View {
+        if breakdown.slices.isEmpty && model.isMonthIncomplete {
+            missingChartRates
+        } else if breakdown.slices.isEmpty {
+            Section {
+                FinanceEmptyState(
+                    Text("Расходов нет"),
+                    systemImage: "chart.pie",
+                    description: model.isMonthEmpty
+                        ? Text("Импортируйте выписку или добавьте операцию — здесь появятся траты по категориям")
+                        : Text("В этом месяце расходов нет")
+                )
+            }
+        } else {
+            Section("По категориям") {
+                donut(breakdown)
+                ForEach(breakdown.slices) { slice in
+                    SliceRow(slice: slice, category: model.category(for: slice))
+                }
+            }
+        }
+    }
+
+    private func donut(_ breakdown: ExpenseBreakdown) -> some View {
+        Chart(breakdown.slices) { slice in
             SectorMark(
                 angle: .value("Сумма", slice.amount.chartValue),
                 innerRadius: .ratio(0.62),
@@ -323,7 +366,7 @@ public struct AnalyticsScreen: View {
             VStack(spacing: 2) {
                 (model.isMonthIncomplete ? Text("Учтено") : Text("Всего"))
                     .font(.caption).foregroundStyle(.secondary)
-                Text(model.slicesTotal.formatted()).font(.headline).monospacedDigit()
+                Text(breakdown.total.formatted()).font(.headline).monospacedDigit()
             }
         }
         .frame(height: 220)
@@ -331,8 +374,8 @@ public struct AnalyticsScreen: View {
         .accessibilityLabel("Расходы по категориям")
     }
 
-    private var historyChart: some View {
-        Chart(model.history, id: \.month) { item in
+    private func historyChart(_ history: [(month: Date, expense: Money)]) -> some View {
+        Chart(history, id: \.month) { item in
             BarMark(
                 x: .value("Месяц", item.month, unit: .month),
                 y: .value("Расходы", item.expense.chartValue)

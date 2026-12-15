@@ -1,7 +1,7 @@
 import Analytics
 import Domain
 import Foundation
-import Persistence
+@testable import Persistence
 import Testing
 
 @Suite("Аналитика в SQL")
@@ -75,14 +75,15 @@ struct AnalyticsRepositoryTests {
         ])
 
         let summary = try await summary()
-        let byn = summary.incomeExpense(in: .byn)
+        let byn = try #require(summary.incomeExpense(in: .byn))
         #expect(byn.expense.minorUnits == 3500 + 1300 + 700)
         #expect(byn.income.minorUnits == 200_400)
-        let expenses = Dictionary(uniqueKeysWithValues: summary.expenses(in: .byn).map { ($0.categoryID, $0.amount.minorUnits) })
+        let expenseRows = try #require(summary.expenses(in: .byn))
+        let expenses = Dictionary(uniqueKeysWithValues: expenseRows.map { ($0.categoryID, $0.amount.minorUnits) })
         #expect(expenses[groceries] == 3500)
         #expect(expenses[food.id] == 1300)
         #expect(expenses[nil] == 700)
-        #expect(summary.incomeExpense(in: .usd).expense.minorUnits == 2000)
+        #expect(summary.incomeExpense(in: .usd)?.expense.minorUnits == 2000)
         #expect(summary.currencies == [.byn, .usd])
     }
 
@@ -129,7 +130,7 @@ struct AnalyticsRepositoryTests {
         var months = analytics.observeSummaries([month], convertingTo: .byn).makeAsyncIterator()
         let october = try #require(try await months.next()?.first)
         // Холд 1,23 BYN и покупка 1 USD по курсу 3 на день покупки.
-        #expect(october.incomeExpense(in: .byn).balance == Money(minorUnits: -423, currency: .byn))
+        #expect(october.incomeExpense(in: .byn)?.balance == Money(minorUnits: -423, currency: .byn))
         var daily = rates.observeRates([today]).makeAsyncIterator()
         #expect(try await daily.next() == [today: 3.5])
 
@@ -163,7 +164,69 @@ struct AnalyticsRepositoryTests {
         #expect(empty.first?.totals.isEmpty == true)
         try await transactions.save([try tx(-1000, category: groceries)])
         let updated = try #require(try await iterator.next())
-        #expect(updated.first?.incomeExpense(in: .byn).expense.minorUnits == 1000)
+        #expect(updated.first?.incomeExpense(in: .byn)?.expense.minorUnits == 1000)
+    }
+
+    @Test("Два счёта дают Int64.min в SQL, исправление восстанавливает ту же подписку", arguments: [false, true])
+    func recoverFromOverflow(convert: Bool) async throws {
+        let cash = Account(name: "Наличные", kind: .cash, currency: .byn)
+        try await GRDBAccountRepository(database: database).save(cash)
+        let extra = try tx(-1, category: groceries).with { $0.accountID = cash.id }
+        try await transactions.save([try tx(-Int64.max, category: groceries), extra])
+        var iterator = analytics.observeSummaries([month], convertingTo: convert ? .byn : nil).makeAsyncIterator()
+        let failed = try #require(try await iterator.next()?.first)
+        #expect(failed.overflowCurrencies == [.byn])
+        #expect(failed.incomeExpense(in: .byn) == nil && failed.expenses(in: .byn) == nil)
+
+        try await transactions.delete(extra.id)
+        let restored = try #require(try await iterator.next()?.first)
+        #expect(restored.overflowCurrencies.isEmpty)
+        #expect(restored.incomeExpense(in: .byn)?.expense.minorUnits == .max)
+        #expect(restored.incomeExpense(in: .byn)?.balance.minorUnits == -Int64.max)
+    }
+
+    @Test("SQL суммирует обе стороны за пределами Int64 до компенсирующих возвратов")
+    func intermediateOverflow() async throws {
+        let cash = Account(name: "Наличные", kind: .cash, currency: .byn)
+        try await GRDBAccountRepository(database: database).save(cash)
+        let entries = [
+            try tx(-Int64.max, category: groceries, day: 1), try tx(Int64.max, category: salary, day: 1),
+            try tx(-3, category: groceries, day: 2), try tx(3, category: salary, day: 2),
+        ]
+        try await transactions.save(entries + [
+            try tx(5, category: groceries, day: 3).with { $0.accountID = cash.id },
+            try tx(-4, category: salary, day: 3).with { $0.accountID = cash.id },
+        ])
+        let result = try await summary()
+        let totals = try #require(result.incomeExpense(in: .byn))
+        #expect(totals.income.minorUnits == Int64.max - 1)
+        #expect(totals.expense.minorUnits == Int64.max - 2)
+        #expect(totals.balance.minorUnits == 1)
+    }
+
+    @Test("Сумма за день шире Int64, части SQL округляются вместе, новый курс исправляет переполнение")
+    func wideDailyAmount() async throws {
+        let cash = Account(name: "Наличные", kind: .cash, currency: .byn)
+        try await GRDBAccountRepository(database: database).save(cash)
+        let first = try tx(-Int64.max, category: groceries)
+        let extra = try tx(-3, category: groceries).with { $0.accountID = cash.id }
+        try await transactions.save([first, extra])
+        // Разные блоки rowid. При раздельном округлении двух нечётных сумм вышло бы на копейку больше.
+        try await database.writer.write { db in
+            try db.execute(sql: "UPDATE transactions SET rowid = 2147483648 WHERE id = ?", arguments: [extra.id.rawValue])
+        }
+        let cache = GRDBExchangeRateRepository(database: database)
+        let key = ExchangeRateKey(currency: .usd, day: "2026-10-10")
+        try await cache.save([key: 1])
+        var iterator = analytics.observeSummaries([month], convertingTo: .usd).makeAsyncIterator()
+        let failed = try #require(try await iterator.next()?.first)
+        #expect(failed.overflowCurrencies == [.usd])
+        #expect(failed.incomeExpense(in: .usd) == nil)
+
+        try await cache.save([key: 2])
+        let recovered = try #require(try await iterator.next()?.first)
+        #expect(recovered.overflowCurrencies.isEmpty)
+        #expect(recovered.incomeExpense(in: .usd)?.expense.minorUnits == 4_611_686_018_427_387_905)
     }
 
     @Test("Пересчёт в BYN по курсу на день из кэша; новый курс сразу пересчитывает итоги")
@@ -179,14 +242,16 @@ struct AnalyticsRepositoryTests {
         var iterator = analytics.observeSummaries([month], convertingTo: .byn).makeAsyncIterator()
         let first = try #require(try await iterator.next()?.first)
         // 12-го курса нет: берётся курс 10-го, итог приблизительный, курс 12-го просится к загрузке.
-        #expect(first.incomeExpense(in: .byn).expense.minorUnits == 1000 + 1600 + 640)
+        let firstTotals = try #require(first.incomeExpense(in: .byn))
+        #expect(firstTotals.expense.minorUnits == 1000 + 1600 + 640)
         #expect(first.currencies == [.byn])
         #expect(first.isApproximate)
         #expect(first.missingRates == [ExchangeRateKey(currency: .usd, day: "2026-10-12")])
 
         try await rates.save([ExchangeRateKey(currency: .usd, day: "2026-10-12"): Decimal(string: "3.25")!])
         let second = try #require(try await iterator.next()?.first)
-        #expect(second.incomeExpense(in: .byn).expense.minorUnits == 1000 + 1600 + 650)
+        let secondTotals = try #require(second.incomeExpense(in: .byn))
+        #expect(secondTotals.expense.minorUnits == 1000 + 1600 + 650)
         #expect(!second.isApproximate && second.missingRates.isEmpty)
 
         // 22:30 UTC 12-го — уже 01:30 13-го в Минске: курс берётся на 13-е.
@@ -198,7 +263,8 @@ struct AnalyticsRepositoryTests {
         #expect(third.missingRates == [ExchangeRateKey(currency: .usd, day: "2026-10-13")])
         try await rates.save([ExchangeRateKey(currency: .usd, day: "2026-10-13"): Decimal(string: "3.4")!])
         let fourth = try #require(try await iterator.next()?.first)
-        #expect(fourth.incomeExpense(in: .byn).expense.minorUnits == 1000 + 1600 + 650 + 340)
+        let fourthTotals = try #require(fourth.incomeExpense(in: .byn))
+        #expect(fourthTotals.expense.minorUnits == 1000 + 1600 + 650 + 340)
         #expect(!fourth.isApproximate)
 
         // Без пересчёта — по валютам, как раньше.

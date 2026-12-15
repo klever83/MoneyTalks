@@ -16,6 +16,7 @@ public struct GRDBAnalyticsRepository: AnalyticsRepository {
         self.database = database
     }
 
+    /// Передаёт ошибку диапазона в итогах месяца и продолжает следить за данными и курсами.
     public func observeSummaries(
         _ intervals: [DateInterval], convertingTo base: Currency?
     ) -> AsyncThrowingStream<[PeriodSummary], any Error> {
@@ -24,18 +25,20 @@ public struct GRDBAnalyticsRepository: AnalyticsRepository {
         })
     }
 
-    /// Итоги одного периода. Отдельный метод, чтобы им пользовались и тесты, и бенчмарк (#12).
+    /// Считывает месяц и курсы в одном снимке. Переполнение одного месяца
+    /// возвращается в данных, чтобы следующая запись могла исправить отчёт.
     static func summary(_ db: Database, interval: DateInterval, base: Currency? = nil) throws -> PeriodSummary {
-        guard let base else {
-            return PeriodSummary(interval: interval, totals: try totals(db, interval: interval))
-        }
-        let totals = try totals(db, interval: interval, onlyCurrency: base)
-        let daily = try dailyTotals(db, interval: interval, exceptCurrency: base)
-        var codes = Set(daily.map(\.amount.currency.code))
+        var arguments: StatementArguments = [interval.start, interval.end]
+        if let base { arguments += [base.code] }
+        let totals = try sums(db, sql: totalsSQL(onlyCurrency: base != nil), arguments: arguments)
+        guard let base else { return PeriodSummary(interval: interval, sums: totals) }
+
+        let daily = try sums(db, sql: dailyTotalsSQL, arguments: arguments)
+        var codes = Set(daily.keys.map(\.currency.code))
         if !daily.isEmpty { codes.insert(base.code) }
         codes.remove(Currency.byn.code)
         let rates = RateTable(try GRDBExchangeRateRepository.rates(db, currencies: codes))
-        return CurrencyConversion.summary(interval: interval, base: base, totals: totals, daily: daily, rates: rates)
+        return CurrencyConversion.summary(interval: interval, base: base, sums: totals, dailySums: daily, rates: rates)
     }
 
     /// Минское время круглый год UTC+3, а `bookedAt` хранится в UTC: день курса — дата со сдвигом.
@@ -58,76 +61,56 @@ public struct GRDBAnalyticsRepository: AnalyticsRepository {
           AND t.bookedAt >= ? AND t.bookedAt < ?
         """
 
-    /// Запрос итогов по категориям; с `onlyCurrency` — только в одной валюте (первый аргумент после дат).
-    /// Отдельно от выполнения, чтобы тест проверял план именно этого запроса.
+    /// Суммируем отдельно частное и остаток от деления на 2³². В одной группе
+    /// не более 2³¹ разных rowid, поэтому даже 2³¹ остатков по 2³² − 1
+    /// помещаются в Int64 при любом порядке строк. Обычный SUM может упасть
+    /// на промежуточной сумме до компенсирующего возврата.
+    private static let radix: Int64 = 1 << 32
+
+    /// Оба запроса используют одно разбиение на группы. План проверяет бенчмарк.
+    private static func query(byDay: Bool, condition: String) -> String {
+        """
+        SELECT t.currencyCode, t.currencyDigits,
+               COALESCE(p.id, c.id) AS categoryID,
+               \(side) AS side,
+               \(byDay ? minskDay : "NULL") AS day,
+               SUM(t.amountMinor / \(radix)) AS high,
+               SUM(t.amountMinor % \(radix)) AS low
+        \(filter)
+        \(condition)
+        GROUP BY t.currencyCode, t.currencyDigits, COALESCE(p.id, c.id), side, day, t.rowid >> 31
+        """
+    }
+
+    /// Итоги по категориям в одной или во всех валютах.
     static func totalsSQL(onlyCurrency: Bool) -> String {
-        """
-        SELECT t.currencyCode AS currencyCode,
-               t.currencyDigits AS currencyDigits,
-               COALESCE(p.id, c.id) AS categoryID,
-               \(side) AS side,
-               SUM(t.amountMinor) AS total
-        \(filter)
-        \(onlyCurrency ? "AND t.currencyCode = ?" : "")
-        GROUP BY t.currencyCode, t.currencyDigits, COALESCE(p.id, c.id), side
-        """
+        query(byDay: false, condition: onlyCurrency ? "AND t.currencyCode = ?" : "")
     }
 
-    /// Запрос итогов по дням в валютах, кроме одной (аргумент после дат).
-    static let dailyTotalsSQL = """
-        SELECT t.currencyCode AS currencyCode,
-               t.currencyDigits AS currencyDigits,
-               COALESCE(p.id, c.id) AS categoryID,
-               \(side) AS side,
-               \(minskDay) AS day,
-               SUM(t.amountMinor) AS total
-        \(filter)
-          AND t.currencyCode != ?
-        GROUP BY t.currencyCode, t.currencyDigits, COALESCE(p.id, c.id), side, day
-        """
+    /// Итоги по дням в остальных валютах для пересчёта по курсу.
+    static let dailyTotalsSQL = query(byDay: true, condition: "AND t.currencyCode != ?")
 
-    /// Итоги в каждой валюте или только в одной.
-    static func totals(_ db: Database, interval: DateInterval, onlyCurrency: Currency? = nil) throws -> [CategoryTotal] {
-        var arguments: StatementArguments = [interval.start, interval.end]
-        if let onlyCurrency {
-            arguments += [onlyCurrency.code]
-        }
-        let rows = try Row.fetchAll(db, sql: totalsSQL(onlyCurrency: onlyCurrency != nil), arguments: arguments)
-        return rows.compactMap { row -> CategoryTotal? in
-            guard let side = FinanceCategory.Kind(rawValue: row["side"]) else { return nil }
-            let currency = Currency(code: row["currencyCode"], minorUnitDigits: row["currencyDigits"])
-            let sum: Int64 = row["total"]
+    /// Соединяем части до пересчёта, чтобы округлять один раз за день и категорию.
+    private static func sums(
+        _ db: Database, sql: String, arguments: StatementArguments
+    ) throws -> [CategoryGroup: Int128] {
+        var result: [CategoryGroup: Int128] = [:]
+        let rows = try Row.fetchCursor(db, sql: sql, arguments: arguments)
+        while let row = try rows.next() {
+            guard let side = FinanceCategory.Kind(rawValue: row["side"]) else {
+                throw DatabaseError(resultCode: .SQLITE_CORRUPT)
+            }
             let categoryID: UUID? = row["categoryID"]
-            return CategoryTotal(
-                categoryID: categoryID.map { FinanceCategory.ID($0) },
-                side: side,
-                amount: Money(
-                    minorUnits: AnalyticsSide.contribution(amount: Money(minorUnits: sum, currency: currency), side: side),
-                    currency: currency
-                )
-            )
-        }
-    }
-
-    /// Итоги в валютах, кроме `exceptCurrency`, по дням: их пересчитывают по курсу на день.
-    static func dailyTotals(_ db: Database, interval: DateInterval, exceptCurrency: Currency) throws -> [DailyCategoryTotal] {
-        let rows = try Row.fetchAll(
-            db, sql: dailyTotalsSQL, arguments: [interval.start, interval.end, exceptCurrency.code]
-        )
-        return rows.compactMap { row -> DailyCategoryTotal? in
-            guard let side = FinanceCategory.Kind(rawValue: row["side"]) else { return nil }
-            let currency = Currency(code: row["currencyCode"], minorUnitDigits: row["currencyDigits"])
-            let sum: Int64 = row["total"]
-            let categoryID: UUID? = row["categoryID"]
-            return DailyCategoryTotal(
-                categoryID: categoryID.map { FinanceCategory.ID($0) },
-                side: side,
-                amount: Money(
-                    minorUnits: AnalyticsSide.contribution(amount: Money(minorUnits: sum, currency: currency), side: side),
-                    currency: currency
-                ),
+            let key = CategoryGroup(
+                categoryID: categoryID.map { FinanceCategory.ID($0) }, side: side,
+                currency: Currency(code: row["currencyCode"], minorUnitDigits: row["currencyDigits"]),
                 day: row["day"]
             )
+            let high: Int64 = row["high"]
+            let low: Int64 = row["low"]
+            let units = Int128(high) * Int128(radix) + Int128(low)
+            result[key, default: 0] += side == .expense ? -units : units
         }
+        return result
     }
 }
