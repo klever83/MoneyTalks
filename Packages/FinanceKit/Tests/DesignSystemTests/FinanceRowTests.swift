@@ -19,27 +19,42 @@ struct FinanceRowTests {
         #expect(MoneyText.Tone(zero, role: .balance) == .regular)
     }
 
-    /// Проверяем фактическую высоту представления. При нехватке ширины строка
-    /// должна расти, иначе сумма или подпись валюты окажется поверх названия.
-    @Test("На узком экране сумма получает свою строку, при крупном шрифте доступна полная подпись")
-    func narrowLayout() throws {
-        func height(_ width: CGFloat, _ size: DynamicTypeSize) throws -> Int {
-            let view = FinanceRow(
-                title: Text(verbatim: "Название длинного счёта •• 1234"),
-                detail: Text(verbatim: "Карта"), symbol: "creditcard"
-            ) {
-                Text(verbatim: "−12 345,67 BYN").monospacedDigit()
-            }
-            .environment(\.dynamicTypeSize, size)
-            .frame(width: width)
-            let renderer = ImageRenderer(content: view)
-            renderer.scale = 1
-            return try #require(renderer.cgImage).height
+    /// Нужен только результат раскладки. Растеризация через cgImage требует
+    /// графического устройства, которого может не быть на сервере сборки.
+    private func height(of view: some View) throws -> CGFloat {
+        var height: CGFloat?
+        ImageRenderer(content: view).render { size, _ in
+            height = size.height
         }
-        let wide = try height(660, .large)
-        let narrow = try height(252, .large)
+        return try #require(height)
+    }
+
+    @Test("При нехватке ширины сумма получает свою строку")
+    func narrowLayout() throws {
+        let row = FinanceRow(
+            title: Text(verbatim: "Название длинного счёта •• 1234"),
+            detail: Text(verbatim: "Карта")
+        ) {
+            Text(verbatim: "−12 345,67 BYN").monospacedDigit()
+        }
+        .environment(\.dynamicTypeSize, .large)
+        let wide = try height(of: row.frame(width: 660))
+        let narrow = try height(of: row.frame(width: 252))
         #expect(wide > 0)
         #expect(narrow > wide)
-        #expect(try height(252, .accessibility5) > wide)
+    }
+
+    /// Обе колонки помещаются даже при крупном шрифте. Высота правой колонки
+    /// больше текста слева, поэтому вырасти строка может только при переносе.
+    @Test("Шрифт универсального доступа переносит сумму даже на широком экране")
+    func largeTypeLayout() throws {
+        let row = FinanceRow(title: Text(verbatim: "А"), detail: Text(verbatim: "Б")) {
+            Color.primary.frame(width: 80, height: 200)
+        }
+        .frame(width: 1000)
+        let regular = try height(of: row.environment(\.dynamicTypeSize, .large))
+        let accessible = try height(of: row.environment(\.dynamicTypeSize, .accessibility5))
+        #expect(regular == 200)
+        #expect(accessible > regular)
     }
 }
