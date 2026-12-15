@@ -97,15 +97,18 @@ public enum ImportPlanner {
     static let namespace = UUID(uuidString: "3F8B1D2C-7A64-4E59-B0C1-9D2E6F7A8B31")!
 
     /// Счёт приложения для выписки: тот же банк, валюта и последние цифры карты или счёта.
-    /// Если цифр в выписке нет, подходит единственный счёт банка в этой валюте.
+    /// При совпадающих масках порядок счетов не разрешает неоднозначность. Для двух форматов
+    /// нужна отдельная проверка происхождения маски и сохранённой подсказки в превью.
     public static func matchAccount(for hint: AccountHint, bank: BankInfo, among accounts: [Account]) -> Account? {
+        guard hint.source == nil else { return nil }
         let candidates = accounts.filter { account in
-            account.deletedAt == nil
+            account.deletedAt == nil && account.kind != .cash
                 && account.bankID == bank.id
                 && (hint.currency == nil || account.currency == hint.currency)
         }
         if let digits = hint.maskedNumber.map(lastDigits), !digits.isEmpty {
-            return candidates.first { $0.maskedNumber.map(lastDigits) == digits }
+            let matches = candidates.filter { $0.maskedNumber.map(lastDigits) == digits }
+            return matches.count == 1 ? matches[0] : nil
         }
         return candidates.count == 1 ? candidates[0] : nil
     }

@@ -36,6 +36,8 @@ enum PriorbankAccountStatement {
         !text.contains("Выписка по контракту") && text.contains("Входящий остаток") && confidence(text: text) >= 0.7
     }
 
+    /// Маска договора относится только к выписке по счёту. Реквизиты из детализации
+    /// переводов и неоднозначную шапку для выбора счёта не используем.
     static func parse(_ layout: TextLayout) throws(ParseError) -> ParsedStatement {
         let lines = layout.lines
         let text = layout.text
@@ -47,13 +49,13 @@ enum PriorbankAccountStatement {
            let start = BYDate.date(String(match.1)), let end = BYDate.date(String(match.2)) {
             period = DateInterval(start: start, end: end.addingTimeInterval(86_399))
         }
-        let account = lines
-            .first { $0.text.contains("IBAN") }?
-            .text.firstMatch(of: /BY\d{2}PJCB[0-9A-Z]+/)
-            .map { String($0.output) }
-
         guard let headerIndex = lines.firstIndex(where: { line in line.words.contains { $0.text == "Детализация" } })
         else { throw .missingTableHeader }
+        let accounts = lines[..<headerIndex].filter { $0.text.contains("IBAN") }
+            .flatMap { $0.text.matches(of: /BY[0-9]{2}PJCB[0-9A-Z]{7,}\b/) }
+        let mask = accounts.count == 1
+            ? maskedNumber(iban: String(accounts[0].output), numericCode: numericCode)
+            : nil
         let boundaries = try columnBoundaries(header: lines[headerIndex], following: lines[(headerIndex + 1)...])
 
         var opening: Decimal?
@@ -146,7 +148,7 @@ enum PriorbankAccountStatement {
         }
 
         return ParsedStatement(
-            accountHint: AccountHint(maskedNumber: account.map { maskedNumber(iban: $0, numericCode: numericCode) }, currency: currency),
+            accountHint: AccountHint(maskedNumber: mask, currency: currency, source: .account),
             period: period,
             openingBalance: opening.map { Money($0, currency: currency) },
             closingBalance: closing.map { Money($0, currency: currency) },

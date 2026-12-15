@@ -173,7 +173,7 @@ extension ImportModelTests {
         let technical = NSError(domain: "SQL", code: 1, userInfo: [NSLocalizedDescriptionKey: "PRIVATE/test.csv"])
         let actions: [ImportModel.Action] = [
             .readFile, .pickFile, .parse, .preview, .comparePostings, .commit, .history, .accounts, .categories,
-            .rollback, .restoreCategories, .deleteAccount,
+            .rollback, .restoreCategories, .deleteAccount, .forgetHint,
         ]
         for bundle in [ru, en] {
             let messages = actions.map { ImportModel.message(for: technical, during: $0, bundle: bundle) }

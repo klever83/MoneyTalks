@@ -4468,6 +4468,166 @@
         }
       }
     },
+    "Выберите счёт": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose an account"
+          }
+        }
+      }
+    },
+    "%@ · создан %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · created %@"
+          }
+        }
+      }
+    },
+    "Карта в выписке": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Card on statement"
+          }
+        }
+      }
+    },
+    "Договор в выписке": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contract on statement"
+          }
+        }
+      }
+    },
+    "Раньше вы выбрали «%@».": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You previously chose “%@”."
+          }
+        }
+      }
+    },
+    "Для этого файла сохранён счёт «%@».": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The account saved for this file is “%@”."
+          }
+        }
+      }
+    },
+    "Забыть связь": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forget link"
+          }
+        }
+      }
+    },
+    "Запомнить счёт «%@»": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remember account “%@”"
+          }
+        }
+      }
+    },
+    "Заменить связь на «%@»": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Change linked account to “%@”"
+          }
+        }
+      }
+    },
+    "Не удалось определить одну маску и валюту. Запоминание недоступно.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t identify a single number ending and currency. This choice can’t be remembered."
+          }
+        }
+      }
+    },
+    "По последним цифрам нельзя определить счёт. Выберите его в списке выше.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The last digits don’t identify the account. Choose one from the list above."
+          }
+        }
+      }
+    },
+    "Подсказка для следующих выписок": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suggestion for future statements"
+          }
+        }
+      }
+    },
+    "Запоминаем счёт только с вашего согласия. В превью следующей выписки того же типа можно выбрать другой счёт и заменить связь или забыть её. История не изменится. Повторы проверяйте отдельно.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "We only remember an account with your consent. When previewing another statement of this type, you can choose a different account and update the link or forget it. Past transactions won’t change. Review duplicates separately."
+          }
+        }
+      }
+    },
+    "Забыть связь?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forget link?"
+          }
+        }
+      }
+    },
+    "Удалим подсказку сразу, даже если вы отмените импорт. Операции и выбор для уже загруженных файлов сохранятся.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The suggestion will be removed immediately, even if you cancel the import. Transactions and account choices for previously imported files will stay the same."
+          }
+        }
+      }
+    },
+    "Не удалось забыть связь со счётом. Повторите попытку.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t forget the account link. Try again."
+          }
+        }
+      }
+    },
     "Совпадений по сумме и дню проведения: %lld. Проверьте их перед импортом.": {
       "localizations": {
         "en": {

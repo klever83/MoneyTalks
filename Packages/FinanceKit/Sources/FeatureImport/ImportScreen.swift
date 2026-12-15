@@ -344,17 +344,40 @@ struct ImportPreviewView: View {
                     get: { model.target },
                     set: { target in Task { await model.setTarget(target) } }
                 )) {
+                    if model.target == .choose {
+                        Text("Выберите счёт").tag(ImportModel.Target.choose).disabled(true)
+                    }
                     if let proposed = model.proposedAccount {
                         Text("Новый: \(proposed.name)").tag(ImportModel.Target.new)
                     }
                     ForEach(model.targetAccounts) { account in
-                        Text(account.name).tag(ImportModel.Target.existing(account.id))
+                        if plan.statement.accountHint.source != nil,
+                           model.targetAccounts.contains(where: { $0.id != account.id && $0.name == account.name }) {
+                            Text("\(account.name) · создан \(account.createdAt, format: .dateTime.day().month().year().hour().minute())")
+                                .tag(ImportModel.Target.existing(account.id))
+                        } else {
+                            Text(account.name).tag(ImportModel.Target.existing(account.id))
+                        }
                     }
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
             }
 
+            if plan.statement.accountHint.source != nil {
+                AccountHintSection(model: model, plan: plan)
+            }
+
+            if model.target != .choose { review }
+            ImportWarnings(warnings: plan.statement.warnings)
+            if model.target != .choose { operations }
+        }
+        .task(id: model.postingQuery) { await model.observePostingMatches() }
+    }
+
+    /// Пропуски и итоги имеют смысл только после выбора получателя.
+    @ViewBuilder private var review: some View {
+        Group {
             if let previous = model.previousFileAccount, model.target != .existing(previous.id) {
                 Section {
                     Text("Этот файл уже загружен на счёт «\(previous.name)». Выберите его для повторного импорта.")
@@ -426,9 +449,12 @@ struct ImportPreviewView: View {
                     .disabled(model.isPlanning || (model.postingQuery != nil && model.postingMatches == nil))
                 }
             }
+        }
+    }
 
-            ImportWarnings(warnings: plan.statement.warnings)
-
+    /// До явного выбора счёта не показываем временный расчёт для нового счёта.
+    @ViewBuilder private var operations: some View {
+        Group {
             if !plan.links.isEmpty {
                 Section {
                     ForEach(plan.links) { link in
@@ -454,7 +480,6 @@ struct ImportPreviewView: View {
                 }
             }
         }
-        .task(id: model.postingQuery) { await model.observePostingMatches() }
     }
 }
 

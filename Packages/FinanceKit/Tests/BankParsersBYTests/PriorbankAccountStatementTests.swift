@@ -163,6 +163,7 @@ struct PriorbankAccountStatementTests {
         let statement = try parse(Self.statement())
         #expect(statement.accountHint.currency == .byn)
         // Код валюты на конце IBAN в маску не входит: это последние цифры номера договора.
+        #expect(statement.accountHint.source == .account)
         #expect(statement.accountHint.maskedNumber == "1234")
         #expect(statement.openingBalance == Money(minorUnits: 201_625, currency: .byn))
         #expect(statement.closingBalance == Money(minorUnits: 2_065, currency: .byn))

@@ -17,12 +17,14 @@ struct FakeParser: StatementParser {
     var period: DateInterval? = nil
     /// Заданные тестом предупреждения, в том числе для выписки без распознанных операций.
     var warnings: [ParseWarning] = []
+    /// Позволяет менять формат, валюту и окончание независимо от операций.
+    var hint = AccountHint(maskedNumber: "1234", currency: .byn)
 
     func confidence(for document: StatementDocument) -> Double { score }
 
     func parse(_ document: StatementDocument) throws(ParseError) -> ParsedStatement {
         ParsedStatement(
-            accountHint: AccountHint(maskedNumber: "1234", currency: .byn), period: period,
+            accountHint: hint, period: period,
             openingBalance: openingBalance, rows: rows, warnings: warnings
         )
     }

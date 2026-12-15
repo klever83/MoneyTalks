@@ -420,13 +420,13 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
 }
 
 public struct GRDBImportRepository: ImportRepository {
-    private let database: AppDatabase
+    let database: AppDatabase
 
     public init(database: AppDatabase) {
         self.database = database
     }
 
-    /// Сохраняет решения о повторах в той же транзакции, что и партию.
+    /// Сохраняет решения о повторах и добровольную подсказку в той же транзакции, что и партию.
     /// Ошибка записи любого платежа или перевода отменяет и новые отпечатки.
     /// При заполнении базы сообщает об этом через ImportCommitError.outOfSpace.
     public func commitImport(
@@ -469,6 +469,9 @@ public struct GRDBImportRepository: ImportRepository {
             // После счетов: у партии внешний ключ на счёт, а счёт может быть новым.
             try batchRecord?.insert(db)
             if let batch, let snapshot {
+                if let selection = snapshot.accountSelection {
+                    try Self.saveAccountSelection(selection, remember: snapshot.rememberAccount, batch: batch, in: db)
+                }
                 for (id, row) in snapshot.excludedPostings {
                     try db.execute(sql: """
                         INSERT INTO importPostingExclusions (batchID, accountID, fingerprint, transactionID)
@@ -540,6 +543,12 @@ public struct GRDBImportRepository: ImportRepository {
             walletIDs.contains($0.id) || (batch.createdAccount && $0.bankID == target?.bankID && $0.currency == target?.currency)
         }
         guard Set(related) == snapshot.relatedAccounts else { throw ImportCommitError.stalePreview }
+        if let selection = snapshot.accountSelection {
+            try validateAccountSelection(selection, snapshot: snapshot, batch: batch,
+                                         accounts: accounts, transactions: transactions, live: live, in: db)
+        } else if snapshot.rememberAccount {
+            throw ImportCommitError.stalePreview
+        }
         if let accepted = snapshot.acceptedOverlap {
             guard let period = batch.period, let currency = (snapshot.account ?? target)?.currency else {
                 throw ImportCommitError.stalePreview
@@ -641,13 +650,15 @@ public struct GRDBImportRepository: ImportRepository {
     /// Партии удалённых счетов не показываются и не считаются повтором: их операции удалены вместе со счётом.
     private static let liveAccountsFilter = "accountID IN (SELECT id FROM accounts WHERE deletedAt IS NULL)"
 
-    /// Убирает обе разновидности связей с партией до снятия отпечатков операций.
+    /// Убирает связи с партией до снятия отпечатков операций. Подсказка, которую
+    /// пользователь позднее переназначил в другом импорте, остаётся у новой партии.
     /// Удаление платежа пользователем отдельно от отката сохраняет защиту от повторов.
     @discardableResult
     public func rollback(_ batchID: UUID) async throws -> [FinanceTransaction] {
         let now = Date.now
         return try await database.writer.write { db -> [FinanceTransaction] in
             guard let batch = try ImportBatchRecord.fetchOne(db, key: batchID), batch.rolledBackAt == nil else { return [] }
+            try db.execute(sql: "DELETE FROM importAccountHints WHERE batchID = ?", arguments: [batchID])
             // Освобождаем и отпечатки этой выписки, и ссылки на её платежи из других выписок.
             try db.execute(sql: """
                 DELETE FROM importPostingExclusions WHERE batchID = ?

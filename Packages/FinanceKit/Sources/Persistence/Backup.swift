@@ -146,6 +146,17 @@ extension AppDatabase {
             let bynRate: String
         }
         try decode(Rate.self)
+
+        // Внешний ключ сам по себе допускает откаченную партию либо чужую валюту.
+        // Такую копию нельзя подставить вместо действующей базы.
+        guard try Int.fetchOne(db, sql: """
+            SELECT 1 FROM importAccountHints h JOIN importBatches b ON b.id = h.batchID
+            JOIN accounts a ON a.id = b.accountID
+            WHERE b.rolledBackAt IS NOT NULL OR a.deletedAt IS NOT NULL OR a.kind = 'cash'
+                OR a.bankID IS NOT h.bankID OR a.currencyCode != h.currencyCode OR a.currencyDigits != 2
+                OR (b.createdAccount = 1 AND b.createdAccountSource IS NOT h.source)
+            LIMIT 1
+            """) == nil else { throw BackupError.notBackup }
     }
 }
 

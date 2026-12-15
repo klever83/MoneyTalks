@@ -38,8 +38,8 @@ struct PriorbankOverlapTests {
     }
 
     @Test("Оба порядка PDF: пропуск всех шести, один счёт и тот же остаток даже после повтора",
-          arguments: [false, true])
-    func fullOverlap(contractFirst: Bool) async throws {
+          arguments: [false, true], [false, true])
+    func fullOverlap(contractFirst: Bool, remember: Bool) async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Priorbank-\(UUID())")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -98,8 +98,12 @@ struct PriorbankOverlapTests {
         #expect(plan.onlyPostingDecisions && plan.excludedPostings.count == 6)
         #expect(plan.accountsToSave.isEmpty && plan.transactionsToSave.isEmpty && plan.links.isEmpty)
         #expect(model.overlapBlocksImport)
+        #expect(model.canRememberAccount && !model.rememberAccount)
+        model.setRememberAccount(remember, for: original.id)
+        #expect(model.rememberAccount == remember)
         await model.confirm()
         #expect(model.phase == .preview)
+        #expect(model.accountSelection?.hint == nil)
         model.overlapAccepted = true
         await model.confirm()
         try #require(model.phase == .done(imported: 0))
@@ -120,12 +124,14 @@ struct PriorbankOverlapTests {
         await model.confirm()
         #expect(model.overlapBlocksImport && model.accounts.count == 1)
 
-        // Новый PDF с той же маской требует выбора счёта заново. Пять решений
-        // подходят точно, для изменённого описания нужен повторный выбор.
+        // Даже при явно запомненном счёте для изменённого описания нужно новое
+        // решение. Без согласия на связь по-прежнему выбираем счёт вручную.
         let changed = try document(contractFirst ? .priorAccount : .priorCard, in: folder, revised: true)
         await model.open(changed)
-        try #require(model.target == .new)
-        await model.setTarget(.existing(original.id))
+        #expect(model.suggestedAccount?.id == (remember ? original.id : nil))
+        #expect(!model.rememberAccount && model.postingSelection.isEmpty && !model.overlapAccepted)
+        try #require(model.target == (remember ? .existing(original.id) : .new))
+        if !remember { await model.setTarget(.existing(original.id)) }
         try #require(model.plan?.duplicates == 5 && model.plan?.newTransactions.count == 1)
         let updated = Task { await model.observePostingMatches() }
         defer { updated.cancel() }
@@ -147,6 +153,15 @@ struct PriorbankOverlapTests {
             await model.open(url)
             #expect(model.target == .existing(original.id))
             #expect(model.plan?.duplicates == 6 && model.plan?.hasChanges == false)
+        }
+        if remember {
+            let shown = try #require(model.accountSelection)
+            await model.forgetAccountHint(shown)
+            #expect(model.suggestedAccount == nil)
+            await model.open(second)
+            #expect(model.target == .existing(original.id) && model.suggestedAccount == nil)
+            #expect(model.plan?.duplicates == 6 && model.plan?.hasChanges == false)
+            #expect(Set(try await transactions.transactions(TransactionQuery())) == Set(before))
         }
     }
 }

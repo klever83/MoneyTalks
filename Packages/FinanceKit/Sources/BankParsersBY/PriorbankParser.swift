@@ -31,6 +31,8 @@ public struct PriorbankParser: StatementParser {
         return max(min(score, 1), PriorbankAccountStatement.confidence(text: text))
     }
 
+    /// В контракте берём только одну явно сокращённую карту. Несколько карт, даже с
+    /// одинаковым окончанием, не дают оснований запомнить весь файл за одной из них.
     public func parse(_ document: StatementDocument) throws(ParseError) -> ParsedStatement {
         guard case let .layout(layout) = document.content else { throw .unsupportedFormat }
         if PriorbankAccountStatement.matches(layout.text) {
@@ -45,7 +47,10 @@ public struct PriorbankParser: StatementParser {
         var otherCurrencies: [String] = []
         var otherCurrencyRows = 0
         var inOtherCurrency = false
-        var cardNumber: String?
+        let text = layout.text
+        let cardNumber = text.contains("Выписка по контракту") && text.matches(of: /Карта:/).count == 1
+            ? text.firstMatch(of: /Карта: \.+([0-9]{4})(?=\s|$)/).map { String($0.1) }
+            : nil
         var period: DateInterval?
         var opening: Decimal?
         var closing: Decimal?
@@ -67,9 +72,6 @@ public struct PriorbankParser: StatementParser {
                 inOtherCurrency = code != accountCurrency?.code
                 if inOtherCurrency, !otherCurrencies.contains(code) { otherCurrencies.append(code) }
                 inBlockedSection = false
-            }
-            if cardNumber == nil, let match = text.firstMatch(of: /Карта: \.+(\d{4})/) {
-                cardNumber = String(match.1)
             }
             if period == nil, let match = text.firstMatch(of: /Период выписки (\d{2}\.\d{2}\.\d{4}) - (\d{2}\.\d{2}\.\d{4})/),
                let start = BYDate.date(String(match.1)), let end = BYDate.date(String(match.2)) {
@@ -166,7 +168,7 @@ public struct PriorbankParser: StatementParser {
         }
 
         return ParsedStatement(
-            accountHint: AccountHint(maskedNumber: cardNumber, currency: accountCurrency),
+            accountHint: AccountHint(maskedNumber: cardNumber, currency: accountCurrency, source: .card),
             period: period,
             openingBalance: opening.map { Money($0, currency: accountCurrency) },
             closingBalance: closing.map { Money($0, currency: accountCurrency) },

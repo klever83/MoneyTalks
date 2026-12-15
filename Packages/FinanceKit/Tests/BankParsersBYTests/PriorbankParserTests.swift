@@ -75,7 +75,7 @@ struct PriorbankParserTests {
     @Test("Операции, суммы, валюты и шапка выписки")
     func parsesStatement() throws {
         let statement = try parse(Self.statement())
-        #expect(statement.accountHint == AccountHint(maskedNumber: "4321", currency: .byn))
+        #expect(statement.accountHint == AccountHint(maskedNumber: "4321", currency: .byn, source: .card))
         #expect(statement.openingBalance == Money(minorUnits: 100_000, currency: .byn))
         #expect(statement.closingBalance == Money(minorUnits: 5_089, currency: .byn))
 
@@ -88,6 +88,17 @@ struct PriorbankParserTests {
             "Retail KAZ ALMATY YANDEX.GO",
             "Retail BLR MINSK AZS N12",
         ])
+    }
+
+    @Test("Две карты в контракте не определяют одну маску, даже при совпадающем окончании",
+          arguments: ["4321", "9876"])
+    func multipleCards(digits: String) throws {
+        var pdf = Self.statement()
+        pdf.text("Карта: ........\(digits)", x: 56, y: 126)
+        let statement = try parse(pdf)
+        #expect(statement.rows.count == 6)
+        #expect(statement.accountHint.source == .card && statement.accountHint.maskedNumber == nil)
+        #expect(statement.accountKey(for: BankParsersBY.priorbank) == nil)
     }
 
     @Test("Операция в другой валюте: сумма в валюте счёта и исходная сумма со знаком")

@@ -19,8 +19,9 @@ final class ImportModel {
         case failed(String, warnings: [ParseWarning] = [])
     }
 
-    /// Счёт, в который идёт выписка.
+    /// При неоднозначной маске пользователь выбирает получателя, включая создание нового счёта.
     enum Target: Hashable {
+        case choose
         case new
         case existing(Account.ID)
     }
@@ -39,6 +40,10 @@ final class ImportModel {
     private(set) var proposedAccount: Account?
     private(set) var fileName = ""
     private(set) var target: Target = .new
+    /// Исходный снимок остаётся тем же при пересчётах категорий и переключении счетов.
+    private(set) var accountSelection: ImportAccountSelection?
+    /// Отдельный выбор для текущего файла и получателя, не зависит от отметок повторов.
+    private(set) var rememberAccount = false
     /// Идёт пересчёт превью: подтверждать нельзя, план ещё старый.
     private(set) var isPlanning = false
     /// Прошлые импорты, новые сверху: их можно откатить.
@@ -231,6 +236,68 @@ final class ImportModel {
         return targetAccounts.first { $0.id == previous.accountID }
     }
 
+    /// Для точного файла сохраняем приоритет истории даже при несовпадении с новой подсказкой.
+    /// Для разных форматов одинаковая исходная маска без сведений о её происхождении ненадёжна.
+    private func initialTarget(for statement: ParsedStatement, bank: BankInfo) -> Target {
+        if let previousFileAccount { return .existing(previousFileAccount.id) }
+        guard statement.accountHint.source != nil else {
+            let matched = ImportPlanner.matchAccount(for: statement.accountHint, bank: bank, among: targetAccounts)
+            return matched.map { .existing($0.id) } ?? .new
+        }
+        guard let selection = accountSelection else { return matchingAccountIDs.isEmpty ? .new : .choose }
+        if let hint = selection.hint {
+            return selection.candidates.count == 1 ? .existing(hint.accountID) : .choose
+        }
+        let digits = selection.key.digits
+        let matches = selection.candidates.filter { $0.maskedNumber == digits || $0.maskedNumber == "•• \(digits)" }
+        if matches.count == 1, let match = matches.first, selection.originals.contains(match.id) {
+            return .existing(match.id)
+        }
+        return matches.isEmpty && selection.candidates.count < 2 ? .new : .choose
+    }
+
+    /// Показываем только живой счёт, который пользователь действительно просил запомнить.
+    var suggestedAccount: Account? {
+        guard let selection = accountSelection, let hint = selection.hint else { return nil }
+        return targetAccounts.first { $0.id == hint.accountID && selection.key.accepts($0) }
+    }
+
+    /// Ручной импорт на счёт без известного банка остаётся доступен, постоянная связь — нет.
+    var canRememberAccount: Bool {
+        guard let selection = accountSelection, let plan, plan.hasChanges, target != .choose,
+              selection.key.accepts(plan.account), selection.hint?.accountID != plan.account.id else { return false }
+        return previousFileAccount == nil || previousFileAccount?.id == plan.account.id
+    }
+
+    /// Запоздалое нажатие из предыдущего превью не должно запомнить другой счёт.
+    func setRememberAccount(_ enabled: Bool, for id: Account.ID) {
+        guard phase == .preview, !isPlanning, plan?.account.id == id, canRememberAccount else { return }
+        rememberAccount = enabled
+    }
+
+    /// После отдельного подтверждения забываем связь без импорта. Выбранный в открытом
+    /// превью получатель и решения о платежах сохраняются до отмены или смены счёта.
+    func forgetAccountHint(_ shown: ImportAccountSelection) async {
+        guard phase == .preview, !isPlanning, shown == accountSelection, shown.hint != nil else { return }
+        let request = batchID
+        phase = .working
+        do {
+            try await importRepository.forgetAccountHint(shown)
+            guard request == batchID else { return }
+            accountSelection?.hint = nil
+            rememberAccount = false
+            phase = .preview
+        } catch {
+            guard request == batchID else { return }
+            if error as? ImportCommitError == .stalePreview {
+                invalidatePreview()
+            } else {
+                phase = .preview
+                errorMessage = Self.message(for: error, during: .forgetHint)
+            }
+        }
+    }
+
     /// Подтверждение относится к текущему набору партий и к текущему итогу.
     /// Пока сверка не закончена, дать согласие заранее нельзя.
     var overlapAccepted: Bool {
@@ -244,6 +311,7 @@ final class ImportModel {
     /// Пустая выборка и ещё не загруженные совпадения — разные состояния.
     /// Даже после явного выбора пар итог нужно подтвердить для текущего счёта.
     var overlapBlocksImport: Bool {
+        if target == .choose { return true }
         guard plan?.bank.hasOverlappingFormats == true else { return false }
         if let previousFileAccount, target != .existing(previousFileAccount.id) { return true }
         return !hasAccounts || !hasBatches || (!overlaps.isEmpty && !overlapAccepted)
@@ -355,8 +423,10 @@ final class ImportModel {
         }
     }
 
+    /// Результат чтения файла или его истории может прийти уже после отмены и выбора нового файла.
     func open(_ url: URL, source: FileSource = .picker, inbox: Inbox = Inbox()) async {
         reset()
+        let request = batchID
         phase = .working
         fileName = url.lastPathComponent
         do {
@@ -370,10 +440,13 @@ final class ImportModel {
                 }
                 return (try Self.readDocument(data, fileName: name), Self.fileHash(data))
             }.value
+            guard request == batchID else { return }
+            // Точный повтор имеет приоритет над предположением по сокращённому номеру.
+            let previous = try await importRepository.batch(fileHash: hash)
+            guard request == batchID else { return }
             self.document = document
             fileHash = hash
-            // Предупреждение, а не запрет: повторные строки всё равно отсеет дедупликация.
-            alreadyImported = try? await importRepository.batch(fileHash: hash)
+            alreadyImported = previous
             if let parser = registry.bestMatch(for: document) {
                 await parse(with: parser)
             } else {
@@ -385,6 +458,7 @@ final class ImportModel {
                     : .choosingBank
             }
         } catch {
+            guard request == batchID else { return }
             phase = .failed(Self.message(for: error, during: .readFile))
         }
     }
@@ -394,9 +468,10 @@ final class ImportModel {
         await parse(with: option.parser)
     }
 
-    /// Смена получателя отменяет сверку: отпечатки и пары привязаны к одному счёту.
+    /// Смена получателя отменяет и сверку, и согласие запомнить прежний счёт.
     func setTarget(_ target: Target) async {
-        guard phase == .preview, target != self.target else { return }
+        guard phase == .preview, target != .choose, target != self.target else { return }
+        rememberAccount = false
         postingResult = nil
         postingSelection = [:]
         acceptedOverlap = []
@@ -434,9 +509,13 @@ final class ImportModel {
 
     /// Фиксируем именно показанные платежи до смены фазы и остановки наблюдения.
     /// В том числе разрешена партия только с решениями, без движения денег.
+    /// Согласие запомнить счёт передаётся явно вместе со снимком из превью.
     func confirm() async {
         guard phase == .preview, let plan, plan.hasChanges, !isPlanning, !overlapBlocksImport else { return }
         var snapshot = plan.snapshot
+        guard !rememberAccount || canRememberAccount else { invalidatePreview(); return }
+        snapshot.accountSelection = accountSelection
+        snapshot.rememberAccount = rememberAccount
         if plan.bank.hasOverlappingFormats {
             snapshot.acceptedOverlap = Set(overlaps.map(\.id))
             snapshot.reviewedPostings = postingMatches?.reviewed
@@ -491,7 +570,8 @@ final class ImportModel {
         }
     }
 
-    /// Закрытие превью не оставляет ни решений в базе, ни выбора для следующего файла.
+    /// Закрытие превью сбрасывает согласие на запоминание и решения о платежах.
+    /// Отдельно подтверждённое удаление подсказки уже завершено и не отменяется.
     func reset() {
         postingResult = nil
         postingSelection = [:]
@@ -506,6 +586,8 @@ final class ImportModel {
         excluded = []
         categoryEdits = [:]
         target = .new
+        accountSelection = nil
+        rememberAccount = false
         fileHash = nil
         alreadyImported = nil
         batchID = UUID()
@@ -516,13 +598,16 @@ final class ImportModel {
     // MARK: - Внутреннее
 
     /// При точном повторе файла приоритет у прошлого выбора пользователя.
-    /// Для остальных выписок сохраняется поиск по исходной маске банка.
+    /// Для форматов с разными масками читаем подсказку до первого расчёта превью.
     private func parse(with parser: any StatementParser) async {
         guard let document else { return }
+        let request = batchID
+        var action = Action.parse
         do {
             let statement = try await Task.detached(priority: .userInitiated) {
                 try parser.parse(document)
             }.value
+            guard request == batchID else { return }
             guard !statement.rows.isEmpty else {
                 let message = statement.warnings.isEmpty
                     ? String(localized: "В выписке нет операций.")
@@ -530,17 +615,33 @@ final class ImportModel {
                 phase = .failed(message, warnings: statement.warnings)
                 return
             }
+            action = .preview
+            // При открытии файла извне начальная подписка экрана иногда приходит позже парсера.
+            // Нельзя принимать ещё не загруженный список за отсутствие знакомого счёта.
+            if statement.accountHint.source != nil, !hasAccounts {
+                var stream = accountRepository.observeAccounts().makeAsyncIterator()
+                guard let initial = try await stream.next() else { throw ImportCommitError.stalePreview }
+                guard request == batchID else { return }
+                if !hasAccounts {
+                    accounts = initial
+                    hasAccounts = true
+                }
+            }
+            if let key = statement.accountKey(for: parser.bank) {
+                let selection = try await importRepository.accountSelection(for: key)
+                guard request == batchID else { return }
+                accountSelection = selection
+            }
             self.statement = statement
             bank = parser.bank
             let proposed = ImportPlanner.proposedAccount(for: statement, bank: parser.bank)
             proposedAccount = proposed
             initialAccountIDs = matchingAccountIDs
-            let matched = previousFileAccount
-                ?? ImportPlanner.matchAccount(for: statement.accountHint, bank: parser.bank, among: targetAccounts)
-            target = matched.map { .existing($0.id) } ?? .new
+            target = initialTarget(for: statement, bank: parser.bank)
             await replan()
         } catch {
-            phase = .failed(Self.message(for: error, during: .parse))
+            guard request == batchID else { return }
+            phase = .failed(Self.message(for: error, during: action))
         }
     }
 
@@ -567,7 +668,7 @@ final class ImportModel {
         let account: Account
         let isNew: Bool
         switch target {
-        case .new:
+        case .choose, .new:
             guard matchingAccountIDs == initialAccountIDs else {
                 invalidatePreview()
                 return
@@ -709,6 +810,8 @@ final class ImportModel {
         case pickFile, readFile, parse, preview, commit, history, accounts, categories
         /// Ошибка чтения сохранённых платежей при проверке возможных повторов.
         case comparePostings
+        /// Не удалось выполнить отдельную команду удаления подсказки.
+        case forgetHint
         case rollback, restoreCategories, deleteAccount
     }
 
@@ -772,6 +875,8 @@ final class ImportModel {
             }
         case .parse:
             return String(localized: "Не удалось разобрать выписку. Проверьте банк и формат файла.", bundle: bundle)
+        case .forgetHint:
+            return String(localized: "Не удалось забыть связь со счётом. Повторите попытку.", bundle: bundle)
         case .comparePostings:
             return String(localized: "Не удалось сверить платежи. Выберите файл ещё раз.", bundle: bundle)
         case .preview:

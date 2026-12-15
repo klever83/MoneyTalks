@@ -222,6 +222,10 @@ public struct ImportSnapshot: Sendable {
     public let earliest: Date?
     public let relatedAccounts: Set<Account>
     public let supersededHolds: [FinanceTransaction]
+    /// Снимок подсказки не даёт разрешения изменить её или пропустить платёж.
+    package var accountSelection: ImportAccountSelection?
+    /// Отдельное согласие привязано к получателю этой партии. По умолчанию ничего не меняем.
+    package var rememberAccount = false
     /// nil — форматы банка не пересекаются. Пустое множество — пересечений в превью не было.
     package var acceptedOverlap: Set<UUID>?
     /// Исходные операции всех показанных партий. Сверяем и невыбранные строки:
@@ -267,6 +271,7 @@ public protocol ImportRepository: Sendable {
     /// не трогается). Если такая операция за это время удалена, уже связана или пользователь
     /// закрепил её категорию, бросает
     /// `ImportCommitError.transactionChanged`, и не сохраняется ничего.
+    /// Подсказка создаётся или заменяется только при явном согласии в снимке и вместе с партией.
     /// Подтверждённые в снимке повторы сохраняются как дополнительные отпечатки,
     /// без второй операции. Откат любой из двух партий освобождает такую пару.
     /// Холды из `supersededHolds` (проведённые или отменённые банком) удаляются; если какой-то
@@ -280,6 +285,11 @@ public protocol ImportRepository: Sendable {
         supersededHolds: [FinanceTransaction.ID],
         snapshot: ImportSnapshot?
     ) async throws
+    /// Счета подходящего банка и валюты, происхождение их масок и добровольный выбор для выписки.
+    func accountSelection(for key: ImportAccountKey) async throws -> ImportAccountSelection
+    /// Удаляет только показанную связь, даже когда в выписке нет новых операций.
+    /// Изменение выбора из другого превью требует обновить снимок.
+    func forgetAccountHint(_ selection: ImportAccountSelection) async throws
     /// Неоткаченные партии, новые сверху.
     func observeBatches() -> AsyncThrowingStream<[ImportBatch], any Error>
     /// Неоткаченная партия с тем же файлом, если он уже импортирован.
@@ -291,6 +301,7 @@ public protocol ImportRepository: Sendable {
     /// Если импорт заменил начальный остаток счёта и остаток с тех пор не менялся, возвращается прежний.
     /// Холды, которые удалил импорт, возвращаются. Решения о повторах,
     /// связанные с платежами партии или принятые при её импорте, снимаются.
+    /// Подсказка этой партии удаляется. Более новый выбор не меняется, забытый не восстанавливается.
     /// - Returns: операции других выписок, с которых снят перевод. Категорию при связи они потеряли,
     ///   и её стоит проставить заново по правилам.
     @discardableResult
