@@ -53,7 +53,7 @@ enum PriorbankAccountStatement {
             .map { String($0.output) }
 
         guard let headerIndex = lines.firstIndex(where: { line in line.words.contains { $0.text == "Детализация" } })
-        else { throw .missingColumn("Шапка таблицы") }
+        else { throw .missingTableHeader }
         let boundaries = try columnBoundaries(header: lines[headerIndex], following: lines[(headerIndex + 1)...])
 
         var opening: Decimal?
@@ -97,7 +97,9 @@ enum PriorbankAccountStatement {
                   let credit = AmountParser.decimal(from: draft.cell(.credit)),
                   (debit == 0) != (credit == 0)
             else {
-                warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(draft.number): \(draft.summary)"))
+                warnings.append(ParseWarning(
+                    reason: .unreadableTransaction(number: draft.number, details: draft.summary)
+                ))
                 continue
             }
             debited += debit
@@ -120,38 +122,24 @@ enum PriorbankAccountStatement {
             let net = overdraft.reduce(Decimal(0)) { $0 + $1.amount.decimalValue }
             if net == 0 {
                 rows = parsed.filter { !$0.isOverdraft }.map(\.row)
-                warnings.append(ParseWarning(
-                    line: nil,
-                    message: "Учёт и погашение технического овердрафта — внутренние проводки банка, пропущено (\(overdraft.count))"
-                ))
+                warnings.append(ParseWarning(reason: .settledOverdraft(count: overdraft.count)))
             } else {
-                warnings.append(ParseWarning(
-                    line: nil,
-                    message: "Технический овердрафт за период не закрыт (\(net)): его проводки импортированы как операции"
-                ))
+                warnings.append(ParseWarning(reason: .outstandingOverdraft(net: net)))
             }
         }
 
         if layout.uncertainWords > 0 {
-            warnings.append(ParseWarning(
-                line: nil,
-                message: "Положение части текста в PDF определено неточно (\(layout.uncertainWords)): проверьте описания операций"
-            ))
+            warnings.append(ParseWarning(reason: .uncertainText(words: layout.uncertainWords)))
         }
         if let totals, totals.debit != debited || totals.credit != credited {
-            warnings.append(ParseWarning(
-                line: nil,
-                message: "Сумма операций не сходится с оборотами выписки: списано \(totals.debit) и поступило \(totals.credit), "
-                    + "получилось \(debited) и \(credited)"
-            ))
+            warnings.append(ParseWarning(reason: .debitsMismatch(
+                debited: totals.debit, credited: totals.credit, actualDebit: debited, actualCredit: credited
+            )))
         }
         if let opening, let closing {
             let total = rows.reduce(opening) { $0 + $1.amount.decimalValue }
             if total != closing {
-                warnings.append(ParseWarning(
-                    line: nil,
-                    message: "Сумма операций не сходится с балансом выписки: ожидалось \(closing), получилось \(total)"
-                ))
+                warnings.append(ParseWarning(reason: .balanceMismatch(expected: closing, actual: total)))
             }
         } else if totals == nil {
             warnings.append(BankParsersBY.noCheckWarning)
@@ -244,7 +232,7 @@ enum PriorbankAccountStatement {
               let credit = word("Поступление"),
               let balance = word("Остаток"),
               let bank = word("Банк")
-        else { throw .missingColumn("Шапка таблицы") }
+        else { throw .missingTableHeader }
         let placeLeft = words
             .filter { $0.text == "Место" || $0.text == "проведения" }
             .map(\.frame.minX)
@@ -267,7 +255,7 @@ enum PriorbankAccountStatement {
             (bank.frame.minX, bank.frame.maxX),
         ]
         let boundaries = zip(spans, spans.dropFirst()).map { ($0.right + $1.left) / 2 }
-        guard zip(boundaries, boundaries.dropFirst()).allSatisfy({ $0 < $1 }) else { throw .missingColumn("Шапка таблицы") }
+        guard zip(boundaries, boundaries.dropFirst()).allSatisfy({ $0 < $1 }) else { throw .missingTableHeader }
         return boundaries
     }
 

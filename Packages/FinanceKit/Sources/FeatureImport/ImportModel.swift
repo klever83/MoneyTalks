@@ -8,13 +8,15 @@ import UniformTypeIdentifiers
 @MainActor
 @Observable
 final class ImportModel {
+    /// Этап импорта. При неудаче хранит сообщение и все найденные причины пропуска строк.
     enum Phase: Equatable {
         case idle
         case working
         case choosingBank
         case preview
         case done(imported: Int)
-        case failed(String)
+        /// Предупреждения остаются отдельными строками, даже если ни одной операции для превью нет.
+        case failed(String, warnings: [ParseWarning] = [])
     }
 
     /// Счёт, в который идёт выписка.
@@ -179,7 +181,7 @@ final class ImportModel {
         } catch {
             guard !Task.isCancelled, key == postingQuery else { return }
             invalidatePreview()
-            phase = .failed(error.localizedDescription)
+            phase = .failed(Self.message(for: error, during: .comparePostings))
         }
     }
 
@@ -265,7 +267,7 @@ final class ImportModel {
                 checkPostingSelection()
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = Self.message(for: error, during: .history)
         }
     }
 
@@ -273,18 +275,21 @@ final class ImportModel {
     /// снят перевод, категория проставляется заново по правилам: при связи она была стёрта.
     /// - Parameter deleteAccount: удалить и счёт, созданный этим импортом.
     func rollback(_ batch: ImportBatch, deleteAccount: Bool = false) async {
+        var action = Action.rollback
         do {
             let released = try await importRepository.rollback(batch.id)
+            action = .restoreCategories
             let categorized = try await categorizer.categorize(released)
             let changed = zip(released, categorized).filter { $0.categoryID != $1.categoryID }.map(\.1)
             if !changed.isEmpty {
                 try await transactionRepository.save(changed)
             }
             if deleteAccount {
+                action = .deleteAccount
                 try await accountRepository.delete(batch.accountID)
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = Self.message(for: error, during: action)
         }
     }
 
@@ -302,8 +307,12 @@ final class ImportModel {
         }
     }
 
+    /// Сохранённое имя счёта принадлежит пользователю. Пока счета загружаются,
+    /// для известных банков переводим только запасную подпись из реестра.
     func accountName(for batch: ImportBatch) -> String {
-        accounts.first { $0.id == batch.accountID }?.name ?? batch.bankName
+        accounts.first { $0.id == batch.accountID }?.name
+            ?? registry.parsers.first { $0.bank.name == batch.bankName }?.bank.displayName
+            ?? batch.bankName
     }
 
     /// После удаления счёта или смены его валюты прежние пары могут быть недоступны.
@@ -315,7 +324,7 @@ final class ImportModel {
                 checkPostingSelection()
             }
         } catch {
-            phase = .failed(error.localizedDescription)
+            phase = .failed(Self.message(for: error, during: .accounts))
         }
     }
 
@@ -388,7 +397,7 @@ final class ImportModel {
                     : .choosingBank
             }
         } catch {
-            phase = .failed(Self.message(for: error))
+            phase = .failed(Self.message(for: error, during: .readFile))
         }
     }
 
@@ -416,7 +425,7 @@ final class ImportModel {
                 if items != categories.all { await replan() }
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = Self.message(for: error, during: .categories)
         }
     }
 
@@ -487,10 +496,10 @@ final class ImportModel {
             acceptedOverlap = []
             await replan()
             if phase == .preview {
-                errorMessage = String(localized: "Одну из категорий удалили. Проверьте операции и повторите импорт.")
+                errorMessage = Self.message(for: ImportCommitError.categoryDeleted, during: .commit)
             }
         } catch {
-            phase = .failed(Self.message(for: error))
+            phase = .failed(Self.message(for: error, during: .commit))
         }
     }
 
@@ -528,7 +537,10 @@ final class ImportModel {
                 try parser.parse(document)
             }.value
             guard !statement.rows.isEmpty else {
-                phase = .failed(String(localized: "В выписке нет операций."))
+                let message = statement.warnings.isEmpty
+                    ? String(localized: "В выписке нет операций.")
+                    : String(localized: "Нет операций для импорта.")
+                phase = .failed(message, warnings: statement.warnings)
                 return
             }
             self.statement = statement
@@ -541,7 +553,7 @@ final class ImportModel {
             target = matched.map { .existing($0.id) } ?? .new
             await replan()
         } catch {
-            phase = .failed(Self.message(for: error))
+            phase = .failed(Self.message(for: error, during: .parse))
         }
     }
 
@@ -682,7 +694,7 @@ final class ImportModel {
             phase = .preview
         } catch {
             guard current == generation else { return }
-            phase = .failed(error.localizedDescription)
+            phase = .failed(Self.message(for: error, during: .preview))
         }
     }
 
@@ -691,6 +703,7 @@ final class ImportModel {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Отличает ошибку чтения PDF от неподдерживаемого расширения и неверной кодировки CSV.
     nonisolated static func readDocument(_ data: Data, fileName: String) throws -> StatementDocument {
         switch (fileName as NSString).pathExtension.lowercased() {
         case "pdf":
@@ -703,35 +716,104 @@ final class ImportModel {
         }
     }
 
-    static func message(for error: any Error) -> String {
+    /// Шаг нужен для понятной ошибки даже у хранилища или поставщика файлов,
+    /// которые могут вернуть техническое описание с путём к файлу или текстом запроса.
+    enum Action {
+        case pickFile, readFile, parse, preview, commit, history, accounts, categories
+        /// Ошибка чтения сохранённых платежей при проверке возможных повторов.
+        case comparePostings
+        case rollback, restoreCategories, deleteAccount
+    }
+
+    /// Отмена системного диалога не является ошибкой и не сбрасывает предыдущий результат.
+    func filePickerFailed(_ error: any Error) {
+        guard !(error is CancellationError), (error as? CocoaError)?.code != .userCancelled,
+              (error as? URLError)?.code != .cancelled else { return }
+        errorMessage = Self.message(for: error, during: .pickFile)
+    }
+
+    /// Отдельно переводим служебные причины и оставляем заголовки и значения банка дословными.
+    /// При сохранении одинаково сообщаем о нехватке места в хранилище и файловой системе.
+    /// Для неизвестной ошибки выводим шаг, на котором она произошла.
+    static func message(for error: any Error, during action: Action = .readFile, bundle: Bundle = .main) -> String {
         switch error {
         case let failure as PDFStatementReader.Failure:
-            switch failure {
-            case .unreadable: String(localized: "Не удалось открыть PDF.")
-            case .locked: String(localized: "PDF защищён паролем. Выгрузите выписку без пароля.")
-            case .noText: String(localized: "В PDF нет текста: похоже, это скан. Нужна выписка из приложения банка.")
-            case .rotatedPage: String(localized: "В PDF есть повёрнутые страницы, такую выписку прочитать не получится.")
+            return switch failure {
+            case .unreadable: String(localized: "Не удалось открыть PDF.", bundle: bundle)
+            case .locked: String(localized: "PDF защищён паролем. Выгрузите выписку без пароля.", bundle: bundle)
+            case .noText: String(localized: "В PDF нет текста: похоже, это скан. Нужна выписка из приложения банка.", bundle: bundle)
+            case .rotatedPage: String(localized: "В PDF есть повёрнутые страницы, такую выписку прочитать не получится.", bundle: bundle)
             }
         case let failure as ParseError:
-            switch failure {
-            case .unsupportedFormat: String(localized: "Формат файла не подходит для этого банка.")
-            case let .missingColumn(name): String(localized: "Не удалось разобрать выписку: не найдено «\(name)».")
+            return switch failure {
+            case .unsupportedFormat:
+                String(localized: "Формат файла не подходит для этого банка.", bundle: bundle)
+            case .missingTableHeader:
+                String(localized: "Не удалось разобрать выписку: не найдено «Шапка таблицы».", bundle: bundle)
+            case .missingTableColumns:
+                String(localized: "Не удалось разобрать выписку: не найдено «Колонки таблицы».", bundle: bundle)
+            case let .missingColumn(name):
+                String(localized: "Не удалось разобрать выписку: не найдено «\(name)».", bundle: bundle)
             case let .invalidValue(line, field, value):
-                String(localized: "Не удалось разобрать выписку: строка \(line), \(field) «\(value)».")
+                String(localized: "Не удалось разобрать выписку: строка \(line), \(field) «\(value)».", bundle: bundle)
             }
         case ImportFileError.unsupported:
-            String(localized: "Формат файла не поддерживается.")
+            return String(localized: "Формат файла не поддерживается.", bundle: bundle)
         case ImportFileError.unreadable:
-            String(localized: "Не удалось прочитать файл.")
+            return String(localized: "Не удалось прочитать файл. Сохраните CSV в кодировке UTF-8 или Windows-1251.", bundle: bundle)
         case ImportCommitError.transactionChanged, ImportCommitError.stalePreview:
-            String(localized: "Операции изменились, пока шёл импорт. Выберите файл ещё раз.")
+            return String(localized: "Операции изменились, пока шёл импорт. Выберите файл ещё раз.", bundle: bundle)
+        case ImportCommitError.categoryDeleted:
+            return String(localized: "Одну из категорий удалили. Проверьте операции и повторите импорт.", bundle: bundle)
         default:
-            error.localizedDescription
+            break
+        }
+
+        switch action {
+        case .readFile, .pickFile:
+            return switch (error as? CocoaError)?.code {
+            case .fileNoSuchFile, .fileReadNoSuchFile:
+                String(localized: "Файл выписки не найден. Выберите его ещё раз.", bundle: bundle)
+            case .fileReadNoPermission:
+                String(localized: "Нет доступа к выписке. Проверьте разрешения и выберите файл ещё раз.", bundle: bundle)
+            case .fileReadCorruptFile:
+                String(localized: "Файл повреждён. Выгрузите выписку заново.", bundle: bundle)
+            default:
+                action == .pickFile
+                    ? String(localized: "Не удалось открыть файл. Выберите его ещё раз.", bundle: bundle)
+                    : String(localized: "Не удалось прочитать файл.", bundle: bundle)
+            }
+        case .parse:
+            return String(localized: "Не удалось разобрать выписку. Проверьте банк и формат файла.", bundle: bundle)
+        case .comparePostings:
+            return String(localized: "Не удалось сверить платежи. Выберите файл ещё раз.", bundle: bundle)
+        case .preview:
+            return String(localized: "Не удалось подготовить импорт. Выберите файл ещё раз.", bundle: bundle)
+        case .commit:
+            if (error as? ImportCommitError) == .outOfSpace || (error as? CocoaError)?.code == .fileWriteOutOfSpace {
+                return String(localized: "Не хватает места для импорта. Освободите место и повторите попытку.", bundle: bundle)
+            }
+            return String(localized: "Не удалось сохранить операции из выписки. Повторите импорт.", bundle: bundle)
+        case .history:
+            return String(localized: "Не удалось загрузить историю импорта.", bundle: bundle)
+        case .accounts:
+            return String(localized: "Не удалось загрузить счета.", bundle: bundle)
+        case .categories:
+            return String(localized: "Не удалось загрузить категории.", bundle: bundle)
+        case .rollback:
+            return String(localized: "Не удалось отменить импорт.", bundle: bundle)
+        case .restoreCategories:
+            return String(localized: "Импорт отменён, но не удалось восстановить категории связанных операций.", bundle: bundle)
+        case .deleteAccount:
+            return String(localized: "Импорт отменён, но не удалось удалить счёт.", bundle: bundle)
         }
     }
 }
 
+/// Ошибки формата и декодирования файла до выбора банковского парсера.
 enum ImportFileError: Error {
+    /// Расширение файла не поддерживается.
     case unsupported
+    /// Табличный файл не удалось декодировать ни в UTF-8, ни в Windows-1251.
     case unreadable
 }

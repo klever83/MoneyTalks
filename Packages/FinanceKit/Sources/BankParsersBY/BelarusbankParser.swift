@@ -62,10 +62,10 @@ public struct BelarusbankParser: StatementParser {
         // в своих колонках, поэтому по ним видно, сколько колонок и где они примерно.
         guard let headerStart = lines.firstIndex(where: { $0.text == "Дата" }),
               let headerEnd = lines[headerStart...].firstIndex(where: { $0.text == "по счету" })
-        else { throw .missingColumn("Шапка таблицы") }
+        else { throw .missingTableHeader }
         let headerLines = Array(lines[headerStart...headerEnd])
         let headerBoundaries = TableExtractor.columnBoundaries(for: headerLines)
-        guard headerBoundaries.count == Column.allCases.count - 1 else { throw .missingColumn("Колонки таблицы") }
+        guard headerBoundaries.count == Column.allCases.count - 1 else { throw .missingTableColumns }
 
         // Колонтитулов и текста после таблицы в выписке нет (проверено на реальных выписках),
         // поэтому таблица идёт от шапки до конца каждой страницы.
@@ -98,14 +98,15 @@ public struct BelarusbankParser: StatementParser {
                   let magnitude = AmountParser.decimal(from: cell(.accountAmount)),
                   cell(.direction) == "Приход" || cell(.direction) == "Расход"
             else {
-                warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
+                warnings.append(ParseWarning(
+                    reason: .unreadableTransaction(number: index + 1, details: cells.joined(separator: " | "))
+                ))
                 continue
             }
             let sign: Decimal = cell(.direction) == "Расход" ? -1 : 1
             if cell(.currency).wholeMatch(of: /[A-Z]{3}/) == nil || cell(.mcc).wholeMatch(of: /\d*/) == nil {
                 warnings.append(ParseWarning(
-                    line: nil,
-                    message: "Операция №\(index + 1): колонки «Валюта»/«МСС» прочитаны неточно, проверьте сумму в валюте операции"
+                    reason: .uncertainColumns(number: index + 1, currency: "Валюта", mcc: "МСС")
                 ))
             }
             var original: Money?
@@ -128,18 +129,12 @@ public struct BelarusbankParser: StatementParser {
         }
 
         if layout.uncertainWords > 0 {
-            warnings.append(ParseWarning(
-                line: nil,
-                message: "Положение части текста в PDF определено неточно (\(layout.uncertainWords)): проверьте описания операций"
-            ))
+            warnings.append(ParseWarning(reason: .uncertainText(words: layout.uncertainWords)))
         }
         if let opening, let closing {
             let total = rows.reduce(opening) { $0 + $1.amount.decimalValue }
             if total != closing {
-                warnings.append(ParseWarning(
-                    line: nil,
-                    message: "Сумма операций не сходится с балансом выписки: ожидалось \(closing), получилось \(total)"
-                ))
+                warnings.append(ParseWarning(reason: .balanceMismatch(expected: closing, actual: total)))
             }
         }
 

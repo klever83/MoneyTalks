@@ -102,20 +102,6 @@ public struct ParsedRow: Hashable, Sendable {
     }
 }
 
-public struct ParseWarning: Hashable, Sendable {
-    public var line: Int?
-    public var message: String
-
-    /// Только явно информационное сообщение разрешает судить об отсутствии старого холда.
-    public var isInformational: Bool
-
-    public init(line: Int?, message: String, isInformational: Bool = false) {
-        self.isInformational = isInformational
-        self.line = line
-        self.message = message
-    }
-}
-
 public struct ParsedStatement: Sendable {
     public var accountHint: AccountHint
     public var period: DateInterval?
@@ -142,9 +128,17 @@ public struct ParsedStatement: Sendable {
     }
 }
 
+/// Причины ошибки разбора. Служебные части таблицы переводятся отдельно от текста банка.
 public enum ParseError: Error, Equatable, Sendable {
+    /// Выбранный парсер не поддерживает содержимое документа.
     case unsupportedFormat
+    /// Не удалось найти или восстановить шапку таблицы.
+    case missingTableHeader
+    /// Набор колонок в шапке не соответствует ожидаемому.
+    case missingTableColumns
+    /// Буквальный заголовок из формата банка, включая исходное написание.
     case missingColumn(String)
+    /// Номер строки, название поля и его значение передаются без перевода.
     case invalidValue(line: Int, field: String, value: String)
 }
 

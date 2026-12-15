@@ -25,7 +25,7 @@ final class CategoriesViewModel {
         do {
             rules = try await ruleRepository.rules()
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось загрузить правила категорий.")
         }
     }
 
@@ -34,7 +34,7 @@ final class CategoriesViewModel {
             try await ruleRepository.delete(rule.id)
             rules.removeAll { $0.id == rule.id }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось удалить правило категории.")
         }
     }
 
@@ -76,7 +76,7 @@ final class CategoriesViewModel {
                 categories = items
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось загрузить категории.")
         }
     }
 
@@ -109,6 +109,7 @@ final class CategoriesViewModel {
         }
     }
 
+    /// Сохраняет причину ошибки категории, скрывая технические сведения хранилища.
     static func message(for error: any Error) -> String {
         switch error {
         case CategoryError.systemCategoryCannotBeDeleted:
@@ -116,7 +117,7 @@ final class CategoriesViewModel {
         case CategoryError.invalidParent:
             String(localized: "Подкатегории бывают только у категорий верхнего уровня того же типа.")
         default:
-            error.localizedDescription
+            String(localized: "Не удалось сохранить изменения категории.")
         }
     }
 }

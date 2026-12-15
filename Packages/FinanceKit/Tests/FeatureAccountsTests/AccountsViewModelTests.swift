@@ -65,12 +65,14 @@ struct AccountsViewModelTests {
         await model.observe()
         await model.observeBalances()
         #expect(model.balanceReadFailed)
+        #expect(model.errorMessage == nil)
         #expect(model.balance(of: card) == nil)
         #expect(model.totals.isEmpty)
         let edit = AccountEdit(original: card, name: "Новая", kind: .current,
                                balance: (Money(70, currency: .byn), Money(65, currency: .byn)))
         let blocked = await model.update(edit)
-        #expect(!blocked && model.errorMessage != nil)
+        #expect(!blocked)
+        #expect(model.errorMessage == "Остатки по счетам недоступны. Повторите загрузку.")
         #expect(await repository.saved.isEmpty)
         model.errorMessage = nil
 
@@ -106,6 +108,7 @@ struct AccountsViewModelTests {
         await repository.interrupt()
         await observing.value
         #expect(model.accountState == .failed && model.accounts.isEmpty)
+        #expect(model.errorMessage == nil)
         #expect(model.totals.isEmpty && !model.balanceReadFailed)
         var changed = card
         changed.openingBalance = Money(65, currency: .byn)
@@ -115,6 +118,7 @@ struct AccountsViewModelTests {
         draft.kind = .current
         let edit = try #require(draft.edit)
         #expect(await model.update(edit) == false)
+        #expect(model.errorMessage == "Список счетов недоступен. Повторите загрузку.")
         #expect(await model.prepareDeletion(opened) == nil)
         await model.delete(AccountDeletionSnapshot(account: opened, transactions: []))
         #expect(model.errorMessage != nil)
@@ -154,7 +158,8 @@ struct AccountsViewModelTests {
         // Оба потока ещё показывают 70. Только репозиторий знает об изменении.
         let pending = try #require(draft.edit)
         #expect(await model.update(pending) == false)
-        #expect(model.errorMessage != nil && draft.enteredBalance == "6")
+        #expect(model.errorMessage == "Данные счёта изменились. Проверьте их перед сохранением.")
+        #expect(draft.enteredBalance == "6")
         model.errorMessage = nil
         await model.observe()
         await model.observeBalances()
@@ -265,7 +270,7 @@ struct AccountsViewModelTests {
         await model.delete(snapshot)
         #expect(await repository.deletionReads == 1)
         #expect(await repository.deletionConfirmed == false)
-        #expect(model.errorMessage != nil)
+        #expect(model.errorMessage == "Не удалось удалить счёт. Проверьте актуальные данные и повторите попытку.")
 
         model.errorMessage = nil
         let fresh = try #require(await model.prepareDeletion(card))
@@ -273,6 +278,14 @@ struct AccountsViewModelTests {
         #expect(await repository.deletionReads == 2)
         #expect(await repository.deletionConfirmed)
         #expect(model.errorMessage == nil)
+    }
+
+    @Test("Сбой создания счёта сообщает об ошибке сохранения")
+    func rejectedCreation() async {
+        let repository = Snapshot(accounts: [], balances: [:]) { _ in throw CocoaError(.fileWriteUnknown) }
+        let model = AccountsViewModel(repository: repository)
+        #expect(await model.add(name: "Карта", kind: .card, currency: .byn, balance: 70) == false)
+        #expect(model.errorMessage == "Не удалось сохранить счёт.")
     }
 
     @Test("При ошибке записи форма не получает подтверждение сохранения")
@@ -286,7 +299,8 @@ struct AccountsViewModelTests {
         let edit = AccountEdit(original: card, name: card.name, kind: card.kind,
                                balance: (Money(70, currency: .byn), Money(65, currency: .byn)))
         let saved = await model.update(edit)
-        #expect(!saved && model.errorMessage != nil)
+        #expect(!saved)
+        #expect(model.errorMessage == "Не удалось сохранить счёт.")
         #expect(model.balance(of: card) == Money(70, currency: .byn))
     }
 
