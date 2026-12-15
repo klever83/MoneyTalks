@@ -588,6 +588,16 @@
         }
       }
     },
+    "Зачисление": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Credit"
+          }
+        }
+      }
+    },
     "Возврат": {
       "localizations": {
         "en": {

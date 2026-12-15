@@ -135,8 +135,9 @@ final class TransactionsViewModel {
     }
 
     /// Черновик передаёт явный выбор, включая повторное назначение и снятие, через
-    /// `categoryLocked`. Сброс несовместимой категории при смене знака сам по себе
-    /// не закрепляет пустую категорию. Для списания сверяем тип с актуальным каталогом.
+    /// `categoryLocked`. Пустую категорию защищает только переданное решение,
+    /// независимо от конечного знака. Если каталог выявил несовместимость только
+    /// при записи списания, вместе с категорией отбрасываем и её закрепление.
     /// «Всегда так» предлагаем лишь при смене категории и совпадении сторон по
     /// выписке и по категории. Возврат без признаков в выписке остаётся разовым.
     func save(_ edited: FinanceTransaction, original: FinanceTransaction) async -> AlwaysOffer? {
@@ -148,12 +149,15 @@ final class TransactionsViewModel {
                 if edited.amount.isNegative, let id = edited.categoryID,
                    signChanged || id != original.categoryID {
                     let category = try await categoryRepository.categories().first { $0.id == id }
-                    if category?.kind != .expense { edited.categoryID = nil }
+                    if category?.kind != .expense {
+                        edited.categoryID = nil
+                        edited.categoryLocked = false
+                    }
                 }
                 edited.kind = edited.amount.isNegative ? .expense : .income
             }
             categoryChanged = edited.categoryID != original.categoryID
-            if categoryChanged, edited.categoryID != nil || !signChanged { edited.categoryLocked = true }
+            if categoryChanged, edited.categoryID != nil { edited.categoryLocked = true }
             try await transactionRepository.save([edited])
         } catch {
             errorMessage = String(localized: "Не удалось сохранить операцию.")

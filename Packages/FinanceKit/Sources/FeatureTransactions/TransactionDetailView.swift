@@ -31,6 +31,7 @@ struct TransactionDetailView: View {
     struct Draft: Equatable {
         var amountText: String
         private(set) var isExpense: Bool
+        /// Видимое название из карточки. Смена типа не заменяет его описанием банка.
         var title: String
         /// Категория для текущего типа. При смене типа несовместимый выбор
         /// временно скрывается до возврата к исходному знаку или нового выбора.
@@ -38,8 +39,8 @@ struct TransactionDetailView: View {
         var date: Date
         var note: String
 
-        /// Последний выбор хранится отдельно от категории, доступной при текущем знаке.
-        /// При обратном переключении он восстанавливается без нового подтверждения.
+        /// Закрепление относится к выбранному значению, включая явное «Без категории».
+        /// Переключение типа может скрыть выбор, но не меняет его и не закрепляет сброс.
         private struct Selection: Equatable {
             let id: FinanceCategory.ID?
             let isExpense: Bool
@@ -79,8 +80,8 @@ struct TransactionDetailView: View {
 
         /// Заново проверяет текущий ввод, в том числе перед сохранением. Пустое название,
         /// ноль и сумма вне диапазона или точности валюты счёта дают `nil`.
-        /// Знак задаёт переключатель. Только явный выбор из меню меняет
-        /// автоматическое назначение на закреплённое, включая тот же ID или снятие.
+        /// Знак задаёт переключатель. Закрепление сохраняется только для самого выбора.
+        /// При несовместимом типе пустое значение не наследует даже прежнее закрепление.
         func applied(to transaction: FinanceTransaction) -> FinanceTransaction? {
             guard let magnitude = AmountInput.money(amountText, currency: transaction.amount.currency),
                   !magnitude.isZero else { return nil }
@@ -90,7 +91,8 @@ struct TransactionDetailView: View {
             result.amount = isExpense ? magnitude.negated : magnitude
             result.merchantNormalized = trimmed
             result.categoryID = categoryID
-            if selection.explicit && selection.id == categoryID { result.categoryLocked = true }
+            let keptLock = transaction.categoryLocked && transaction.categoryID == categoryID
+            result.categoryLocked = selection.id == categoryID && (selection.explicit || keptLock)
             result.bookedAt = date
             result.note = note
             return result
@@ -105,10 +107,16 @@ struct TransactionDetailView: View {
         /// У перевода нет выбора категории. У поступления доступны обе стороны.
         let options: [(category: FinanceCategory, depth: Int)]
         let isCredit: Bool
+        /// У операции есть категория, но каталог ещё не сообщил её тип.
+        /// До этого момента нельзя подменять выбор подсказкой из выписки.
+        let categoryKindPending: Bool
         /// Подпись положительной суммы с учётом уже выбранной категории.
         let isRefund: Bool
         /// Сумма уменьшения расходов. Без категории зачисление пока входит в доходы.
         let expenseReduction: Money?
+        /// Зачисление без категории входит в доходы даже при пометке возврата.
+        /// При неизвестном типе выбранной категории пока не показываем итог.
+        let countsAsIncome: Bool
 
         /// Пока сумма или название пусты, показываем варианты для текущего
         /// переключателя и выбора в черновике. Итог считаем только для готовой правки.
@@ -116,8 +124,11 @@ struct TransactionDetailView: View {
             let current = item?.categoryID ?? draft?.categoryID
             let kind = model.categories.first { $0.id == current }?.kind
             isCredit = item.map { $0.amount.minorUnits > 0 && $0.kind != .transfer } ?? (draft?.isExpense == false)
-            isRefund = isCredit && (kind ?? item.flatMap { model.review.side(of: $0) }) == .expense
-            expenseReduction = isCredit && kind == .expense ? item?.amount : nil
+            categoryKindPending = current != nil && kind == nil
+            let knownCredit = isCredit && !categoryKindPending
+            isRefund = knownCredit && (kind ?? item.flatMap { model.review.side(of: $0) }) == .expense
+            expenseReduction = knownCredit && kind == .expense ? item?.amount : nil
+            countsAsIncome = knownCredit && item != nil && kind != .expense
             options = item?.kind == .transfer ? [] : model.pickerCategories(
                 kind: isCredit ? nil : .expense, current: current
             )
@@ -160,7 +171,9 @@ struct TransactionDetailView: View {
                 } else {
                     Picker("Тип", selection: isExpense) {
                         Text("Расход").tag(true)
-                        if choice.isRefund {
+                        if choice.isCredit && choice.categoryKindPending {
+                            Text("Зачисление").tag(false)
+                        } else if choice.isRefund {
                             Text("Возврат").tag(false)
                         } else {
                             Text("Доход").tag(false)
@@ -204,7 +217,7 @@ struct TransactionDetailView: View {
             } footer: {
                 if let amount = choice.expenseReduction {
                     Text("Возврат уменьшает расходы на \(amount.reviewAmount). В доходах эта сумма не учитывается.")
-                } else if choice.isCredit, edited != nil {
+                } else if choice.countsAsIncome {
                     Text("Сейчас сумма входит в доходы. Чтобы учесть возврат, выбери категорию расхода.")
                 }
             }
@@ -291,8 +304,11 @@ struct TransactionDetailView: View {
         return LabeledContent("Категория") {
             Menu {
                 Button { draft.wrappedValue.selectCategory(nil) } label: {
-                    if selected == nil { Label("Без категории", systemImage: "checkmark") }
-                    else { Text("Без категории") }
+                    if selected == nil && !choice.categoryKindPending {
+                        Label("Без категории", systemImage: "checkmark")
+                    } else {
+                        Text("Без категории")
+                    }
                 }
                 if choice.isCredit {
                     Section("Доходы") { categoryRows(choice, draft: draft, kind: .income) }
@@ -303,7 +319,7 @@ struct TransactionDetailView: View {
             } label: {
                 if let selected {
                     Text(selected.category.displayName)
-                } else if current != nil && model.categories.isEmpty {
+                } else if choice.categoryKindPending {
                     ProgressView()
                 } else {
                     Text("Без категории")

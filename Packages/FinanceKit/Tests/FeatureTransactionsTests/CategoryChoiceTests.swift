@@ -102,6 +102,9 @@ extension TransactionsViewModelTests {
         #expect(saved.holdDecisionSource?.merchantRaw == (refund ? original.merchantRaw : nil))
         if refund {
             #expect(saved.categoryLocked == locked && saved.categoryEvidence == original.categoryEvidence)
+        } else {
+            #expect(!saved.categoryLocked && saved.categoryEvidence == nil)
+            #expect(UncategorizedReview.isPending(saved) && saved.canLinkAutomatically)
         }
     }
 
@@ -237,6 +240,92 @@ extension TransactionsViewModelTests {
         #expect(saved.amount == original.amount.negated && saved.categoryID == nil)
         #expect(saved.categoryEvidence == nil && saved.categoryLocked == explicit)
         #expect(UncategorizedReview.isPending(saved) == !explicit)
+    }
+
+    @Test("Отброшенный выбор не закрепляет пустую категорию при возврате к исходному знаку",
+          arguments: [false, true], [false, true])
+    func discardedChoiceAfterRoundTrip(credit: Bool, locked: Bool) async throws {
+        let account = try await cardAccount()
+        let salary = FinanceCategory.systemID(for: "salary")
+        let initial = credit ? salary : groceries
+        let replacement = credit ? gifts : salary
+        let catalog = try await GRDBCategoryRepository(database: database).categories()
+        #expect(model.categories.isEmpty)
+        for categories in [catalog, model.categories] {
+            var original = imported("LUNA", account: account, minor: credit ? 500 : -500,
+                                    categoryID: initial, locked: locked)
+            if !locked {
+                let rule = try #require(AlwaysRule.make(for: original, categoryID: initial, existing: []))
+                original = original.applying(rule.evidence(userConfirmed: false))
+            }
+            try await transactions.save([original])
+            var draft = TransactionDetailView.Draft(original)
+            draft.setExpense(credit, categories: categories)
+            draft.selectCategory(replacement)
+            draft.setExpense(!credit, categories: categories)
+            let edited = try #require(draft.applied(to: original))
+            if credit || !categories.isEmpty {
+                #expect(edited.categoryID == nil && !edited.categoryLocked)
+            }
+            // Последний выбор восстанавливается лишь там, где он совместим.
+            var back = draft
+            back.setExpense(credit, categories: categories)
+            let restored = try #require(back.applied(to: original))
+            #expect(restored.categoryID == replacement && restored.categoryLocked)
+
+            #expect(await model.save(edited, original: original) == nil)
+            let rows = try await transactions.transactions(TransactionQuery())
+            let saved = try #require(rows.first { $0.id == original.id })
+            #expect(saved.amount == original.amount && saved.kind == original.kind)
+            #expect(saved.categoryID == nil && saved.categoryEvidence == nil && !saved.categoryLocked)
+            #expect(UncategorizedReview.isPending(saved) && saved.canLinkAutomatically)
+
+            // Повторно открываем пустую категорию и на этот раз явно оставляем её пустой.
+            var next = TransactionDetailView.Draft(saved)
+            next.title = "Луна"
+            next.setExpense(credit, categories: categories)
+            next.selectCategory(nil)
+            next.setExpense(!credit, categories: categories)
+            #expect(next.title == "Луна")
+            let cleared = try #require(next.applied(to: saved))
+            #expect(await model.save(cleared, original: saved) == nil)
+            let after = try await transactions.transactions(TransactionQuery())
+            let protected = try #require(after.first { $0.id == saved.id })
+            #expect(protected.merchantNormalized == "Луна" && protected.merchantRaw == "LUNA")
+            #expect(protected.categoryID == nil && protected.categoryLocked)
+            #expect(!UncategorizedReview.isPending(protected) && !protected.canLinkAutomatically)
+        }
+        #expect(try await rules.rules().isEmpty)
+    }
+
+    @Test("До получения типа категории карточка не относит зачисление к доходам или расходам",
+          arguments: [false, true])
+    func creditBeforeCatalog(refund: Bool) async throws {
+        let account = try await cardAccount()
+        let id = refund ? groceries : FinanceCategory.systemID(for: "salary")
+        var item = imported(refund ? "LUNA" : "Возврат LUNA", account: account, minor: 500,
+                            categoryID: id, locked: true)
+        item.merchantNormalized = "Магазин Луна"
+        try await transactions.save([item])
+        let saved = try #require(try await transactions.transactions(TransactionQuery()).first)
+        var draft = TransactionDetailView.Draft(saved)
+        let pending = TransactionDetailView.CategoryChoice(draft.applied(to: saved), model: model, draft: draft)
+        #expect(pending.isCredit && pending.categoryKindPending)
+        #expect(!pending.isRefund && !pending.countsAsIncome)
+        #expect(pending.expenseReduction == nil)
+
+        draft.setExpense(true, categories: model.categories)
+        #expect(draft.title == "Магазин Луна")
+        draft.setExpense(false, categories: model.categories)
+        let edited = try #require(draft.applied(to: saved))
+        #expect(draft.title == "Магазин Луна" && edited == saved)
+        let observing = Task { await model.observe() }
+        defer { observing.cancel() }
+        try await waitUntil { !model.categories.isEmpty }
+        let ready = TransactionDetailView.CategoryChoice(edited, model: model, draft: draft)
+        #expect(!ready.categoryKindPending && ready.isRefund == refund)
+        #expect(ready.countsAsIncome == !refund)
+        #expect(ready.expenseReduction == (refund ? saved.amount : nil))
     }
 
     @Test("Явный доход вместо возврата не спорит с покупками, MCC по-прежнему проверяется",
@@ -486,13 +575,16 @@ extension TransactionsViewModelTests {
         let marked = imported("Возврат LUNA", account: account, minor: 500)
         let hint = TransactionDetailView.CategoryChoice(marked, model: model)
         #expect(hint.isRefund && hint.expenseReduction == nil)
+        #expect(!hint.categoryKindPending && hint.countsAsIncome)
         let purchase = TransactionDetailView.CategoryChoice(imported("LUNA", account: account), model: model)
         #expect(!purchase.isCredit && !purchase.isRefund && purchase.expenseReduction == nil)
+        #expect(!purchase.countsAsIncome)
         #expect(!purchase.options.isEmpty && purchase.options.allSatisfy { $0.category.kind == .expense })
         var transfer = marked
         transfer.kind = .transfer
         let excluded = TransactionDetailView.CategoryChoice(transfer, model: model)
         #expect(!excluded.isCredit && !excluded.isRefund && excluded.expenseReduction == nil && excluded.options.isEmpty)
+        #expect(!excluded.countsAsIncome)
     }
 
     @Test("Правка возврата без покупки до загрузки каталога не предлагает правило на все поступления")
