@@ -137,25 +137,66 @@ struct OpeningBalanceHistoryTests {
         #expect(try await opening(account, in: database) == account.openingBalance)
     }
 
-    @Test("Переименование и выписка без изменения остатка сохраняют владельца")
-    func unchangedBalance() async throws {
+    @Test("Полная запись счёта и выписка без изменения остатка сохраняют владельца и регистр кода",
+          arguments: [("BYN", false), ("bYn", false), ("byn", true)])
+    func unchangedBalance(code: String, duringImport: Bool) async throws {
         let database = try AppDatabase.inMemory()
         let accounts = GRDBAccountRepository(database: database)
         let imports = GRDBImportRepository(database: database)
         var account = card()
         let original = account.openingBalance
         try await accounts.save(account)
+        try await database.writer.write { db in
+            try db.execute(sql: "UPDATE accounts SET currencyCode = ?", arguments: [code])
+        }
         let first = batch(account, from: 10_000, to: 20_000)
         try await apply(first, to: account, in: database)
         account.name = "Зарплатная"
+        account.kind = .current
         account.openingBalance = Money(minorUnits: 20_000, currency: .byn)
-        try await accounts.save(account)
+        if !duringImport { try await accounts.save(account) }
         let other = ImportBatch(id: UUID(), accountID: account.id, bankName: "Банк", fileName: "test", transactionCount: 0)
-        try await imports.commitImport(batch: other, accounts: [], transactions: [], links: [])
+        try await imports.commitImport(batch: other, accounts: duringImport ? [account] : [], transactions: [], links: [])
+        let saved = try await database.writer.read { db in try AccountRecord.fetchOne(db) }
+        #expect(saved?.currencyCode == code)
+        #expect(saved?.name == account.name && saved?.kind == account.kind.rawValue)
         try await imports.rollback(first.id)
         #expect(try await opening(account, in: database) == original)
         try await imports.rollback(other.id)
         #expect(try await opening(account, in: database) == original)
+    }
+
+    @Test("Правка суммы, валюты или точности счёта из копии отменяет право партии менять остаток",
+          arguments: [Currency.byn, .usd, Currency(code: "BYN", minorUnitDigits: 3)])
+    func editedOpeningBalance(currency: Currency) async throws {
+        let database = try AppDatabase.inMemory()
+        let accounts = GRDBAccountRepository(database: database)
+        let account = card()
+        try await database.writer.write { db in
+            var record = AccountRecord(account)
+            record.currencyCode = "byn"
+            try record.insert(db)
+        }
+        let item = batch(account, from: 10_000, to: 20_000)
+        try await apply(item, to: account, in: database)
+        var current = try #require(try await accounts.observeAccounts().first { _ in true }?.first)
+        let manual = Money(minorUnits: currency == .byn ? 20_001 : 20_000, currency: currency)
+        if currency == .byn {
+            try await accounts.update(AccountEdit(original: current, name: current.name, kind: current.kind,
+                                                  balance: (current.openingBalance, manual)))
+        } else {
+            current.currency = currency
+            current.openingBalance = manual
+            try await accounts.save(current)
+        }
+        let (storedCode, owner) = try await database.writer.read { db in
+            (try String.fetchOne(db, sql: "SELECT currencyCode FROM accounts"),
+             try UUID.fetchOne(db, sql: "SELECT openingBalanceBatchID FROM accounts"))
+        }
+        #expect(storedCode == (currency == .usd ? "USD" : "byn"))
+        #expect(owner == nil)
+        try await GRDBImportRepository(database: database).rollback(item.id)
+        #expect(try await opening(account, in: database) == manual)
     }
 
     @Test("При переполнении остатка откат, прямая запись счёта и новая операция не меняют историю")

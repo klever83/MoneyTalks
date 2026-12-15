@@ -79,15 +79,180 @@ struct OverviewViewModelTests {
 
         try await waitUntil { model.currencies == [.byn, .usd] }
         #expect(model.currency == .byn)
-        #expect(model.totals.expense == Money(minorUnits: 1_000, currency: .byn))
+        #expect(model.totals?.expense == Money(minorUnits: 1_000, currency: .byn))
         #expect(!model.isMonthEmpty)
 
         model.selectedCurrency = .usd
         #expect(model.currency == .usd)
-        #expect(model.totals.expense == Money(minorUnits: 500, currency: .usd))
-        #expect(model.history.count == OverviewViewModel.historyLength)
+        #expect(model.totals?.expense == Money(minorUnits: 500, currency: .usd))
+        #expect(model.history?.count == OverviewViewModel.historyLength)
         #expect(model.missingRates.isEmpty)
         #expect(await requests.calls.isEmpty)
+    }
+
+    @Test("В истории один пункт на код, доли и сравнение учитывают разный масштаб месяцев")
+    func mixedPrecisionHistory() async throws {
+        model.mode = .perCurrency
+        model.month = Date(timeIntervalSince1970: 1_792_065_600)
+        let mills = Currency(code: "BYN", minorUnitDigits: 3)
+        let cash = Account(name: "Наличные", kind: .cash, currency: mills)
+        for item in [account, cash] { try await GRDBAccountRepository(database: database).save(item) }
+        let previous = try #require(Calendar.current.date(byAdding: .month, value: -1, to: model.month))
+        try await transactions.save([
+            FinanceTransaction(
+                accountID: cash.id, bookedAt: previous, amount: Money(minorUnits: -1_000, currency: mills),
+                merchantRaw: "Тест", source: .manual
+            ),
+        ])
+        try await spend(125, .byn, at: model.month)
+        let observing = Task { await model.observeSummaries() }
+        defer { observing.cancel() }
+        try await waitUntil { model.current != nil }
+        #expect(model.currencies.map(\.code) == ["BYN"])
+        #expect(model.expenseChange == 0.25)
+        #expect(model.breakdown?.total == Money(minorUnits: 125, currency: .byn))
+        #expect(model.history?.suffix(2).map(\.expense.decimalValue) == [1, 1.25])
+        #expect(await requests.calls.isEmpty)
+    }
+
+    @Test("Переполнение в разных категориях видно в одной валюте, возврат восстанавливает только итог")
+    func perCurrencyOverflow() async throws {
+        model.mode = .perCurrency
+        model.month = Date(timeIntervalSince1970: 1_792_065_600)
+        let cash = Account(name: "Наличные", kind: .cash, currency: .byn)
+        let usd = Account(name: "Карта USD", kind: .card, currency: .usd)
+        for item in [account, cash, usd] { try await GRDBAccountRepository(database: database).save(item) }
+        func entry(_ units: Int64, on item: Account, category: String? = nil) -> FinanceTransaction {
+            FinanceTransaction(
+                accountID: item.id, bookedAt: model.month,
+                amount: Money(minorUnits: units, currency: item.currency), merchantRaw: "Тест",
+                categoryID: category.map { FinanceCategory.systemID(for: $0) }, source: .manual
+            )
+        }
+        let extra = entry(-1, on: cash)
+        try await transactions.save([entry(-Int64.max, on: account, category: "groceries"), extra, entry(-300, on: usd)])
+        let observing = Task { await model.observeSummaries() }
+        defer { observing.cancel() }
+        try await waitUntil { model.isMonthOverflow }
+        #expect(model.currencies == [.byn, .usd] && !model.isMonthEmpty)
+        #expect(model.totals == nil && model.breakdown == nil && model.history == nil)
+        #expect(model.expenseChange == nil && model.errorMessage == nil)
+        model.selectedCurrency = .usd
+        #expect(!model.isMonthOverflow && model.totals?.expense.minorUnits == 300)
+        #expect(model.breakdown?.total.minorUnits == 300)
+        #expect(model.isMonthIncomplete && model.overflowCurrencies == [.byn])
+        #expect(model.unconvertedCurrencies.isEmpty && model.missingRates.isEmpty)
+        model.selectedCurrency = .byn
+
+        try await transactions.save([entry(1, on: cash, category: "transport")])
+        try await waitUntil { model.totals?.expense.minorUnits == .max }
+        #expect(model.breakdown == nil && !model.isMonthOverflow && !model.isMonthIncomplete)
+        #expect(model.history?.last?.expense.minorUnits == .max)
+        try await transactions.delete(extra.id)
+        try await waitUntil { model.breakdown?.total.minorUnits == .max }
+        #expect(model.totals?.expense.minorUnits == Int64.max - 1)
+        #expect(await requests.calls.isEmpty)
+    }
+
+    @Test("Неверный или пропущенный курс оставляет только помеченную часть сумм до исправления",
+          arguments: [nil, Decimal(0), Decimal(-1), Decimal.nan] as [Decimal?])
+    func incompleteConversion(invalid: Decimal?) async throws {
+        model.month = Date(timeIntervalSince1970: 1_792_065_600)
+        let usd = Account(name: "Карта USD", kind: .card, currency: .usd)
+        for item in [account, usd] { try await GRDBAccountRepository(database: database).save(item) }
+        let cache = GRDBExchangeRateRepository(database: database)
+        let key = ExchangeRateKey(currency: .usd, date: model.month)
+        if let invalid { try await cache.save([key: invalid]) }
+        try await spend(150, .byn, at: model.month)
+        try await transactions.save([
+            FinanceTransaction(
+                accountID: usd.id, bookedAt: model.month, amount: Money(minorUnits: -100, currency: .usd),
+                merchantRaw: "Тест", source: .manual
+            )
+        ])
+        let observing = Task { await model.observeSummaries() }
+        defer { observing.cancel() }
+        try await waitUntil { model.unconvertedCurrencies == [.usd] && !model.isLoadingRates }
+        #expect(model.isMonthIncomplete && !model.isMonthOverflow && model.missingRates == [key])
+        #expect(model.totals?.expense.minorUnits == 150 && model.breakdown?.total.minorUnits == 150)
+        #expect(await requests.calls == [[key]])
+
+        let prior = ExchangeRateKey(currency: .usd, date: model.month.addingTimeInterval(-86_400))
+        try await cache.save([prior: 2])
+        try await waitUntil { model.totals?.expense.minorUnits == 350 }
+        #expect(model.isMonthIncomplete && model.isApproximate && model.unconvertedCurrencies.isEmpty)
+        #expect(model.missingRates == [key] && model.overflowCurrencies.isEmpty)
+
+        try await cache.save([key: 3])
+        try await waitUntil { model.totals?.expense.minorUnits == 450 }
+        #expect(!model.isMonthIncomplete && model.missingRates.isEmpty)
+    }
+
+    @Test("Переполнение другой валюты в истории не скрывает выбранный месяц и снимается после правки")
+    func incompleteHistory() async throws {
+        model.mode = .perCurrency
+        model.month = Date(timeIntervalSince1970: 1_792_065_600)
+        let previous = try #require(Calendar.current.date(byAdding: .month, value: -1, to: model.month))
+        let card = Account(name: "Карта USD", kind: .card, currency: .usd)
+        let cash = Account(name: "Наличные", kind: .cash, currency: .usd)
+        for item in [account, card, cash] { try await GRDBAccountRepository(database: database).save(item) }
+        try await spend(100, .byn, at: previous)
+        try await spend(150, .byn, at: model.month)
+        let extra = FinanceTransaction(
+            accountID: cash.id, bookedAt: previous, amount: Money(minorUnits: -1, currency: .usd),
+            merchantRaw: "Тест", source: .manual
+        )
+        try await transactions.save([
+            extra, FinanceTransaction(
+                accountID: card.id, bookedAt: previous, amount: Money(minorUnits: -Int64.max, currency: .usd),
+                merchantRaw: "Тест", source: .manual
+            )
+        ])
+        let observing = Task { await model.observeSummaries() }
+        defer { observing.cancel() }
+        try await waitUntil { model.overflowHistory == [.usd] }
+        #expect(!model.isMonthIncomplete && model.previous?.isIncomplete == true)
+        #expect(model.totals?.expense.minorUnits == 150 && model.expenseChange == nil)
+        #expect(!model.hasHistoryOverflow && model.history?.count == OverviewViewModel.historyLength)
+        model.selectedCurrency = .usd
+        #expect(model.hasHistoryOverflow && model.history == nil)
+        model.selectedCurrency = .byn
+
+        try await transactions.delete(extra.id)
+        try await waitUntil { model.expenseChange == 0.5 }
+        #expect(model.overflowHistory.isEmpty && model.previous?.isIncomplete == false)
+    }
+
+    @Test("Курс прошлой даты восстанавливает график и сравнение без смены месяца")
+    func historyOverflow() async throws {
+        model.mode = .converted(to: .byn)
+        model.month = Date(timeIntervalSince1970: 1_792_065_600)
+        let previous = try #require(Calendar.current.date(byAdding: .month, value: -1, to: model.month))
+        let usd = Account(name: "Карта USD", kind: .card, currency: .usd)
+        for item in [account, usd] { try await GRDBAccountRepository(database: database).save(item) }
+        try await spend(150, .byn, at: model.month)
+        try await transactions.save([
+            FinanceTransaction(
+                accountID: usd.id, bookedAt: previous, amount: Money(minorUnits: -100, currency: .usd),
+                merchantRaw: "Тест", source: .manual
+            )
+        ])
+        let key = ExchangeRateKey(currency: .usd, date: previous)
+        let approximate = ExchangeRateKey(currency: .usd, date: model.month)
+        try await GRDBExchangeRateRepository(database: database).save([approximate: Decimal(Int64.max)])
+        let observing = Task { await model.observeSummaries() }
+        defer { observing.cancel() }
+        try await waitUntil { model.previous?.overflowCurrencies == [.byn] && !model.isLoadingRates }
+        #expect(model.hasHistoryOverflow && model.expenseChange == nil && model.history == nil)
+        #expect(!model.isMonthOverflow && model.totals?.expense.minorUnits == 150)
+        #expect(model.isApproximate && model.missingRates == [key])
+        #expect(await requests.calls == [[key]])
+
+        await requests.respond(with: [key: 1])
+        model.retryMissingRates()
+        try await waitUntil { model.history?.count == OverviewViewModel.historyLength }
+        #expect(!model.hasHistoryOverflow && model.expenseChange == 0.5)
+        #expect(!model.isApproximate && model.missingRates.isEmpty && model.errorMessage == nil)
     }
 
     @Test("Курсы для выбранного месяца и остальных месяцев графика указываются отдельно")
@@ -118,15 +283,15 @@ struct OverviewViewModelTests {
         try await waitUntil { model.unconvertedCurrencies == [.usd] && !model.isLoadingRates }
         #expect(model.currencies == [.byn])
         #expect(model.isMonthIncomplete && !model.isMonthEmpty)
-        #expect(model.slices.isEmpty)
-        #expect(model.totals.expense.minorUnits == 0)
+        #expect(model.breakdown == nil)
+        #expect(model.totals == nil)
         let key = ExchangeRateKey(currency: .usd, date: day)
         #expect(await requests.calls == [[key]])
 
         // Новые итоги без курса не запрашивают его снова.
         try await spend(1_000, .byn, at: day)
-        try await waitUntil { model.totals.expense.minorUnits == 1_000 }
-        #expect(model.isMonthIncomplete && model.slicesTotal.minorUnits == 1_000)
+        try await waitUntil { model.totals?.expense.minorUnits == 1_000 }
+        #expect(model.isMonthIncomplete && model.breakdown?.total.minorUnits == 1_000)
         #expect(await requests.calls == [[key]])
 
         await requests.respond(with: [key: 3.2])
@@ -134,8 +299,8 @@ struct OverviewViewModelTests {
         #expect(model.isLoadingRates)
         model.retryMissingRates()
         try await waitUntil { model.missingRates.isEmpty }
-        #expect(model.totals.expense == Money(minorUnits: 2_600, currency: .byn))
-        #expect(model.slicesTotal == model.totals.expense)
+        #expect(model.totals?.expense == Money(minorUnits: 2_600, currency: .byn))
+        #expect(model.breakdown?.total == model.totals?.expense)
         #expect(!model.isMonthIncomplete && !model.isApproximate)
         #expect(await requests.calls == [[key], [key]])
     }
@@ -158,7 +323,7 @@ struct OverviewViewModelTests {
         defer { observing.cancel() }
 
         try await waitUntil { model.unconvertedCurrencies == [.eur] && !model.isLoadingRates }
-        #expect(model.slicesTotal.minorUnits == 1_800)
+        #expect(model.breakdown?.total.minorUnits == 1_800)
         #expect(model.isApproximate && model.expenseChange == nil)
         #expect(await requests.calls == [[usd, eur, rub, priorUSD]])
 
@@ -166,12 +331,12 @@ struct OverviewViewModelTests {
         model.retryMissingRates()
         try await waitUntil { model.missingRates == [priorUSD] && !model.isLoadingRates }
         #expect(!model.isMonthIncomplete && model.isApproximate)
-        #expect(model.slicesTotal.minorUnits == 2_600)
+        #expect(model.breakdown?.total.minorUnits == 2_600)
 
         await requests.respond(with: [priorUSD: 3.1])
         model.retryMissingRates()
         try await waitUntil { model.missingRates.isEmpty }
-        #expect(model.previous?.incomeExpense(in: .byn).expense.minorUnits == 310)
+        #expect(model.previous?.incomeExpense(in: .byn)?.expense.minorUnits == 310)
         #expect(!model.isApproximate)
         #expect(await requests.calls == [[usd, eur, rub, priorUSD], [eur, priorUSD], [priorUSD]])
     }
@@ -199,7 +364,7 @@ struct OverviewViewModelTests {
         model.mode = .converted(to: base)
         let converted = Task { await model.observeSummaries() }
         defer { converted.cancel() }
-        try await waitUntil { model.totals.expense == Money(minorUnits: expected, currency: base) }
+        try await waitUntil { model.totals?.expense == Money(minorUnits: expected, currency: base) }
         #expect(await requests.calls == [[key], [key]])
     }
 
@@ -216,10 +381,10 @@ struct OverviewViewModelTests {
         await requests.respond(with: [key: 3.5])
         let observing = Task { await model.observeSummaries() }
         defer { observing.cancel() }
-        try await waitUntil { model.slicesTotal.minorUnits == 350 }
+        try await waitUntil { model.breakdown?.total.minorUnits == 350 }
         await requests.respond(with: [key: 3.6])
         try await backup.restoreBackup(from: file)
-        try await waitUntil { model.slicesTotal.minorUnits == 360 }
+        try await waitUntil { model.breakdown?.total.minorUnits == 360 }
         #expect(await requests.calls == [[key], [key]])
     }
 
@@ -229,7 +394,7 @@ struct OverviewViewModelTests {
         defer { observing.cancel() }
         try await waitUntil { model.summaries.count == OverviewViewModel.historyLength }
         #expect(model.isMonthEmpty)
-        #expect(model.slices.isEmpty)
+        #expect(model.breakdown?.slices.isEmpty == true)
         #expect(model.expenseChange == nil)
 
         #expect(model.isCurrentMonth)
@@ -254,8 +419,8 @@ struct OverviewViewModelTests {
         model.shiftMonth(by: -1)
         let previous = Task { await model.observeSummaries() }
         defer { previous.cancel() }
-        try await waitUntil { model.totals.expense.minorUnits == 700 }
+        try await waitUntil { model.totals?.expense.minorUnits == 700 }
         #expect(!model.isMonthEmpty)
-        #expect(model.history.last?.expense.minorUnits == 700)
+        #expect(model.history?.last?.expense.minorUnits == 700)
     }
 }
