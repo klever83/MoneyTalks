@@ -100,10 +100,7 @@ public enum UncategorizedReview {
                     id = .choice(key, side, CategoryRule.Context(transaction))
                     conflicts[id] = conflict
                 } else if case .single = id {
-                    let description = RuleMerchantDescription(transaction)
-                    let key = description.transaction.ruleMerchantKey
-                    if !description.isSeparateFee, !key.isEmpty,
-                       !RuleMerchantKey.isChannel(key, raw: description.transaction.merchantRaw) {
+                    if !RuleMerchantDescription(transaction).identity().scopedKey.isEmpty {
                         conflicts[id] = MerchantConflict(.weakKey, [])
                     }
                 }

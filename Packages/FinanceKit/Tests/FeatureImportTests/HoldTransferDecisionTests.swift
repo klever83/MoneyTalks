@@ -2,11 +2,140 @@ import Categorization
 import Domain
 @testable import FeatureImport
 import Foundation
-import Persistence
+@testable import Persistence
 import StatementImport
 import Testing
 
 extension ImportModelTests {
+    @Test("Проведение без кода сохраняет ограничение MCC холда, повтор остаётся дублем",
+          arguments: [false, true])
+    func postedWithoutCode(answered: Bool) async throws {
+        let rules = GRDBCategoryRuleRepository(database: database)
+        let engine = RuleBasedTransactionCategorizer(repository: rules)
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        let pending = ParsedRow(bookedAt: Self.day, amount: Money(minorUnits: -700, currency: .byn),
+                                description: "LUNA", mcc: 5812, isPending: true)
+        let first = makeModel(FakeParser(rows: [pending]),
+                              categorizer: RuleBasedTransactionCategorizer(repository: rules, builtIn: []))
+        await first.open(try file("hold.csv", "Холд"))
+        await first.confirm()
+        try #require(first.phase == .done(imported: 1))
+        let holds = try await transactions.transactions(TransactionQuery())
+        let hold = try #require(holds.first)
+        let group = try #require(UncategorizedReview.groups(holds).first)
+        let answer = UncategorizedReview.assign(group, to: gifts, always: answered, rules: [])
+        try await transactions.saveReview(answer.updated, replacing: holds, rule: answer.rule)
+        if let rule = answer.rule { try await rules.delete(rule.id) }
+        let old = CategoryRule(conditions: [.merchantKey("luna")], categoryID: gifts, origin: .user)
+        try await rules.save(old)
+        let target = FinanceTransaction(accountID: Account.ID(), bookedAt: Self.day, amount: pending.amount,
+                                        merchantRaw: "LUNA", source: .imported)
+        #expect(try await engine.categorize([target]) == [target])
+
+        var posted = pending
+        posted.isPending = false
+        posted.mcc = nil
+        let fingerprint = ImportDeduplicator.fingerprint(for: posted, accountID: hold.accountID, occurrence: 0)
+        let model = makeModel(FakeParser(rows: [posted]))
+        let observing = Task { await model.observeAccounts() }
+        defer { observing.cancel() }
+        try await waitUntil { model.accounts.count == 1 }
+        let url = try file("posted.csv", "Проведение без кода")
+        await model.open(url)
+        let plan = try #require(model.plan)
+        let preview = try #require(plan.newTransactions.first)
+        #expect(plan.replacedHoldByTransactionID[preview.id]?.id == hold.id)
+        #expect(preview.mcc == nil && preview.fingerprint == fingerprint)
+        #expect(preview.categoryID == gifts && preview.categoryLocked == !answered)
+        #expect(try await engine.categorizeHistory([preview, target]) == [preview, target])
+        await model.confirm()
+        try #require(model.phase == .done(imported: 1))
+        let saved = try await transactions.transactions(TransactionQuery())
+        try #require(saved.count == 1)
+        let row = saved[0]
+        #expect(row.mcc == nil && row.fingerprint == fingerprint && !row.isPending)
+        #expect(row.categoryID == gifts && row.categoryEvidence == answer.updated.first?.categoryEvidence)
+        #expect(try await engine.categorize([target]) == [target])
+        #expect(try await engine.categorizeHistory(saved + [target]) == saved + [target])
+        let question = try #require(UncategorizedReview.groups(saved + [target], rules: [old]).first)
+        #expect(question.conflict?.reason == .mcc && question.conflict?.conflictingMCC == 5812)
+        #expect(AlwaysRule.affected(by: old, in: saved + [target]).isEmpty)
+        var edited = row
+        edited.note = "Подарок"
+        try await transactions.save([edited])
+        #expect(try await engine.categorize([target]) == [target])
+        let backup = folder.appendingPathComponent("решение.sqlite")
+        try database.exportBackup(to: backup)
+        let copy = try AppDatabase.inMemory()
+        try copy.restoreBackup(from: backup)
+        let restoredRules = GRDBCategoryRuleRepository(database: copy)
+        let copyEngine = RuleBasedTransactionCategorizer(repository: restoredRules)
+        let copyRows = try await GRDBTransactionRepository(database: copy).transactions(TransactionQuery())
+        let copyRow = try #require(copyRows.first)
+        #expect(copyRow.mcc == nil && copyRow.confirmedHoldMCC == 5812 && copyRow.note == edited.note)
+        #expect(copyRow.categoryEvidence == row.categoryEvidence && copyRow.categoryLocked == row.categoryLocked)
+        #expect(try await copyEngine.categorize([target]) == [target])
+        #expect(try await copyEngine.categorizeHistory(copyRows + [target]) == copyRows + [target])
+        // Повтор на том же счёте подтверждаем по реальному коду проведения.
+        // За пределами этого счёта известный код холда всё ещё ограничивает перенос.
+        var local = target
+        local.accountID = copyRow.accountID
+        let current = try #require(AlwaysRule.make(for: copyRow, categoryID: gifts, existing: [old]))
+        #expect(current.confirmation?.contexts == [CategoryRule.Context(local)])
+        let next = RuleCategorizer(rules: [current]).apply(to: [copyRow, local, target])
+        #expect(next.map(\.categoryID) == [gifts, gifts, nil])
+        var corrected = copyRow
+        corrected.categoryID = FinanceCategory.systemID(for: "groceries")
+        corrected.categoryLocked = true
+        let copyTransactions = GRDBTransactionRepository(database: copy)
+        try await copyTransactions.save([corrected])
+        let changed = try #require(try await copyTransactions.transactions(TransactionQuery()).first)
+        #expect(changed.categoryID == corrected.categoryID && changed.categoryEvidence == nil)
+        #expect(changed.mcc == nil && changed.confirmedHoldMCC == 5812)
+        await model.open(url)
+        #expect(model.phase == .preview && model.plan?.duplicates == 1 && model.plan?.newTransactions.isEmpty == true)
+
+        try await GRDBImportRepository(database: database).rollback(plan.batchID)
+        let restored = try await transactions.transactions(TransactionQuery())
+        #expect(restored.count == 1 && restored.first?.id == hold.id && restored.first?.mcc == 5812)
+        #expect(try await engine.categorize([target]) == [target])
+        await model.open(url)
+        await model.confirm()
+        try #require(model.phase == .done(imported: 1))
+        let repeated = try #require(try await transactions.transactions(TransactionQuery()).first)
+        #expect(repeated.fingerprint == fingerprint && repeated.mcc == nil)
+        #expect(try await engine.categorize([target]) == [target])
+        try await transactions.delete(repeated.id)
+        #expect(try await engine.categorize([target]).first?.categoryID == gifts)
+        #expect(try await rules.rules() == [old])
+    }
+
+    @Test("Автоназначение на холде не даёт проведению ни подтверждения, ни ограничения MCC")
+    func automaticHoldWithoutCode() async throws {
+        let pending = ParsedRow(bookedAt: Self.day, amount: Money(minorUnits: -700, currency: .byn),
+                                description: "LUNA", mcc: 5812, isPending: true)
+        let first = makeModel(FakeParser(rows: [pending]))
+        await first.open(try file("hold.csv", "Холд"))
+        await first.confirm()
+        try #require(first.phase == .done(imported: 1))
+        let hold = try #require(try await transactions.transactions(TransactionQuery()).first)
+        try #require(hold.categoryEvidence?.userConfirmed == false)
+        var posted = pending
+        posted.isPending = false
+        posted.mcc = nil
+        let second = makeModel(FakeParser(rows: [posted]))
+        let observing = Task { await second.observeAccounts() }
+        defer { observing.cancel() }
+        try await waitUntil { second.accounts.count == 1 }
+        await second.open(try file("posted.csv", "Проведение"))
+        try #require(second.plan?.replacedHolds.first?.id == hold.id)
+        await second.confirm()
+        try #require(second.phase == .done(imported: 1))
+        let row = try #require(try await transactions.transactions(TransactionQuery()).first)
+        #expect(!row.isPending && row.categoryID == nil && row.categoryEvidence == nil)
+        #expect(row.mcc == nil && row.confirmedHoldMCC == nil)
+    }
+
     @Test("При проведении и откате только выбранный повтор LUNA сохраняет ответ анкеты",
           arguments: [nil, 5812, 6010, 6011, 9999] as [Int?], [false, true])
     func postedMerchantDecision(code: Int?, removeRule: Bool) async throws {

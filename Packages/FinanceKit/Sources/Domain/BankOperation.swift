@@ -7,18 +7,22 @@ package extension FinanceTransaction {
         return merchantRaw.contains(/(?i)\b(?:возврат|refund)\b/) ? .expense : .income
     }
 
-    /// «Возврат» уже исключён нормализатором. Убираем и составную пометку банка,
-    /// не меняя нормализацию сохранённых ключей и отпечатков операций.
-    var ruleMerchantKey: String {
+    /// Запрет из исходного описания сохраняется после отделения заголовка.
+    /// Разделители разбираем только для проверки признаков перевода, без
+    /// изменения имени продавца, сохранённого описания и отпечатка.
+    var allowsMerchantKey: Bool {
         guard kind != .transfer, transferPairID == nil, deletedAt == nil, !amount.isZero,
               !BankOperation.isFee(merchantRaw), !BankOperation.isCashOperation(self),
-              !OwnTransfers.matches(self), !TransferWords.appear(in: merchantRaw) else { return "" }
-        // У некоторых банков вместо названия места остаётся только вид услуги.
-        if merchantRaw.contains(/(?i)\b(?:р2р|person to person|между счетами физических лиц|услуг банка|единого вознаграждения)\b/) {
-            return ""
+              !OwnTransfers.matches(self) else { return false }
+        let text = merchantRaw.split { $0.isWhitespace || "-–—/:_,*".contains($0) }.joined(separator: " ")
+        guard !TransferWords.appear(in: text) else { return false }
+        if text != merchantRaw {
+            var compact = self
+            compact.merchantRaw = text
+            guard !OwnTransfers.matches(compact) else { return false }
         }
-        guard !amount.isNegative else { return MerchantNormalizer.key(merchantRaw) }
-        return MerchantNormalizer.key(Self.withoutRefundMarker(merchantRaw))
+        // У некоторых банков вместо названия места остаётся только вид услуги.
+        return !text.contains(/(?i)\b(?:р2р|person to person|между счетами физических лиц|услуг банка|единого вознаграждения)\b/)
     }
 
     /// Одни и те же пометки допустимы рядом с местом операции и с именем продавца.

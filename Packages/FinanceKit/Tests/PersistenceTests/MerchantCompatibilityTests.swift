@@ -6,6 +6,42 @@ import GRDB
 import Testing
 
 extension CategoryEvidenceTests {
+    @Test("Заголовок не снимает признак перевода при импорте и повторной раскладке",
+          arguments: [false, true], [false, true])
+    func transferInPaymentHeader(scoped: Bool, reverse: Bool) async throws {
+        let db = try AppDatabase.inMemory()
+        let other = Account(name: "Другой банк", kind: .card, currency: .byn, bankID: "test.b")
+        var saved = purchase("LUNA", category: gifts, locked: true)
+        saved.mcc = 5812
+        saved.accountID = reverse ? other.id : card.id
+        let rule = CategoryRule(conditions: scoped ? [.merchantKey("luna"), .merchantSide(.expense)] : [.merchantKey("luna")],
+                                categoryID: gifts, origin: .user)
+        try await GRDBImportRepository(database: db).commitImport(accounts: [card, other], transactions: [saved], links: [])
+        let rules = GRDBCategoryRuleRepository(database: db)
+        try await rules.save(rule)
+        let engine = RuleBasedTransactionCategorizer(repository: rules)
+        var target = purchase("CARD PAYMENT FROM LUNA")
+        target.accountID = reverse ? card.id : other.id
+        let imported = try await engine.categorize([target])
+        let recalculated = try await engine.categorizeHistory([saved, target])
+        #expect(imported.first?.categoryID == nil)
+        #expect(recalculated.last?.categoryID == nil)
+        #expect(imported.first == recalculated.last)
+        #expect(!rule.matches(target) && !CategoryRule.Condition.merchantKey("luna").matches(target))
+        #expect(AlwaysRule.make(for: target, categoryID: gifts, existing: []) == nil)
+        #expect(AlwaysRule.affected(by: rule, in: [target]).isEmpty)
+        let group = try #require(UncategorizedReview.groups([target], rules: [rule]).first)
+        #expect(!group.canCreateRule && group.conflict == nil)
+        // Код самой строки остаётся независимым источником категории.
+        for code in [5812, 5411] {
+            target.mcc = code
+            let withCode = try await engine.categorize([target])
+            let history = try await engine.categorizeHistory([saved, target])
+            #expect(withCode.first == history.last && withCode.first?.categoryEvidence?.reason == .mcc)
+            #expect(withCode.first?.categoryEvidence?.ruleID != rule.id)
+        }
+    }
+
     @Test("Старое правило v5 для карточной покупки не переходит на банковский бренд",
           arguments: [false, true], [false, true])
     func oldCardPrefixKey(isRefund: Bool, removeOriginal: Bool) async throws {
@@ -76,7 +112,9 @@ extension CategoryEvidenceTests {
 
     @Test("Общая пометка возврата из восстановленного правила не объединяет продавцов без истории",
           arguments: [("Возврат покупки Retail BLR MINSK", "покупки"), ("REFUND Retail KAZ ALMATY", "refund"),
-                      ("REFUND Retail GEO TBILISI BANK CARD PAYMENT", "refund")],
+                      ("REFUND Retail GEO TBILISI BANK CARD PAYMENT", "refund"),
+                      ("REFUND BANK CARD PAYMENT KAZ ALMATY", "refund"),
+                      ("Возврат покупки CARD PAYMENT POL,WARSZAWA", "покупки")],
           [false, true])
     func restoredRefundMarker(value: (String, String), reverse: Bool) async throws {
         let (prefix, key) = value

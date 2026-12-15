@@ -65,6 +65,33 @@ public enum MerchantNormalizer {
         withoutPlace(tokens(raw), paymentFollows: true).allSatisfy { isServiceToken($0.text) }
     }
 
+    /// После подтверждённого заголовка код страны может стать первым словом.
+    /// Убираем место только в служебной части строки. Сохраняем исходную
+    /// пунктуацию имени, включая многоточие, и не меняем ключи обычных названий
+    /// вроде `USA NAILS` вне заголовка.
+    static func withoutPaymentPlace(_ raw: String) -> String {
+        let parts = tokens(raw)
+        guard let country = parts.firstIndex(where: { countryCodes.contains($0.text) }) else { return raw }
+        let words = raw.split(whereSeparator: \.isWhitespace)
+        let start = parts[country].word
+        guard country == 0 || parts[country - 1].word != start else { return raw }
+        let before = words[..<start].joined(separator: " ")
+        guard tokens(FinanceTransaction.withoutRefundMarker(before)).allSatisfy({ isServiceToken($0.text) }) else {
+            return raw
+        }
+        let city = parts.dropFirst(country + 1).first?.word ?? start
+        return (words[..<start] + words.dropFirst(city + 1)).joined(separator: " ")
+    }
+
+    /// Без заголовка начальный код страны может быть частью бренда. Хвост
+    /// пригоден только для запрета обучения на канале, не для создания правила.
+    static func possibleChannelAfterPlace(_ raw: String) -> String? {
+        let first = raw.drop(while: \.isWhitespace).prefix { $0.isLetter || $0.isNumber }
+        guard first.count == 3, countryCodes.contains(first.uppercased()) else { return nil }
+        let tail = withoutPaymentPlace(raw)
+        return tail.isEmpty || tail == raw ? nil : tail
+    }
+
     /// Сохранённый ключ без служебных слов текущей версии, без разбора места: для миграций,
     /// когда операций с этим ключом не осталось. Полный `key` на ключе не идемпотентен:
     /// в `super tur` он принял бы `TUR` за код страны.
@@ -108,7 +135,7 @@ public enum MerchantNormalizer {
             return Array(tokens[index...])
         }
         let isCountry = { (token: Token) in countryCodes.contains(token.text) }
-        guard let first = tokens.firstIndex(where: isCountry), first > 0 else { return tokens }
+        guard let first = tokens.firstIndex(where: isCountry), first > 0 || paymentFollows else { return tokens }
         let before = tokens[..<first]
         if before.contains(where: { !isServiceToken($0.text) }) {
             let last = tokens.lastIndex(where: isCountry) ?? first

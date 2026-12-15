@@ -28,7 +28,8 @@ public enum HoldMatcher {
         /// Переносит решения только на сопоставленное проведение. У холда перевод
         /// без пары и отказ от него всегда явные. Ответ анкеты остаётся со своим
         /// снимком даже после удаления правила. Автоназначения проверятся заново
-        /// с учётом MCC проведения.
+        /// с учётом MCC проведения. Если банк не повторил код, он остаётся
+        /// только в ограничениях личного решения, без подмены данных выписки.
         func applyDecisions(to posted: inout FinanceTransaction) {
             guard let hold = replaced[posted.id] else { return }
             posted.note = hold.note
@@ -41,6 +42,7 @@ public enum HoldMatcher {
             } else if let evidence = hold.categoryEvidence, evidence.userConfirmed == true {
                 posted = posted.applying(evidence)
             }
+            if hold.hasUserCategoryDecision { posted.retainHoldMCC(hold.mcc) }
         }
     }
 
@@ -48,11 +50,8 @@ public enum HoldMatcher {
     /// Для перевода и снятия наличных ключ обучения пуст. Если ключ уже вычислен,
     /// передаём именно результат MerchantNormalizer.key для исходного описания.
     static func isChannel(_ item: FinanceTransaction, key: String? = nil) -> Bool {
-        let key = key ?? MerchantNormalizer.key(item.merchantRaw)
-        if MerchantNormalizer.channelKeys.contains(key) { return true }
-        let raw = RuleMerchantDescription(item).transaction.merchantRaw
-        let name = raw == item.merchantRaw ? key : MerchantNormalizer.key(raw)
-        return RuleMerchantKey.isChannel(name, raw: raw)
+        if case .channel = RuleMerchantDescription(item).identity(originalKey: key) { return true }
+        return false
     }
 
     /// Проверяет счёт, знак, сумму в валюте счёта или покупки, дату в пределах окна

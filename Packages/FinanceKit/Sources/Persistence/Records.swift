@@ -142,10 +142,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
         merchantNormalized = transaction.merchantNormalized
         mcc = transaction.mcc
         categoryID = transaction.categoryID?.rawValue
-        categoryEvidence = transaction.categoryEvidence.flatMap { evidence in
-            let encoder = Self.databaseJSONEncoder(for: "categoryEvidence")
-            return (try? encoder.encode(evidence)).map { String(decoding: $0, as: UTF8.self) }
-        }
+        categoryEvidence = Self.encodeDecision(transaction)
         categoryLocked = transaction.categoryLocked
         kind = transaction.kind.rawValue
         transferPairID = transaction.transferPairID
@@ -158,6 +155,44 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
         createdAt = transaction.createdAt
         updatedAt = transaction.updatedAt
         deletedAt = transaction.deletedAt
+    }
+
+    /// Расширяем снимок только для подтверждённого холда, если проведение пришло
+    /// без кода. Разовое закрепление может не иметь основания автоматического выбора.
+    private struct HoldDecision: Codable {
+        let categoryID: FinanceCategory.ID
+        let holdMCC: Int
+        let evidence: CategoryEvidence?
+    }
+
+    private static func encodeDecision(_ item: FinanceTransaction) -> String? {
+        func json<T: Encodable>(_ value: T) -> String? {
+            let encoder = databaseJSONEncoder(for: "categoryEvidence")
+            return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) }
+        }
+        if let code = item.confirmedHoldMCC, let category = item.categoryID, item.hasUserCategoryDecision {
+            return json(HoldDecision(categoryID: category, holdMCC: code, evidence: item.categoryEvidence))
+        }
+        return item.categoryEvidence.flatMap(json)
+    }
+
+    /// Триггер v16 очищает снимок при UPDATE полей закрепления, даже если
+    /// значения те же. При правке заметки и повторе после отката обновляем
+    /// только изменённые поля. При новом закреплении записываем снимок после
+    /// срабатывания триггера в той же транзакции.
+    func saveDecision(in db: Database) throws {
+        guard categoryLocked, let categoryEvidence, let old = try Self.fetchOne(db, key: id) else {
+            try save(db)
+            return
+        }
+        if old.categoryLocked, old.categoryID == categoryID, old.kind == kind {
+            try updateChanges(db, from: old)
+        } else {
+            var changed = self
+            changed.categoryEvidence = nil
+            try changed.updateChanges(db, from: old)
+            try Self.filter(key: id).updateAll(db, Column("categoryEvidence").set(to: categoryEvidence))
+        }
     }
 
     var domain: FinanceTransaction {
@@ -195,10 +230,21 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
         )
         // Дополнительные сведения из повреждённой или незнакомой копии не должны
         // мешать чтению самой операции и её категории.
-        guard let categoryEvidence,
-              let evidence = try? JSONDecoder().decode(CategoryEvidence.self, from: Data(categoryEvidence.utf8)),
-              evidence.categoryID.rawValue == categoryID else { return transaction }
-        return transaction.applying(evidence)
+        guard let categoryEvidence else { return transaction }
+        let data = Data(categoryEvidence.utf8)
+        let decoder = JSONDecoder()
+        if let evidence = try? decoder.decode(CategoryEvidence.self, from: data),
+           evidence.categoryID.rawValue == categoryID {
+            return transaction.applying(evidence)
+        }
+        guard let decision = try? decoder.decode(HoldDecision.self, from: data),
+              decision.categoryID.rawValue == categoryID else { return transaction }
+        var posted = transaction
+        if let evidence = decision.evidence, evidence.categoryID == decision.categoryID {
+            posted = posted.applying(evidence)
+        }
+        posted.retainHoldMCC(decision.holdMCC)
+        return posted
     }
 }
 

@@ -190,7 +190,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
             }
             if let rule { try saveCategoryRule(rule, at: now, in: db) }
             for record in records {
-                try record.save(db)
+                try record.saveDecision(in: db)
             }
         }
     }
@@ -521,7 +521,7 @@ public struct GRDBImportRepository: ImportRepository {
                 try balanceBatch.applyOpeningBalance(from: accountRecords, in: db)
             }
             for record in transactionRecords {
-                try record.save(db)
+                try record.saveDecision(in: db)
             }
             for link in links {
                 if let batch {

@@ -45,8 +45,7 @@ public enum QuickReview {
             }
         var byKey: [String: [FinanceTransaction]] = [:]
         for item in pending {
-            let description = RuleMerchantDescription(item)
-            if !description.isSeparateFee, let key = AlwaysRule.channelKey(for: description.transaction.merchantRaw) {
+            if case .channel(let key?) = RuleMerchantDescription(item).identity() {
                 byKey[key, default: []].append(item)
             }
         }
@@ -180,7 +179,7 @@ public enum QuickReview {
                             }
                         }
                     }
-                    guard let code = item.mcc else { continue }
+                    guard let code = item.historyMCC else { continue }
                     if let id = BuiltInRules.category(forMCC: code) { categories.insert(id) }
                     else { unknownCode = code }
                 }
@@ -188,7 +187,7 @@ public enum QuickReview {
                     return MerchantConflict(.categories, categories.sorted { $0.rawValue < $1.rawValue })
                 }
                 // Неизвестный MCC совместим лишь с самим собой, даже в группе со строкой без кода.
-                if let unknownCode, items.contains(where: { $0.mcc != unknownCode }) {
+                if let unknownCode, items.contains(where: { $0.historyMCC != unknownCode }) {
                     return MerchantConflict(.mcc, [])
                 }
                 // По тем же счетам можно заменить правило, по части — уточнить.
