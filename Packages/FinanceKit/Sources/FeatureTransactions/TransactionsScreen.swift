@@ -50,8 +50,8 @@ final class TransactionsViewModel {
         pickerCategories(kind: isExpense ? .expense : .income)
     }
 
-    /// Для спорного зачисления доступны обе стороны. Текущая категория остаётся
-    /// в списке даже после скрытия, пока пользователь сам её не поменяет.
+    /// Без ограничения стороны доступны доходы и возвраты. Скрытая категория
+    /// остаётся только при текущем выборе, пока пользователь его не поменяет.
     func pickerCategories(
         kind: FinanceCategory.Kind?, current: FinanceCategory.ID? = nil
     ) -> [(category: FinanceCategory, depth: Int)] {
@@ -130,8 +130,9 @@ final class TransactionsViewModel {
         accounts.first { $0.id == transaction.accountID }
     }
 
-    /// Сохраняет правку операции. Ручная смена категории закрепляет её (`categoryLocked`),
-    /// и тогда возвращается предложение «всегда так» для мерчанта.
+    /// Ручная смена категории закрепляет её за операцией. «Всегда так» предлагаем
+    /// только при независимом совпадении стороны по выписке и по категории.
+    /// Без признаков возврата в выписке расходная категория действует только на эту операцию.
     func save(_ edited: FinanceTransaction, original: FinanceTransaction) async -> AlwaysOffer? {
         var edited = edited
         let categoryChanged = edited.categoryID != original.categoryID
@@ -148,12 +149,16 @@ final class TransactionsViewModel {
         do {
             guard categoryChanged, let categoryID = edited.categoryID,
                   let key = AlwaysRule.merchantKey(for: edited) else { return nil }
-            let rules = try await ruleRepository.rules()
+            // Подписка на каталог может ещё не доставить категорию или её скрытие.
+            let catalog = try await categoryRepository.categories()
+            guard let category = FinanceCategory.visible(catalog).first(where: { $0.id == categoryID }) else { return nil }
             let all = try await transactionRepository.transactions(TransactionQuery())
-            let category = categories.first { $0.id == categoryID }
-            guard let side = MerchantSides(all).side(of: edited),
-                  category == nil || category?.kind == side,
-                  let rule = AlwaysRule.make(for: [edited], side: side, categoryID: categoryID, existing: rules) else { return nil }
+            guard let side = MerchantSides(all).side(of: edited), category.kind == side else { return nil }
+            let rules = try await ruleRepository.rules()
+            guard let rule = AlwaysRule.make(
+                for: [edited], side: side, categoryID: categoryID, existing: rules
+            ) else { return nil }
+            let categoryKinds = Dictionary(uniqueKeysWithValues: catalog.map { ($0.id, $0.kind) })
             let past = AlwaysRule.affected(by: rule, in: all, existing: rules, categoryKinds: categoryKinds)
             return AlwaysOffer(
                 rule: rule,
@@ -168,13 +173,9 @@ final class TransactionsViewModel {
         }
     }
 
-    /// В проверке прежних назначений участвуют и скрытые категории.
-    private var categoryKinds: [FinanceCategory.ID: FinanceCategory.Kind] {
-        Dictionary(uniqueKeysWithValues: categories.map { ($0.id, $0.kind) })
-    }
-
     /// «Всегда так»: сохраняет правило и, если попросили, меняет категорию прошлых операций мерчанта.
-    /// Прошлые операции не закрепляются: это решение правила, а не ручной выбор.
+    /// Перед записью повторно проверяем прежние решения по актуальным типам категорий.
+    /// На прошлых операциях сохраняем основание правила без ручного закрепления.
     func acceptAlways(_ offer: AlwaysOffer, applyToPast: Bool) async {
         do {
             guard applyToPast, !offer.past.isEmpty else {
@@ -185,7 +186,7 @@ final class TransactionsViewModel {
             let shown = Set(offer.past.map(\.id))
             let past = AlwaysRule.affected(
                 by: offer.rule, in: try await transactionRepository.transactions(TransactionQuery()),
-                existing: try await ruleRepository.rules(), categoryKinds: categoryKinds
+                existing: try await ruleRepository.rules(), categoryKinds: try await ruleRepository.categoryKinds()
             )
             let matching = past.filter { shown.contains($0.id) }
             let updated = matching.map { $0.applying(offer.rule.evidence(userConfirmed: true)) }

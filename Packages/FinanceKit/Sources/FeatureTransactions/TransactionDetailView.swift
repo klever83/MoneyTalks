@@ -2,14 +2,15 @@ import DesignSystem
 import Domain
 import SwiftUI
 
-/// Предложение «всегда так» после ручной смены категории.
+/// Предложение «всегда так» для видимой категории, совместимой с правилом мерчанта.
 struct AlwaysOffer: Identifiable {
     var id: CategoryRule.ID { rule.id }
     let rule: CategoryRule
     /// Мерчант для показа: `Evroopt`.
     let merchant: String
     let side: FinanceCategory.Kind
-    let category: FinanceCategory?
+    /// Сторона выбранной категории совпадает с областью предлагаемого правила.
+    let category: FinanceCategory
     /// Прошлые операции мерчанта, которым правило поменяет категорию.
     let past: [FinanceTransaction]
 }
@@ -60,6 +61,31 @@ struct TransactionDetailView: View {
         }
     }
 
+    /// В карточке положительная сумма допускает и доход, и возврат. Расходы
+    /// уменьшает только выбранная расходная категория, как в аналитике.
+    /// Пометка банка или связанная покупка могут подсказать тип до выбора.
+    @MainActor
+    struct CategoryChoice {
+        /// У перевода нет выбора категории. У поступления доступны обе стороны.
+        let options: [(category: FinanceCategory, depth: Int)]
+        let isCredit: Bool
+        /// Подпись положительной суммы с учётом уже выбранной категории.
+        let isRefund: Bool
+        /// Сумма уменьшения расходов. Без категории зачисление пока входит в доходы.
+        let expenseReduction: Money?
+
+        /// Считаем по черновику, не меняя операцию или правила до сохранения.
+        init(_ item: FinanceTransaction, model: TransactionsViewModel) {
+            isCredit = item.amount.minorUnits > 0 && item.kind != .transfer
+            let kind = model.category(for: item)?.kind
+            isRefund = isCredit && (kind ?? model.review.side(of: item)) == .expense
+            expenseReduction = isCredit && kind == .expense ? item.amount : nil
+            options = item.kind == .transfer ? [] : model.pickerCategories(
+                kind: isCredit ? nil : .expense, current: item.categoryID
+            )
+        }
+    }
+
     var body: some View {
         Group {
             if let transaction = model.transaction(id: transactionID) {
@@ -83,8 +109,7 @@ struct TransactionDetailView: View {
         let edited = binding.wrappedValue.applied(to: transaction)
         let isTransfer = transaction.kind == .transfer
         let item = edited ?? transaction
-        let side = model.review.side(of: item)
-        let isRefund = !item.amount.isNegative && side == .expense
+        let choice = CategoryChoice(item, model: model)
 
         Form {
             Section {
@@ -93,7 +118,7 @@ struct TransactionDetailView: View {
                 } else {
                     Picker("Тип", selection: binding.isExpense) {
                         Text("Расход").tag(true)
-                        if isRefund {
+                        if choice.isRefund {
                             Text("Возврат").tag(false)
                         } else {
                             Text("Доход").tag(false)
@@ -128,13 +153,22 @@ struct TransactionDetailView: View {
                 } else {
                     Picker("Категория", selection: binding.categoryID) {
                         Text("Без категории").tag(FinanceCategory.ID?.none)
-                        ForEach(model.pickerCategories(kind: side, current: transaction.categoryID), id: \.category.id) { item in
-                            CategoryPickerLabel(category: item.category, depth: item.depth).tag(Optional(item.category.id))
+                        if choice.isCredit {
+                            Section("Доходы") { categoryRows(choice, kind: .income) }
+                            Section("Возврат") { categoryRows(choice, kind: .expense) }
+                        } else {
+                            categoryRows(choice)
                         }
                     }
                 }
                 DatePicker("Дата", selection: binding.date)
                 TextField("Заметка", text: binding.note, axis: .vertical)
+            } footer: {
+                if let amount = choice.expenseReduction {
+                    Text("Возврат уменьшает расходы на \(amount.reviewAmount). В доходах эта сумма не учитывается.")
+                } else if choice.isCredit {
+                    Text("Сейчас сумма входит в доходы. Чтобы учесть возврат, выбери категорию расхода.")
+                }
             }
 
             if isTransfer, transaction.transferPairID == nil {
@@ -207,9 +241,16 @@ struct TransactionDetailView: View {
         }
     }
 
+    /// В меню возвратов используются те же расходные категории, что у покупок.
+    private func categoryRows(_ choice: CategoryChoice, kind: FinanceCategory.Kind? = nil) -> some View {
+        ForEach(choice.options.filter { kind == nil || $0.category.kind == kind }, id: \.category.id) { item in
+            CategoryPickerLabel(category: item.category, depth: item.depth).tag(Optional(item.category.id))
+        }
+    }
+
     private var alwaysTitle: String {
         guard let offer else { return "" }
-        let category = offer.category?.displayName ?? String(localized: "Без категории")
+        let category = offer.category.displayName
         return String(localized: "Всегда относить «\(offer.merchant)» к «\(category)»?")
     }
 

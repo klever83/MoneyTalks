@@ -208,17 +208,17 @@ public enum QuickReview {
         }
     }
 
-    /// Предлагаем до `limit` категорий. Выбор правила для текущего счёта и кода
-    /// имеет приоритет перед чужой историей. Затем учитываем другие операции
-    /// продавца, MCC и частые категории того же типа.
-    /// - Parameter categories: категории, которые можно предлагать (видимые, нужного типа).
+    /// Сначала предлагаем ответ для текущего счёта и варианты конфликта.
+    /// Оставшиеся места до `limit` заполняем по истории продавца, MCC и частоте.
+    /// Из каталога берём только видимые категории нужной стороны.
     public static func suggestions(
         for group: UncategorizedReview.Group,
         index: SuggestionIndex,
         categories: [FinanceCategory],
         limit: Int = 3
     ) -> [FinanceCategory.ID] {
-        let allowed = Set(categories.map(\.id))
+        let kind: FinanceCategory.Kind = group.isExpense ? .expense : .income
+        let allowed = Set(FinanceCategory.visible(categories).filter { $0.kind == kind }.map(\.id))
         var result: [FinanceCategory.ID] = []
         func add(_ id: FinanceCategory.ID?) {
             guard let id, allowed.contains(id), !result.contains(id), result.count < limit else { return }
@@ -233,16 +233,20 @@ public enum QuickReview {
         guard let key = group.merchantKey else { return result }
         let sameMerchant = index.byMerchant[group.isExpense ? .merchant(key) : .income(key)] ?? []
         add(group.ruleCategoryID)
-        // При явном конфликте показываем обе стороны, даже если исходная выписка уже удалена.
-        if group.conflict?.reason == .mcc || group.conflict?.reason == .keyVersion {
-            group.conflict?.categories.forEach(add)
+        let known = Dictionary(grouping: sameMerchant.compactMap(\.categoryID)) { $0 }.sorted {
+            $0.value.count == $1.value.count ? $0.key.rawValue < $1.key.rawValue : $0.value.count > $1.value.count
+        }.map(\.key)
+        if let conflict = group.conflict {
+            // История может упорядочить спорные категории, но не вытеснить их.
+            // У конфликта с MCC порядок уже задан парой «правило, код».
+            if conflict.reason == .categories {
+                let candidates = Set(conflict.categories)
+                known.filter(candidates.contains).forEach(add)
+            }
+            conflict.categories.forEach(add)
         }
         // 1. Тот же мерчант уже разложен в другой операции.
-        let known = Dictionary(grouping: sameMerchant.compactMap(\.categoryID)) { $0 }
-        known.sorted {
-            $0.value.count == $1.value.count ? $0.key.rawValue < $1.key.rawValue : $0.value.count > $1.value.count
-        }.forEach { add($0.key) }
-        group.conflict?.categories.forEach(add)
+        known.forEach(add)
         // 2. MCC из операции, где он есть.
         for transaction in sameMerchant {
             add(transaction.mcc.flatMap(BuiltInRules.category(forMCC:)))
@@ -251,8 +255,8 @@ public enum QuickReview {
         frequent.forEach(add)
         if group.isExpense {
             for key in ["groceries", "cafes", "transport"] { add(FinanceCategory.systemID(for: key)) }
-            // Базовые категории могли скрыть. Список для выбора уже отфильтрован экраном.
-            categories.filter { $0.kind == .expense }.forEach { add($0.id) }
+            // Если базовые категории скрыты, заполняем оставшиеся места по каталогу.
+            categories.forEach { add($0.id) }
         }
         return result
     }
