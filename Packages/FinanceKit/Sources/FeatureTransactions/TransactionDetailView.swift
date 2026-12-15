@@ -171,7 +171,11 @@ struct TransactionDetailView: View {
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
                 Button("Сохранить") {
-                    guard let edited else { return }
+                    // SwiftUI может ещё показывать разрешённую кнопку от прошлого ввода.
+                    // Для записи проверяем актуальную привязку повторно.
+                    guard !isSaving,
+                          let edited = binding.wrappedValue.applied(to: transaction),
+                          edited != transaction else { return }
                     isSaving = true
                     Task {
                         let result = await model.save(edited, original: transaction)

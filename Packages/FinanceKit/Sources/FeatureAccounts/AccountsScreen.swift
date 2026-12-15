@@ -128,6 +128,9 @@ final class AccountsViewModel {
         } catch AccountEditError.changed {
             errorMessage = String(localized: "Данные счёта изменились. Проверьте их перед сохранением.")
             return false
+        } catch MoneyError.outOfRange {
+            errorMessage = String(localized: "Начальный остаток с учётом операций слишком велик. Проверьте сумму.")
+            return false
         } catch MoneyError.currencyMismatch(let first, let second) {
             errorMessage = String(localized: "Валюты не совпадают (\(first.code) и \(second.code)). Проверьте остаток по счёту.")
             return false
