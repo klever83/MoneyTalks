@@ -47,8 +47,8 @@ extension ImportModelTests {
     private func remember(_ model: ImportModel, on account: Account) async throws -> UUID {
         await model.setTarget(.existing(account.id))
         try #require(!model.rememberAccount && model.canRememberAccount)
-        model.setRememberAccount(true, for: account.id)
         let id = try #require(model.plan?.batchID)
+        model.setRememberAccount(true, for: account.id, batchID: id)
         await model.confirm()
         try #require(model.phase == .done(imported: 1))
         return id
@@ -78,7 +78,7 @@ extension ImportModelTests {
         let shown = try #require(model.accountSelection)
         try #require(shown.hint?.accountID == first.id && model.target == .choose)
         await model.setTarget(.existing(second.id))
-        model.setRememberAccount(true, for: second.id)
+        model.setRememberAccount(true, for: second.id, batchID: old)
         try #require(model.canConfirm && model.rememberAccount)
 
         if restoring {
@@ -213,15 +213,16 @@ extension ImportModelTests {
 
         let preview = try await hintPreview(1)
         let before = preview.accounts
+        let batch = try #require(preview.plan?.batchID)
         #expect(preview.target == .new)
         await preview.setTarget(.existing(original.id))
-        preview.setRememberAccount(true, for: original.id)
+        preview.setRememberAccount(true, for: original.id, batchID: batch)
         #expect(preview.rememberAccount)
         await preview.setTarget(.existing(other.id))
-        preview.setRememberAccount(true, for: other.id)
+        preview.setRememberAccount(true, for: other.id, batchID: batch)
         #expect(!preview.rememberAccount && !preview.canRememberAccount)
         await preview.setTarget(.existing(original.id))
-        preview.setRememberAccount(true, for: original.id)
+        preview.setRememberAccount(true, for: original.id, batchID: batch)
         preview.reset()
         #expect(preview.accountSelection == nil && !preview.rememberAccount)
 
@@ -369,7 +370,7 @@ extension ImportModelTests {
         let model = try await hintPreview(2, categorizer: gate)
         let batch = try #require(model.plan?.batchID)
         await model.setTarget(.existing(selected.id))
-        model.setRememberAccount(true, for: selected.id)
+        model.setRememberAccount(true, for: selected.id, batchID: batch)
         var hidden = try #require(model.categories.all.first { $0.systemKey == "taxi" })
         hidden.isHidden = true
         try await GRDBCategoryRepository(database: database).save(hidden)
@@ -456,6 +457,41 @@ extension ImportModelTests {
         try await waitUntil { model.accounts.isEmpty }
         guard case .failed = model.phase else { Issue.record("Счёт удалён"); return }
         #expect(model.plan == nil && !model.canConfirm)
+    }
+
+    /// Сохраняем обработчик переключателя A и вызываем его уже в превью B.
+    /// У обоих файлов совпадают получатель и маска. Согласие даётся отдельно для каждой партии.
+    @Test("Переключатель прошлого файла не включает и не снимает согласие в новой партии",
+          arguments: [false, true])
+    func accountHintConsentBatch(rememberCurrent: Bool) async throws {
+        let account = Account(name: "Основной", kind: .card, currency: .byn, bankID: hintBank.id)
+        try await accounts.save(account)
+        let model = try await hintPreview(1)
+        await model.setTarget(.existing(account.id))
+        let first = try #require(model.plan)
+        let selection = try #require(model.accountSelection)
+        try #require(model.canRememberAccount)
+        let previousToggle = { (enabled: Bool) in
+            model.setRememberAccount(enabled, for: first.account.id, batchID: first.batchID)
+        }
+
+        await model.open(try file("Следующая.csv", "Партия 2"))
+        await model.setTarget(.existing(account.id))
+        let current = try #require(model.plan)
+        try #require(first.batchID != current.batchID && first.account.id == current.account.id)
+        try #require(model.accountSelection == selection && model.canRememberAccount && model.canConfirm)
+        try #require(!model.rememberAccount)
+        if rememberCurrent {
+            model.setRememberAccount(true, for: current.account.id, batchID: current.batchID)
+        }
+        previousToggle(!rememberCurrent)
+        #expect(model.rememberAccount == rememberCurrent)
+
+        await model.confirm()
+        try #require(model.phase == .done(imported: 1))
+        let imports = GRDBImportRepository(database: database)
+        let hint = try await imports.accountSelection(for: selection.key).hint
+        #expect(hint?.batchID == (rememberCurrent ? current.batchID : nil))
     }
 
     @Test("Забыть подсказку можно без выбора получателя. Старый диалог не применяется к другому файлу")
@@ -549,8 +585,9 @@ extension ImportModelTests {
         await model.confirm()
         try #require(model.phase == .preview)
         await model.setTarget(.new)
-        #expect(model.plan?.account.maskedNumber == nil)
-        model.setRememberAccount(true, for: try #require(model.plan?.account.id))
+        let plan = try #require(model.plan)
+        #expect(plan.account.maskedNumber == nil)
+        model.setRememberAccount(true, for: plan.account.id, batchID: plan.batchID)
         #expect(!model.rememberAccount && model.canConfirm)
         await model.confirm()
         #expect(model.phase == .done(imported: 1))
@@ -569,7 +606,7 @@ extension ImportModelTests {
         let model = try await hintPreview(1, digits: digits)
         #expect(model.accountSelection == nil && model.target == .choose && !model.canRememberAccount)
         await model.setTarget(.existing(account.id))
-        model.setRememberAccount(true, for: account.id)
+        model.setRememberAccount(true, for: account.id, batchID: try #require(model.plan?.batchID))
         #expect(!model.rememberAccount)
     }
 }

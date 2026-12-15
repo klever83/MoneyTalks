@@ -336,9 +336,11 @@ final class ImportModel {
         return previousFileAccount == nil || previousFileAccount?.id == plan.account.id
     }
 
-    /// Запоздалое нажатие из предыдущего превью не должно запомнить другой счёт.
-    func setRememberAccount(_ enabled: Bool, for id: Account.ID) {
-        guard phase == .preview, !isPlanning, plan?.account.id == id, canRememberAccount else { return }
+    /// Меняем согласие только для партии и получателя, показанных при создании переключателя.
+    /// Запоздалый вызов из другого превью не может дать или отозвать согласие даже для того же счёта.
+    func setRememberAccount(_ enabled: Bool, for id: Account.ID, batchID expectedBatchID: UUID) {
+        guard phase == .preview, !isPlanning, expectedBatchID == batchID,
+              plan?.account.id == id, canRememberAccount else { return }
         rememberAccount = enabled
     }
 

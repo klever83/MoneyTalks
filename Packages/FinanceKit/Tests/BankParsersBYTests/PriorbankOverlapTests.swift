@@ -68,11 +68,11 @@ struct PriorbankOverlapTests {
         await old.open(url)
         await old.setTarget(.existing(target.id))
         try await wait { old.canConfirm }
-        old.setRememberAccount(true, for: target.id)
+        let original = try #require(old.plan?.batchID)
+        old.setRememberAccount(true, for: target.id, batchID: original)
         try #require(old.rememberAccount)
         await old.confirm()
         try #require(old.phase == .done(imported: 6))
-        let original = try #require(old.plan?.batchID)
         let payments = try await transactions.transactions(TransactionQuery())
 
         let current = model(PriorbankParser())
@@ -188,7 +188,7 @@ struct PriorbankOverlapTests {
         #expect(plan.accountsToSave.isEmpty && plan.transactionsToSave.isEmpty && plan.links.isEmpty)
         #expect(model.overlapBlocksImport)
         #expect(model.canRememberAccount && !model.rememberAccount)
-        model.setRememberAccount(remember, for: original.id)
+        model.setRememberAccount(remember, for: original.id, batchID: plan.batchID)
         #expect(model.rememberAccount == remember)
         await model.confirm()
         #expect(model.phase == .preview)

@@ -2,7 +2,8 @@ import Domain
 import StatementImport
 import SwiftUI
 
-/// Согласие запомнить получателя относится только к одной маске и формату выписки.
+/// Передаём в переключатель партию и счёт из показанного плана. Согласие относится
+/// только к этой партии, маске и формату выписки.
 /// Маска из выписки описывает источник. Подписи получателей берём из текущего
 /// списка выбора, даже если исходная маска счёта отличается от маски в выписке.
 /// Удаление доступно и для точного повтора без новых операций.
@@ -37,7 +38,7 @@ struct AccountHintSection: View {
                 if model.canRememberAccount {
                     Toggle(isOn: Binding(
                         get: { model.rememberAccount },
-                        set: { model.setRememberAccount($0, for: plan.account.id) }
+                        set: { model.setRememberAccount($0, for: plan.account.id, batchID: plan.batchID) }
                     )) {
                         if selection.hint == nil {
                             Text("Запомнить счёт «\(titles[plan.account])»")
