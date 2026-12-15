@@ -347,7 +347,8 @@ final class ImportModel {
     /// После отдельного подтверждения забываем связь без импорта. Выбранный в открытом
     /// превью получатель и решения о платежах сохраняются до отмены или смены счёта.
     /// Команда из закрытого диалога не может удалить связь в новом превью с той же маской.
-    /// Как и при импорте, удерживаем сеанс до возврата в превью с обновлённым выбором.
+    /// До возврата в превью сверяем периоды с поступившей за время записи историей.
+    /// При пересечении нужно отдельное согласие на остаток даже после ошибки удаления.
     func forgetAccountHint(_ shown: ImportAccountSelection, for request: UUID) async {
         guard phase == .preview, !Task.isCancelled, !isPlanning, !fileRevoked, request == batchID,
               shown == accountSelection, shown.hint != nil, session.beginWrite() else { return }
@@ -358,16 +359,16 @@ final class ImportModel {
             guard request == batchID else { return }
             accountSelection?.hint = nil
             rememberAccount = false
-            phase = .preview
         } catch {
             guard request == batchID else { return }
             if error as? ImportCommitError == .stalePreview {
                 invalidatePreview()
-            } else {
-                phase = .preview
-                errorMessage = Self.message(for: error, during: .forgetHint)
+                return
             }
+            errorMessage = Self.message(for: error, during: .forgetHint)
         }
+        checkOpeningBalanceOverlap()
+        phase = .preview
     }
 
     /// Подтверждение относится к текущему набору партий и к текущему итогу.

@@ -513,17 +513,44 @@ public enum ImportPlanner {
         return rows
     }
 
+    /// Проверяет полноту проведённых оборотов в валюте счёта отдельно от сверки холдов.
+    /// При предупреждениях допускаем только пояснения к учтённым суммам и разделам
+    /// вне оборотов счёта. Тогда оба остатка банка должны сойтись до копейки.
+    /// Пропуск строки или ошибка оборотов запрещают замену даже при совпадении остатков.
+    private static func hasCompletePostings(_ statement: ParsedStatement, currency: Currency) -> Bool {
+        guard let period = statement.period else { return false }
+        for warning in statement.warnings {
+            switch warning.reason {
+            case .settledOverdraft, .outstandingOverdraft, .principalRepayment,
+                 .commission, .blockedAmounts, .otherCurrencies:
+                continue
+            default:
+                return false
+            }
+        }
+        var turnover: Int128 = 0
+        for row in statement.rows {
+            guard !row.isPending, let postedAt = row.postedAt, period.contains(postedAt),
+                  row.amount.currency == currency else { return false }
+            turnover += Int128(row.amount.minorUnits)
+        }
+        guard let opening = statement.openingBalance, let closing = statement.closingBalance else {
+            return statement.warnings.isEmpty
+        }
+        return opening.currency == currency && closing.currency == currency
+            && Int128(opening.minorUnits) + turnover == Int128(closing.minorUnits)
+    }
+
     /// Начальная сумма применима, только если период охватывает начало истории
-    /// либо полностью предшествует ему. Для оборотов по проведению требуем явный
-    /// период и все даты проведения внутри него. Дата покупки не доказывает период.
+    /// либо полностью предшествует ему. Для оборотов по проведению требуем полный
+    /// набор проводок внутри явного периода. Дата покупки не доказывает период.
     /// После сверки повторов план может оставить замену только как предложение.
     private static func updateOpeningBalance(
         of account: inout Account, from statement: ParsedStatement, bank: BankInfo, earliestTransactionDate: Date?
     ) -> Bool {
         if bank.usesPostingDatesForBalance {
             guard account.bankID == nil || account.bankID == bank.id,
-                  let period = statement.period, !statement.warnings.contains(where: { !$0.isInformational }),
-                  statement.rows.allSatisfy({ !$0.isPending && $0.postedAt.map(period.contains) == true })
+                  hasCompletePostings(statement, currency: account.currency)
             else { return false }
         }
         guard let opening = openingBalance(of: statement, currency: account.currency),

@@ -298,6 +298,38 @@ struct ImportPlannerTests {
         #expect(plan.account.openingBalance.minorUnits == (usePosting ? 0 : 1_000))
     }
 
+    @Test("Пояснение об овердрафте допускает предложение только при полной сверке остатков",
+          arguments: ["complete", "missingOpening", "missingClosing", "mismatch", "skipped"])
+    func overdraftOverlap(_ variant: String) {
+        let parserBank = BankInfo(id: bank.id, name: bank.name, country: "BY",
+                                  hasOverlappingFormats: true, usesPostingDatesForBalance: true)
+        let account = Account(name: "Карта", kind: .card, currency: .byn, bankID: bank.id)
+        var payment = row(-500, "Магазин")
+        payment.postedAt = start
+        var statement = ParsedStatement(
+            accountHint: AccountHint(currency: .byn), period: DateInterval(start: start, duration: 86_399),
+            openingBalance: Money(minorUnits: 1_000, currency: .byn),
+            closingBalance: Money(minorUnits: 500, currency: .byn), rows: [payment],
+            warnings: [ParseWarning(reason: .settledOverdraft(count: 2))]
+        )
+        switch variant {
+        case "missingOpening": statement.openingBalance = nil
+        case "missingClosing": statement.closingBalance = nil
+        case "mismatch": statement.closingBalance = Money(minorUnits: 501, currency: .byn)
+        case "skipped":
+            // Даже при совпадении остатков отметка для холдов не доказывает полноту проводок.
+            statement.warnings.append(ParseWarning(reason: .unreadableRow("Строка"), isInformational: true))
+        default: break
+        }
+        let plan = ImportPlanner.plan(
+            statement: statement, bank: parserBank, account: account, isNewAccount: false,
+            existingFingerprints: [], existingAccounts: [account], earliestTransactionDate: start,
+            recentTransactions: [], walletName: "Наличные"
+        )
+        #expect(plan.proposedOpeningBalance?.minorUnits == (variant == "complete" ? 1_000 : nil))
+        #expect(!plan.updatesOpeningBalance && plan.accountsToSave.isEmpty)
+    }
+
     @Test("Более ранняя выписка в существующий счёт задаёт его начальный остаток")
     func earlierStatementUpdatesOpeningBalance() {
         var statement = statement

@@ -241,6 +241,31 @@ struct PriorbankParserTests {
         #expect(warning.localizedMessage().contains("для импорта выбран блок BYN, пропущено 1 в USD"))
     }
 
+    @Test("Сверенные обороты контракта учитывают комиссию, но не блокировки, основной долг и другой счёт")
+    func contractOpeningBalance() throws {
+        var pdf = Self.statement(totals: "2 588.00 3 547.11 1.50 39.39")
+        Self.extraRow(&pdf, y: 101, operation: "Retail BLR MINSK SHOP", amount: "-10.00",
+                      commission: "-1.50", turnover: "-11.50")
+        pdf.text("Валюта счета: USD Начальный баланс: 10.00", x: 56, y: 300)
+        Self.extraRow(&pdf, y: 340, operation: "Retail USA SHOP", amount: "-5.00", currency: "USD", turnover: "-5.00")
+        let statement = try parse(pdf)
+        let reasons = Set(statement.warnings.map(\.reason))
+        try #require(reasons == [
+            .commission(amount: -1.50, description: "Retail BLR MINSK SHOP"), .principalRepayment,
+            .blockedAmounts(count: 1, periodEnd: statement.period?.end),
+            .otherCurrencies(selected: "BYN", skippedCount: 1, skipped: ["USD"])
+        ])
+        let account = Account(name: "Карта", kind: .card, currency: .byn, bankID: BankParsersBY.priorbank.id)
+        let plan = ImportPlanner.plan(
+            statement: statement, bank: BankParsersBY.priorbank, account: account, isNewAccount: false,
+            existingFingerprints: [], existingAccounts: [account], earliestTransactionDate: nil,
+            recentTransactions: [], walletName: "Наличные"
+        )
+        #expect(plan.updatesOpeningBalance && plan.account.openingBalance.minorUnits == 100_000)
+        let balance = plan.newTransactions.reduce(plan.account.openingBalance.minorUnits) { $0 + $1.amount.minorUnits }
+        #expect(balance == 3_939)
+    }
+
     @Test("Вторая валюта счёта в контракте не смешивается с первой")
     func secondAccountCurrency() throws {
         var pdf = Self.statement()

@@ -76,7 +76,7 @@ final class PriorbankBalanceTests {
     /// Для каждого открытия заново читаем файл и базу. После получения снимка
     /// останавливаем наблюдение, чтобы проверять также защиту внутри транзакции.
     /// При `history == nil` тест сам запускает наблюдение после выбора получателя.
-    private func preview(_ url: URL, in db: AppDatabase, history: Int?) async throws -> ImportModel {
+    private func openPDF(_ url: URL, in db: AppDatabase, history: Int?) async throws -> ImportModel {
         let model = ImportModel(
             registry: ParserRegistry(parsers: [PriorbankParser()]), accounts: GRDBAccountRepository(database: db),
             transactions: GRDBTransactionRepository(database: db), imports: GRDBImportRepository(database: db),
@@ -88,6 +88,12 @@ final class PriorbankBalanceTests {
         await model.open(url)
         try #require(model.phase == .preview)
         if let history { try await wait { history == 0 ? model.canConfirm : model.batches.count == history } }
+        return model
+    }
+
+    /// Проверяем исходные суммы на обоих документах с общей покупкой.
+    private func preview(_ url: URL, in db: AppDatabase, history: Int?) async throws -> ImportModel {
+        let model = try await openPDF(url, in: db, history: history)
         let plan = try #require(model.plan)
         try #require(plan.statement.warnings.isEmpty && plan.statement.closingBalance?.minorUnits == 7_500)
         try #require(plan.statement.openingBalance?.minorUnits == (url == contract ? 8_000 : 10_000))
@@ -127,6 +133,64 @@ final class PriorbankBalanceTests {
         let balances = try #require(try await stream.next())
         try #require(balances.count == 1)
         return try #require(balances[id]?.minorUnits)
+    }
+
+    @Test("Сверенная выписка с техническим овердрафтом даёт банковский остаток на существующем счёте",
+          arguments: [true, false])
+    func overdraftBalance(repaid: Bool) async throws {
+        let db = try AppDatabase.open(at: databaseURL)
+        let target = Account(name: "Текущий", kind: .current, currency: .byn, bankID: BankParsersBY.priorbank.id)
+        try await GRDBAccountRepository(database: db).save(target)
+        let url = folder.appendingPathComponent("Овердрафт.pdf")
+        try PriorbankAccountStatementTests.statement(repaid: repaid).data().write(to: url)
+        let model = try await openPDF(url, in: db, history: 0)
+        await model.setTarget(.existing(target.id))
+        let plan = try #require(model.plan)
+        let closing: Int64 = repaid ? 2_065 : 4_500
+        let reason: ParseWarning.Reason = repaid ? .settledOverdraft(count: 2) : .outstandingOverdraft(net: 24.35)
+        try #require(plan.statement.warnings == [ParseWarning(reason: reason)])
+        try #require(plan.statement.openingBalance?.minorUnits == 201_625)
+        try #require(plan.statement.closingBalance?.minorUnits == closing)
+        #expect(plan.updatesOpeningBalance && plan.previousOpeningBalance == .zero(.byn))
+        await model.confirm()
+        try #require(model.phase == .done(imported: repaid ? 9 : 10))
+        let reopened = try AppDatabase.open(at: databaseURL)
+        let actual = try await balance(in: reopened, id: target.id)
+        #expect(actual == closing)
+        let repeatFile = try await openPDF(url, in: reopened, history: 1)
+        #expect(repeatFile.target == .existing(target.id) && !repeatFile.canConfirm)
+        #expect(repeatFile.alreadyImported?.appliedOpeningBalanceMinor == 201_625)
+        try await GRDBImportRepository(database: reopened).rollback(plan.batchID)
+        #expect(try await balance(in: reopened, id: target.id) == 0)
+    }
+
+    @Test("Погашенный овердрафт не скрывает пропуск строки или расхождение оборотов",
+          arguments: [false, true])
+    func incompleteOverdraft(missingRow: Bool) async throws {
+        let db = try AppDatabase.inMemory()
+        let target = Account(name: "Текущий", kind: .current, currency: .byn, bankID: BankParsersBY.priorbank.id,
+                             openingBalance: Money(minorUnits: 8_000, currency: .byn))
+        try await GRDBAccountRepository(database: db).save(target)
+        var pdf = PriorbankAccountStatementTests.statement(totals: missingRow ? nil : "3,600.00 1,627.85")
+        if missingRow {
+            let index = try #require(pdf.pages[1].firstIndex { $0.text == "06.12.2024" })
+            pdf.pages[1][index].text = "31.11.2024"
+        }
+        let url = folder.appendingPathComponent("Неполная.pdf")
+        try pdf.data().write(to: url)
+        let model = try await openPDF(url, in: db, history: 0)
+        await model.setTarget(.existing(target.id))
+        let plan = try #require(model.plan)
+        let reasons = plan.statement.warnings.map(\.reason)
+        try #require(reasons.contains(.settledOverdraft(count: 2)))
+        try #require(reasons.contains { if case .debitsMismatch = $0 { true } else { false } })
+        #expect(reasons.contains { if case .unreadableTransaction = $0 { true } else { false } } == missingRow)
+        #expect(plan.proposedOpeningBalance == nil && !plan.updatesOpeningBalance && plan.accountsToSave.isEmpty)
+        model.setOpeningBalanceFromStatement(true)
+        await model.confirm()
+        try #require(model.phase == .done(imported: missingRow ? 8 : 9))
+        // При пропуске строки отсутствует списание 5 BYN за 6 декабря.
+        #expect(try await balance(in: db, id: target.id) == (missingRow ? -191_060 : -191_560))
     }
 
     @Test("В обоих порядках после согласия, повтора, отката и новой загрузки остаётся 75 BYN",
