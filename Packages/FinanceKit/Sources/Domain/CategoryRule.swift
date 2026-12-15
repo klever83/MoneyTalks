@@ -83,8 +83,8 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
         self.confirmation = confirmation
     }
 
-    /// Проверяет условия, включая версию ключа. Решение о совместимости с другими
-    /// правилами и MCC принимает движок категоризации.
+    /// Проверяет условия и надёжность совпавшего имени. Совместимость с историей,
+    /// другими правилами и MCC проверяет движок категоризации.
     public func matches(_ transaction: FinanceTransaction) -> Bool {
         matches(transaction) { MerchantNormalizer.key(transaction.merchantRaw) }
     }
@@ -93,10 +93,17 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
     /// отдельного сервиса сохраняем и для них, даже если его убрал нормализатор.
     public func matches(_ transaction: FinanceTransaction, merchantKey: () -> String) -> Bool {
         let description = RuleMerchantDescription(transaction)
+        let scopedKey = { RuleMerchantKey.scoped(for: description.transaction) }
         return matches(
             description.transaction, merchantKey: { description.unscopedKey(using: merchantKey) },
-            scopedKey: { RuleMerchantKey.scoped(for: description.transaction) }, side: transaction.merchantSide
-        )
+            scopedKey: scopedKey, side: transaction.merchantSide
+        ) && hasReliableKey(for: description.transaction, scopedKey: scopedKey)
+    }
+
+    /// Движок отличает отсутствие совпадения от совпадения по слабому ключу.
+    /// Во втором случае нужен вопрос пользователю даже при наличии встроенной категории.
+    package func hasReliableKey(for transaction: FinanceTransaction, scopedKey: () -> String) -> Bool {
+        conditions.allSatisfy { $0.hasReliableKey(for: transaction, scopedKey: scopedKey) }
     }
 
     private var usesMerchantSide: Bool {
@@ -108,8 +115,7 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
 
     /// Описание уже отделено от заголовка платежа, оба ключа учитывают сервис.
     /// У старых правил без стороны ключ содержит исходные слова «refund»
-    /// или «покупки». Варианты имени разрешены
-    /// только при наличии версии, которую затем проверяет движок категоризации.
+    /// или «покупки». Такое совпадение требует проверки через hasReliableKey.
     package func matches(
         _ transaction: FinanceTransaction, merchantKey: () -> String, scopedKey: () -> String, side: FinanceCategory.Kind
     ) -> Bool {
@@ -142,7 +148,16 @@ extension CategoryRule.Condition {
         let description = RuleMerchantDescription(transaction)
         return matches(description.transaction, merchantKey: {
             description.unscopedKey(using: merchantKey)
-        }, side: transaction.merchantSide)
+        }, side: transaction.merchantSide) && hasReliableKey(for: description.transaction) {
+            RuleMerchantKey.scoped(for: description.transaction)
+        }
+    }
+
+    fileprivate func hasReliableKey(for transaction: FinanceTransaction, scopedKey: () -> String) -> Bool {
+        guard case .merchantKey(let saved) = self else { return true }
+        return RuleMerchantKey.isReliableMatch(
+            saved: saved.lowercased(), current: scopedKey(), raw: transaction.merchantRaw
+        )
     }
 
     fileprivate func matches(

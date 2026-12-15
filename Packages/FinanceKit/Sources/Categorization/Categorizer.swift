@@ -118,6 +118,11 @@ public struct RuleCategorizer: Categorizer {
             guard let first = preferred.first else { return .none }
             rule = first
             if RuleMerchantKey.isChannel(merchantKey(), raw: transaction.merchantRaw) { return .none }
+            // Слабое совпадение не доказывает даже принадлежность старых
+            // вариантов к этому продавцу. Не предлагаем их как конфликт категорий.
+            guard preferred.allSatisfy({ $0.hasReliableKey(for: transaction, scopedKey: scopedKey) }) else {
+                return .choose(MerchantConflict(.weakKey, []))
+            }
             if preferred.contains(where: { $0.categoryID != rule.categoryID }) {
                 return .choose(MerchantConflict(.categories, preferred.map(\.categoryID)))
             }

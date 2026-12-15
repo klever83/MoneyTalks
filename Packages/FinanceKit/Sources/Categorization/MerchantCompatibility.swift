@@ -38,16 +38,13 @@ extension CategoryRule {
         knownConfirmation && confirmation?.contexts.contains(.init(transaction)) == true
     }
 
-    /// Проверяет уже совпавшее правило. Точное старое пользовательское правило
+    /// Принимает правило с надёжным совпадением имени. Точное старое правило
     /// не расширяется на новые варианты написания. Неизвестная версия требует
     /// подтверждения. Исключение из классификации MCC действует только там,
     /// где его выбрали, либо при явном ограничении правила по коду.
     func conflict(
         for transaction: FinanceTransaction, key: String, side: FinanceCategory.Kind, history: MerchantHistory
     ) -> MerchantConflict? {
-        guard RuleMerchantKey.canLearn(key, raw: transaction.merchantRaw) else {
-            return MerchantConflict(.weakKey, [])
-        }
         if let confirmation, !knownConfirmation || confirmation.contexts.isEmpty {
             return MerchantConflict(.keyVersion, [categoryID])
         }

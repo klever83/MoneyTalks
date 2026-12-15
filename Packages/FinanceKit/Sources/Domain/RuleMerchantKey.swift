@@ -167,9 +167,27 @@ package struct RuleMerchantKey: Sendable {
         recipient(key).hasPrefix("mobile ") || channelKey(key, raw: raw) != nil
     }
 
+    /// Дополнительный запрет после точного совпадения условия. У старого правила
+    /// без стороны в ключе могло остаться «refund luna» или только «refund».
+    /// Во втором случае восстановить продавца по ключу нельзя даже при известном MCC.
+    static func isReliableMatch(saved: String, current: String, raw: String) -> Bool {
+        guard canLearn(current, raw: raw) else { return false }
+        if saved == current { return true }
+        guard canLearn(saved, raw: raw) else { return false }
+        if canonical(saved) == canonical(current) { return true }
+        // Пометка возврата могла добавить слова, но не должна была вытеснить
+        // ни одно слово имени. Сохранённый ключ не разбираем заново как выписку.
+        var remaining = saved.split(separator: " ")[...]
+        for word in current.split(separator: " ") {
+            guard let index = remaining.firstIndex(of: word) else { return false }
+            remaining = remaining[(index + 1)...]
+        }
+        return true
+    }
+
     /// Слабые и явно оборванные описания оставляем для разового ручного выбора.
     /// Номера терминалов и юридическая форма сами по себе не усиливают название.
-    package static func canLearn(_ key: String, raw: String) -> Bool {
+    private static func canLearn(_ key: String, raw: String) -> Bool {
         guard !key.isEmpty, !isChannel(key, raw: raw), !raw.contains("…"), !raw.contains("...") else { return false }
         // Признак сервиса различает имена, но сам не добавляет сведений о продавце.
         let tokens = recipient(key).split(separator: " ").filter { !bankWords.contains($0) }

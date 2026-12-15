@@ -43,9 +43,9 @@ package struct RuleMerchantDescription {
         "оплата банковской картой", "оплата по банковской карте", "оплата картой",
     ].map { $0.split(separator: " ").map(String.init) }
 
-    /// Пометка возврата может стоять до или после места операции. Убираем её
-    /// только для проверки контекста. Если остаётся имя, фраза находится внутри
-    /// названия. Многоточие сохраняем как признак обрезки.
+    /// Убираем заголовок только после служебной части строки. Место и пометку
+    /// возврата сохраняем для старых правил, пока за заголовком есть имя.
+    /// Многоточие сохраняем как признак обрезки.
     private static func withoutPaymentPrefix(_ raw: String) -> String? {
         let words = raw.split { $0.isWhitespace || "-–—/:_,*".contains($0) }
         let tokens = words.map { $0.lowercased() }
@@ -53,13 +53,18 @@ package struct RuleMerchantDescription {
             let tail = tokens[offset...]
             guard let prefix = paymentPrefixes.first(where: { tail.starts(with: $0) }) else { continue }
             let leading = raw[..<words[offset].startIndex]
-            if !leading.isEmpty {
-                let context = FinanceTransaction.withoutRefundMarker(String(leading))
-                guard MerchantNormalizer.key(context).isEmpty else { return nil }
-            }
             let end = offset + prefix.count
             let start = end < words.count ? words[end].startIndex : raw.endIndex
-            return String(leading) + raw[start...]
+            let name = String(raw[start...])
+            guard !leading.isEmpty else { return name }
+            let context = FinanceTransaction.withoutRefundMarker(String(leading))
+            guard MerchantNormalizer.isPaymentContext(context) else { return nil }
+            // Если после заголовка только номер терминала, повторная нормализация
+            // одного места могла бы выдать название города за продавца.
+            guard !MerchantNormalizer.withoutServiceWords(FinanceTransaction.withoutRefundMarker(name)).isEmpty else {
+                return name
+            }
+            return String(leading) + name
         }
         return nil
     }

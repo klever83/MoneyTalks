@@ -301,10 +301,12 @@ struct MerchantConflictNotice: View {
                 }
             case .categories:
                 Text("У этого продавца встречаются разные категории. Выбери подходящую для этого счёта.")
-            case .keyVersion:
-                Text("Изменился способ распознавания названия. Подтверди категорию для этого счёта.")
-            case .weakKey:
+            case .weakKey where !group.canCreateRule:
                 Text("По названию нельзя точно определить продавца. Выбор касается только этой операции.")
+            case .weakKey, .keyVersion:
+                // Ненадёжным мог быть только прежний ключ. Новое полное имя
+                // уже позволяет запомнить ответ для этого продавца.
+                Text("Изменился способ распознавания названия. Подтверди категорию для этого счёта.")
             }
             if let item = group.transactions.first {
                 if let account = model.account(for: item) { Text(account.name) }

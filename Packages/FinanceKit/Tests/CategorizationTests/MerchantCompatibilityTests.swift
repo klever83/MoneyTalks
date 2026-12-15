@@ -40,6 +40,8 @@ extension QuickReviewTests {
         "Retail BLR MINSK REFUND BANK CARD PAYMENT", "REFUND Retail BLR MINSK BANK CARD PAYMENT",
         "Retail BLR MINSK Возврат покупки BANK CARD PAYMENT", "Возврат товара Retail BLR MINSK BANK CARD PAYMENT",
         "Retail BLR MINSK REFUND: PAYMENT BY BANK CARD", "Retail BLR MINSK Возврат покупки Оплата банковской картой",
+        "Retail KAZ ALMATY REFUND BANK CARD PAYMENT", "Retail GEO TBILISI REFUND BANK CARD PAYMENT",
+        "Возврат покупки Retail KAZ ALMATY BANK CARD PAYMENT", "Retail POL,WARSZAWA Возврат товара Оплата картой",
     ])
     func refundAfterPlace(prefix: String) throws {
         for (one, two) in [(card, otherBank), (otherBank, card)] {
@@ -65,6 +67,8 @@ extension QuickReviewTests {
         "BANK CARD PAYMENT LUNA", "Bank-card payment: LUNA 15", "PAYMENT BY BANK CARD LUNA",
         "Оплата банковской картой LUNA", "ОПЛАТА КАРТОЙ: LUNA", "Оплата по банковской карте LUNA",
         "Безналичная оплата банковской картой LUNA", "Retail BLR MINSK BANK CARD PAYMENT LUNA",
+        "Retail KAZ ALMATY BANK CARD PAYMENT LUNA", "Retail GEO TBILISI BANK CARD PAYMENT LUNA",
+        "Retail GBR Hornchurch PAYMENT BY BANK CARD LUNA", "Retail POL,WARSZAWA Bank-card payment: LUNA",
     ])
     func cardPaymentPrefix(raw: String) throws {
         for (first, second) in [(card, otherBank), (otherBank, card)] {
@@ -94,6 +98,7 @@ extension QuickReviewTests {
         "BANK NOVA", "NOVA BANK", "БАНК NOVA", "NOVA БАНК", "BANK CARD PAYMENT NOVA BANK",
         "BANK CARD PAYMENT BANK NOVA", "Оплата картой БАНК NOVA", "NOVA BANK CARD PAYMENT",
         "BANK PAYMENT NOVA", "PAYMENT BY BANK CARD NOVA BANK", "CARD PAYMENT BANK NOVA",
+        "Retail KAZ ALMATY NOVA BANK CARD PAYMENT", "Retail GEO TBILISI BANK CARD PAYMENT NOVA BANK",
     ])
     func preserveBankInMerchant(raw: String) throws {
         let shop = transaction("NOVA")
@@ -127,6 +132,33 @@ extension QuickReviewTests {
             let item = transaction(raw)
             #expect(AlwaysRule.merchantKey(for: item) == nil)
             #expect(RuleCategorizer(rules: [rule]).suggest(for: item) == nil)
+        }
+    }
+
+    @Test("Без продавца после заголовка город остается местом операции", arguments: [
+        "Retail KAZ ALMATY BANK CARD PAYMENT 123", "Retail GEO TBILISI BANK CARD PAYMENT",
+        "Retail KAZ,ALMATY BANK CARD PAYMENT SHOP", "Retail POL WARSZAWA BANK CARD PAYMENT MOBILE BANK 123",
+    ])
+    func placeIsNotMerchant(raw: String) {
+        let item = transaction(raw)
+        #expect(AlwaysRule.merchantKey(for: item) == nil)
+        #expect(UncategorizedReview.groups([item]).first?.canCreateRule == false)
+    }
+
+    @Test("Слабый ключ возврата не выбирает категорию даже при совпадении нескольких правил и MCC",
+          arguments: [("Возврат покупки", "покупки"), ("REFUND", "refund")])
+    func ambiguousRefundRules(marker: String, key: String) throws {
+        let item = transaction("\(marker) Retail KAZ ALMATY LUNA", minor: 500, mcc: 5812)
+        let condition = CategoryRule.Condition.merchantKey(key)
+        let rules = [groceries, taxi].map { CategoryRule(conditions: [condition], categoryID: $0, origin: .user) }
+        #expect(!condition.matches(item) && rules.allSatisfy { !$0.matches(item) })
+        let scoped = CategoryRule(conditions: [condition, .mccRange(5812...5812)], categoryID: taxi, origin: .user)
+        for candidates in [rules, Array(rules.reversed()), [scoped]] {
+            let engine = RuleCategorizer(rules: candidates + BuiltInRules.all)
+            #expect(engine.suggest(for: item) == nil)
+            let group = try #require(UncategorizedReview.groups([item], rules: candidates).first)
+            #expect(group.conflict?.reason == .weakKey && group.conflict?.categories.isEmpty == true)
+            #expect(group.merchantKey == "luna")
         }
     }
 

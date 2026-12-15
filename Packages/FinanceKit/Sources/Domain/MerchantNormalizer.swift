@@ -58,6 +58,13 @@ public enum MerchantNormalizer {
             .lowercased()
     }
 
+    /// Проверяет часть строки до уже распознанного заголовка карточной операции.
+    /// В «Retail KAZ ALMATY» перед заголовком последнее слово обозначает место.
+    /// У самостоятельной строки оно могло быть именем магазина, как в «Retail NLD BOOKING.COM».
+    static func isPaymentContext(_ raw: String) -> Bool {
+        withoutPlace(tokens(raw), paymentFollows: true).allSatisfy { isServiceToken($0.text) }
+    }
+
     /// Сохранённый ключ без служебных слов текущей версии, без разбора места: для миграций,
     /// когда операций с этим ключом не осталось. Полный `key` на ключе не идемпотентен:
     /// в `super tur` он принял бы `TUR` за код страны.
@@ -95,7 +102,7 @@ public enum MerchantNormalizer {
     /// код внутри названия (`SUPER TUR BLR, MINSK`) остаётся.
     /// Без служебных слов перед кодом строка не трогается: `USA NAILS` — это название.
     /// Город из нескольких слов (`Retail USA NEW YORK SHOP`) уходит только первым словом.
-    private static func withoutPlace(_ tokens: [Token]) -> [Token] {
+    private static func withoutPlace(_ tokens: [Token], paymentFollows: Bool = false) -> [Token] {
         // Альфа-Банк пишет место перед типом операции: `WARSZAWA Покупка товара / получение услуг SHOP`.
         if let index = tokens.indices.dropLast().first(where: { tokens[$0].text == "ПОКУПКА" && tokens[$0 + 1].text == "ТОВАРА" }) {
             return Array(tokens[index...])
@@ -107,12 +114,13 @@ public enum MerchantNormalizer {
             let last = tokens.lastIndex(where: isCountry) ?? first
             return Array(tokens[..<last])
         }
-        // Город — остаток слова с кодом (`BLR,MINSK`) или следующее слово. Он уходит, только если
-        // после него остаётся мерчант: в `Retail BLR EVROOPT 12` и `Retail NLD BOOKING.COM` города нет.
+        // Город занимает остаток слова с кодом или следующее слово. В полном
+        // описании его можно убрать, только если после него остаётся продавец.
         let afterCode = tokens[(first + 1)...]
         let cityWord = afterCode.first { $0.word == tokens[first].word }?.word ?? afterCode.first?.word
         let afterCity = afterCode.drop { $0.word == cityWord }
-        let rest = afterCity.contains(where: { !isServiceToken($0.text) }) ? afterCity.startIndex : first + 1
+        let hasName = paymentFollows || afterCity.contains(where: { !isServiceToken($0.text) })
+        let rest = hasName ? afterCity.startIndex : first + 1
         return Array(before) + tokens[rest...]
     }
 

@@ -74,9 +74,59 @@ extension CategoryEvidenceTests {
         return item
     }
 
+    @Test("Общая пометка возврата из восстановленного правила не объединяет продавцов без истории",
+          arguments: [("Возврат покупки Retail BLR MINSK", "покупки"), ("REFUND Retail KAZ ALMATY", "refund"),
+                      ("REFUND Retail GEO TBILISI BANK CARD PAYMENT", "refund")],
+          [false, true])
+    func restoredRefundMarker(value: (String, String), reverse: Bool) async throws {
+        let (prefix, key) = value
+        let source = try AppDatabase.inMemory()
+        let other = Account(name: "Другой банк", kind: .card, currency: .byn, bankID: "test.b")
+        let accounts = GRDBAccountRepository(database: source)
+        try await accounts.save(card)
+        try await accounts.save(other)
+        let old = CategoryRule(conditions: [.merchantKey(key)], categoryID: gifts, origin: .user)
+        try await GRDBCategoryRuleRepository(database: source).save(old)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try source.exportBackup(to: file)
+        let db = try AppDatabase.inMemory()
+        try db.restoreBackup(from: file)
+        let rules = GRDBCategoryRuleRepository(database: db)
+        let transactions = GRDBTransactionRepository(database: db)
+        let engine = RuleBasedTransactionCategorizer(repository: rules, categories: GRDBCategoryRepository(database: db))
+        let restored = try await rules.rules()
+        try #require(restored == [old])
+        try #require(try await transactions.transactions(TransactionQuery()).isEmpty)
+        var luna = refund("\(prefix) LUNA")
+        var nova = refund("\(prefix) NOVA")
+        luna.accountID = reverse ? other.id : card.id
+        nova.accountID = reverse ? card.id : other.id
+        let rows = reverse ? [nova, luna] : [luna, nova]
+        #expect(rows.allSatisfy { MerchantNormalizer.key($0.merchantRaw) == key })
+        #expect(try await engine.categorize(rows) == rows)
+        #expect(AlwaysRule.affected(by: old, in: rows).isEmpty)
+        try await transactions.save(rows)
+        let before = try await transactions.transactions(TransactionQuery())
+        #expect(try await CategoryBackfill.run(transactions: transactions, categorizer: engine) == 0)
+        #expect(Set(try await transactions.transactions(TransactionQuery())) == Set(before))
+        let groups = UncategorizedReview.groups(before, rules: restored)
+        #expect(groups.count == 2)
+        #expect(groups.allSatisfy { $0.conflict?.reason == .weakKey && $0.conflict?.categories.isEmpty == true })
+        let question = try #require(groups.first { $0.transactions.map(\.id) == [luna.id] })
+        let choice = UncategorizedReview.assign(question, to: groceries, always: true, rules: restored)
+        let rule = try #require(choice.rule)
+        #expect(rule.conditions.contains(.merchantKey("luna")))
+        try await transactions.save(choice.updated, with: rule)
+        #expect(try await engine.categorize([luna, nova]).map(\.categoryID) == [groceries, nil])
+        #expect(try await CategoryBackfill.run(transactions: transactions, categorizer: engine) == 0)
+        #expect(Set(try await rules.rules()) == [old, rule])
+    }
+
     @Test("Старое правило возврата проверяет MCC и категории по истории продавца при любом порядке банков",
           arguments: ["REFUND LUNA", "Возврат покупки LUNA", "REFUND BANK CARD PAYMENT LUNA",
-                      "Возврат покупки BANK CARD PAYMENT LUNA"], [false, true])
+                      "Возврат покупки BANK CARD PAYMENT LUNA", "Retail KAZ ALMATY REFUND BANK CARD PAYMENT LUNA",
+                      "Retail GEO TBILISI Возврат покупки BANK CARD PAYMENT LUNA"], [false, true])
     func legacyRefundHistory(raw: String, reverse: Bool) async throws {
         let db = try AppDatabase.inMemory()
         let other = Account(name: "Другой банк", kind: .card, currency: .byn, bankID: "test.b")
