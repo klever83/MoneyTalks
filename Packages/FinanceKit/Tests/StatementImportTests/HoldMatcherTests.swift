@@ -155,13 +155,15 @@ struct HoldMatcherTests {
             hold.categoryLocked = true
         }
         var posted = transaction(-700, "Оплатакартой INTERNET 123", fingerprint: "h:exact")
-        try #require(HoldMatcher.isChannel(hold) && !HoldMatcher.isChannel(posted))
+        // Даже до встречи с холдом слитное описание не должно обучать правило.
+        try #require(HoldMatcher.isChannel(hold) && HoldMatcher.isChannel(posted))
+        #expect(RuleMerchantKey(posted) == nil)
         let plan = HoldMatcher.resolve(new: [posted], existing: [hold], statementFingerprints: [], period: nil)
         plan.applyDecisions(to: &posted)
         #expect(posted.categoryID == hold.categoryID && posted.categoryLocked == confirmed)
         #expect(HoldMatcher.isChannel(posted) && RuleMerchantKey(posted) == nil)
         // В старой выписке буквальное имя совпадает уже с проведением.
-        // Подтверждённое исходное описание всё ещё запрещает неточную пару.
+        // Оба варианта канала требуют точного совпадения.
         let other = transaction(-700, posted.merchantRaw, days: -1, pending: true, fingerprint: "ph:other")
         let older = HoldMatcher.resolve(new: [other], existing: [posted], statementFingerprints: [], period: nil)
         #expect(older.alreadyPosted.isEmpty)
@@ -243,6 +245,49 @@ struct HoldMatcherTests {
         #expect(HoldMatcher.matches(hold: hold, posted: exact))
         exact.mcc = 5411
         #expect(!HoldMatcher.matches(hold: hold, posted: exact))
+    }
+
+    @Test("Только полный известный заголовок с названием канала исключает ключ при слипшихся словах")
+    func joinedPaymentHeaders() {
+        let channels = [
+            "Оплатакартой INTERNET 123", "ОПЛАТАБАНКОВСКОЙ КАРТОЙ SMS 456",
+            "Оплата побанковскойкарте MOBILE 123", "BANKCARD PAYMENT KAZ ALMATY INTERNET 123",
+            "Retail GEO TBILISI CARDPAYMENT SMS 123", "PaymentByBankCard MOBILE 123",
+            "Комиссия: Оплатакартой INTERNET 123", "ОплатаКартойINTERNET123",
+            "BANKCARDPAYMENTMOBILEBANK", "Оп лата кар тойИНТЕРНЕТ 123",
+        ]
+        for description in channels {
+            let item = transaction(-700, description)
+            #expect(HoldMatcher.isChannel(item), "\(description)")
+            #expect(RuleMerchantKey(item) == nil)
+        }
+        for merchant in ["A1 INTERNET", "INTERNET123", "CARDPAYMENT LUNA", "Магазин Оплатакартой INTERNET",
+                         "Оплатакартой A1 INTERNET", "CARDPAYMENTS INTERNET", "NOVA BANK"] {
+            let item = transaction(-700, merchant)
+            #expect(!HoldMatcher.isChannel(item), "\(merchant)")
+        }
+    }
+
+    @Test("Перестановки пробелов в известных фразах не открывают обучение при первом проведении",
+          arguments: ["Оплата картой INTERNET 123", "BANK CARD PAYMENT MOBILE 456",
+                      "ОПЛАТА ПО БАНКОВСКОЙ КАРТЕ ИНТЕРНЕТ 123"])
+    func channelWordBoundaries(_ source: String) {
+        let words = source.split(separator: " ")
+        for mask in 0..<(1 << (words.count - 1)) {
+            var name = String(words[0])
+            for index in 1..<words.count {
+                if mask & (1 << (index - 1)) != 0 { name += "  " }
+                name += words[index]
+            }
+            let item = transaction(-700, name)
+            #expect(HoldMatcher.isChannel(item), "\(name)")
+            #expect(RuleMerchantKey(item) == nil, "\(name)")
+            for marker in ["Комиссия: ", "Commission: "] {
+                let fee = transaction(-700, marker + name)
+                #expect(HoldMatcher.isChannel(fee), "\(marker)\(name)")
+                #expect(RuleMerchantDescription(fee).isSeparateFee)
+            }
+        }
     }
 
     @Test("Канал в любом из описаний требует отпечатка даже при разнице в один пробел", arguments: [

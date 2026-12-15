@@ -18,7 +18,9 @@ package struct RuleMerchantDescription {
         original = item
         var result = item
         let name = Self.withoutPaymentPrefix(item.merchantRaw)
-        let fee = BankOperation.separateFee(in: name ?? item.merchantRaw)
+        // Если заголовок относится к платежу после комиссии, он нужен при
+        // проверке канала. Сначала отделяем комиссию по исходному описанию.
+        let fee = BankOperation.separateFee(in: item.merchantRaw) ?? name.flatMap { BankOperation.separateFee(in: $0) }
         feePayment = fee?.payment
         if item.amount.isNegative, let marker = fee?.marker {
             result.merchantRaw = marker
@@ -78,6 +80,9 @@ package struct RuleMerchantDescription {
            let channel = RuleMerchantKey.channel(MerchantNormalizer.key(tail), raw: tail) {
             return channel
         }
+        // Даже правильно отделённый заголовок важен для «INTERNET123»:
+        // без контекста платежа такое имя может принадлежать магазину.
+        if let channel = Self.channelAfterHeader(feePayment ?? original.merchantRaw) { return channel }
         guard !isSeparateFee, original.allowsMerchantKey, !changed || transaction.allowsMerchantKey else { return .excluded }
 
         var unscoped = RuleMerchantKey.preservingService(cleaned, raw: raw)
@@ -106,6 +111,33 @@ package struct RuleMerchantDescription {
         "bank card payment", "payment by bank card", "card payment",
         "оплата банковской картой", "оплата по банковской карте", "оплата картой",
     ].map { $0.split(separator: " ").map(String.init) }
+
+    private static let compactHeaders = paymentPrefixes.map { $0.joined() }
+
+    /// Отпечаток не различает пробелы. Уже при первой загрузке распознаём
+    /// слитную запись только целиком: служебное начало, известный заголовок,
+    /// возможное место операции и название канала. Обычные имена продавцов
+    /// таким способом не нормализуем и ключи для них не создаём.
+    private static func channelAfterHeader(_ raw: String) -> Identity? {
+        let words = raw.split { !$0.isLetter && !$0.isNumber }
+        var header = ""
+        for start in words.indices {
+            header.removeAll(keepingCapacity: true)
+            for end in words.indices[start...] {
+                header += words[end].lowercased()
+                if let prefix = compactHeaders.first(where: { header.hasPrefix($0) }) {
+                    let before = String(raw[..<words[start].startIndex])
+                    guard MerchantNormalizer.isPaymentContext(FinanceTransaction.withoutRefundMarker(before))
+                    else { return nil }
+                    let remainder = String(header.dropFirst(prefix.count)) + " " + raw[words[end].endIndex...]
+                    let name = MerchantNormalizer.withoutPaymentPlace(remainder)
+                    return RuleMerchantKey.wholeChannel(name)
+                }
+                if !compactHeaders.contains(where: { $0.hasPrefix(header) }) { break }
+            }
+        }
+        return nil
+    }
 
     /// Заголовок может идти до или после страны и города. Проверяем служебную
     /// часть до удаления, чтобы не убрать слово BANK из названия продавца.

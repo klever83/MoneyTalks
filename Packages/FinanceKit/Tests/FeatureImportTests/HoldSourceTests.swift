@@ -123,9 +123,36 @@ extension ImportModelTests {
         #expect(try await engine.categorize([target]).first?.categoryID == category)
     }
 
+    @Test("Старое решение для слитного канала остаётся личным, даже если его правило восстановлено")
+    func restoredChannelChoice() async throws {
+        let compact = "Оплатакартой INTERNET 123"
+        let amount = Money(minorUnits: -700, currency: .byn)
+        let pending = ParsedRow(bookedAt: Self.day, amount: amount, description: compact, mcc: 5812, isPending: true)
+        let first = try await importRow(pending, name: "Холд")
+        let query = TransactionQuery(accountID: first.account.id)
+        let hold = try #require(try await transactions.transactions(query).first)
+        let category = FinanceCategory.systemID(for: "gifts")
+        let old = CategoryRule(conditions: [.merchantKey("оплатакартой internet")], categoryID: category, origin: .user)
+        let answer = hold.applying(old.evidence(userConfirmed: true))
+        try await transactions.saveReview([answer], replacing: [hold], rule: old)
+        let row = ParsedRow(bookedAt: Self.day, amount: amount, description: "Оплата картой INTERNET 123")
+        let plan = try await importRow(row, name: "Проведение")
+        #expect(plan.replacedHolds.first?.id == hold.id)
+        let saved = try #require(try await transactions.transactions(query).first)
+        #expect(saved.categoryEvidence == answer.categoryEvidence && saved.categoryID == category)
+        #expect(saved.holdDecisionSource?.merchantRaw == compact && saved.confirmedHoldMCC == 5812)
+        #expect(AlwaysRule.merchantKey(for: saved) == nil)
+        let next = FinanceTransaction(accountID: Account.ID(), bookedAt: Self.day, amount: amount,
+                                      merchantRaw: "Оплатакартой INTERNET 456", source: .imported)
+        let engine = RuleBasedTransactionCategorizer(repository: GRDBCategoryRuleRepository(database: database))
+        #expect(try await engine.categorize([next]) == [next])
+        #expect(try await engine.categorizeHistory([saved, next]) == [saved, next])
+        #expect(UncategorizedReview.groups([next], rules: [old]).allSatisfy { !$0.canCreateRule })
+    }
+
     @Test("Смена смысла описания не стирает ограничение под прежним ключом", arguments: [
         ("LUNAMARKET", "LUNA MARKET"), ("AT M LUNA", "ATM LUNA"),
-        ("Оплатакартой INTERNET 123", "Оплата картой INTERNET 123"),
+        ("P2 P LUNA", "P2P LUNA"),
     ])
     func reinterpretedPosting(before: String, after: String) async throws {
         let hold = try await answerHold(before, code: 5812, always: true)
