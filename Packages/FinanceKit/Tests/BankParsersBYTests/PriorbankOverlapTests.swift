@@ -37,9 +37,98 @@ struct PriorbankOverlapTests {
         try #require(condition())
     }
 
+    /// В прежнем импорте платежи прочитаны из того же PDF, а оба остатка пропущены.
+    /// Маска счёта приложения отличается от маски в шапке. Подсказка не заменяет
+    /// проверку исходной партии и отдельное согласие на изменение начальной суммы.
+    @Test("Подсказка Приорбанка и полный повтор PDF исправляют только остаток, откат сохраняет связь",
+          arguments: [CategoryPDF.priorCard, .priorAccount])
+    func priorOpeningRepeat(_ format: CategoryPDF) async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Priorbank-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = try document(format, in: folder)
+        let db = try AppDatabase.inMemory()
+        let accounts = GRDBAccountRepository(database: db)
+        let transactions = GRDBTransactionRepository(database: db)
+        let imports = GRDBImportRepository(database: db)
+        let target = Account(name: "Мой счёт", kind: .current, currency: .byn,
+                             bankID: BankParsersBY.priorbank.id, maskedNumber: "•• 0099")
+        try await accounts.save(target)
+        func model(_ parser: any StatementParser) -> ImportModel {
+            ImportModel(
+                registry: ParserRegistry(parsers: [parser]), accounts: accounts, transactions: transactions,
+                imports: imports, categories: GRDBCategoryRepository(database: db),
+                categorizer: RuleBasedTransactionCategorizer(repository: GRDBCategoryRuleRepository(database: db))
+            )
+        }
+
+        let old = model(PriorWithoutBalances())
+        let oldHistory = Task { await old.observeBatches() }
+        defer { oldHistory.cancel() }
+        await old.open(url)
+        await old.setTarget(.existing(target.id))
+        try await wait { old.canConfirm }
+        let original = try #require(old.plan?.batchID)
+        old.setRememberAccount(true, for: target.id, batchID: original)
+        try #require(old.rememberAccount)
+        await old.confirm()
+        try #require(old.phase == .done(imported: 6))
+        let payments = try await transactions.transactions(TransactionQuery())
+
+        let current = model(PriorbankParser())
+        let history = Task { await current.observeBatches() }
+        defer { history.cancel() }
+        try await wait { current.batches.count == 1 }
+
+        // Те же платежи и подсказка, но другой хеш. Одного совпадения строк для
+        // замены остатка счёта с другой маской недостаточно.
+        let other = folder.appendingPathComponent("Другой.pdf")
+        var data = try Data(contentsOf: url)
+        data.append(0x0A)
+        try data.write(to: other)
+        await current.open(other)
+        #expect(current.suggestedAccount?.id == target.id && current.alreadyImported == nil)
+        #expect(current.plan?.duplicates == 6 && current.plan?.proposedOpeningBalance == nil)
+
+        await current.open(url)
+        let preview = try #require(current.plan)
+        let key = try #require(current.accountSelection?.key)
+        let hash = try #require(current.alreadyImported?.fileHash)
+        #expect(current.suggestedAccount?.id == target.id && current.previousFileAccount?.id == target.id)
+        #expect(current.target == .existing(target.id) && current.alreadyImported?.id == original)
+        #expect(preview.account.maskedNumber == target.maskedNumber && current.proposedAccount?.maskedNumber != target.maskedNumber)
+        try #require(preview.onlyOpeningBalance && preview.duplicates == 6)
+        #expect(preview.proposedOpeningBalance?.minorUnits == 50_000 && !current.canConfirm)
+        current.overlapAccepted = true
+        await current.confirm()
+        #expect(current.phase == .preview && !current.rememberAccount)
+        current.setOpeningBalanceFromStatement(true)
+        #expect(current.overlapBlocksImport && !current.canConfirm)
+        current.overlapAccepted = true
+        try #require(current.canConfirm)
+        await current.confirm()
+        try #require(current.phase == .done(imported: 0))
+        let corrected = try await imports.batches(fileHash: hash)
+        let correction = try #require(corrected.first { $0.isOpeningBalanceCorrection })
+        #expect(corrected.count == 2 && correction.accountID == target.id)
+        #expect(correction.previousOpeningBalanceMinor == 0 && correction.appliedOpeningBalanceMinor == 50_000)
+        var balances = accounts.observeBalances().makeAsyncIterator()
+        #expect(try await balances.next()?[target.id]?.minorUnits == 41_834)
+        #expect(try await imports.accountSelection(for: key).hint?.batchID == original)
+        #expect(try await transactions.transactions(TransactionQuery()) == payments)
+
+        await current.open(url)
+        #expect(current.target == .existing(target.id) && current.plan?.hasChanges == false)
+        try await imports.rollback(correction.id)
+        await current.open(url)
+        #expect(current.plan?.onlyOpeningBalance == true && !current.canConfirm)
+        #expect(current.suggestedAccount?.id == target.id && current.alreadyImported?.id == original)
+        #expect(try await transactions.transactions(TransactionQuery()) == payments)
+    }
+
     @Test("Оба порядка PDF: пропуск всех шести, один счёт и тот же остаток даже после повтора",
-          arguments: [false, true])
-    func fullOverlap(contractFirst: Bool) async throws {
+          arguments: [false, true], [false, true])
+    func fullOverlap(contractFirst: Bool, remember: Bool) async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Priorbank-\(UUID())")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -98,8 +187,12 @@ struct PriorbankOverlapTests {
         #expect(plan.onlyPostingDecisions && plan.excludedPostings.count == 6)
         #expect(plan.accountsToSave.isEmpty && plan.transactionsToSave.isEmpty && plan.links.isEmpty)
         #expect(model.overlapBlocksImport)
+        #expect(model.canRememberAccount && !model.rememberAccount)
+        model.setRememberAccount(remember, for: original.id, batchID: plan.batchID)
+        #expect(model.rememberAccount == remember)
         await model.confirm()
         #expect(model.phase == .preview)
+        #expect(model.accountSelection?.hint == nil)
         model.overlapAccepted = true
         await model.confirm()
         try #require(model.phase == .done(imported: 0))
@@ -120,12 +213,14 @@ struct PriorbankOverlapTests {
         await model.confirm()
         #expect(model.overlapBlocksImport && model.accounts.count == 1)
 
-        // Новый PDF с той же маской требует выбора счёта заново. Пять решений
-        // подходят точно, для изменённого описания нужен повторный выбор.
+        // Даже при явно запомненном счёте для изменённого описания нужно новое
+        // решение. Без согласия на связь по-прежнему выбираем счёт вручную.
         let changed = try document(contractFirst ? .priorAccount : .priorCard, in: folder, revised: true)
         await model.open(changed)
-        try #require(model.target == .new)
-        await model.setTarget(.existing(original.id))
+        #expect(model.suggestedAccount?.id == (remember ? original.id : nil))
+        #expect(!model.rememberAccount && model.postingSelection.isEmpty && !model.overlapAccepted)
+        try #require(model.target == (remember ? .existing(original.id) : .new))
+        if !remember { await model.setTarget(.existing(original.id)) }
         try #require(model.plan?.duplicates == 5 && model.plan?.newTransactions.count == 1)
         let updated = Task { await model.observePostingMatches() }
         defer { updated.cancel() }
@@ -148,5 +243,33 @@ struct PriorbankOverlapTests {
             #expect(model.target == .existing(original.id))
             #expect(model.plan?.duplicates == 6 && model.plan?.hasChanges == false)
         }
+        if remember {
+            let shown = try #require(model.accountSelection)
+            let previewID = try #require(model.plan?.batchID)
+            await model.checkAccountSelection(for: previewID)
+            await model.forgetAccountHint(shown, for: previewID)
+            #expect(model.suggestedAccount == nil)
+            await model.open(second)
+            #expect(model.target == .existing(original.id) && model.suggestedAccount == nil)
+            #expect(model.plan?.duplicates == 6 && model.plan?.hasChanges == false)
+            #expect(Set(try await transactions.transactions(TransactionQuery())) == Set(before))
+        }
+    }
+}
+
+/// Имитируем чтение старой версией без изменения байтов синтетического PDF и отпечатков операций.
+private struct PriorWithoutBalances: StatementParser {
+    private let parser = PriorbankParser()
+    var id: ParserID { parser.id }
+    var bank: BankInfo { parser.bank }
+    var formats: Set<StatementFormat> { parser.formats }
+
+    func confidence(for document: StatementDocument) -> Double { parser.confidence(for: document) }
+
+    func parse(_ document: StatementDocument) throws(ParseError) -> ParsedStatement {
+        var statement = try parser.parse(document)
+        statement.openingBalance = nil
+        statement.closingBalance = nil
+        return statement
     }
 }

@@ -103,17 +103,26 @@ public enum ImportPlanner {
     static let namespace = UUID(uuidString: "3F8B1D2C-7A64-4E59-B0C1-9D2E6F7A8B31")!
 
     /// Счёт приложения для выписки: тот же банк, валюта и последние цифры карты или счёта.
-    /// Если цифр в выписке нет, подходит единственный счёт банка в этой валюте.
+    /// При совпадающих масках порядок счетов не разрешает неоднозначность. Для двух форматов
+    /// нужна отдельная проверка происхождения маски и сохранённой подсказки в превью.
     public static func matchAccount(for hint: AccountHint, bank: BankInfo, among accounts: [Account]) -> Account? {
+        let matches = matchingAccounts(for: hint, bank: bank, among: accounts)
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    /// Превью различает отсутствие подходящего счёта и несколько совпадений.
+    /// У форматов без номера (например, «Оплати») сравниваем банк и валюту.
+    package static func matchingAccounts(for hint: AccountHint, bank: BankInfo, among accounts: [Account]) -> [Account] {
+        guard hint.source == nil else { return [] }
         let candidates = accounts.filter { account in
-            account.deletedAt == nil
+            account.deletedAt == nil && account.kind != .cash
                 && account.bankID == bank.id
                 && (hint.currency == nil || account.currency == hint.currency)
         }
         if let digits = hint.maskedNumber.map(lastDigits), !digits.isEmpty {
-            return candidates.first { $0.maskedNumber.map(lastDigits) == digits }
+            return candidates.filter { $0.maskedNumber.map(lastDigits) == digits }
         }
-        return candidates.count == 1 ? candidates[0] : nil
+        return candidates
     }
 
     /// Новый счёт по выписке: «Приорбанк •• 4321».
@@ -172,7 +181,8 @@ public enum ImportPlanner {
     ///     На совпавшее проведение до поиска пар переносятся заметка, закреплённая
     ///     категория и явное решение пользователя о переводе с исходного холда.
     ///   - previousFileBatches: действующие партии по хешу этого файла, новые сверху.
-    ///     Без банка у счёта все операции должны принадлежать одной исходной партии этого банка.
+    ///     Для счёта без банка и для пересекающихся форматов все операции должны
+    ///     принадлежать одной исходной партии этого банка. Подсказка этого не доказывает.
     ///   - walletName: имя для нового кошелька наличных (локализованное).
     ///   - excludedLinks: связи, которые пользователь снял в превью.
     ///   - excludedPostingIDs: только подтверждённые повторы на существующем счёте.
@@ -440,18 +450,21 @@ public enum ImportPlanner {
     /// Сверяем дату, сумму в валюте счёта и исходную сумму, в том числе у переводов.
     /// Используем исходные отпечатки в порядке строк. Архивный холд не входит в снимок
     /// и не заменяет отсутствующее проведение. Отдельная дата проведения не обязательна.
-    /// У ручного счёта без банка проверяем источник строк по истории именно этого файла.
+    /// Для счёта без банка и выписок с разными масками карты и договора проверяем
+    /// источник по истории именно этого файла. Подбор по маске для таких выписок отключён.
     /// Обе суммы и операции должны допускать восстановление из резервной копии.
     private static func verifiedRepeat(
         _ statement: ParsedStatement, fingerprints: [String], bank: BankInfo, account: Account,
         transactions: [FinanceTransaction], previousFileBatches: [ImportBatch],
         checkCancellation: (() throws -> Void)?
     ) rethrows -> Set<FinanceTransaction>? {
+        let requiresSource = account.bankID == nil || bank.hasOverlappingFormats
         guard !statement.rows.isEmpty, fingerprints.count == statement.rows.count,
               statement.warnings.isEmpty, let period = statement.period,
               account.kind != .cash, account.deletedAt == nil,
               statement.accountHint.currency == nil || statement.accountHint.currency == account.currency,
-              account.bankID == nil || matchAccount(for: statement.accountHint, bank: bank, among: [account]) != nil,
+              account.bankID == nil || account.bankID == bank.id,
+              requiresSource || matchAccount(for: statement.accountHint, bank: bank, among: [account]) != nil,
               Money.canStore(account.openingBalance.minorUnits),
               let opening = statement.openingBalance, opening.currency == account.currency, Money.canStore(opening.minorUnits),
               let closing = statement.closingBalance, closing.currency == account.currency, Money.canStore(closing.minorUnits)
@@ -479,7 +492,7 @@ public enum ImportPlanner {
         }
         guard balance == Int128(closing.minorUnits) else { return nil }
         let rows = Set(saved.values)
-        if account.bankID == nil, !ImportBatch.confirmsSource(
+        if requiresSource, !ImportBatch.confirmsSource(
             in: previousFileBatches, bankName: bank.name, accountID: account.id, rows: rows
         ) { return nil }
         return rows

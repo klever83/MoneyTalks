@@ -100,8 +100,16 @@ extension CategoryEvidenceTests {
             transactionCount: 0, duplicateCount: 1, previousOpeningBalanceMinor: current.openingBalance.minorUnits,
             appliedOpeningBalanceMinor: corrected.openingBalance.minorUnits
         )
+        // Даже подтверждённая замена холда не позволяет исправить остаток
+        // без снимка всех партий того же файла.
+        await #expect(throws: ImportCommitError.stalePreview) {
+            try await imports.commitImport(batch: correction, accounts: [corrected], transactions: [],
+                                           links: [], supersededHolds: [], snapshot: snapshot)
+        }
+        var reviewed = snapshot
+        reviewed.file = try await imports.fileSnapshot(fileHash: hash)
         try await imports.commitImport(batch: correction, accounts: [corrected], transactions: [],
-                                       links: [], supersededHolds: [], snapshot: snapshot)
+                                       links: [], supersededHolds: [], snapshot: reviewed)
         let batches = try await imports.batches(fileHash: hash)
         #expect(batches.map(\.id) == [correction.id, second.id])
         #expect(ImportBatch.confirmsSource(in: batches, bankName: second.bankName, accountID: card.id, rows: Set(saved)))

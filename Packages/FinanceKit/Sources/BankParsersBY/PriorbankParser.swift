@@ -31,6 +31,8 @@ public struct PriorbankParser: StatementParser {
         return max(min(score, 1), PriorbankAccountStatement.confidence(text: text))
     }
 
+    /// В контракте берём только одну явно сокращённую карту. Несколько карт, даже с
+    /// одинаковым окончанием, не дают оснований запомнить весь файл за одной из них.
     public func parse(_ document: StatementDocument) throws(ParseError) -> ParsedStatement {
         guard case let .layout(layout) = document.content else { throw .unsupportedFormat }
         if PriorbankAccountStatement.matches(layout.text) {
@@ -45,7 +47,7 @@ public struct PriorbankParser: StatementParser {
         var otherCurrencies: [String] = []
         var otherCurrencyRows = 0
         var inOtherCurrency = false
-        var cardNumber: String?
+        let cardNumber = Self.cardNumber(in: layout)
         var period: DateInterval?
         var opening: Decimal?
         var closing: Decimal?
@@ -68,19 +70,19 @@ public struct PriorbankParser: StatementParser {
                 if inOtherCurrency, !otherCurrencies.contains(code) { otherCurrencies.append(code) }
                 inBlockedSection = false
             }
-            if cardNumber == nil, let match = text.firstMatch(of: /Карта: \.+(\d{4})/) {
-                cardNumber = String(match.1)
-            }
             if period == nil, let match = text.firstMatch(of: /Период выписки (\d{2}\.\d{2}\.\d{4}) - (\d{2}\.\d{2}\.\d{4})/),
                let start = BYDate.date(String(match.1)), let end = BYDate.date(String(match.2)) {
                 period = DateInterval(start: start, end: end.addingTimeInterval(86_399))
             }
-            if opening == nil, !inOtherCurrency, let match = text.firstMatch(of: /Начальный баланс: (-?[\d ]+\.\d{2})/) {
-                opening = AmountParser.decimal(from: String(match.1))
+            if opening == nil, !inOtherCurrency, let caption = text.range(of: "Начальный баланс:") {
+                let amounts = try StatementAmount.priorColumns(String(text[caption.upperBound...]))
+                if amounts.count == 1 { opening = amounts[0] }
             }
             if text.hasPrefix("Всего в данной валюте"), !inOtherCurrency, closing == nil, index + 1 < lines.count {
                 // Строка под заголовком итогов: зачислено, списано, комиссия, конечный баланс.
-                closing = Self.amounts(in: lines[index + 1].text).last
+                let amounts = try StatementAmount.priorColumns(lines[index + 1].text)
+                // Без четвёртой колонки последнее число может оказаться комиссией.
+                if amounts.count == 4 { closing = amounts[3] }
             }
             if text.hasPrefix("Заблокированные суммы") {
                 inBlockedSection = true
@@ -143,12 +145,8 @@ public struct PriorbankParser: StatementParser {
         }
 
         var rows: [ParsedRow] = []
-        for (line, draft) in drafts {
-            guard let row = draft.row(accountCurrency: accountCurrency) else {
-                warnings.append(ParseWarning(line: line, reason: .unreadableAmount))
-                continue
-            }
-            rows.append(row)
+        for (_, draft) in drafts {
+            rows.append(try draft.row(accountCurrency: accountCurrency))
         }
 
         if layout.uncertainWords > 0 {
@@ -163,16 +161,45 @@ public struct PriorbankParser: StatementParser {
             if total != closing {
                 warnings.append(ParseWarning(reason: .balanceMismatch(expected: closing, actual: total)))
             }
+        } else {
+            warnings.append(BankParsersBY.noCheckWarning)
         }
 
         return ParsedStatement(
-            accountHint: AccountHint(maskedNumber: cardNumber, currency: accountCurrency),
+            accountHint: AccountHint(maskedNumber: cardNumber, currency: accountCurrency, source: .card),
             period: period,
-            openingBalance: opening.map { Money($0, currency: accountCurrency) },
-            closingBalance: closing.map { Money($0, currency: accountCurrency) },
+            openingBalance: try StatementAmount.balance(opening, currency: accountCurrency),
+            closingBalance: try StatementAmount.balance(closing, currency: accountCurrency),
             rows: rows,
             warnings: warnings
         )
+    }
+
+    /// Извлекаем номер только из шапки первой страницы. Перевод может содержать
+    /// «Карта:» в описании, в том числе на отдельной строке в колонке операции.
+    /// Второй заголовок карты на том же поле документа делает выбор неоднозначным.
+    private static func cardNumber(in layout: TextLayout) -> String? {
+        guard let page = layout.pages.first else { return nil }
+        let header = page.lines.prefix { line in
+            let text = line.text
+            return !text.hasPrefix("Операции по") && !text.hasPrefix("Заблокированные суммы")
+                && !text.contains("Дата транзакции") && !text.hasPrefix("Всего ")
+                && !text.contains(/^\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}/)
+        }
+        let text = header.map(\.text).joined(separator: "\n")
+        guard text.contains("Выписка по контракту"), text.matches(of: /Карта:/).count == 1,
+              let match = text.firstMatch(of: /Карта: \.+([0-9]{4})(?=\s|$)/),
+              let label = header.lazy.flatMap(\.words).first(where: { $0.text == "Карта:" }) else { return nil }
+        // Дальше проверяем только наличие ещё одного заголовка в той же колонке.
+        // В описании перевода строка начинается правее, под колонкой «Операция».
+        for (index, page) in layout.pages.enumerated() {
+            let body = page.lines.dropFirst(index == 0 ? header.count : 0)
+            if body.contains(where: { line in
+                guard let first = line.words.first, first.text == "Карта:" else { return false }
+                return first.frame.minX < label.frame.maxX && label.frame.minX < first.frame.maxX
+            }) { return nil }
+        }
+        return String(match.1)
     }
 
     // MARK: - Строка операции
@@ -186,13 +213,13 @@ public struct PriorbankParser: StatementParser {
         var accountAmount: Decimal
         var commission: Decimal?
 
-        func row(accountCurrency: Currency) -> ParsedRow? {
-            let signed = Money(accountAmount, currency: accountCurrency)
+        func row(accountCurrency: Currency) throws(ParseError) -> ParsedRow {
+            let signed = try StatementAmount.checked(accountAmount, currency: accountCurrency)
             var original: Money?
             if currency != accountCurrency {
                 // Сумма операции в выписке бывает без знака (гашение долга), знак берём из оборотов.
                 let magnitude = abs(amount)
-                original = Money(signed.isNegative ? -magnitude : magnitude, currency: currency)
+                original = try StatementAmount.checked(signed.isNegative ? -magnitude : magnitude, currency: currency)
             }
             return ParsedRow(
                 bookedAt: bookedAt, postedAt: postedAt, amount: signed, originalAmount: original, description: description
@@ -227,11 +254,5 @@ public struct PriorbankParser: StatementParser {
         return gap >= -1 && gap < previous.height
             && frame.minX >= description.lowerBound - 2
             && frame.maxX <= description.upperBound
-    }
-
-    // MARK: - Числа и даты
-
-    private static func amounts(in text: String) -> [Decimal] {
-        text.matches(of: /-?\d+(?: \d{3})*\.\d{2}/).compactMap { AmountParser.decimal(from: String($0.output)) }
     }
 }
