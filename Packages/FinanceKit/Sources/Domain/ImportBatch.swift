@@ -62,6 +62,19 @@ public struct ImportBatch: Identifiable, Hashable, Sendable {
         self.rolledBackAt = rolledBackAt
     }
 
+    /// Для счёта без банка проверяем все действующие партии с хешем выбранного файла.
+    /// Только одна из них должна содержать операции. Все строки периода должны
+    /// принадлежать именно ей. Исправление остатка само источником операций не служит.
+    package static func confirmsSource(
+        in batches: [ImportBatch], bankName: String, accountID: Account.ID, rows: Set<FinanceTransaction>
+    ) -> Bool {
+        let sources = batches.filter { $0.rolledBackAt == nil && $0.transactionCount > 0 }
+        guard sources.count == 1, let source = sources.first, source.fileHash?.isEmpty == false,
+              source.bankName == bankName, source.accountID == accountID,
+              source.transactionCount == rows.count, source.duplicateCount == 0 else { return false }
+        return rows.allSatisfy { $0.accountID == accountID && $0.importBatchID == source.id }
+    }
+
     /// Единый критерий для предупреждения в превью и повторной проверки перед записью.
     package static func overlaps(
         in batches: [ImportBatch], accounts: [Account], bankName: String, currency: Currency, period: DateInterval

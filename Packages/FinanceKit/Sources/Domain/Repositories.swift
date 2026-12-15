@@ -48,9 +48,11 @@ public protocol AccountRepository: Sendable {
     /// Поток актуального списка счетов: новое значение после каждого изменения в базе.
     func observeAccounts() -> AsyncThrowingStream<[Account], any Error>
     /// Запись полного счёта. Для правок из открытой формы используйте `update(_:)`.
+    /// Если остаток нельзя восстановить из копии, запись отклоняется с `MoneyError.outOfRange`.
     func save(_ account: Account) async throws
     /// Сверяет правку с текущими данными и записывает её одной транзакцией.
     /// При конфликте бросает `AccountEditError.changed` без частичного сохранения.
+    /// Недопустимый целевой или начальный остаток отклоняет с `MoneyError.outOfRange`.
     func update(_ edit: AccountEdit) async throws
     /// Отдельно от списка готовит снимок для диалога удаления. Если строка счёта
     /// уже изменилась, бросает `AccountEditError.changed` до показа подтверждения.
@@ -111,8 +113,10 @@ public protocol TransactionRepository: Sendable {
     /// Читает одну выборку. Последующие изменения не обновляют полученный массив.
     func transactions(_ query: TransactionQuery) async throws -> [FinanceTransaction]
     /// Записывает состояния операций без сверки с ранее показанными версиями.
+    /// Недопустимая сумма в любой из валют отклоняет весь набор с `MoneyError.outOfRange`.
     func save(_ transactions: [FinanceTransaction]) async throws
     /// Применяет ответ по мерчанту и сохраняет правило одной транзакцией базы.
+    /// При `MoneyError.outOfRange` операция и правило остаются без изменений.
     func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws
     /// Атомарно сверяет исходные операции и сохраняет ответ вместе с правилом.
     ///
@@ -122,7 +126,8 @@ public protocol TransactionRepository: Sendable {
     ///     Эти строки только проверяются.
     /// - Throws: ``TransactionReviewError/changed``, если состав или порядок ID различается
     ///   либо исходная операция или зависимость изменилась с момента показа.
-    ///   В таком случае ни правило, ни операции не сохраняются.
+    ///   При недопустимой сумме бросает `MoneyError.outOfRange`.
+    ///   В обоих случаях ни правило, ни операции не сохраняются.
     func saveReview(
         _ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction],
         rule: CategoryRule?, checking dependencies: [FinanceTransaction]
@@ -275,11 +280,14 @@ public protocol ImportRepository: Sendable {
     /// закрепил её категорию, бросает
     /// `ImportCommitError.transactionChanged`, и не сохраняется ничего.
     /// При отдельном исправлении остатка сверяет весь период с `openingBalanceRows`.
+    /// Для счёта без банка повторно проверяет единственную исходную партию файла.
     /// Изменение даже одной операции отменяет запись вместе с партией.
     /// Подтверждённые в снимке повторы сохраняются как дополнительные отпечатки,
     /// без второй операции. Откат любой из двух партий освобождает такую пару.
     /// Холды из `supersededHolds` (проведённые или отменённые банком) удаляются; если какой-то
     /// из них уже удалён или проведён, тоже `ImportCommitError.transactionChanged`.
+    /// Суммы, несовместимые с восстановлением копии, включая оба остатка партии,
+    /// отклоняются с `MoneyError.outOfRange` даже при прямой записи без снимка.
     /// Если в хранилище не хватает места, вся запись отменяется с `ImportCommitError.outOfSpace`.
     func commitImport(
         batch: ImportBatch?,
@@ -291,8 +299,9 @@ public protocol ImportRepository: Sendable {
     ) async throws
     /// Неоткаченные партии, новые сверху.
     func observeBatches() -> AsyncThrowingStream<[ImportBatch], any Error>
-    /// Неоткаченная партия с тем же файлом, если он уже импортирован.
-    func batch(fileHash: String) async throws -> ImportBatch?
+    /// Все действующие партии этого файла на неудалённых счетах, новые сверху.
+    /// Для счёта без банка выбор последней партии не доказывает однозначность источника.
+    func batches(fileHash: String) async throws -> [ImportBatch]
     /// Откатывает партию одной транзакцией базы. Её операции удаляются и перестают учитываться
     /// при дедупликации, поэтому выписку можно загрузить заново. Это касается и операций партии,
     /// удалённых пользователем вручную до отката: после повторной загрузки они вернутся.
@@ -307,6 +316,11 @@ public protocol ImportRepository: Sendable {
 }
 
 public extension ImportRepository {
+    /// Последний действующий импорт этого файла для предупреждения о повторной загрузке.
+    func batch(fileHash: String) async throws -> ImportBatch? {
+        try await batches(fileHash: fileHash).first
+    }
+
     func commitImport(accounts: [Account], transactions: [FinanceTransaction], links: [TransferLink]) async throws {
         try await commitImport(batch: nil, accounts: accounts, transactions: transactions, links: links, supersededHolds: [])
     }

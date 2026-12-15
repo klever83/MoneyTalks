@@ -170,7 +170,8 @@ public struct ImportScreen: View {
                     Task { await model.confirm() }
                 } label: {
                     if model.plan?.onlyOpeningBalance == true {
-                        Text("Исправить остаток")
+                        Text("Исправить")
+                            .accessibilityLabel("Исправить остаток")
                     } else if model.plan?.onlyPostingDecisions == true {
                         Text("Сохранить выбор")
                     } else {

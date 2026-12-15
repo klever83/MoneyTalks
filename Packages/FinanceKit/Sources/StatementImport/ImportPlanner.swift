@@ -133,16 +133,20 @@ public enum ImportPlanner {
     }
 
     /// Остаток на начало периода выписки в валюте счёта. Если банк дал только конечный остаток,
-    /// начальный восстанавливается вычитанием операций. Без остатков в выписке — `nil` (ноль).
+    /// начальный восстанавливается вычитанием операций в Int128, без переполнения оборота.
+    /// При отсутствии остатков или результате вне диапазона хранения возвращает `nil`.
     static func openingBalance(of statement: ParsedStatement, currency: Currency) -> Money? {
         if let opening = statement.openingBalance, opening.currency == currency {
-            return opening
+            return Money.canStore(opening.minorUnits) ? opening : nil
         }
-        guard let closing = statement.closingBalance, closing.currency == currency else { return nil }
+        guard let closing = statement.closingBalance, closing.currency == currency,
+              Money.canStore(closing.minorUnits) else { return nil }
         let turnover = statement.rows
             .filter { $0.amount.currency == currency }
-            .reduce(Int64(0)) { $0 + $1.amount.minorUnits }
-        return Money(minorUnits: closing.minorUnits - turnover, currency: currency)
+            .reduce(Int128(0)) { $0 + Int128($1.amount.minorUnits) }
+        guard let result = Int64(exactly: Int128(closing.minorUnits) - turnover),
+              Money.canStore(result) else { return nil }
+        return Money(minorUnits: result, currency: currency)
     }
 
     /// Строит превью и снимок, по которому хранилище проверит актуальность плана.
@@ -165,8 +169,8 @@ public enum ImportPlanner {
     ///     При полном повторе именно они подтверждают состав выписки и суммы на счёте.
     ///     На совпавшее проведение до поиска пар переносятся заметка, закреплённая
     ///     категория и явное решение пользователя о переводе с исходного холда.
-    ///   - previousFileAccountID: счёт прошлого импорта этого файла, если он известен.
-    ///     На другом счёте отдельное исправление остатка недоступно.
+    ///   - previousFileBatches: действующие партии по хешу этого файла, новые сверху.
+    ///     Без банка у счёта все операции должны принадлежать одной исходной партии этого банка.
     ///   - walletName: имя для нового кошелька наличных (локализованное).
     ///   - excludedLinks: связи, которые пользователь снял в превью.
     ///   - excludedPostingIDs: только подтверждённые повторы на существующем счёте.
@@ -184,7 +188,7 @@ public enum ImportPlanner {
         deletedAccountIDs: Set<Account.ID> = [],
         recentTransactions: [FinanceTransaction],
         accountTransactions: [FinanceTransaction] = [],
-        previousFileAccountID: Account.ID? = nil,
+        previousFileBatches: [ImportBatch] = [],
         walletName: String,
         excludedLinks: Set<UUID> = [],
         excludedPostingIDs: Set<FinanceTransaction.ID> = [],
@@ -295,11 +299,12 @@ public enum ImportPlanner {
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false
             if split.new.isEmpty, holds.cancelled.isEmpty, earliestTransactionDate != nil,
-               previousFileAccountID == nil || previousFileAccountID == account.id,
+               previousFileBatches.isEmpty || previousFileBatches.first?.accountID == account.id,
                statementFingerprints.count == ordered.count, statementFingerprints.isSubset(of: existingFingerprints) {
                 openingBalanceRows = try verifiedRepeat(
                     statement, fingerprints: ordered, bank: bank, account: account,
-                    transactions: accountTransactions, checkCancellation: checkCancellation
+                    transactions: accountTransactions, previousFileBatches: previousFileBatches,
+                    checkCancellation: checkCancellation
                 )
                 if openingBalanceRows != nil { proposedOpeningBalance = statement.openingBalance }
             }
@@ -415,14 +420,20 @@ public enum ImportPlanner {
     /// Отпечаток сохраняется при удалении и может содержать только номер банка.
     /// Сверяем дату, сумму в валюте счёта и исходную сумму, в том числе у переводов.
     /// Отдельная дата проведения не обязательна, в том числе у Беларусбанка.
+    /// У ручного счёта без банка проверяем источник строк по истории именно этого файла.
+    /// Обе суммы и операции должны допускать восстановление из резервной копии.
     private static func verifiedRepeat(
         _ statement: ParsedStatement, fingerprints: [String], bank: BankInfo, account: Account,
-        transactions: [FinanceTransaction], checkCancellation: (() throws -> Void)?
+        transactions: [FinanceTransaction], previousFileBatches: [ImportBatch],
+        checkCancellation: (() throws -> Void)?
     ) rethrows -> Set<FinanceTransaction>? {
         guard !statement.rows.isEmpty, statement.warnings.isEmpty, let period = statement.period,
-              account.kind != .cash, matchAccount(for: statement.accountHint, bank: bank, among: [account]) != nil,
-              let opening = statement.openingBalance, opening.currency == account.currency,
-              let closing = statement.closingBalance, closing.currency == account.currency
+              account.kind != .cash, account.deletedAt == nil,
+              statement.accountHint.currency == nil || statement.accountHint.currency == account.currency,
+              account.bankID == nil || matchAccount(for: statement.accountHint, bank: bank, among: [account]) != nil,
+              Money.canStore(account.openingBalance.minorUnits),
+              let opening = statement.openingBalance, opening.currency == account.currency, Money.canStore(opening.minorUnits),
+              let closing = statement.closingBalance, closing.currency == account.currency, Money.canStore(closing.minorUnits)
         else { return nil }
 
         var saved: [String: FinanceTransaction] = [:]
@@ -438,12 +449,18 @@ public enum ImportPlanner {
         for (row, fingerprint) in zip(statement.rows, fingerprints) {
             try checkCancellation?()
             guard !row.isPending, !row.amount.isZero, row.amount.currency == account.currency,
+                  Money.canStore(row.amount.minorUnits), Money.canStore(row.originalAmount?.minorUnits),
                   let transaction = saved[fingerprint], transaction.bookedAt == row.bookedAt,
                   transaction.amount == row.amount, transaction.originalAmount == row.originalAmount
             else { return nil }
             balance += Int128(row.amount.minorUnits)
         }
-        return balance == Int128(closing.minorUnits) ? Set(saved.values) : nil
+        guard balance == Int128(closing.minorUnits) else { return nil }
+        let rows = Set(saved.values)
+        if account.bankID == nil, !ImportBatch.confirmsSource(
+            in: previousFileBatches, bankName: bank.name, accountID: account.id, rows: rows
+        ) { return nil }
+        return rows
     }
 
     /// Выписка за период, начинающийся не позже первой операции счёта, знает остаток на начало

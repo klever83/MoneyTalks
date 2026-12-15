@@ -113,6 +113,123 @@ extension ImportModelTests {
         #expect(retry.plan?.onlyOpeningBalance == true && !retry.canConfirm)
     }
 
+    /// Импорт направляем на счёт, созданный в форме. У него нет ни банка, ни номера карты.
+    private func importOnManualAccount() async throws -> Account {
+        let card = Account(name: "Моя карта", kind: .card, currency: .byn)
+        try await accounts.save(card)
+        var old = completeStatement
+        old.openingBalance = nil
+        old.closingBalance = nil
+        let first = try await previewOnCard(old)
+        await first.setTarget(.existing(card.id))
+        await first.confirm()
+        try #require(first.phase == .done(imported: 3))
+        return card
+    }
+
+    @Test("Счёт без банка допускает исправление по тому же файлу и конкретной партии своих операций")
+    func manualAccountOpeningCorrection() async throws {
+        let card = try await importOnManualAccount()
+        let repeatFile = try await previewOnCard(completeStatement)
+        await repeatFile.setTarget(.existing(card.id))
+        let source = try #require(repeatFile.alreadyImported)
+        let plan = try #require(repeatFile.plan)
+        #expect(plan.duplicates == 3 && !repeatFile.canConfirm)
+        #expect(plan.proposedOpeningBalance == byn(10_000))
+        repeatFile.setOpeningBalanceFromStatement(true)
+        await repeatFile.confirm()
+        #expect(repeatFile.phase == .done(imported: 0))
+        #expect(try await balance(in: database) == byn(11_232))
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.count == 3 && saved.allSatisfy { $0.importBatchID == source.id })
+        var stream = accounts.observeAccounts().makeAsyncIterator()
+        let current = try await stream.next()
+        #expect(current?.first?.id == card.id && current?.first?.bankID == nil)
+    }
+
+    @Test("У ручного счёта совпадения строк без исходной партии того же банка недостаточно",
+          arguments: ["bank", "file", "missing", "mixed"])
+    func unverifiedManualAccount(change: String) async throws {
+        let card = try await importOnManualAccount()
+        var parser = completeStatement
+        if change == "bank" {
+            parser.bank = BankInfo(id: "other.bank", name: "Другой банк", country: "BY")
+        } else if change == "mixed" || change == "missing" {
+            var payment = try #require(try await transactions.transactions(TransactionQuery()).first)
+            payment.importBatchID = change == "mixed" ? UUID() : nil
+            try await transactions.save([payment])
+        }
+        let contents = change == "file" ? "Другой файл" : "Синтетическая выписка"
+        let model = try await previewOnCard(parser, contents: contents)
+        await model.setTarget(.existing(card.id))
+        #expect(model.plan?.duplicates == 3 && model.plan?.proposedOpeningBalance == nil)
+        model.setOpeningBalanceFromStatement(true)
+        await model.confirm()
+        #expect(!model.canConfirm && model.phase == .preview)
+        #expect(try await history(in: database).count == 1)
+        #expect(try await balance(in: database) == byn(1_232))
+    }
+
+    @Test("Вторая партия того же файла на другом счёте отменяет согласие даже при неизменных строках")
+    func ambiguousManualSource() async throws {
+        let card = try await importOnManualAccount()
+        let model = try await previewOnCard(completeStatement)
+        await model.setTarget(.existing(card.id))
+        let source = try #require(model.alreadyImported)
+        model.setOpeningBalanceFromStatement(true)
+        try #require(model.canConfirm)
+
+        // Последняя партия по хешу остаётся той же. Меняется только однозначность источника.
+        let other = Account(name: "Другой счёт", kind: .card, currency: .byn)
+        let batch = ImportBatch(id: UUID(), accountID: other.id, bankName: source.bankName, fileName: "Ещё.csv",
+                                fileHash: source.fileHash, period: source.period,
+                                importedAt: source.importedAt.addingTimeInterval(-60), transactionCount: 1)
+        let row = FinanceTransaction(accountID: other.id, bookedAt: Self.day, amount: byn(2_000),
+                                     merchantRaw: "Зачисление", source: .imported, importBatchID: batch.id)
+        let imports = GRDBImportRepository(database: database)
+        try await imports.commitImport(batch: batch, accounts: [other], transactions: [row], links: [])
+        await model.confirm()
+        #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        #expect(try await history(in: database).count == 2)
+
+        let url = try file("Повтор.csv", "Синтетическая выписка")
+        await model.open(url)
+        await model.setTarget(.existing(card.id))
+        #expect(model.alreadyImported == source && model.plan?.proposedOpeningBalance == nil)
+        try await imports.rollback(batch.id)
+        await model.open(url)
+        await model.setTarget(.existing(card.id))
+        #expect(model.plan?.onlyOpeningBalance == true && !model.canConfirm)
+    }
+
+    @Test("Границы остатков проверяются до подтверждения и при восстановлении копии",
+          arguments: [(.min, 1), (.min + 1, -1), (.min + 1, 1), (.max - 1, 1)] as [(Int64, Int64)])
+    func minimumOpeningCorrection(opening: Int64, amount: Int64) async throws {
+        let row = ParsedRow(bookedAt: Self.day, amount: byn(amount), description: "Операция")
+        var parser = FakeParser(rows: [row], period: DateInterval(start: Self.day, duration: 1))
+        let first = makeModel(parser)
+        await first.open(try file("Повтор.csv", "Синтетическая выписка"))
+        await first.confirm()
+        try #require(first.phase == .done(imported: 1))
+        let closing = opening + amount
+        parser.openingBalance = byn(opening)
+        parser.closingBalance = byn(closing)
+        let model = try await previewOnCard(parser)
+        let allowed = opening != .min && closing != .min
+        #expect(model.plan?.duplicates == 1)
+        #expect(model.plan?.proposedOpeningBalance == (allowed ? byn(opening) : nil))
+        model.setOpeningBalanceFromStatement(true)
+        #expect(model.canConfirm == allowed)
+        await model.confirm()
+        #expect(try await balance(in: database) == byn(allowed ? closing : amount))
+        #expect(try await history(in: database).count == (allowed ? 2 : 1))
+        let file = folder.appendingPathComponent("Остаток.sqlite")
+        try await GRDBBackupService(database: database).exportBackup(to: file)
+        let restored = try AppDatabase.inMemory()
+        try await GRDBBackupService(database: restored).restoreBackup(from: file)
+        #expect(try await balance(in: restored) == byn(allowed ? closing : amount))
+    }
+
     @Test("При точном повторе подтверждение пересечения и замена остатка требуют разных решений")
     func overlapAndOpeningCorrection() async throws {
         _ = try await repeatWithoutOldBalances()

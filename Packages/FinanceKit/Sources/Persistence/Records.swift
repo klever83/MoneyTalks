@@ -19,6 +19,11 @@ struct AccountRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
     var updatedAt: Date
     var deletedAt: Date?
 
+    /// Один и тот же диапазон для записи счёта и проверки резервной копии.
+    var hasValidAmounts: Bool {
+        (0...4).contains(currencyDigits) && Money.canStore(openingBalanceMinor)
+    }
+
     init(_ account: Account) {
         id = account.id.rawValue
         name = account.name
@@ -126,6 +131,12 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
     var createdAt: Date
     var updatedAt: Date
     var deletedAt: Date?
+
+    /// Проверяем обе валюты и суммы до записи или восстановления операции.
+    var hasValidAmounts: Bool {
+        (0...4).contains(currencyDigits) && (0...4).contains(originalCurrencyDigits ?? 2)
+            && Money.canStore(amountMinor) && Money.canStore(originalAmountMinor)
+    }
 
     init(_ transaction: FinanceTransaction) {
         id = transaction.id.rawValue
@@ -258,6 +269,11 @@ struct ImportBatchRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
     var appliedOpeningBalanceMinor: Int64?
     var createdAccount: Bool
     var rolledBackAt: Date?
+
+    /// Оба остатка остаются в копии даже после отката партии.
+    var hasValidAmounts: Bool {
+        Money.canStore(previousOpeningBalanceMinor) && Money.canStore(appliedOpeningBalanceMinor)
+    }
 
     init(_ batch: ImportBatch) {
         id = batch.id

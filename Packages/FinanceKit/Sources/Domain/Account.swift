@@ -52,10 +52,19 @@ public extension Account {
     /// - Parameters:
     ///   - target: остаток, который пользователь видит в банке.
     ///   - current: текущий остаток по данным приложения.
+    /// - Throws: `MoneyError.currencyMismatch` при разных валютах или `MoneyError.outOfRange`,
+    ///   если целевой или вычисленный начальный остаток нельзя сохранить в копии.
     func withCurrentBalance(_ target: Money, current: Money) throws(MoneyError) -> Account {
-        let turnover = try current.adding(openingBalance.negated)
+        guard current.currency == openingBalance.currency else {
+            throw .currencyMismatch(current.currency, openingBalance.currency)
+        }
+        guard target.currency == current.currency else { throw .currencyMismatch(target.currency, current.currency) }
+        let turnover = Int128(current.minorUnits) - Int128(openingBalance.minorUnits)
+        guard Money.canStore(target.minorUnits),
+              let initial = Int64(exactly: Int128(target.minorUnits) - turnover),
+              Money.canStore(initial) else { throw .outOfRange }
         var account = self
-        account.openingBalance = try target.adding(turnover.negated)
+        account.openingBalance = Money(minorUnits: initial, currency: target.currency)
         return account
     }
 }

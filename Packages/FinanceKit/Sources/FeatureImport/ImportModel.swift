@@ -43,8 +43,10 @@ final class ImportModel {
     var isPlanning: Bool { work != nil }
     /// Прошлые импорты, новые сверху: их можно откатить.
     private(set) var batches: [ImportBatch] = []
-    /// Этот же файл уже импортирован: превью предупреждает.
-    private(set) var alreadyImported: ImportBatch?
+    /// Для предупреждения достаточно последнего импорта. При проверке счёта
+    /// без банка нужны все действующие партии с тем же хешем.
+    var alreadyImported: ImportBatch? { previousFileBatches.first }
+    private var previousFileBatches: [ImportBatch] = []
     var errorMessage: String?
     private var fileHash: String?
     /// Только текущая задача вправе менять превью. При её замене наблюдатель
@@ -383,7 +385,7 @@ final class ImportModel {
                 let document = try Self.readDocument(data, fileName: fileName)
                 try Task.checkCancellation()
                 let hash = Self.fileHash(data)
-                let previous = try? await importRepository.batch(fileHash: hash)
+                let previous = try? await importRepository.batches(fileHash: hash)
                 try Task.checkCancellation()
                 return (document, hash, previous, registry.bestMatch(for: document))
             }
@@ -391,7 +393,7 @@ final class ImportModel {
             self.document = document
             fileHash = hash
             // Предупреждение, а не запрет: повторные строки всё равно отсеет дедупликация.
-            alreadyImported = previous
+            previousFileBatches = previous ?? []
             if let parser {
                 await parse(with: parser)
             } else {
@@ -556,7 +558,7 @@ final class ImportModel {
         categoryEdits = [:]
         target = .new
         fileHash = nil
-        alreadyImported = nil
+        previousFileBatches = []
         batchID = UUID()
     }
 
@@ -671,7 +673,7 @@ final class ImportModel {
         let build = { @Sendable [
             transactionRepository, accountRepository, categorizer, categoryRepository,
             excluded, postingSelection, acceptedOverlap, batchID, categoryEdits, previous = plan,
-            previousFileAccountID = alreadyImported?.accountID
+            previousFileBatches
         ] in
             let fingerprints = isNew ? ImportFingerprints()
                 : try await transactionRepository.importFingerprints(accountID: account.id)
@@ -709,7 +711,7 @@ final class ImportModel {
                 deletedAccountIDs: deletedAccounts,
                 recentTransactions: recent,
                 accountTransactions: accountTransactions,
-                previousFileAccountID: previousFileAccountID,
+                previousFileBatches: previousFileBatches,
                 walletName: String(localized: "Наличные"),
                 excludedLinks: excluded,
                 excludedPostingIDs: Set(postingSelection.keys),

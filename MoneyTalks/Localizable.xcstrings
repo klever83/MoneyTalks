@@ -4178,6 +4178,16 @@
         }
       }
     },
+    "Исправить": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Correct"
+          }
+        }
+      }
+    },
     "Исправить остаток": {
       "localizations": {
         "en": {

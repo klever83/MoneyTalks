@@ -120,24 +120,17 @@ extension AppDatabase {
         // валюты с нулём, тремя и четырьмя знаками в исходной сумме покупки.
         let accounts = try AccountRecord.fetchCursor(db)
         while let account = try accounts.next() {
-            guard (0...4).contains(account.currencyDigits), account.openingBalanceMinor != Int64.min else {
-                throw BackupError.notBackup
-            }
+            guard account.hasValidAmounts else { throw BackupError.notBackup }
         }
         try decode(CategoryRecord.self)
         let transactions = try TransactionRecord.fetchCursor(db)
         while let payment = try transactions.next() {
-            guard (0...4).contains(payment.currencyDigits),
-                  (0...4).contains(payment.originalCurrencyDigits ?? 2),
-                  payment.amountMinor != Int64.min, payment.originalAmountMinor != Int64.min else {
-                throw BackupError.notBackup
-            }
+            guard payment.hasValidAmounts else { throw BackupError.notBackup }
         }
         try decode(CategoryRuleRecord.self)
         let batches = try ImportBatchRecord.fetchCursor(db)
         while let batch = try batches.next() {
-            guard batch.previousOpeningBalanceMinor != Int64.min,
-                  batch.appliedOpeningBalanceMinor != Int64.min else { throw BackupError.notBackup }
+            guard batch.hasValidAmounts else { throw BackupError.notBackup }
         }
         struct Rate: Decodable, FetchableRecord, TableRecord {
             static let databaseTableName = "exchangeRates"

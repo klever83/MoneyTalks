@@ -21,10 +21,12 @@ public struct GRDBAccountRepository: AccountRepository {
         })
     }
 
+    /// Недопустимый остаток не должен блокировать восстановление будущих копий.
     public func save(_ account: Account) async throws {
         var account = account
         account.updatedAt = .now
         let record = AccountRecord(account)
+        guard record.hasValidAmounts else { throw MoneyError.outOfRange }
         try await database.writer.write { db in
             try record.save(db)
         }
@@ -167,6 +169,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
         try await persist(transactions, rule: rule, replacing: originals, checking: dependencies)
     }
 
+    /// Обе суммы должны пройти ту же проверку, что и при восстановлении копии.
     private func persist(
         _ transactions: [FinanceTransaction], rule: CategoryRule?,
         replacing originals: [FinanceTransaction]? = nil, checking dependencies: [FinanceTransaction] = []
@@ -177,6 +180,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
             transaction.updatedAt = now
             return TransactionRecord(transaction)
         }
+        guard records.allSatisfy(\.hasValidAmounts) else { throw MoneyError.outOfRange }
         try await database.writer.write { db in
             if let originals {
                 guard originals.elementsEqual(transactions, by: { $0.id == $1.id }) else {
@@ -428,6 +432,7 @@ public struct GRDBImportRepository: ImportRepository {
 
     /// Сохраняет решения о повторах в той же транзакции, что и партию.
     /// Ошибка записи любого платежа или перевода отменяет и новые отпечатки.
+    /// Даже без снимка до записи проверяет суммы счёта, операций и истории отката.
     /// При заполнении базы сообщает об этом через ImportCommitError.outOfSpace.
     public func commitImport(
         batch: ImportBatch?,
@@ -449,6 +454,8 @@ public struct GRDBImportRepository: ImportRepository {
             transaction.updatedAt = now
             return TransactionRecord(transaction)
         }
+        guard batchRecord?.hasValidAmounts != false, accountRecords.allSatisfy(\.hasValidAmounts),
+              transactionRecords.allSatisfy(\.hasValidAmounts) else { throw MoneyError.outOfRange }
         let categoryIDs = Set(transactionRecords.compactMap(\.categoryID))
         try await writeImport { db in
             if let snapshot {
@@ -580,6 +587,11 @@ public struct GRDBImportRepository: ImportRepository {
                 .filter(Column("bookedAt") >= period.start && Column("bookedAt") <= period.end)
                 .fetchAll(db).map(\.domain)
             guard Set(current) == rows else { throw ImportCommitError.stalePreview }
+            if original.bankID == nil {
+                guard let hash = batch.fileHash, try ImportBatch.confirmsSource(
+                    in: batches(fileHash: hash, in: db), bankName: batch.bankName, accountID: batch.accountID, rows: rows
+                ) else { throw ImportCommitError.stalePreview }
+            }
         }
         for hold in snapshot.supersededHolds {
             guard try TransactionRecord.fetchOne(db, key: hold.id.rawValue)?.domain == hold else {
@@ -637,15 +649,18 @@ public struct GRDBImportRepository: ImportRepository {
         })
     }
 
-    public func batch(fileHash: String) async throws -> ImportBatch? {
-        try await database.writer.read { db in
-            try ImportBatchRecord
-                .filter(Column("fileHash") == fileHash && Column("rolledBackAt") == nil)
-                .filter(sql: Self.liveAccountsFilter)
-                .order(Column("importedAt").desc)
-                .fetchOne(db)?
-                .domain
-        }
+    /// Возвращает все партии файла для проверки однозначности источника на ручном счёте.
+    public func batches(fileHash: String) async throws -> [ImportBatch] {
+        try await database.writer.read { db in try Self.batches(fileHash: fileHash, in: db) }
+    }
+
+    /// Одинаковый запрос при открытии файла и в транзакции перед исправлением остатка.
+    private static func batches(fileHash: String, in db: Database) throws -> [ImportBatch] {
+        try ImportBatchRecord
+            .filter(Column("fileHash") == fileHash && Column("rolledBackAt") == nil)
+            .filter(sql: liveAccountsFilter)
+            .order(Column("importedAt").desc)
+            .fetchAll(db).map(\.domain)
     }
 
     /// Партии удалённых счетов не показываются и не считаются повтором: их операции удалены вместе со счётом.

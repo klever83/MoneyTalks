@@ -154,6 +154,74 @@ final class BackupTests: Sendable {
         #expect(current.map(\.accountID) == [account.id])
     }
 
+    @Test("Прямой импорт Int64.min отклоняется целиком и не мешает восстановлению после отката",
+          arguments: ["correction", "previous", "applied", "account", "amount", "original"])
+    func rejectMinimumImportBalance(field: String) async throws {
+        let source = try AppDatabase.inMemory()
+        let account = Account(name: "Карта", kind: .card, currency: .byn)
+        try await GRDBAccountRepository(database: source).save(account)
+        let imports = GRDBImportRepository(database: source)
+        var batch = ImportBatch(id: UUID(), accountID: account.id, bankName: "Тест", fileName: "test.csv",
+                                transactionCount: 0, previousOpeningBalanceMinor: 0, appliedOpeningBalanceMinor: 1)
+        var changed = account
+        changed.openingBalance.minorUnits = 1
+        var rows: [FinanceTransaction] = []
+        switch field {
+        case "correction":
+            batch.appliedOpeningBalanceMinor = .min
+            changed.openingBalance.minorUnits = .min
+        case "previous": batch.previousOpeningBalanceMinor = .min
+        case "applied": batch.appliedOpeningBalanceMinor = .min
+        case "account":
+            batch.appliedOpeningBalanceMinor = nil
+            changed.openingBalance.minorUnits = .min
+        default:
+            batch.transactionCount = 1
+            rows = [FinanceTransaction(accountID: account.id, bookedAt: .now,
+                amount: Money(minorUnits: field == "amount" ? .min : 1, currency: .byn),
+                originalAmount: field == "original" ? Money(minorUnits: .min, currency: .usd) : nil,
+                merchantRaw: "Тест", source: .imported, importBatchID: batch.id)]
+        }
+        await #expect(throws: MoneyError.outOfRange) {
+            try await imports.commitImport(batch: batch, accounts: [changed], transactions: rows, links: [])
+        }
+        let saved = try await GRDBTransactionRepository(database: source).transactions(TransactionQuery())
+        #expect(saved.isEmpty)
+        let history = try await imports.observeBatches().first { _ in true }
+        #expect(history?.isEmpty == true)
+        try await imports.rollback(batch.id)
+        let file = folder.appendingPathComponent("after-rollback.sqlite")
+        try source.exportBackup(to: file)
+        let target = try AppDatabase.inMemory()
+        try target.restoreBackup(from: file)
+        let accounts = try await GRDBAccountRepository(database: target).observeAccounts().first { _ in true }
+        #expect(accounts?.first?.openingBalance == .zero(.byn))
+    }
+
+    @Test("Прямая запись и ручная правка счёта не обходят ограничения восстановления")
+    func rejectMinimumOutsideImport() async throws {
+        let (database, card) = try await seeded()
+        let accounts = GRDBAccountRepository(database: database)
+        let transactions = GRDBTransactionRepository(database: database)
+        var invalid = card
+        invalid.openingBalance.minorUnits = .min
+        await #expect(throws: MoneyError.outOfRange) { try await accounts.save(invalid) }
+        let rows = try await transactions.transactions(TransactionQuery())
+        var payment = try #require(rows.first)
+        payment.originalAmount = Money(minorUnits: .min, currency: .usd)
+        await #expect(throws: MoneyError.outOfRange) { try await transactions.save([payment]) }
+
+        // При расходе в 500 копеек для достижения Int64.max пришлось бы прибавить ещё 500.
+        for value in [Int64.min, Int64.max] {
+            let edit = AccountEdit(original: card, name: "Изменено", kind: card.kind,
+                                   balance: (payment.amount, Money(minorUnits: value, currency: .byn)))
+            await #expect(throws: MoneyError.outOfRange) { try await accounts.update(edit) }
+        }
+        let saved = try await accounts.observeAccounts().first { _ in true }?.first
+        #expect(saved?.name == card.name && saved?.openingBalance == .zero(.byn))
+        #expect(try await transactions.transactions(TransactionQuery()) == rows)
+    }
+
     @Test("Недопустимый остаток старой партии не попадёт в рабочую базу при откате")
     func unsafeBatchBalance() async throws {
         let (source, account) = try await seeded()

@@ -119,6 +119,19 @@ struct ImportPlannerTests {
         #expect(ImportPlanner.proposedAccount(for: statement, bank: bank).openingBalance == .zero(.byn))
     }
 
+    @Test("Оборот может на время выйти за Int64, вычисленный остаток должен допускать хранение")
+    func wideTurnover() {
+        var input = statement
+        input.closingBalance = Money(minorUnits: .max - 1, currency: .byn)
+        input.rows = [row(.max, "A"), row(1, "B"), row(-1, "C")]
+        #expect(ImportPlanner.proposedAccount(for: input, bank: bank).openingBalance.minorUnits == -1)
+        input.rows = [row(-2, "D")]
+        #expect(ImportPlanner.proposedAccount(for: input, bank: bank).openingBalance == .zero(.byn))
+        input.closingBalance = Money(minorUnits: .min + 1, currency: .byn)
+        input.rows = [row(1, "E")]
+        #expect(ImportPlanner.proposedAccount(for: input, bank: bank).openingBalance == .zero(.byn))
+    }
+
     func plan(
         account: Account, existingAccounts: [Account] = [], saved: [FinanceTransaction] = [],
         fingerprints: Set<String> = [], excluded: Set<UUID> = []
@@ -331,12 +344,14 @@ struct ImportPlannerTests {
         default: break
         }
         let prior = BankInfo(id: bank.id, name: bank.name, country: bank.country, hasOverlappingFormats: true)
+        let other = ImportBatch(id: UUID(), accountID: Account.ID(), bankName: bank.name, fileName: "Повтор.csv",
+                                fileHash: "file", transactionCount: 1)
         let plan = ImportPlanner.plan(
             statement: input, bank: prior, account: account, isNewAccount: false,
             existingFingerprints: saved.fingerprint.map { [$0] } ?? [], confirmedPostings: confirmed,
             existingAccounts: [account], earliestTransactionDate: earliest, recentTransactions: [],
             accountTransactions: reason == "missing" ? [] : [saved],
-            previousFileAccountID: reason == "file" ? Account.ID() : account.id, walletName: "Наличные"
+            previousFileBatches: reason == "file" ? [other] : [], walletName: "Наличные"
         )
         #expect(plan.newTransactions.isEmpty && plan.duplicates == 1)
         #expect(plan.proposedOpeningBalance == nil && !plan.updatesOpeningBalance)
