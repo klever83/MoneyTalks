@@ -46,8 +46,11 @@ final class ImportModel {
     /// Этот же файл уже импортирован: превью предупреждает.
     private(set) var alreadyImported: ImportBatch?
     var errorMessage: String?
-    private var openedURL: URL?
     private var fileHash: String?
+    /// При прерывании процесса до показа результата копия остаётся доступной после запуска.
+    private var discardIncoming: (() -> Void)?
+    /// При ошибке чтения пользователь может закрыть запрос, даже если больше нет файлов.
+    var hasIncomingRequest: Bool { discardIncoming != nil }
     /// Только текущая задача вправе менять превью. При её замене наблюдатель
     /// наследует признак того, что показанный план можно оставить после отмены.
     private var work: (id: UUID, keepPreviewOnCancel: Bool, cancel: () -> Void)?
@@ -337,59 +340,39 @@ final class ImportModel {
 
     // MARK: - Шаги
 
+    /// Ручной выбор не даёт права удалять файл, даже если он находится в Inbox.
     enum FileSource: Sendable {
         case picker
         case openIn
     }
 
-    /// Разрешаем удаление только в двух системных каталогах внутри контейнера приложения.
-    /// Путь к самому Inbox не разрешаем через симлинк — он может указывать наружу.
-    struct Inbox: Sendable {
-        var documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-        var temporary = FileManager.default.temporaryDirectory
-        var bundleID = Bundle.main.bundleIdentifier
-
-        func containsCopy(_ url: URL) -> Bool {
-            guard url.isFileURL,
-                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-                  values.isRegularFile == true, values.isSymbolicLink == false else { return false }
-            let folder = url.deletingLastPathComponent().resolvingSymlinksInPath().path
-            if let documents,
-               folder == documents.resolvingSymlinksInPath().appendingPathComponent("Inbox").path {
-                return true
-            }
-            guard let bundleID, !bundleID.isEmpty else { return false }
-            return folder == temporary.resolvingSymlinksInPath().appendingPathComponent(bundleID + "-Inbox").path
-        }
-    }
-
-    /// Повторное «Открыть в» для уже открытого документа только возвращает пользователя
-    /// к текущему выбору. После отмены или завершения файл можно загрузить заново.
-    func isOpening(_ url: URL) -> Bool {
-        switch phase {
-        case .working, .choosingBank, .preview: openedURL == url
-        case .idle, .done, .failed: false
-        }
-    }
-
-    /// Новый файл отменяет прежнее чтение и расчёт, даже если банк ещё не определён.
-    /// Помним конкретный URL до сброса, чтобы не спутать одноимённые документы из разных папок.
-    func open(_ url: URL, source: FileSource = .picker, inbox: Inbox = Inbox()) async {
-        guard !Task.isCancelled else { return }
+    /// Ручной выбор заменяет прежнюю работу. Запрос из «Файлов» ждёт свободного экрана.
+    /// URL не определяет содержимое. Отпечаток вычисляется из тех же байтов, что идут в превью.
+    /// - Parameter take: снимает запрос с очереди перед чтением, если сцена ещё доступна.
+    func open(
+        _ url: URL, source: FileSource = .picker, inbox: StatementInbox = .app,
+        take: @escaping @MainActor @Sendable () -> Bool = { true }
+    ) async {
+        guard !Task.isCancelled, source == .picker || phase == .idle else { return }
         reset()
-        openedURL = url
         phase = .working
         fileName = url.lastPathComponent
+        let request = batchID
+        let begin = { @MainActor in
+            guard !Task.isCancelled, self.batchID == request, take() else { return false }
+            if source == .openIn { self.discardIncoming = { inbox.discardReservation(url) } }
+            return true
+        }
         do {
             let read = { @Sendable [fileName, importRepository, registry] in
+                guard await begin() else { throw CancellationError() }
+                try Task.checkCancellation()
                 let data: Data
                 do {
                     let access = url.startAccessingSecurityScopedResource()
                     defer { if access { url.stopAccessingSecurityScopedResource() } }
                     data = try Data(contentsOf: url)
-                    if source == .openIn, inbox.containsCopy(url) {
-                        try? FileManager.default.removeItem(at: url)
-                    }
+                    if source == .openIn { inbox.removeReadCopy(url) }
                 }
                 try Task.checkCancellation()
                 let document = try Self.readDocument(data, fileName: fileName)
@@ -414,7 +397,11 @@ final class ImportModel {
                     ? .failed(String(localized: "Банк этой выписки пока не поддерживается."))
                     : .choosingBank
             }
+            if batchID == request { finishIncoming() }
+        } catch is CancellationError {
+            reset()
         } catch {
+            // До закрытия ошибки ещё можно восстановить непрочитанную копию при перезапуске.
             phase = .failed(Self.message(for: error, during: .readFile))
         }
     }
@@ -548,9 +535,10 @@ final class ImportModel {
         }
     }
 
-    /// Закрытие превью отменяет расчёт и сбрасывает выбор и отложенное предупреждение этой партии.
+    /// Отмена освобождает только принятый запрос и сбрасывает выбор текущей партии.
     func reset() {
         cancelWork()
+        finishIncoming()
         needsCategoryRecovery = false
         fileName = ""
         postingResult = nil
@@ -566,13 +554,18 @@ final class ImportModel {
         excluded = []
         categoryEdits = [:]
         target = .new
-        openedURL = nil
         fileHash = nil
         alreadyImported = nil
         batchID = UUID()
     }
 
     // MARK: - Внутреннее
+
+    /// Ожидающие запросы и файлы, выбранные вручную, остаются на своих местах.
+    private func finishIncoming() {
+        discardIncoming?()
+        discardIncoming = nil
+    }
 
     /// Остановка без ожидания: синхронный парсер ещё может заканчивать работу.
     private func cancelWork() {

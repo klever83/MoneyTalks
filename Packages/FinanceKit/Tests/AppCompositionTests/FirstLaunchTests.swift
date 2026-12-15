@@ -67,6 +67,29 @@ struct FirstLaunchTests {
         #expect(try await history.next() == true)
     }
 
+    @Test("Сохранение системной категории без изменений не завершает первый запуск, правка завершает",
+          arguments: ["parent", "color", "icon", "hidden"])
+    func systemCategoryHistory(change: String) async throws {
+        let dependencies = try Dependencies.inMemory()
+        let categories = try await dependencies.categories.categories()
+        var category = try #require(categories.first { $0.systemKey == "taxi" })
+        try await dependencies.categories.save(category)
+        let first = FirstLaunch(defaults: defaults)
+        let task = Task { await first.observeHistory(dependencies.observeUserHistory) }
+        defer { task.cancel() }
+        try await waitFor(.welcome, in: first)
+        switch change {
+        case "parent": category.parentID = try #require(categories.first { $0.systemKey == "transport" }).id
+        case "color": category.colorHex = "#FF3B30"
+        case "icon": category.systemImage = "bus"
+        default: category.isHidden = true
+        }
+        try await dependencies.categories.save(category)
+        try await waitFor(.finished, in: first)
+        var reopened = dependencies.observeUserHistory().makeAsyncIterator()
+        #expect(try await reopened.next() == true)
+    }
+
     @Test("Задержка, ошибка до ответа и обрыв после ответа не считаются пустой базой. Повтор доступен")
     func retry() async throws {
         let first = FirstLaunch(defaults: defaults)

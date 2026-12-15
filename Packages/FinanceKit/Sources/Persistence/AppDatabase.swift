@@ -63,18 +63,29 @@ public final class AppDatabase: Sendable {
     }
 
     /// Проверяет историю в одном снимке, независимо от выбранного месяца и видимости счетов.
-    /// Удалённые строки тоже учитываем. Начальные категории и кэш курсов не означают,
-    /// что пользователь уже работал с базой. Чтение не загружает сами операции.
+    /// Учитываем удалённые строки и правки системных категорий. Служебные даты,
+    /// порядок добавления при миграции и кэш курсов не являются пользовательскими данными.
     package func observeUserHistory() -> AsyncThrowingStream<Bool, any Error> {
-        stream(ValueObservation.tracking { db in
+        let defaults = Dictionary(uniqueKeysWithValues: SystemCategories.all.map { ($0.id.rawValue, $0) })
+        return stream(ValueObservation.tracking { db in
             guard let hasHistory = try Bool.fetchOne(db, sql: """
                 SELECT EXISTS(SELECT 1 FROM accounts)
                     OR EXISTS(SELECT 1 FROM transactions)
                     OR EXISTS(SELECT 1 FROM importBatches)
                     OR EXISTS(SELECT 1 FROM categoryRules)
-                    OR EXISTS(SELECT 1 FROM categories WHERE systemKey IS NULL OR isHidden OR deletedAt IS NOT NULL)
                 """) else { throw CocoaError(.fileReadCorruptFile) }
-            return hasHistory
+            if hasHistory { return true }
+
+            // Сравниваем с тем же справочником, из которого миграции создают категории.
+            // Чтение останавливается на первой пользовательской категории или правке.
+            let categories = try CategoryRecord.fetchCursor(db)
+            while let row = try categories.next() {
+                guard let original = defaults[row.id], row.systemKey == original.systemKey,
+                      row.deletedAt == nil, !row.isHidden, row.parentID == original.parentID?.rawValue,
+                      row.colorHex == original.colorHex, row.systemImage == original.systemImage
+                else { return true }
+            }
+            return false
         })
     }
 

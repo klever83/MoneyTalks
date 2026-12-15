@@ -10,7 +10,7 @@ import FeatureTransactions
 import Persistence
 import SwiftUI
 
-/// Повторное открытие того же документа запрашивает переход заново, без копии в очереди.
+/// Каждый вызов «Открыть в» — отдельный запрос. Даже у разных файлов может совпасть URL.
 /// После перехода оставшийся файл не перехватывает вкладку при каждой разблокировке.
 struct TabNavigation {
     /// Порядок вкладок совпадает с корневым TabView.
@@ -22,16 +22,34 @@ struct TabNavigation {
     var incomingFiles: [URL] = []
     private(set) var importRequested = false
 
-    /// Принимает события и во время открытия базы, восстановления или блокировки приложения.
+    /// До первого разблокированного запуска новые запросы ждут восстановления предыдущих.
+    private(set) var didResume = false
+    private let inbox: StatementInbox
+
+    /// В тестах можно передать изолированные каталоги вместо контейнера приложения.
+    init(inbox: StatementInbox = .app) {
+        self.inbox = inbox
+    }
+
+    /// Во время запуска и блокировки сохраняем место в очереди без чтения содержимого.
     mutating func receive(_ url: URL) {
         guard url.isFileURL else { return }
-        if !incomingFiles.contains(url) { incomingFiles.append(url) }
+        incomingFiles.append(inbox.reserve(url))
         importRequested = true
     }
 
-    /// Забираем только запрос перехода. Сам файл по очереди заберёт экран импорта.
+    /// Один раз после разблокировки возвращаем непрочитанные копии предыдущего запуска.
+    /// Убираем только пересечение с уже выделенными путями этого запуска, не исходные URL.
     mutating func selectImportIfNeeded(canOpen: Bool) {
-        guard canOpen, importRequested else { return }
+        guard canOpen else { return }
+        if !didResume {
+            didResume = true
+            let queued = Set(incomingFiles)
+            let pending = inbox.pending().filter { !queued.contains($0) }
+            incomingFiles.insert(contentsOf: pending, at: 0)
+            if !pending.isEmpty { importRequested = true }
+        }
+        guard importRequested else { return }
         importRequested = false
         selectedTab = .import
     }
@@ -121,7 +139,7 @@ public struct AppRootView: View {
             }
         case .welcome:
             // Сохраняем стек и черновик при блокировке. Файл открывается на другой вкладке.
-            let show = canOpen && !navigation.importRequested
+            let show = canOpen && navigation.didResume && !navigation.importRequested
             WelcomeOverview(
                 accounts: dependencies.accounts,
                 openImport: { navigation.selectedTab = .import },
@@ -161,7 +179,10 @@ public struct AppRootView: View {
                     imports: dependencies.imports,
                     categories: dependencies.categories,
                     categorizer: dependencies.categorizer,
-                    incomingFile: lock.nextFile(in: $navigation.incomingFiles) { !firstLaunch.isRestoring },
+                    canReadFiles: { canOpen },
+                    incomingFile: lock.nextFile(in: $navigation.incomingFiles) {
+                        navigation.didResume && !firstLaunch.isRestoring
+                    },
                     onReviewCategories: {
                         navigation.selectedTab = .transactions
                         isQuickReviewPresented = true
@@ -181,7 +202,7 @@ public struct AppRootView: View {
                 }
             }
         }
-        .onChange(of: navigation.importRequested && canOpen, initial: true) { _, _ in
+        .onChange(of: (!navigation.didResume || navigation.importRequested) && canOpen, initial: true) { _, _ in
             navigation.selectImportIfNeeded(canOpen: canOpen)
         }
         .task(id: firstLaunch.state == .finished ? nil : historyRetry) {

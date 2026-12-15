@@ -8,12 +8,17 @@ import UniformTypeIdentifiers
 public struct ImportScreen: View {
     @State private var model: ImportModel
     @State private var isPickingFile = false
-    /// Файл, открытый в MoneyTalks из другого приложения: экран сразу начинает его импорт.
+    /// Диалог выбора может завершиться после ухода в фон.
+    @State private var pickedFile: URL?
+    private let canReadFiles: @MainActor () -> Bool
+    /// Голова очереди из «Файлов». Во время блокировки и восстановления недоступна.
     @Binding private var incomingFile: URL?
     private let banks: [BankInfo]
     /// «Разложить по категориям» после импорта: открывает анкету разбора трат.
     private let onReviewCategories: (() -> Void)?
 
+    /// Оба способа открытия ждут доступности сцены и базы. Входящая очередь отдаёт
+    /// один запрос при записи nil, ручной выбор сохраняет приоритет над ней.
     public init(
         registry: ParserRegistry,
         banks: [BankInfo],
@@ -22,10 +27,12 @@ public struct ImportScreen: View {
         imports: any ImportRepository,
         categories: any CategoryRepository,
         categorizer: any TransactionCategorizer,
+        canReadFiles: @escaping @MainActor () -> Bool = { true },
         incomingFile: Binding<URL?> = .constant(nil),
         onReviewCategories: (() -> Void)? = nil
     ) {
         self.banks = banks
+        self.canReadFiles = canReadFiles
         self.onReviewCategories = onReviewCategories
         _incomingFile = incomingFile
         _model = State(initialValue: ImportModel(
@@ -49,35 +56,40 @@ public struct ImportScreen: View {
                 ) { result in
                     switch result {
                     case let .success(url):
-                        Task { await model.open(url, source: .picker) }
+                        pickedFile = url
                     case let .failure(error):
                         model.filePickerFailed(error)
                     }
                 }
         }
         .errorAlert($model.errorMessage)
-        .onChange(of: incomingFile, initial: true) { openIncomingFile() }
-        .onChange(of: model.phase) { openIncomingFile() }
-        .onChange(of: isPickingFile) { openIncomingFile() }
+        .onChange(of: nextFile, initial: true) { openNextFile() }
         .task { await model.observeAccounts() }
         .task { await model.observeBatches() }
     }
 
-    /// Входящий файл открывается, когда экран свободен: во время чтения или сохранения он ждёт,
-    /// иначе `open` сбросил бы экран посреди записи и результат прошлого импорта потерялся бы.
-    /// Повторное событие для текущего документа не должно заново открывать его после отмены.
-    private func openIncomingFile() {
+    /// Явный выбор может заменить результат. Внешний запрос ждёт свободного экрана.
+    private var nextFile: URL? {
+        guard canReadFiles(), !isPickingFile, model.phase != .working else { return nil }
+        return pickedFile ?? (model.phase == .idle ? incomingFile : nil)
+    }
+
+    /// Между постановкой задачи и чтением сцена может уйти в фон или начаться восстановление.
+    private func openNextFile() {
         Task {
-            // До старта задачи сцена могла снова заблокироваться.
-            // Следующая выписка не должна подменять превью, выбор банка или результат предыдущей.
-            guard let url = incomingFile, !isPickingFile else { return }
-            if model.isOpening(url) {
-                incomingFile = nil
-                return
+            guard let url = nextFile else { return }
+            let source: ImportModel.FileSource = pickedFile == nil ? .openIn : .picker
+            await model.open(url, source: source) {
+                guard canReadFiles(), !isPickingFile else { return false }
+                if source == .picker {
+                    guard pickedFile == url else { return false }
+                    pickedFile = nil
+                } else {
+                    guard pickedFile == nil, incomingFile == url else { return false }
+                    incomingFile = nil
+                }
+                return true
             }
-            guard model.phase == .idle else { return }
-            incomingFile = nil
-            await model.open(url, source: .openIn)
         }
     }
 
@@ -177,6 +189,7 @@ public struct ImportScreen: View {
                 .disabled(!model.canConfirm)
             }
         case .choosingBank,
+             .failed where model.hasIncomingRequest,
              .working where model.isPlanning:
             // Чтение и поиск пар можно прервать до записи в базу.
             ToolbarItem(placement: .cancellationAction) {

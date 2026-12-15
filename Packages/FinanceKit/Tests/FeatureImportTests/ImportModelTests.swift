@@ -357,53 +357,148 @@ final class ImportModelTests {
         #expect(model.plan?.newTransactions.count == 2)
     }
 
-    @Test("Повтор URL во время превью не требует второго открытия, а после отмены документ доступен снова")
-    func sameIncomingFile() async throws {
+    /// Имитируем выдачу копий iOS в каталоге конкретного теста.
+    private func makeInbox() throws -> StatementInbox {
+        let docs = folder.appendingPathComponent("Documents")
+        try FileManager.default.createDirectory(at: docs.appendingPathComponent("Inbox"), withIntermediateDirectories: true)
+        return StatementInbox(documents: docs, pendingRoot: folder.appendingPathComponent("Pending"))
+    }
+
+    @Test("A → B → A по одному пути Inbox показывает каждый запрос один раз, с отменой и записью B",
+          arguments: [false, true])
+    func replacedInboxFile(confirm: Bool) async throws {
+        let inbox = try makeInbox()
         let model = makeModel()
-        let url = try file()
-        await model.open(url, source: .openIn)
-        try #require(model.phase == .preview)
-        #expect(model.isOpening(url))
-        #expect(!model.isOpening(folder.appendingPathComponent("other/statement.csv")))
+        let path = "Documents/Inbox/bank.csv"
+        let first = inbox.reserve(try file(path, "A"))
+        await model.open(first, source: .openIn, inbox: inbox)
+        try #require(model.phase == .preview && inbox.pending().isEmpty)
+        let batch = try #require(model.plan?.batchID)
+        let second = inbox.reserve(try file(path, "B"))
+        let third = inbox.reserve(try file(path, "A"))
+        await model.open(second, source: .openIn, inbox: inbox) {
+            Issue.record("Пока видно первое превью, снимать следующий запрос нельзя")
+            return false
+        }
+        #expect(model.plan?.batchID == batch)
+        #expect(inbox.pending() == [second, third])
+        #expect(!FileManager.default.fileExists(atPath: folder.appendingPathComponent(path).path))
+
         model.reset()
-        #expect(!model.isOpening(url))
+        await model.open(second, source: .openIn, inbox: inbox)
+        try #require(model.phase == .preview && model.fileName == "bank.csv")
+        #expect(inbox.pending() == [third])
+        if confirm { await model.confirm() }
+        let imports = GRDBImportRepository(database: database)
+        let saved = try await imports.batch(fileHash: ImportModel.fileHash(Data("B".utf8)))
+        #expect((saved != nil) == confirm)
+        #expect(try await imports.batch(fileHash: ImportModel.fileHash(Data("A".utf8))) == nil)
+
+        model.reset()
+        await model.open(third, source: .openIn, inbox: inbox)
+        #expect(model.phase == .preview && model.alreadyImported == nil)
+        model.reset()
+        #expect(inbox.pending().isEmpty)
+        guard confirm else {
+            #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
+            return
+        }
+        let repeated = inbox.reserve(try file(path, "B"))
+        await model.open(repeated, source: .openIn, inbox: inbox)
+        #expect(model.phase == .preview && model.alreadyImported?.id == saved?.id)
+        #expect(inbox.pending().isEmpty)
+    }
+
+    @Test("Блокировка или отмена перед чтением оставляет файл в очереди. Ошибка не мешает новой выписке")
+    func blockedOrFailedRead() async throws {
+        let model = makeModel()
+        let inbox = try makeInbox()
+        let path = folder.appendingPathComponent("statement.csv")
+        let copy = inbox.reserve(try file("Documents/Inbox/bank.csv"))
+        await model.open(path, source: .picker) { false }
+        #expect(model.phase == .idle)
+        await model.open(copy, source: .openIn, inbox: inbox) { false }
+        #expect(model.phase == .idle && inbox.pending() == [copy])
+        let cancelled = Task {
+            await model.open(copy, source: .openIn, inbox: inbox) {
+                Issue.record("Отменённая задача не должна забирать запрос")
+                return true
+            }
+        }
+        cancelled.cancel()
+        await cancelled.value
+        #expect(model.phase == .idle && inbox.pending() == [copy])
+        await model.open(copy, source: .openIn, inbox: inbox)
+        #expect(model.phase == .preview && inbox.pending().isEmpty)
+        model.reset()
+        await model.open(path, source: .openIn)
+        guard case .failed = model.phase else {
+            Issue.record("Ожидалась ошибка чтения отсутствующего файла")
+            return
+        }
+        let replacement = try file()
+        try #require(replacement == path)
+        await model.open(replacement, source: .openIn) {
+            Issue.record("Ошибка предыдущего чтения должна оставаться видимой")
+            return false
+        }
+        model.reset()
+        await model.open(replacement, source: .openIn)
+        #expect(model.phase == .preview && model.canConfirm)
+        model.reset()
         #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
-        await model.open(url, source: .openIn)
-        #expect(model.phase == .preview)
-        await model.confirm()
-        #expect(model.phase == .done(imported: 2) && !model.isOpening(url))
+    }
+
+    @Test("При ошибке чтения можно закрыть запрос, не удалив следующую одноимённую копию")
+    func dismissFailedIncoming() async throws {
+        let model = makeModel()
+        let inbox = try makeInbox()
+        let path = "Documents/Inbox/bank.xlsx"
+        let first = inbox.reserve(try file(path, "A"))
+        await model.open(first, source: .openIn, inbox: inbox)
+        try #require(model.phase == .failed("Формат файла не поддерживается."))
+        let second = inbox.reserve(try file(path, "B"))
+        #expect(model.hasIncomingRequest && inbox.pending() == [first, second])
+        model.reset()
+        #expect(!model.hasIncomingRequest && inbox.pending() == [second])
+        #expect(try Data(contentsOf: second) == Data("B".utf8))
     }
 
     @Test("После отмены расчёта тот же URL открывается заново, поздний результат не заменяет новое превью")
     func reopenIncomingFileDuringCancellation() async throws {
         let gate = PausedCategorizer()
         let model = makeModel(categorizer: gate)
-        let url = try file()
+        let inbox = try makeInbox()
+        let path = "Documents/Inbox/bank.csv"
+        let url = inbox.reserve(try file(path, "A"))
         gate.pause = true
-        let first = Task { await model.open(url, source: .openIn) }
+        let first = Task { await model.open(url, source: .openIn, inbox: inbox) }
         defer { gate.resume() }
         try await waitUntil { gate.waiting.count == 1 }
-        #expect(model.isOpening(url) && model.isPlanning && !model.canConfirm)
+        #expect(model.isPlanning && !model.canConfirm)
+        let replacement = inbox.reserve(try file(path, "B"))
+        #expect(inbox.pending() == [url, replacement])
         model.reset()
-        #expect(!model.isOpening(url) && model.phase == .idle)
+        #expect(model.phase == .idle && inbox.pending() == [replacement])
 
         gate.pause = false
-        await model.open(url, source: .openIn)
+        await model.open(replacement, source: .openIn, inbox: inbox)
+        #expect(inbox.pending().isEmpty)
         let batch = try #require(model.plan?.batchID)
         gate.resume()
         await first.value
         #expect(gate.cancellations == [true])
-        #expect(model.isOpening(url) && model.canConfirm && model.plan?.batchID == batch)
+        #expect(model.canConfirm && model.plan?.batchID == batch)
         #expect(try await transactions.transactions(TransactionQuery()).isEmpty)
         await model.confirm()
-        #expect(model.phase == .done(imported: 2) && !model.isOpening(url))
+        #expect(model.phase == .done(imported: 2))
     }
 
     @Test("Только «Открыть в MoneyTalks» удаляет прочитанные копии в собственных Inbox")
     func inboxCopy() async throws {
         let model = makeModel()
-        let inbox = ImportModel.Inbox(documents: folder.appendingPathComponent("Documents"),
-                                     temporary: folder.appendingPathComponent("tmp"), bundleID: "test.app")
+        let inbox = StatementInbox(documents: folder.appendingPathComponent("Documents"),
+                                   temporary: folder.appendingPathComponent("tmp"), bundleID: "test.app")
         for path in ["Documents/Inbox", "tmp/test.app-Inbox"] {
             try FileManager.default.createDirectory(at: folder.appendingPathComponent(path), withIntermediateDirectories: true)
             let url = try file(path + "/statement.csv")
@@ -415,6 +510,7 @@ final class ImportModelTests {
             #expect(model.phase == .preview)
             #expect(!FileManager.default.fileExists(atPath: url.path))
 
+            model.reset()
             let unsupported = try file(path + "/statement.xlsx")
             await model.open(unsupported, source: .openIn, inbox: inbox)
             #expect(!FileManager.default.fileExists(atPath: unsupported.path))
@@ -432,7 +528,7 @@ final class ImportModelTests {
         // При запуске от root ограничение чтения может игнорироваться.
         guard !manager.isReadableFile(atPath: url.path) else { return }
         let model = makeModel()
-        await model.open(url, source: .openIn, inbox: ImportModel.Inbox(documents: docs))
+        await model.open(url, source: .openIn, inbox: StatementInbox(documents: docs))
         guard case .failed = model.phase else {
             Issue.record("Ожидалась ошибка чтения")
             return
@@ -443,12 +539,14 @@ final class ImportModelTests {
     @Test("Внешние оригиналы сохраняются при выборе, отмене, Open In и ошибке")
     func externalFiles() async throws {
         let model = makeModel()
-        let inbox = ImportModel.Inbox(documents: folder.appendingPathComponent("Documents"),
-                                     temporary: folder.appendingPathComponent("tmp"), bundleID: "test.app")
+        let inbox = StatementInbox(documents: folder.appendingPathComponent("Documents"),
+                                   temporary: folder.appendingPathComponent("tmp"), bundleID: "test.app",
+                                   pendingRoot: folder.appendingPathComponent("Pending"))
         for path in ["other/Documents/Inbox", "Documents/Inbox/nested", "tmp/other-Inbox", "other/test.app-Inbox"] {
             try FileManager.default.createDirectory(at: folder.appendingPathComponent(path), withIntermediateDirectories: true)
             let url = try file(path + "/statement.csv")
             let original = try Data(contentsOf: url)
+            #expect(inbox.reserve(url) == url && inbox.pending().isEmpty)
             await model.open(url)
             model.reset()
             await model.open(url, source: .openIn, inbox: inbox)
@@ -465,7 +563,8 @@ final class ImportModelTests {
     func inboxLinks() async throws {
         let model = makeModel()
         let docs = folder.appendingPathComponent("Documents")
-        let inbox = ImportModel.Inbox(documents: docs, temporary: folder, bundleID: "test.app")
+        let inbox = StatementInbox(documents: docs, temporary: folder, bundleID: "test.app",
+                                   pendingRoot: folder.appendingPathComponent("Pending"))
         let manager = FileManager.default
         try manager.createDirectory(at: docs, withIntermediateDirectories: true)
         let outside = folder.appendingPathComponent("outside")
@@ -473,12 +572,16 @@ final class ImportModelTests {
         let original = try file("outside/statement.csv")
         let linkedFolder = docs.appendingPathComponent("Inbox")
         try manager.createSymbolicLink(at: linkedFolder, withDestinationURL: outside)
-        await model.open(linkedFolder.appendingPathComponent("statement.csv"), source: .openIn, inbox: inbox)
+        let linkedPath = linkedFolder.appendingPathComponent("statement.csv")
+        #expect(inbox.reserve(linkedPath) == linkedPath)
+        await model.open(linkedPath, source: .openIn, inbox: inbox)
         #expect(manager.fileExists(atPath: original.path))
         let tmp = folder.appendingPathComponent("test.app-Inbox")
         try manager.createDirectory(at: tmp, withIntermediateDirectories: true)
         let linkedFile = tmp.appendingPathComponent("linked.csv")
         try manager.createSymbolicLink(at: linkedFile, withDestinationURL: original)
+        #expect(inbox.reserve(linkedFile) == linkedFile && inbox.pending().isEmpty)
+        model.reset()
         await model.open(linkedFile, source: .openIn, inbox: inbox)
         #expect(manager.fileExists(atPath: linkedFile.path))
         #expect(manager.fileExists(atPath: original.path))
