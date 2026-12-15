@@ -232,12 +232,9 @@ public struct GRDBTransactionRepository: TransactionRepository {
             && deletedAt == nil
         return try await database.write { db in
             var count = 0
-            let encoder = TransactionRecord.databaseJSONEncoder(for: "categoryEvidence")
             for transaction in transactions {
                 guard let categoryID = transaction.categoryID else { continue }
-                let evidence = try transaction.categoryEvidence.map {
-                    String(decoding: try encoder.encode($0), as: UTF8.self)
-                }
+                let evidence = TransactionRecord(transaction).categoryEvidence
                 count += try TransactionRecord
                     .filter(key: transaction.id.rawValue)
                     .filter(stillPending)
@@ -266,7 +263,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
                 .filter(uncategorized)
                 .filter(notTransfer)
                 .filter(notDeclined)
-                .updateAll(
+                .clearingDecisions(
                     db,
                     Column("kind").set(to: FinanceTransaction.Kind.transfer.rawValue),
                     Column("updatedAt").set(to: now)
@@ -394,7 +391,7 @@ public struct GRDBCategoryRepository: CategoryRepository {
             // Операции остаются без категории и без закрепления: правила смогут подобрать новую.
             _ = try TransactionRecord
                 .filter(ids.contains(Column("categoryID")))
-                .updateAll(
+                .clearingDecisions(
                     db,
                     Column("categoryID").set(to: nil),
                     Column("categoryLocked").set(to: false),
@@ -584,6 +581,7 @@ public struct GRDBImportRepository: ImportRepository {
                         Column("updatedAt").set(to: now)
                     )
                 guard changed == 1 else { throw ImportCommitError.transactionChanged }
+                try current.restoreChannel(in: db)
             }
             for id in supersededHolds {
                 let hold = TransactionRecord.filter(key: id.rawValue)

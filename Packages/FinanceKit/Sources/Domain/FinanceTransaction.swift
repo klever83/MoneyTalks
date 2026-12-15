@@ -68,6 +68,21 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
     public var mcc: Int? {
         didSet { if let mcc, let confirmedHoldMCC, mcc != confirmedHoldMCC { clearHoldContext() } }
     }
+    /// Признак канала относится к платежу и переживает смену категории.
+    /// При неизвестном названии запрещаем обучение и общий вопрос анкеты.
+    package struct HoldChannel: Codable, Hashable, Sendable {
+        package let key: String?
+    }
+    package var holdChannel: HoldChannel?
+
+    /// Отпечаток не различает границы слов. Если при проведении пропал
+    /// признак канала, сохраняем только его, без назначения и без MCC.
+    package mutating func retainChannel(from hold: Self) {
+        guard case .channel(let key) = RuleMerchantDescription(hold).identity(for: .holdMatching) else { return }
+        if case .channel = RuleMerchantDescription(self).identity(for: .holdMatching) { return }
+        holdChannel = HoldChannel(key: key)
+    }
+
     /// Исходные данные подтверждения нужны только для поиска противоречий.
     /// Границы слов входят в ключ продавца, хотя отпечаток их игнорирует.
     /// Не подменяем ими описание, MCC или отпечаток проведения.

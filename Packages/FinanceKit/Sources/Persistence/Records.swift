@@ -202,8 +202,10 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
     /// Контекст хранится вместе с ответом. Прежний снимок с одним MCC
     /// читаем с описанием проведения, не угадывая границы слов по отпечатку.
     /// У разового закрепления может не быть основания автоматического выбора.
+    /// Канал — независимый признак исходной строки, в том числе без ответа.
     private struct HoldDecision: Codable {
-        let categoryID: FinanceCategory.ID
+        let holdChannel: FinanceTransaction.HoldChannel?
+        let categoryID: FinanceCategory.ID?
         let holdMerchant: String?
         let holdMCC: Int?
         let evidence: CategoryEvidence?
@@ -214,9 +216,11 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
             let encoder = databaseJSONEncoder(for: "categoryEvidence")
             return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) }
         }
-        if let source = item.holdDecisionSource, let category = item.categoryID {
-            return json(HoldDecision(categoryID: category, holdMerchant: source.merchantRaw,
-                                     holdMCC: source.mcc, evidence: item.categoryEvidence))
+        let source = item.holdDecisionSource
+        if source != nil || item.holdChannel != nil {
+            return json(HoldDecision(holdChannel: item.holdChannel, categoryID: item.categoryID,
+                                     holdMerchant: source?.merchantRaw, holdMCC: source?.mcc,
+                                     evidence: item.categoryEvidence))
         }
         return item.categoryEvidence.flatMap(json)
     }
@@ -226,11 +230,12 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
     /// только изменённые поля. При новом закреплении записываем снимок после
     /// срабатывания триггера в той же транзакции.
     func saveDecision(in db: Database) throws {
-        guard categoryLocked, let categoryEvidence, let old = try Self.fetchOne(db, key: id) else {
+        let clearsSnapshot = categoryLocked || categoryID == nil || kind == FinanceTransaction.Kind.transfer.rawValue
+        guard clearsSnapshot, let categoryEvidence, let old = try Self.fetchOne(db, key: id) else {
             try save(db)
             return
         }
-        if old.categoryLocked, old.categoryID == categoryID, old.kind == kind {
+        if old.categoryLocked == categoryLocked, old.categoryID == categoryID, old.kind == kind {
             try updateChanges(db, from: old)
         } else {
             var changed = self
@@ -238,6 +243,16 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
             try changed.updateChanges(db, from: old)
             try Self.filter(key: id).updateAll(db, Column("categoryEvidence").set(to: categoryEvidence))
         }
+    }
+
+    /// Точечная смена типа или удаление категории включает триггер v16.
+    /// В той же транзакции возвращаем только канал, без снятого назначения.
+    func restoreChannel(in db: Database) throws {
+        guard categoryEvidence != nil else { return }
+        var item = domain
+        guard item.holdChannel != nil else { return }
+        item.categoryID = nil
+        try Self.filter(key: id).updateAll(db, Column("categoryEvidence").set(to: Self.encodeDecision(item)))
     }
 
     var domain: FinanceTransaction {
@@ -283,14 +298,36 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
            evidence.categoryID.rawValue == categoryID {
             return transaction.applying(evidence)
         }
-        guard let decision = try? decoder.decode(HoldDecision.self, from: data),
-              decision.categoryID.rawValue == categoryID else { return transaction }
+        guard let decision = try? decoder.decode(HoldDecision.self, from: data) else { return transaction }
         var posted = transaction
+        posted.holdChannel = decision.holdChannel
+        guard let category = decision.categoryID, category.rawValue == categoryID else { return posted }
         if let evidence = decision.evidence, evidence.categoryID == decision.categoryID {
             posted = posted.applying(evidence)
         }
-        posted.retainHoldMCC(decision.holdMCC, merchantRaw: decision.holdMerchant)
+        if decision.holdMerchant != nil || decision.holdMCC != nil {
+            posted.retainHoldMCC(decision.holdMCC, merchantRaw: decision.holdMerchant)
+            // В прежнем снимке канал можно было узнать только по исходному имени.
+            if posted.holdChannel == nil, let source = posted.holdDecisionSource {
+                posted.retainChannel(from: source)
+            }
+        }
         return posted
+    }
+}
+
+extension QueryInterfaceRequest where RowDecoder == TransactionRecord {
+    /// Массовая очистка назначений не отменяет запрет обучения на канале.
+    /// Дополнительная запись нужна только для строк с сохранённым каналом.
+    func clearingDecisions(_ db: Database, _ assignments: ColumnAssignment...) throws -> Int {
+        let cursor = try filter(Column("categoryEvidence") != nil).fetchCursor(db)
+        var channels: [TransactionRecord] = []
+        while let record = try cursor.next() {
+            if record.domain.holdChannel != nil { channels.append(record) }
+        }
+        let count = try updateAll(db, assignments)
+        for record in channels { try record.restoreChannel(in: db) }
+        return count
     }
 }
 

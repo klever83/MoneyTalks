@@ -62,6 +62,7 @@ package struct RuleMerchantDescription {
     /// поэтому запрет из исходной строки сохраняется и после её очистки.
     package func identity(for purpose: Purpose = .categorization, originalKey: String? = nil) -> Identity {
         guard !isSeparateFee || purpose == .holdMatching else { return .excluded }
+        if let channel = original.holdChannel { return .channel(channel.key) }
         let initial = originalKey ?? MerchantNormalizer.key(original.merchantRaw)
         if let channel = RuleMerchantKey.channel(initial, raw: original.merchantRaw) { return channel }
         let raw: String
@@ -76,12 +77,6 @@ package struct RuleMerchantDescription {
         if let tail = MerchantNormalizer.possibleChannelAfterPlace(raw),
            let channel = RuleMerchantKey.channel(MerchantNormalizer.key(tail), raw: tail) {
             return channel
-        }
-        // Тот же отпечаток может скрыть разделитель в названии канала.
-        // Решение остаётся разовым, даже если проведение выглядит как магазин.
-        if let source = original.holdDecisionSource,
-           case .channel = RuleMerchantDescription(source).identity(for: .holdMatching) {
-            return .channel(nil)
         }
         guard !isSeparateFee, original.allowsMerchantKey, !changed || transaction.allowsMerchantKey else { return .excluded }
 

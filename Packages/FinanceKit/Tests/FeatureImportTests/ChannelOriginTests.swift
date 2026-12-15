@@ -1,0 +1,136 @@
+import Categorization
+import Domain
+@testable import FeatureImport
+import Foundation
+@testable import Persistence
+import StatementImport
+import Testing
+
+extension ImportModelTests {
+    @Test("Скрытый в проведении канал не обучается без ответа, после правки и восстановления",
+          arguments: [false, true], [false, true])
+    func preservedChannel(automatic: Bool, reverse: Bool) async throws {
+        let amount = Money(minorUnits: -700, currency: .byn)
+        let payments = ["123", "456"].map { suffix in
+            ParsedRow(bookedAt: Self.day, amount: amount, description: "Оплата картой INTERNET " + suffix,
+                      mcc: automatic ? 5812 : nil, isPending: true)
+        }
+        let first = makeModel(FakeParser(rows: payments))
+        await first.open(try file("holds.csv", "Холды"))
+        await first.confirm()
+        try #require(first.phase == .done(imported: 2))
+        let holds = try await transactions.transactions(TransactionQuery())
+        #expect(holds.allSatisfy { !$0.hasUserCategoryDecision })
+        #expect(holds.allSatisfy { ($0.categoryID != nil) == automatic })
+        var rows = payments.map { row in
+            var posted = row
+            posted.description = row.description.replacingOccurrences(of: "Оплата картой", with: "Оплатакартой")
+            posted.isPending = false
+            posted.mcc = nil
+            return posted
+        }
+        if reverse { rows.reverse() }
+        let model = makeModel(FakeParser(rows: rows))
+        let observing = Task { await model.observeAccounts() }
+        defer { observing.cancel() }
+        try await waitUntil { model.accounts.count == 1 }
+        let url = try file("posted.csv", "Проведение")
+        await model.open(url)
+        let plan = try #require(model.plan)
+        try #require(plan.replacedHolds.count == 2)
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        let old = CategoryRule(conditions: [.merchantKey("оплатакартой internet")], categoryID: gifts, origin: .user)
+        func verify(_ items: [FinanceTransaction]) throws {
+            try #require(items.count == 2)
+            for item in items {
+                #expect(AlwaysRule.merchantKey(for: item) == nil)
+                #expect(AlwaysRule.make(for: item, categoryID: gifts, existing: []) == nil)
+                #expect(RuleCategorizer(rules: [old]).suggest(for: item) == nil)
+                #expect(item.holdDecisionSource == nil && item.confirmedHoldMCC == nil)
+            }
+            #expect(UncategorizedReview.groups(items).allSatisfy { !$0.canCreateRule })
+        }
+        try verify(plan.newTransactions)
+        await model.confirm()
+        try #require(model.phase == .done(imported: 2))
+        var posted = try await transactions.transactions(TransactionQuery())
+        try verify(posted)
+        for index in posted.indices {
+            posted[index].categoryID = gifts
+            posted[index].categoryLocked = true
+        }
+        try await transactions.save(posted)
+        posted = try await transactions.transactions(TransactionQuery())
+        try verify(posted)
+        for index in posted.indices {
+            posted[index].categoryID = nil
+            posted[index].categoryLocked = false
+        }
+        try await transactions.save(posted)
+        let backup = folder.appendingPathComponent("каналы.sqlite")
+        try database.exportBackup(to: backup)
+        let copy = try AppDatabase.inMemory()
+        try copy.restoreBackup(from: backup)
+        let saved = try await GRDBTransactionRepository(database: copy).transactions(TransactionQuery())
+        try verify(saved)
+        #expect(QuickReview.channelGroups(saved).first?.transactions.count == 2)
+        await model.open(url)
+        #expect(model.plan?.duplicates == 2 && model.plan?.newTransactions.isEmpty == true)
+        try await GRDBImportRepository(database: database).rollback(plan.batchID)
+        await model.open(url)
+        try verify(try #require(model.plan?.newTransactions))
+        await model.confirm()
+        try #require(model.phase == .done(imported: 2))
+        try verify(try await transactions.transactions(TransactionQuery()))
+    }
+
+    @Test("Снятие категории, перевод и его отмена не делают исходный канал продавцом")
+    func channelAfterCategoryRemoval() async throws {
+        let own = Account(name: "Первый", kind: .card, currency: .byn)
+        let other = Account(name: "Второй", kind: .card, currency: .byn)
+        try await accounts.save(own)
+        let catalog = GRDBCategoryRepository(database: database)
+        let custom = FinanceCategory(name: "Заказ", systemImage: "bag", colorHex: "#224466", kind: .expense)
+        try await catalog.save(custom)
+        var row = FinanceTransaction(accountID: own.id, bookedAt: Self.day, amount: Money(minorUnits: -700, currency: .byn),
+                                     merchantRaw: "Оплатакартой INTERNET 123", source: .imported)
+        var hold = row
+        hold.isPending = true
+        hold.merchantRaw = "Оплата картой INTERNET 123"
+        row.retainChannel(from: hold)
+        try await transactions.save([row])
+        let query = TransactionQuery(accountID: own.id)
+        func current() async throws -> FinanceTransaction {
+            let item = try #require(try await transactions.transactions(query).first)
+            #expect(AlwaysRule.merchantKey(for: item) == nil)
+            #expect(item.holdChannel != nil)
+            return item
+        }
+        let source = try await current()
+        let suggestion = source.applying(CategoryEvidence(categoryID: custom.id, reason: .user, ruleID: CategoryRule.ID(),
+                                                         rulesVersion: nil, userConfirmed: false))
+        #expect(try await transactions.fillCategories([suggestion]) == 1)
+        #expect(try await current().categoryID == custom.id)
+        try await catalog.delete(custom.id)
+        #expect(try await current().categoryID == nil)
+        #expect(try await transactions.markTransfers([row.id]) == 1)
+        let marked = try await current()
+        let expense = try #require(QuickReview.undoTransfer(marked))
+        try await transactions.save([expense])
+        #expect(try await current().kind == .expense)
+
+        // Отдельно проверяем точечное обновление уже сохранённой стороны пары.
+        try await transactions.save([source])
+        let batch = ImportBatch(id: UUID(), accountID: other.id, bankName: "Банк", fileName: "Вторая", transactionCount: 1)
+        let pair = UUID()
+        let credit = FinanceTransaction(accountID: other.id, bookedAt: Self.day, amount: row.amount.absolute,
+                                        merchantRaw: "P2P", kind: .transfer, transferPairID: pair,
+                                        source: .imported, importBatchID: batch.id)
+        let repo = GRDBImportRepository(database: database)
+        try await repo.commitImport(batch: batch, accounts: [other], transactions: [credit],
+                                    links: [TransferLink(transactionID: source.id, pairID: pair)])
+        #expect(try await current().transferPairID == pair)
+        try await repo.rollback(batch.id)
+        #expect(try await current().transferPairID == nil)
+    }
+}

@@ -33,8 +33,9 @@ public enum HoldMatcher {
         /// перенос под именем холда, даже если проведение сменило границы слов.
         /// Собственный ответ и заметка проведения имеют приоритет.
         func applyDecisions(to posted: inout FinanceTransaction) {
-            guard let hold = replaced[posted.id], !posted.hasUserCategoryDecision,
-                  posted.kind != .transfer, posted.transferPairID == nil else { return }
+            guard let hold = replaced[posted.id] else { return }
+            posted.retainChannel(from: hold)
+            guard !posted.hasUserCategoryDecision, posted.kind != .transfer, posted.transferPairID == nil else { return }
             if posted.note.isEmpty { posted.note = hold.note }
             posted.transferDeclined = posted.transferDeclined || hold.transferDeclined
             if hold.kind == .transfer, hold.transferPairID == nil, !posted.transferDeclined {

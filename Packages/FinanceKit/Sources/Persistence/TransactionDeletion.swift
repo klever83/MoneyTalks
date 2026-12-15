@@ -104,6 +104,7 @@ private func releasePartners(
             partner.transferPairID = nil
             partner.updatedAt = now
             try partner.update(db, columns: ["kind", "transferPairID", "updatedAt"])
+            try partner.restoreChannel(in: db)
             if partner.deletedAt == nil { released.append(partner.domain) }
         }
         // Прежний тип нужен только до разрыва связи.
