@@ -228,7 +228,10 @@ struct PageExchange {
                 if legacy {
                     guard atBreak || onlyReview else { continue }
                     let prior = relation(old)
-                    if prior == .review { doubtful[index, default: []].insert(key) }
+                    // Прежняя разбивка — лишь гипотеза. Разные MCC не позволяют
+                    // привязать к ней соседнюю покупку с той же суммой.
+                    let conflictingCode = item.mcc != nil && row.mcc != nil && row.mcc != item.mcc
+                    if prior == .review, !conflictingCode { doubtful[index, default: []].insert(key) }
                     guard prior.canReplace else { continue }
                 }
                 guard !onlyReview else { continue }
