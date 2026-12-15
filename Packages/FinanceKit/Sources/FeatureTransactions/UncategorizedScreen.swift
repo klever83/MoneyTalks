@@ -12,7 +12,9 @@ final class UncategorizedViewModel {
     private(set) var groups: [UncategorizedReview.Group] = []
     /// Расходы без категории через приложение банка (MOBILE BANK): для отдельного вопроса в анкете.
     private(set) var channels: [QuickReview.ChannelGroup] = []
-    private(set) var progress: QuickReview.Progress?
+    /// Расходы по валютам и отдельное число возвратов без категории.
+    /// Общий список «Без категории» содержит и другие поступления.
+    private(set) var progress = QuickReview.progress([])
     /// Операции уже прочитаны из базы: до этого очередь анкеты пустая не потому, что всё разложено.
     private(set) var isLoaded = false
     /// Последний полный снимок подписки. Для доли трат нужны и уже разобранные покупки.
@@ -32,6 +34,7 @@ final class UncategorizedViewModel {
     private let ruleRepository: any CategoryRuleRepository
     private let defaults: UserDefaults
     private static let snoozeKey = "quickReview.snoozedUntil"
+    private static let deferredKey = "quickReview.deferredChannels"
 
     init(transactions: any TransactionRepository, rules: any CategoryRuleRepository, defaults: UserDefaults = .standard) {
         transactionRepository = transactions
@@ -39,7 +42,7 @@ final class UncategorizedViewModel {
         self.defaults = defaults
     }
 
-    /// Мерчанты, отложенные кнопкой «Не знаю»: ключ → до какого момента не спрашивать.
+    /// Сроки пропусков по ключу магазина или отдельного вопроса по счёту и MCC.
     var snoozedUntil: [String: Date] {
         (defaults.dictionary(forKey: Self.snoozeKey) as? [String: Double] ?? [:])
             .mapValues(Date.init(timeIntervalSince1970:))
@@ -51,6 +54,34 @@ final class UncategorizedViewModel {
         QuickReview.queue(groups, snoozedUntil: snoozedUntil, now: now)
     }
 
+    /// После импорта подписка может ещё показывать предыдущую выписку. Для новой
+    /// сессии нужны и операции за пределами ленты, и правила без исходных покупок.
+    func startSession(now: Date = .now) async -> QuickReviewSession? {
+        do {
+            let items = try await transactionRepository.transactions(TransactionQuery())
+            try await receiveWithRules(items)
+            let questions = QuickReview.questions(
+                merchants: quickQueue(now: now), channels: channels,
+                deferred: defaults.stringArray(forKey: Self.deferredKey) ?? []
+            )
+            return QuickReviewSession(review: self, questions: questions)
+        } catch is CancellationError {
+            return nil
+        } catch {
+            errorMessage = String(localized: "Не удалось загрузить операции.")
+            return nil
+        }
+    }
+
+    /// Пропуск меняет лишь порядок вопросов. Храним ключи каналов, без сумм и реквизитов.
+    func deferChannel(_ channel: QuickReview.ChannelGroup, skipped: Bool) {
+        let active = Set(channels.map(\.id))
+        var order = (defaults.stringArray(forKey: Self.deferredKey) ?? [])
+            .filter { $0 != channel.id && active.contains($0) }
+        if skipped { order.append(channel.id) }
+        defaults.set(order, forKey: Self.deferredKey)
+    }
+
     func side(of transaction: FinanceTransaction) -> FinanceCategory.Kind? {
         suggestionIndex.sides.side(of: transaction)
     }
@@ -60,7 +91,8 @@ final class UncategorizedViewModel {
         QuickReview.suggestions(for: group, index: suggestionIndex, categories: categories)
     }
 
-    /// «Не знаю»: мерчант не попадёт в анкету 30 дней. Просроченные отметки заодно чистятся.
+    /// «Не знаю» откладывает вопрос на 30 дней. При конфликте остальные счета
+    /// и коды того же магазина остаются в очереди. Просроченные отметки удаляем.
     func snooze(_ group: UncategorizedReview.Group, now: Date = .now) {
         guard let key = group.snoozeKey else { return }
         var stored = (defaults.dictionary(forKey: Self.snoozeKey) as? [String: Double] ?? [:])
@@ -75,9 +107,21 @@ final class UncategorizedViewModel {
         await save(QuickReview.markAsTransfers(channel), replacing: channel.transactions)
     }
 
-    /// Сколько и на какую сумму уйдёт из расходов, если ответить «Переводы на свои карты».
+    /// Разные решения внутри одного канала сохраняются одной транзакцией.
+    /// Пустой выбор или идентификатор из другой карточки отклоняет весь ответ.
+    func saveChannel(
+        _ channel: QuickReview.ChannelGroup,
+        answers: [FinanceTransaction.ID: QuickReview.ChannelAnswer]
+    ) async -> Bool {
+        guard let selected = channel.selecting(Set(answers.keys)),
+              selected.transactions.count == answers.count else { return false }
+        let updated = selected.transactions.compactMap { answers[$0.id]?.applying(to: $0) }
+        return await save(updated, replacing: selected.transactions)
+    }
+
+    /// Число отмеченных переводов на свои счета и их точная сумма по каждой валюте.
     func transfersSummary(_ channel: QuickReview.ChannelGroup) -> String {
-        let sum = channel.totals.map { $0.negated.formatted() }.joined(separator: " + ")
+        let sum = channel.currencyTotals.map { $0.negated.reviewAmount }.joined(separator: ", ")
         return String(localized: "Операций: \(channel.transactions.count), на сумму \(sum). Они не попадут в расходы. Отметку можно снять в карточке операции: «Это не перевод».")
     }
 
@@ -103,11 +147,12 @@ final class UncategorizedViewModel {
             errorMessage = String(localized: "Операции изменились. Откройте список заново.")
             return false
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось сохранить результаты разбора операций.")
             return false
         }
     }
 
+    /// Размер полного списка для ручного разбора. Включает поступления и возвраты.
     var count: Int { groups.reduce(0) { $0 + $1.transactions.count } }
     var merchants: [UncategorizedReview.Group] { groups.filter(\.canCreateRule) }
     var singles: [UncategorizedReview.Group] { groups.filter { !$0.canCreateRule } }
@@ -117,15 +162,27 @@ final class UncategorizedViewModel {
     func observe() async {
         do {
             for try await items in transactionRepository.observeTransactions(TransactionQuery()) {
-                let kinds = try await ruleRepository.categoryKinds()
-                let rules = try await ruleRepository.rules()
-                categoryKinds = kinds
-                observedRules = Dictionary(uniqueKeysWithValues: rules.map { ($0.id, $0) })
-                receive(items)
+                try await receiveWithRules(items)
             }
+        } catch is CancellationError {
+            return
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось загрузить операции.")
         }
+    }
+
+    /// Правило может измениться без изменения самих операций. При повторном
+    /// открытии используем прежний индекс только при совпадении всех трёх наборов.
+    private func receiveWithRules(_ items: [FinanceTransaction]) async throws {
+        let kinds = try await ruleRepository.categoryKinds()
+        let rules = try await ruleRepository.rules()
+        try Task.checkCancellation()
+        let byID = Dictionary(uniqueKeysWithValues: rules.map { ($0.id, $0) })
+        guard !isLoaded || !confirmed.isEmpty || items != observed
+                || categoryKinds != kinds || observedRules != byID else { return }
+        categoryKinds = kinds
+        observedRules = byID
+        receive(items)
     }
 
     /// Принимает полный снимок из подписки, включая операции с категорией.
@@ -158,7 +215,7 @@ final class UncategorizedViewModel {
         suggestionIndex = QuickReview.SuggestionIndex(items, categoryKinds: categoryKinds)
         groups = UncategorizedReview.groups(items, rules: Array(rules.values), index: suggestionIndex)
         channels = QuickReview.channelGroups(items)
-        progress = QuickReview.progress(items)
+        progress = QuickReview.Progress(items, sides: suggestionIndex.sides)
     }
 
     /// Сохраняет ответ по группе и обновляет итог до перехода к следующей карточке.
@@ -175,7 +232,7 @@ final class UncategorizedViewModel {
                 rule: assignment.rule, checking: group.supportingPurchases
             )
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = String(localized: "Не удалось загрузить правила категорий.")
             return false
         }
     }
@@ -226,7 +283,7 @@ struct UncategorizedScreen: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button("По одному") { isQuickReviewPresented = true }
-                    .disabled(review.merchants.isEmpty && review.channels.isEmpty)
+                    .disabled(!review.merchants.contains(where: \.isExpense) && review.channels.isEmpty)
             }
         }
         .sheet(isPresented: $isQuickReviewPresented) {
@@ -238,7 +295,10 @@ struct UncategorizedScreen: View {
                 Task { await review.assign(group, to: categoryID, always: always) }
             }
         }
-        .errorAlert(Binding(get: { review.errorMessage }, set: { review.errorMessage = $0 }))
+        .errorAlert(Binding(
+            get: { isQuickReviewPresented ? nil : review.errorMessage },
+            set: { review.errorMessage = $0 }
+        ))
     }
 }
 
@@ -267,8 +327,12 @@ private struct UncategorizedGroupRow: View {
             }
             Spacer()
             VStack(alignment: .trailing) {
-                ForEach(group.totals, id: \.currency) { total in
-                    MoneyText(total)
+                ForEach(group.currencyTotals, id: \.currency) { total in
+                    if let money = total.money {
+                        MoneyText(money)
+                    } else {
+                        Text(total.reviewAmount).monospacedDigit()
+                    }
                 }
             }
         }
@@ -291,10 +355,13 @@ struct MerchantConflictNotice: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
+            let names = conflict.reason == .mcc ? alternatives : []
+            // Если категория кода неизвестна или скрыта, в пояснении нет MCC.
+            // Для различения вопросов одного счёта показываем его отдельной строкой.
+            let explainedCode = names.count == 2 ? conflict.conflictingMCC : nil
             switch conflict.reason {
             case .mcc:
-                let names = alternatives
-                if let code = conflict.conflictingMCC, names.count == 2 {
+                if let code = explainedCode {
                     Text("В правиле — «\(names[0])». MCC \(String(code)) указывает на «\(names[1])». Выбери категорию для этого счёта.")
                 } else {
                     Text("Не удалось подтвердить категорию по коду продавца (MCC). Выбери категорию для этого счёта.")
@@ -310,7 +377,7 @@ struct MerchantConflictNotice: View {
             }
             if let item = group.transactions.first {
                 if let account = model.account(for: item) { Text(account.name) }
-                if let code = item.mcc, code != conflict.conflictingMCC {
+                if let code = item.mcc, code != explainedCode {
                     LabeledContent("MCC", value: String(code))
                 }
             }

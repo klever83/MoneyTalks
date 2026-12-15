@@ -2,8 +2,11 @@ import Foundation
 
 /// Фильтр для выборки операций.
 public struct TransactionQuery: Hashable, Sendable {
+    /// Полуоткрытый период по `bookedAt` в GRDB. Начало включено, конец
+    /// исключён, поэтому смежные месяцы не делят одну операцию между собой.
     public var interval: DateInterval?
     public var accountID: Account.ID?
+    /// Ограничивает число строк после отбора и сортировки от новых к старым.
     public var limit: Int?
     /// nil — без ограничения, пустое множество — ни одной партии.
     package var importBatchIDs: Set<UUID>?
@@ -23,12 +26,39 @@ public struct TransactionQuery: Hashable, Sendable {
     }
 }
 
+/// Данные перед показом подтверждения удаления. Сверяем и состав, и содержимое операций,
+/// поскольку встречные платежи могут оставить итог прежним.
+public struct AccountDeletionSnapshot: Equatable, Sendable {
+    /// Счёт, для которого открыт диалог.
+    public let account: Account
+    /// Включает связанные стороны переводов, которые затронет удаление.
+    package let transactions: Set<FinanceTransaction>
+
+    /// Репозиторий читает строку счёта и операции в одном снимке базы.
+    package init(account: Account, transactions: Set<FinanceTransaction>) {
+        self.account = account
+        self.transactions = transactions
+    }
+}
+
+/// Доступ к счетам и остаткам. Для правки из открытой формы сверяйте
+/// её исходное состояние, иначе новый импорт может изменить начальный остаток
+/// между открытием формы и подтверждением.
 public protocol AccountRepository: Sendable {
     /// Поток актуального списка счетов: новое значение после каждого изменения в базе.
     func observeAccounts() -> AsyncThrowingStream<[Account], any Error>
+    /// Запись полного счёта. Для правок из открытой формы используйте `update(_:)`.
     func save(_ account: Account) async throws
-    /// Мягкое удаление: запись помечается `deletedAt` (нужно для будущей синхронизации).
-    func delete(_ id: Account.ID) async throws
+    /// Сверяет правку с текущими данными и записывает её одной транзакцией.
+    /// При конфликте бросает `AccountEditError.changed` без частичного сохранения.
+    func update(_ edit: AccountEdit) async throws
+    /// Отдельно от списка готовит снимок для диалога удаления. Если строка счёта
+    /// уже изменилась, бросает `AccountEditError.changed` до показа подтверждения.
+    func deletionSnapshot(for account: Account) async throws -> AccountDeletionSnapshot
+    /// Мягкое удаление. Сверяет переданный снимок счёта и затрагиваемых операций
+    /// в транзакции удаления. При расхождении бросает `AccountEditError.changed` без записи.
+    /// Из диалога передавайте исходный снимок, не запрашивая его повторно после подтверждения.
+    func delete(_ id: Account.ID, matching snapshot: AccountDeletionSnapshot?) async throws
     /// Идентификаторы удалённых счетов: новый счёт не должен получить такой же и «воскресить» удалённый.
     func deletedAccountIDs() async throws -> Set<Account.ID>
     /// Поток текущих остатков неудалённых счетов: начальный остаток плюс сумма неудалённых операций
@@ -70,18 +100,35 @@ public struct ImportFingerprints: Equatable, Sendable {
     package var all: Set<String> { exact.union(confirmed.keys) }
 }
 
+/// Чтение истории и запись пользовательских изменений.
+///
+/// Для ответа на вопрос анкеты передавайте операции, которые пользователь
+/// видел при выборе. Повторное чтение перед сохранением скрывает конфликт
+/// с изменением, которое произошло, пока вопрос был на экране.
 public protocol TransactionRepository: Sendable {
+    /// Возвращает текущую выборку и новые снимки при изменении данных.
     func observeTransactions(_ query: TransactionQuery) -> AsyncThrowingStream<[FinanceTransaction], any Error>
+    /// Читает одну выборку. Последующие изменения не обновляют полученный массив.
     func transactions(_ query: TransactionQuery) async throws -> [FinanceTransaction]
+    /// Записывает состояния операций без сверки с ранее показанными версиями.
     func save(_ transactions: [FinanceTransaction]) async throws
     /// Применяет ответ по мерчанту и сохраняет правило одной транзакцией базы.
     func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws
     /// Атомарно сверяет исходные операции и сохраняет ответ вместе с правилом.
-    /// Дополнительные операции только проверяет. Изменение или удаление любой строки отменяет ответ.
+    ///
+    /// - Parameters:
+    ///   - originals: Показанные операции в том же порядке и с теми же ID, что у изменённых.
+    ///   - dependencies: Строки, повлиявшие на выбор, например покупка для возврата.
+    ///     Эти строки только проверяются.
+    /// - Throws: ``TransactionReviewError/changed``, если состав или порядок ID различается
+    ///   либо исходная операция или зависимость изменилась с момента показа.
+    ///   В таком случае ни правило, ни операции не сохраняются.
     func saveReview(
         _ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction],
         rule: CategoryRule?, checking dependencies: [FinanceTransaction]
     ) async throws
+    /// Скрывает операцию из активной истории. Её отпечаток продолжает
+    /// защищать от повторного импорта до отката соответствующей партии.
     func delete(_ id: FinanceTransaction.ID) async throws
     /// Отпечатки операций счёта для дедупликации при импорте, включая удалённые:
     /// удалённая пользователем операция не возвращается при импорте пересекающейся выписки.
@@ -112,6 +159,8 @@ public extension TransactionRepository {
     }
 }
 
+/// Хранит дерево категорий. Скрытие сохраняет связи с прошлыми операциями,
+/// удаление пользовательской категории снимает эти связи.
 public protocol CategoryRepository: Sendable {
     /// Все неудалённые категории, включая скрытые: скрытые нужны, чтобы показать категорию старых операций.
     func observeCategories() -> AsyncThrowingStream<[FinanceCategory], any Error>
@@ -221,7 +270,10 @@ public struct ImportSnapshot: Sendable {
     }
 }
 
+/// Причины отказа при атомарной записи импорта, не зависящие от движка хранилища.
 public enum ImportCommitError: Error, Equatable, Sendable {
+    /// Хранилище исчерпало доступное место. Партию можно повторить целиком после освобождения места.
+    case outOfSpace
     /// Изменился счёт, кошелёк или история, по которым готовилось превью.
     case stalePreview
     /// Операция для перевода изменилась или удалена, пока шло превью: импорт откатывается.
@@ -230,6 +282,9 @@ public enum ImportCommitError: Error, Equatable, Sendable {
     case categoryDeleted
 }
 
+/// Единица записи и отката импорта — партия. При подтверждении превью
+/// передавайте исходный снимок вместе с планом, чтобы обнаружить изменения
+/// счетов, операций и решений о повторах до записи.
 public protocol ImportRepository: Sendable {
     /// Сохраняет результат импорта одной транзакцией базы: партию, новые счета и операции, а у уже
     /// сохранённых операций точечно отмечает перевод (только тип, пару и категорию, остальное
@@ -240,6 +295,7 @@ public protocol ImportRepository: Sendable {
     /// без второй операции. Откат любой из двух партий освобождает такую пару.
     /// Холды из `supersededHolds` (проведённые или отменённые банком) удаляются; если какой-то
     /// из них уже удалён или проведён, тоже `ImportCommitError.transactionChanged`.
+    /// Если в хранилище не хватает места, вся запись отменяется с `ImportCommitError.outOfSpace`.
     func commitImport(
         batch: ImportBatch?,
         accounts: [Account],
@@ -280,6 +336,9 @@ public extension ImportRepository {
 }
 
 public extension AccountRepository {
+    /// Удаление по идентификатору без снимка, например при откате импорта.
+    func delete(_ id: Account.ID) async throws { try await delete(id, matching: nil) }
+
     /// Реализация по умолчанию для хранилищ без мягкого удаления (превью, тестовые заглушки).
     func deletedAccountIDs() async throws -> Set<Account.ID> { [] }
 }

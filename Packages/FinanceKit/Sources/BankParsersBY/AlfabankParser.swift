@@ -62,7 +62,7 @@ public struct AlfabankParser: StatementParser {
             isHeader: Self.isHeaderTail,
             isFooter: { $0.text.wholeMatch(of: /\d+ \/ \d+/) != nil }
         ).map(Self.joiningAmounts)
-        guard let boundaries = Self.columnBoundaries(lines, table: tableLines) else { throw .missingColumn("Шапка таблицы") }
+        guard let boundaries = Self.columnBoundaries(lines, table: tableLines) else { throw .missingTableHeader }
         let table = TableExtractor.rows(tableLines, boundaries: boundaries) { cells in
             cells[0].wholeMatch(of: /\d{2}\.\d{2}\.\d{4}/) != nil
         }
@@ -73,7 +73,9 @@ public struct AlfabankParser: StatementParser {
             guard let postedAt = BYDate.date(cells[0]),
                   let amount = Self.money(cells[2]), amount.currency == accountCurrency
             else {
-                warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
+                warnings.append(ParseWarning(
+                    reason: .unreadableTransaction(number: index + 1, details: cells.joined(separator: " | "))
+                ))
                 continue
             }
             var note = cells[1]
@@ -89,7 +91,9 @@ public struct AlfabankParser: StatementParser {
                         note = String(note[match.range.upperBound...])
                     }
                 } else {
-                    warnings.append(ParseWarning(line: nil, message: "Неверная дата операции №\(index + 1): \(match.1)\(match.2)\(match.3)"))
+                    warnings.append(ParseWarning(
+                        reason: .invalidDate(number: index + 1, value: "\(match.1)\(match.2)\(match.3)")
+                    ))
                     continue
                 }
             }
@@ -101,18 +105,12 @@ public struct AlfabankParser: StatementParser {
         }
 
         if layout.uncertainWords > 0 {
-            warnings.append(ParseWarning(
-                line: nil,
-                message: "Положение части текста в PDF определено неточно (\(layout.uncertainWords)): проверьте описания операций"
-            ))
+            warnings.append(ParseWarning(reason: .uncertainText(words: layout.uncertainWords)))
         }
         if let opening, let closing {
             let total = rows.reduce(opening) { $0 + $1.amount.decimalValue }
             if total != closing {
-                warnings.append(ParseWarning(
-                    line: nil,
-                    message: "Сумма операций не сходится с балансом выписки: ожидалось \(closing), получилось \(total)"
-                ))
+                warnings.append(ParseWarning(reason: .balanceMismatch(expected: closing, actual: total)))
             }
         }
 

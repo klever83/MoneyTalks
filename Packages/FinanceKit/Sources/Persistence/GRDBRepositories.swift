@@ -40,32 +40,78 @@ public struct GRDBAccountRepository: AccountRepository {
         }
     }
 
+    /// Читаем счёт, проверяем остаток и записываем изменённые столбцы в одной транзакции.
+    /// Удалённую или исчезнувшую строку нельзя создать повторно через старую форму.
+    public func update(_ edit: AccountEdit) async throws {
+        try await database.writer.write { db in
+            let id = edit.original.id
+            guard let record = try AccountRecord.fetchOne(db, key: id.rawValue) else {
+                throw AccountEditError.changed
+            }
+            let balance = edit.balance == nil ? nil : try Self.balances(in: db, for: id)[id]
+            let current = record.domain
+            var updated = try edit.applying(to: current, balance: balance)
+            guard updated != current else { return }
+            updated.updatedAt = .now
+            try AccountRecord(updated).updateChanges(db, from: record)
+        }
+    }
+
     public func observeBalances() -> AsyncThrowingStream<[Account.ID: Money], any Error> {
         database.stream(ValueObservation.tracking { db in
-            // Операции в другой валюте (если такие попадут на счёт) в остаток не входят:
-            // складывать разные валюты без курса нельзя.
-            let rows = try Row.fetchAll(db, sql: """
-                SELECT a.id, a.currencyCode, a.currencyDigits,
-                       a.openingBalanceMinor + COALESCE(SUM(t.amountMinor), 0) AS balanceMinor
-                FROM accounts a
-                LEFT JOIN transactions t
-                    ON t.accountID = a.id AND t.deletedAt IS NULL AND t.currencyCode = a.currencyCode
-                WHERE a.deletedAt IS NULL
-                GROUP BY a.id
-                """)
-            var balances: [Account.ID: Money] = [:]
-            for row in rows {
-                let id: UUID = row["id"]
-                let currency = Currency(code: row["currencyCode"], minorUnitDigits: row["currencyDigits"])
-                balances[Account.ID(id)] = Money(minorUnits: row["balanceMinor"], currency: currency)
-            }
-            return balances
+            try Self.balances(in: db)
         })
     }
 
-    public func delete(_ id: Account.ID) async throws {
+    /// Подписка и проверка правки учитывают одни и те же неудалённые операции в валюте счёта.
+    private static func balances(in db: Database, for id: Account.ID? = nil) throws -> [Account.ID: Money] {
+        let filter: SQL = if let id { "AND a.id = \(id.rawValue)" } else { "" }
+        let request: SQLRequest<Row> = """
+            SELECT a.id, a.currencyCode, a.currencyDigits,
+                   a.openingBalanceMinor + COALESCE(SUM(t.amountMinor), 0) AS balanceMinor
+            FROM accounts a
+            LEFT JOIN transactions t
+                ON t.accountID = a.id AND t.deletedAt IS NULL AND t.currencyCode = a.currencyCode
+            WHERE a.deletedAt IS NULL \(filter)
+            GROUP BY a.id
+            """
+        var balances: [Account.ID: Money] = [:]
+        for row in try request.fetchAll(db) {
+            let id: UUID = row["id"]
+            let currency = Currency(code: row["currencyCode"], minorUnitDigits: row["currencyDigits"])
+            balances[Account.ID(id)] = Money(minorUnits: row["balanceMinor"], currency: currency)
+        }
+        return balances
+    }
+
+    /// Читает затрагиваемые операции только при запросе удаления конкретного счёта.
+    public func deletionSnapshot(for account: Account) async throws -> AccountDeletionSnapshot {
+        try await database.writer.read { db in
+            let records = try transactionsForAccountDeletion(account, in: db)
+            return AccountDeletionSnapshot(account: account, transactions: try Set(records.map(\.domain)))
+        }
+    }
+
+    /// Первичный ключ гарантирует уникальность строк. Проверяем каждую по исходному снимку,
+    /// а по числу строк замечаем исчезнувшие операции без второй копии истории в памяти.
+    private static func validateDeletion(_ snapshot: AccountDeletionSnapshot, in db: Database) throws {
+        let records = try transactionsForAccountDeletion(snapshot.account, in: db)
+        var count = 0
+        try records.forEach { record in
+            guard snapshot.transactions.contains(record.domain) else { throw AccountEditError.changed }
+            count += 1
+        }
+        guard count == snapshot.transactions.count else { throw AccountEditError.changed }
+    }
+
+    /// До первой записи сверяет исходное подтверждение, включая новые и изменённые операции.
+    public func delete(_ id: Account.ID, matching snapshot: AccountDeletionSnapshot?) async throws {
         let now = Date.now
         try await database.writer.write { db in
+            if let snapshot {
+                guard snapshot.account.id == id else { throw AccountEditError.changed }
+                try Self.validateDeletion(snapshot, in: db)
+            }
             _ = try AccountRecord
                 .filter(key: id.rawValue)
                 .filter(deletedAt == nil)
@@ -421,6 +467,7 @@ public struct GRDBImportRepository: ImportRepository {
 
     /// Сохраняет решения о повторах в той же транзакции, что и партию.
     /// Ошибка записи любого платежа или перевода отменяет и новые отпечатки.
+    /// При заполнении базы сообщает об этом через ImportCommitError.outOfSpace.
     public func commitImport(
         batch: ImportBatch?,
         accounts: [Account],
@@ -442,7 +489,7 @@ public struct GRDBImportRepository: ImportRepository {
             return TransactionRecord(transaction)
         }
         let categoryIDs = Set(transactionRecords.compactMap(\.categoryID))
-        try await database.writer.write { db in
+        try await writeImport { db in
             if let snapshot {
                 guard let batch else { throw ImportCommitError.stalePreview }
                 try Self.validate(snapshot, batch: batch, accounts: accounts, transactions: transactions, in: db)
@@ -506,6 +553,16 @@ public struct GRDBImportRepository: ImportRepository {
                     )
                 guard changed == 1 else { throw ImportCommitError.transactionChanged }
             }
+        }
+    }
+
+    /// Перехватываем SQLITE_FULL снаружи транзакции: место может закончиться
+    /// как при вставке строк, так и при фиксации. Остальные ошибки передаём без изменений.
+    private func writeImport(_ updates: @Sendable (Database) throws -> Void) async throws {
+        do {
+            try await database.writer.write(updates)
+        } catch DatabaseError.SQLITE_FULL {
+            throw ImportCommitError.outOfSpace
         }
     }
 

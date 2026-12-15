@@ -269,7 +269,7 @@ struct TransactionsViewModelTests {
 
         #expect(review.quickQueue().map(\.transactions.first?.id) == [big.id, small.id])
         #expect(review.channels.map(\.transactions.count) == [1])
-        #expect(review.progress?.categorizedShare == 0)
+        #expect(review.progress.byCurrency.first?.amountShare == 0)
 
         let first = try #require(review.quickQueue().first)
         review.snooze(first)
@@ -332,7 +332,7 @@ struct TransactionsViewModelTests {
         let question = try #require(review.merchants.first { $0.transactions.first?.id == a.id })
         let cafes = FinanceCategory.systemID(for: "cafes")
         #expect(await review.assign(question, to: cafes, always: true))
-        #expect(review.progress?.categorizedShare == 0.5 && review.count == 1)
+        #expect(review.progress.byCurrency.first?.amountShare == 0.5 && review.count == 1)
         let next = try #require(review.merchants.first)
         #expect(next.transactions.map(\.id) == [b.id])
         #expect(next.conflict?.reason == .categories)
@@ -340,7 +340,7 @@ struct TransactionsViewModelTests {
 
         // Запоздалый снимок не должен вернуть прежний вопрос или убрать новый ответ.
         review.receive(before)
-        #expect(review.progress?.categorizedShare == 0.5 && review.count == 1)
+        #expect(review.progress.byCurrency.first?.amountShare == 0.5 && review.count == 1)
         #expect(review.merchants.first?.conflict == next.conflict)
         let stored = try await rules.rules()
         #expect(stored.count == 2 && stored.contains(original))
@@ -370,36 +370,47 @@ struct TransactionsViewModelTests {
         try await waitUntil { review.isLoaded }
         observing.cancel()
         await observing.value
-        let queue = QuickReviewView.Queue(review)
-        #expect(queue.count == 4)
-        guard case .channel = queue.current(from: 0, in: review)?.step,
-              case .merchant(let later) = queue.current(from: 1, in: review)?.step,
-              case .merchant(let question) = queue.current(from: 2, in: review)?.step,
-              case .merchant(let initial) = queue.current(from: 3, in: review)?.step else {
-            Issue.record("Не получились две карточки после пропусков")
+        let session = try #require(await review.startSession())
+        #expect(session.questions.count == 4)
+        guard case .merchant(let later) = session.current else {
+            Issue.record("Первым должен быть самый крупный из одинаково частых магазинов")
             return
         }
         #expect(later.transactions.first?.id == skipped.id)
-        review.snooze(later)
-        #expect(initial.conflict?.reason == .mcc && question.transactions.first?.id == a.id)
+        session.skip()
+        let question = try #require(session.current)
+        guard case .merchant(let firstGroup) = question,
+              let initial = review.quickQueue().first(where: { $0.transactions.first?.id == b.id }) else {
+            Issue.record("Не получились две карточки после пропуска")
+            return
+        }
+        #expect(initial.conflict?.reason == .mcc && firstGroup.transactions.first?.id == a.id)
+        #expect(question.id != QuickReview.Question.merchant(initial).id)
         let categories = try await GRDBCategoryRepository(database: database).categories()
         #expect(review.suggestions(for: initial, categories: categories).first == gifts)
         let cafes = FinanceCategory.systemID(for: "cafes")
-        #expect(await review.assign(question, to: cafes, always: true))
+        await session.answerMerchant(question.id, categoryID: cafes)
         for delayed in [false, true] {
             if delayed { review.receive(before) }
-            #expect(queue.current(from: 2, in: review)?.position == 3)
-            let current = try #require(queue.current(from: 3, in: review))
-            guard case .merchant(let next) = current.step else {
-                Issue.record("Пропущенный канал снова попал в очередь")
+            guard case .merchant(let next) = session.current else {
+                Issue.record("Потерялся вопрос по второму счёту")
                 return
             }
-            #expect(current.position == 3 && next.transactions.map(\.id) == [b.id])
+            #expect(session.index == 2 && next.transactions.map(\.id) == [b.id])
             #expect(next.conflict?.reason == .categories)
             #expect(review.suggestions(for: next, categories: categories).first == cafes)
-            #expect(queue.current(from: 4, in: review) == nil)
+            // Запоздалый выбор и повторное касание не относятся ко второму счёту.
+            await session.answerMerchant(question.id, categoryID: gifts)
+            session.skip(question.id)
+            #expect(session.index == 2)
         }
         #expect(review.channels.count == 1 && review.quickQueue().count == 1)
+        session.skip()
+        #expect(session.current?.id == "channel-mobile")
+        session.skip()
+        review.receive(before)
+        #expect(session.current == nil && review.quickQueue().isEmpty)
+        #expect(try await rules.rules().count == 2)
     }
 
     @Test("Смена причины вопроса сохраняет его место, новые строки не входят в ответ открытой анкеты")
@@ -414,30 +425,39 @@ struct TransactionsViewModelTests {
         let other = imported("РОМАШКА", account: second)
         let review = model.review
         review.receive([channel, a, b, other])
-        let queue = QuickReviewView.Queue(review)
-        #expect(queue.count == 4)
-        guard case .merchant(let initial) = queue.current(from: 1, in: review)?.step else {
+        let session = QuickReviewSession(review: review, questions: QuickReview.questions(
+            merchants: review.quickQueue(), channels: review.channels, deferred: []
+        ))
+        #expect(session.questions.count == 4)
+        guard case .merchant(let initial) = session.current else {
             Issue.record("Нет исходного вопроса LUNA")
             return
         }
         #expect(initial.conflict != nil)
-        review.receive([channel, a, other, imported("MOBILE BANK 456", account: second)])
-        guard case .channel(let payments) = queue.current(from: 0, in: review)?.step,
-              case .merchant(let updated) = queue.current(from: 1, in: review)?.step else {
-            Issue.record("Вопросы потерялись после изменения операций")
+        let added = imported("MOBILE BANK 456", account: second)
+        review.receive([channel, a, other, added])
+        guard case .merchant(let updated) = session.current else {
+            Issue.record("Вопрос потерялся после изменения операций")
             return
         }
-        #expect(payments.transactions.map(\.id) == [channel.id])
         #expect(updated.conflict == nil && updated.id != initial.id)
         #expect(updated.transactions.map(\.id) == [a.id])
-        review.receive([a, other, imported("LUNA", account: first)])
-        let remaining = try #require(queue.current(from: 1, in: review))
-        #expect(remaining.position == 3)
-        guard case .merchant(let last) = remaining.step else {
+        #expect(session.index == 0)
+        review.receive([channel, a, other, added, imported("LUNA", account: first)])
+        #expect(session.index == 2)
+        guard case .merchant(let last) = session.current else {
             Issue.record("Ожидался вопрос по другому продавцу")
             return
         }
         #expect(last.transactions.map(\.id) == [other.id])
+        review.receive([channel, a, added, imported("LUNA", account: first)])
+        guard case .channel(let payments) = session.current else {
+            Issue.record("Нет вопроса по каналу после изменения операций")
+            return
+        }
+        #expect(session.index == 3 && payments.transactions.map(\.id) == [channel.id])
+        review.receive([added])
+        #expect(session.current == nil)
     }
 
     @Test("Устаревший ответ не меняет группу, не воскрешает операцию и не создаёт правило", arguments: [false, true])

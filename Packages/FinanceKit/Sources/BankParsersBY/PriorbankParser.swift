@@ -113,18 +113,17 @@ public struct PriorbankParser: StatementParser {
                 continue
             }
             if texts.count > 1, texts[1].hasPrefix("Гашение основного долга") {
-                warnings.append(ParseWarning(line: index + 1, message: "Гашение основного долга не влияет на баланс счёта, пропущено"))
+                warnings.append(ParseWarning(line: index + 1, reason: .principalRepayment))
                 continue
             }
             guard let bookedAt = BYDate.dateTime(first), texts.count >= 6,
                   let draft = Self.draft(from: texts, bookedAt: bookedAt) else {
-                warnings.append(ParseWarning(line: index + 1, message: "Не удалось разобрать операцию: \(text)"))
+                warnings.append(ParseWarning(line: index + 1, reason: .unreadableRow(text)))
                 continue
             }
             if let commission = draft.commission, commission != 0 {
                 warnings.append(ParseWarning(
-                    line: index + 1,
-                    message: "Комиссия/Money-back \(commission) не выделена в отдельную операцию: проверьте сумму «\(draft.description)»"
+                    line: index + 1, reason: .commission(amount: commission, description: draft.description)
                 ))
             }
             drafts.append((index + 1, draft))
@@ -138,39 +137,31 @@ public struct PriorbankParser: StatementParser {
 
         guard let accountCurrency = accountCurrency ?? contractCurrency else { throw .missingColumn("Валюта счета") }
         if !otherCurrencies.isEmpty {
-            warnings.append(ParseWarning(
-                line: nil,
-                message: "В контракте несколько валют счёта: импортированы операции в \(accountCurrency.code), "
-                    + "пропущено \(otherCurrencyRows) в \(otherCurrencies.joined(separator: ", ")). Импортируйте их отдельной выпиской"
-            ))
+            warnings.append(ParseWarning(reason: .otherCurrencies(
+                selected: accountCurrency.code, skippedCount: otherCurrencyRows, skipped: otherCurrencies
+            )))
         }
 
         var rows: [ParsedRow] = []
         for (line, draft) in drafts {
             guard let row = draft.row(accountCurrency: accountCurrency) else {
-                warnings.append(ParseWarning(line: line, message: "Не удалось разобрать сумму операции"))
+                warnings.append(ParseWarning(line: line, reason: .unreadableAmount))
                 continue
             }
             rows.append(row)
         }
 
         if layout.uncertainWords > 0 {
-            warnings.append(ParseWarning(
-                line: nil,
-                message: "Положение части текста в PDF определено неточно (\(layout.uncertainWords)): проверьте описания операций"
-            ))
+            warnings.append(ParseWarning(reason: .uncertainText(words: layout.uncertainWords)))
         }
         if blockedCount > 0 {
-            warnings.append(BankParsersBY.pendingWarning("Заблокированные суммы", count: blockedCount, periodEnd: period?.end))
+            warnings.append(BankParsersBY.pendingWarning(count: blockedCount, periodEnd: period?.end))
         }
         // Самопроверка: начальный баланс плюс обороты должен дать конечный.
         if let opening, let closing {
             let total = rows.reduce(opening) { $0 + $1.amount.decimalValue }
             if total != closing {
-                warnings.append(ParseWarning(
-                    line: nil,
-                    message: "Сумма операций не сходится с балансом выписки: ожидалось \(closing), получилось \(total)"
-                ))
+                warnings.append(ParseWarning(reason: .balanceMismatch(expected: closing, actual: total)))
             }
         }
 

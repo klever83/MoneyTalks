@@ -25,8 +25,10 @@ public enum UncategorizedReview {
         public let transactions: [FinanceTransaction]
         /// Покупки вне группы, по которым распознаны возвраты. Нужны только для сверки.
         package let supportingPurchases: [FinanceTransaction]
-        /// Суммы по валютам, сначала самая большая по модулю.
-        public let totals: [Money]
+        /// Точные суммы по валютам, сначала самая большая по модулю.
+        public let currencyTotals: [ReviewTotal]
+        /// Все итоги в Money или пустой массив, если хотя бы один не помещается.
+        public var totals: [Money] { currencyTotals.moneyTotals }
         public let isExpense: Bool
         /// Основание для ручного выбора и варианты, включая категорию по MCC.
         public let conflict: MerchantConflict?
@@ -111,7 +113,9 @@ public enum UncategorizedReview {
                 title: items.first?.merchantNormalized ?? "",
                 transactions: items,
                 supportingPurchases: sides.supportingPurchases(for: items),
-                totals: totals(of: items),
+                currencyTotals: ReviewTotal.grouped(items).sorted {
+                    $0.minorUnits.magnitude > $1.minorUnits.magnitude
+                },
                 isExpense: isExpense,
                 conflict: conflicts[id]
             )
@@ -149,15 +153,7 @@ public enum UncategorizedReview {
         return Assignment(rule: rule, updated: updated)
     }
 
-    private static func totals(of transactions: [FinanceTransaction]) -> [Money] {
-        Dictionary(grouping: transactions, by: \.amount.currency)
-            .map { currency, items in
-                Money(minorUnits: items.reduce(0) { $0 + $1.amount.minorUnits }, currency: currency)
-            }
-            .sorted { abs($0.minorUnits) > abs($1.minorUnits) }
-    }
-
-    private static func magnitude(_ group: Group) -> Int64 {
-        group.totals.first.map { abs($0.minorUnits) } ?? 0
+    private static func magnitude(_ group: Group) -> UInt128 {
+        group.currencyTotals.first?.minorUnits.magnitude ?? 0
     }
 }

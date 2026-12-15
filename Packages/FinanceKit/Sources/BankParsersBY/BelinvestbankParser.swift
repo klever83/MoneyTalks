@@ -60,12 +60,12 @@ public struct BelinvestbankParser: StatementParser {
         }
         guard let accountCurrency else { throw .missingColumn("Валюта счета") }
         guard let headerIndex = lines.firstIndex(where: { line in line.words.contains { $0.text == "Карточки" } }) else {
-            throw .missingColumn("Шапка таблицы")
+            throw .missingTableHeader
         }
         // Шапка в пять строк; кончается перед первой операцией.
         let headerEnd = lines[headerIndex...].firstIndex(where: Self.startsWithDate) ?? lines.endIndex
         let boundaries = TableExtractor.columnBoundaries(for: Array(lines[headerIndex..<headerEnd]), minGap: 5)
-        guard boundaries.count == Self.columnCount - 1 else { throw .missingColumn("Шапка таблицы") }
+        guard boundaries.count == Self.columnCount - 1 else { throw .missingTableHeader }
 
         // На каждой странице таблица начинается с первой операции и идёт до номера страницы или итогов.
         let tableLines = layout.pages.flatMap { page -> [TextLine] in
@@ -96,7 +96,9 @@ public struct BelinvestbankParser: StatementParser {
                   let balance = Self.decimal(cells[9])
             else {
                 skippedOperation = true
-                warnings.append(ParseWarning(line: nil, message: "Не удалось разобрать операцию №\(index + 1): \(cells.joined(separator: " | "))"))
+                warnings.append(ParseWarning(
+                    reason: .unreadableTransaction(number: index + 1, details: cells.joined(separator: " | "))
+                ))
                 continue
             }
             let type = cells[4]
@@ -130,13 +132,12 @@ public struct BelinvestbankParser: StatementParser {
         }
 
         if blocked > 0 {
-            warnings.append(BankParsersBY.pendingWarning("Заблокированные суммы", count: blocked, periodEnd: period?.end))
+            warnings.append(BankParsersBY.pendingWarning(count: blocked, periodEnd: period?.end))
         }
         // Строки от новых к старым: остаток каждой — остаток следующей (более старой) плюс сумма.
         for (newer, older) in zip(chain, chain.dropFirst()) where newer.balance != older.balance + newer.total {
             warnings.append(ParseWarning(
-                line: nil,
-                message: "Остаток после операции не сходится: \(older.balance) и \(newer.total) дают не \(newer.balance)"
+                reason: .runningBalanceMismatch(previous: older.balance, change: newer.total, balance: newer.balance)
             ))
             break
         }
@@ -144,10 +145,9 @@ public struct BelinvestbankParser: StatementParser {
         let debited = -rows.map(\.amount.decimalValue).filter { $0 < 0 }.reduce(0, +)
         if let income, let expense {
             if income != credited || expense != debited {
-                warnings.append(ParseWarning(
-                    line: nil,
-                    message: "Сумма операций не сходится с оборотами выписки: приход \(income) и расход \(expense), получилось \(credited) и \(debited)"
-                ))
+                warnings.append(ParseWarning(reason: .turnoverMismatch(
+                    income: income, expense: expense, actualIncome: credited, actualExpense: debited
+                )))
             }
         } else {
             warnings.append(BankParsersBY.noCheckWarning)

@@ -1,57 +1,48 @@
 import Domain
 import Foundation
 
-/// Анкета после импорта объединяет совместимые покупки продавца, крупные траты
-/// показывает первыми. При конфликте для каждого счёта и MCC нужен свой ответ.
+/// Анкета объединяет совместимые покупки продавца. При конфликте для каждого
+/// счёта и MCC нужен свой ответ. В канале выбор относится только к отмеченным строкам.
 public enum QuickReview {
     /// Сколько вопросов за один заход: дольше минуты анкету не проходят.
     public static let defaultLimit = 5
-    /// На сколько «Не знаю» убирает мерчанта из анкеты. На экране «Без категории» он остаётся.
+    /// Срок пропуска магазина или спорной группы по кнопке «Не знаю».
+    /// В списке «Без категории» операции остаются доступны.
     public static let snoozeInterval: TimeInterval = 30 * 24 * 3600
-
-    /// Мерчанты для анкеты: только расходы (по ним считается Обзор), без отложенных «Не знаю»,
-    /// сначала самые крупные по сумме.
-    /// - Parameter snoozedUntil: ключ мерчанта → до какого момента не спрашивать.
-    public static func queue(
-        _ groups: [UncategorizedReview.Group],
-        snoozedUntil: [String: Date] = [:],
-        now: Date = .now,
-        limit: Int = defaultLimit
-    ) -> [UncategorizedReview.Group] {
-        let candidates = groups.filter { group in
-            guard group.isExpense, let key = group.snoozeKey else { return false }
-            return (snoozedUntil[key] ?? .distantPast) <= now
-        }
-        return Array(candidates.sorted { magnitude($0) > magnitude($1) }.prefix(limit))
-    }
 
     // MARK: - Платежи через приложение банка
 
-    /// Платежи через один канал можно показать вместе. Выбор касается только
-    /// отмеченных строк, поскольку получатели даже в одном банке могут различаться.
+    /// Операции без категории, у которых вместо мерчанта канал платежа: у Приорбанка «MOBILE BANK».
+    /// Один вопрос на канал может содержать несколько разных ответов.
     public struct ChannelGroup: Identifiable, Sendable {
         public let id: String
         /// Название для показа: как у самой свежей операции.
         public let title: String
         /// Операции, новые сверху.
         public let transactions: [FinanceTransaction]
-        public let totals: [Money]
+        /// Полная разбивка по валютам, включая суммы вне диапазона одной операции.
+        public let currencyTotals: [ReviewTotal]
+        /// Все итоги в Money или пустой массив, если хотя бы один не помещается.
+        public var totals: [Money] { currencyTotals.moneyTotals }
 
         /// Ограничивает ответ отмеченными строками. Пустой выбор нельзя сохранить.
         public func selecting(_ ids: Set<FinanceTransaction.ID>) -> Self? {
             let items = transactions.filter { ids.contains($0.id) }
             guard !items.isEmpty else { return nil }
-            return Self(id: id, title: title, transactions: items, totals: QuickReview.totals(of: items))
+            return Self(id: id, title: title, transactions: items, currencyTotals: QuickReview.totals(of: items))
         }
     }
 
-    /// Расходы без категории через канал платежа, по одному на канал, самые крупные первыми.
+    /// По одному вопросу на канал. Сначала каналы с большим числом платежей,
+    /// при равенстве — со свежими платежами. Суммы разных валют не сравниваем.
     /// Канал ищем в том же описании, что и при обучении. В группу передаём
     /// исходные операции, исключая отдельные комиссии за эти платежи.
     public static func channelGroups(_ transactions: [FinanceTransaction]) -> [ChannelGroup] {
         let pending = transactions
-            .filter { UncategorizedReview.isPending($0) && $0.amount.isNegative }
-            .sorted { $0.bookedAt > $1.bookedAt }
+            .filter { isExpense($0) && UncategorizedReview.isPending($0) }
+            .sorted {
+                $0.bookedAt == $1.bookedAt ? $0.id.description < $1.id.description : $0.bookedAt > $1.bookedAt
+            }
         var byKey: [String: [FinanceTransaction]] = [:]
         for item in pending {
             let description = RuleMerchantDescription(item)
@@ -61,21 +52,44 @@ public enum QuickReview {
         }
         return byKey
             .map { key, items in
-                ChannelGroup(id: key, title: items.first?.merchantNormalized ?? key, transactions: items, totals: totals(of: items))
+                ChannelGroup(
+                    id: key, title: items.first?.merchantNormalized ?? key,
+                    transactions: items, currencyTotals: totals(of: items)
+                )
             }
-            .sorted { abs($0.totals.first?.minorUnits ?? 0) > abs($1.totals.first?.minorUnits ?? 0) }
+            .sorted { lhs, rhs in
+                if lhs.transactions.count != rhs.transactions.count { return lhs.transactions.count > rhs.transactions.count }
+                let left = lhs.transactions.first?.bookedAt ?? .distantPast
+                let right = rhs.transactions.first?.bookedAt ?? .distantPast
+                return left == right ? lhs.id < rhs.id : left > right
+            }
     }
 
-    /// «Это переводы на свои карты»: операции становятся переводами и уходят из доходов и расходов.
-    public static func markAsTransfers(_ group: ChannelGroup) -> [FinanceTransaction] {
-        group.transactions.map { transaction in
-            var transaction = transaction
-            transaction.kind = .transfer
-            transaction.categoryID = nil
-            // Пользователь сам назвал это переводом: прежний отказ больше не действует.
-            transaction.transferDeclined = false
-            return transaction
+    /// Решение по одной отмеченной строке канала. Перевод другому человеку —
+    /// расход в выбранной категории, исключаются из расходов только свои переводы.
+    package enum ChannelAnswer: Equatable, Sendable {
+        case ownTransfer
+        case expense(FinanceCategory.ID)
+
+        /// Меняет только переданную операцию. При проведении холда ответ
+        /// сохраняется для этой же операции. Правило по каналу не создаётся.
+        package func applying(to transaction: FinanceTransaction) -> FinanceTransaction {
+            var result = transaction
+            switch self {
+            case .ownTransfer:
+                result.confirmOwnTransfer()
+            case .expense(let categoryID):
+                result.categoryID = categoryID
+                result.categoryLocked = true
+            }
+            return result
         }
+    }
+
+    /// Отмеченные переводы на свои счета уходят из доходов и расходов.
+    /// Для холда выбор перейдёт только на сопоставленную проведённую операцию.
+    public static func markAsTransfers(_ group: ChannelGroup) -> [FinanceTransaction] {
+        group.transactions.map(ChannelAnswer.ownTransfer.applying)
     }
 
     /// «Это не перевод»: отменяет отметку перевода у операции без пары, например после ответа
@@ -83,6 +97,7 @@ public enum QuickReview {
     /// с закреплением, чтобы операция вернулась в «Без категории» и её снова разложили правила.
     /// `nil`, если это не перевод или у перевода есть вторая сторона на другом своём счёте:
     /// такую пару отменяют вместе, а не по одной операции.
+    /// Отказ на холде блокирует автоматическую отметку и при его проведении.
     public static func undoTransfer(_ transaction: FinanceTransaction) -> FinanceTransaction? {
         guard transaction.kind == .transfer, transaction.transferPairID == nil else { return nil }
         var transaction = transaction
@@ -94,15 +109,10 @@ public enum QuickReview {
         return transaction
     }
 
-    /// «Это переводы другим людям» и т. п.: категория закрепляется за всеми операциями канала.
+    /// «Другим людям» или «Оплата» закрепляет категорию за выбранными строками канала.
     /// Правила нет: следующие платежи через приложение могут быть за что угодно.
     public static func assign(_ group: ChannelGroup, to categoryID: FinanceCategory.ID) -> [FinanceTransaction] {
-        group.transactions.map { transaction in
-            var transaction = transaction
-            transaction.categoryID = categoryID
-            transaction.categoryLocked = true
-            return transaction
-        }
+        group.transactions.map(ChannelAnswer.expense(categoryID).applying)
     }
 
     // MARK: - Подсказки
@@ -240,39 +250,7 @@ public enum QuickReview {
         return suggestions(for: group, index: index, categories: categories, limit: limit)
     }
 
-    // MARK: - Прогресс
-
-    /// Доля расходов с категорией в основной валюте (той, в которой больше всего расходов).
-    public struct Progress: Equatable, Sendable {
-        /// От 0 до 1.
-        public let categorizedShare: Double
-        public let currency: Currency
-    }
-
-    /// Прогресс разбора по сумме списаний: переводы и поступления (в том числе возвраты) не считаются.
-    /// `nil`, если расходов нет.
-    public static func progress(_ transactions: [FinanceTransaction]) -> Progress? {
-        let expenses = transactions.filter {
-            $0.deletedAt == nil && $0.kind != .transfer && $0.amount.isNegative
-        }
-        guard let currency = Dictionary(grouping: expenses, by: \.amount.currency)
-            .max(by: { $0.value.count < $1.value.count })?.key else { return nil }
-        let inCurrency = expenses.filter { $0.amount.currency == currency }
-        let total = inCurrency.reduce(Int64(0)) { $0 + abs($1.amount.minorUnits) }
-        guard total > 0 else { return nil }
-        let categorized = inCurrency.filter { $0.categoryID != nil }.reduce(Int64(0)) { $0 + abs($1.amount.minorUnits) }
-        return Progress(categorizedShare: Double(categorized) / Double(total), currency: currency)
-    }
-
-    private static func totals(of transactions: [FinanceTransaction]) -> [Money] {
-        Dictionary(grouping: transactions, by: \.amount.currency)
-            .map { currency, items in
-                Money(minorUnits: items.reduce(0) { $0 + $1.amount.minorUnits }, currency: currency)
-            }
-            .sorted { abs($0.minorUnits) > abs($1.minorUnits) }
-    }
-
-    private static func magnitude(_ group: UncategorizedReview.Group) -> Int64 {
-        group.totals.first.map { abs($0.minorUnits) } ?? 0
+    private static func totals(of transactions: [FinanceTransaction]) -> [ReviewTotal] {
+        ReviewTotal.grouped(transactions).sorted { $0.currency.code < $1.currency.code }
     }
 }
