@@ -896,7 +896,7 @@ final class ImportModel {
                     let start = min(first, statement.period?.start ?? first).addingTimeInterval(-HoldMatcher.window)
                     let end = max(last, statement.period?.end ?? last).addingTimeInterval(HoldMatcher.window + 1)
                     var query = TransactionQuery(interval: DateInterval(start: start, end: end), accountID: account.id)
-                    query.includeSupersededHolds = statement.rows.contains { $0.previousPageDescription != nil }
+                    query.includeSupersededHolds = statement.needsHoldHistory
                     accountTransactions = try await transactionRepository.transactions(query)
                 }
             }

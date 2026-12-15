@@ -87,8 +87,12 @@ public enum ImportDeduplicator {
     ) rethrows -> Match {
         let keys = try initial ?? fingerprints(for: rows, accountID: accountID, checkCancellation: checkCancellation)
         var result = Match()
+        let comparison = try ReflowedStatement.comparison(
+            rows, accountID: accountID, existing: existing, initial: keys,
+            history: accountHistory, uncertain: &result.uncertain, checkCancellation: checkCancellation
+        )
         let matched = try matchingFingerprints(
-            rows, accountID: accountID, existing: existing, incomplete: incomplete,
+            comparison, accountID: accountID, existing: existing, incomplete: incomplete,
             accountHistory: accountHistory, initial: keys, result: &result, checkCancellation: checkCancellation
         )
         if !result.uncertain.isEmpty {

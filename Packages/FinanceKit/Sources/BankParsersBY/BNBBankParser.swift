@@ -149,6 +149,7 @@ public struct BNBBankParser: StatementParser {
                 mcc: Int(cells[8]),
                 isPending: isPending
             ))
+            rows[rows.count - 1].pageDetail = cells[3] == "-" ? nil : cells[3]
             if let previous = table.previousCells[index], let last = rows.indices.last {
                 rows[last].previousPageBreaks = previous.boundaries
                 rows[last].previousPageDescription = description(of: previous.values)
