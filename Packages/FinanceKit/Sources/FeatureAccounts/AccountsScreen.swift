@@ -249,8 +249,8 @@ public struct AccountsScreen: View {
                 if deletionRequest != nil || (model.accountState == .loading && !model.balanceReadFailed) {
                     ProgressView()
                 } else if model.accountState == .ready && model.accounts.isEmpty && !model.balanceReadFailed {
-                    ContentUnavailableView(
-                        "Нет счетов",
+                    FinanceEmptyState(
+                        Text("Нет счетов"),
                         systemImage: "creditcard",
                         description: Text("Добавьте карту, счёт или наличные")
                     )
@@ -324,7 +324,7 @@ public struct AccountsScreen: View {
     private func totalsSection(_ summary: BalanceSummary) -> some View {
         Section("Итого") {
             if let overall = summary.overall {
-                LabeledContent("Общий баланс") { BalanceText(balance: overall) }
+                LabeledContent("Общий баланс") { MoneyText(overall, role: .balance) }
                     .font(.headline)
             } else if !summary.missingRates.isEmpty {
                 if rates.isLoading(summary.missingRates) {
@@ -341,7 +341,7 @@ public struct AccountsScreen: View {
             }
             if summary.totals.count > 1 || summary.totals.first != summary.overall {
                 ForEach(summary.totals, id: \.currency) { total in
-                    LabeledContent(total.currency.code) { BalanceText(balance: total) }
+                    LabeledContent(total.currency.code) { MoneyText(total, role: .balance) }
                 }
             }
         }
@@ -370,40 +370,22 @@ private struct AccountReadRetry: View {
     }
 }
 
-/// Остаток без «доходного» цвета: положительный остаток — не доход. Отрицательный выделяется.
-private struct BalanceText: View {
-    let balance: Money
-
-    var body: some View {
-        Text(balance.formatted())
-            .monospacedDigit()
-            .foregroundStyle(balance.isNegative ? Color.red : Color.primary)
-    }
-}
-
+/// На загрузке и при ошибке показываем валюту счёта. Нулевой баланс должен
+/// означать известный остаток, а не отсутствие данных.
 private struct AccountRow: View {
     let account: Account
     let balance: Money?
 
     var body: some View {
-        Label {
-            HStack {
-                VStack(alignment: .leading) {
-                    Text(account.name)
-                    Text(account.kind.title)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if let balance {
-                    BalanceText(balance: balance)
-                } else {
-                    Text(account.currency.code)
-                        .foregroundStyle(.secondary)
-                }
+        FinanceRow(
+            title: Text(account.name), detail: Text(account.kind.title),
+            symbol: account.kind.systemImage, tint: .primary
+        ) {
+            if let balance {
+                MoneyText(balance, role: .balance)
+            } else {
+                Text(account.currency.code).foregroundStyle(.secondary)
             }
-        } icon: {
-            Image(systemName: account.kind.systemImage)
         }
     }
 }
@@ -534,7 +516,7 @@ private struct EditAccountForm: View {
                     Section("Данные счёта изменились. Проверьте их перед сохранением.") {
                         LabeledContent("Название", value: current.name)
                         LabeledContent("Тип") { Text(current.kind.title) }
-                        LabeledContent("Текущий остаток") { BalanceText(balance: knownBalance) }
+                        LabeledContent("Текущий остаток") { MoneyText(knownBalance, role: .balance) }
                         Button("Оставить мои правки") {
                             draft.keepChanges(over: current, balance: knownBalance)
                         }

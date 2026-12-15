@@ -218,8 +218,8 @@ public struct AnalyticsScreen: View {
                     }
                 } else if model.slices.isEmpty {
                     Section {
-                        ContentUnavailableView(
-                            "Расходов нет",
+                        FinanceEmptyState(
+                            Text("Расходов нет"),
                             systemImage: "chart.pie",
                             description: model.isMonthEmpty
                                 ? Text("Импортируйте выписку или добавьте операцию — здесь появятся траты по категориям")
