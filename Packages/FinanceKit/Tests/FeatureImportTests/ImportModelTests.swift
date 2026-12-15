@@ -647,7 +647,7 @@ final class ImportModelTests {
         #expect(try Data(contentsOf: replacement) == Data("B".utf8))
     }
 
-    @Observable fileprivate final class ReadAccess {
+    @MainActor @Observable fileprivate final class ReadAccess {
         var unlocked = true
     }
 
@@ -659,26 +659,31 @@ final class ImportModelTests {
         let copy = inbox.reserve(try file("Documents/Inbox/bank.csv"))
         let access = ReadAccess()
         let calls = Mutex(0)
+        let timedOut = Mutex(false)
         let release = DispatchSemaphore(value: 0)
         inbox.readChunk = { _ in
             let count = calls.withLock { $0 += 1; return $0 }
             guard count == 1 else { return nil }
-            // Сигнал посылает только главный поток после синхронного отзыва доступа.
-            if release.wait(timeout: .now() + 2) == .timedOut {
-                Issue.record("Блокировка ждала окончания файлового ввода-вывода")
+
+            // Чтение само сообщает о входе в первую порцию. Главный поток
+            // должен отозвать доступ ДО того, как чтение сможет вернуться.
+            // Проверяем этот порядок без опроса и требований к скорости CI.
+            DispatchQueue.main.async {
+                access.unlocked = false
+                release.signal()
+            }
+            // Защита от зависания теста, если отзыв снова начнёт ждать чтения.
+            if release.wait(timeout: .now() + 60) == .timedOut {
+                timedOut.withLock { $0 = true }
             }
             if fails { throw CocoaError(.fileReadUnknown) }
             return Data("A".utf8)
         }
-        let opening = Task {
-            await model.open(copy, source: .openIn, inbox: inbox, canRead: { access.unlocked }) {
-                Issue.record("Непоказанная выписка должна остаться в очереди")
-            }
+        await model.open(copy, source: .openIn, inbox: inbox, canRead: { access.unlocked }) {
+            Issue.record("Непоказанная выписка должна остаться в очереди")
         }
-        try await waitUntil { calls.withLock { $0 } == 1 }
-        access.unlocked = false
-        release.signal()
-        await opening.value
+        #expect(!timedOut.withLock { $0 }, "Блокировка ждала окончания файлового ввода-вывода")
+        #expect(!access.unlocked)
         #expect(calls.withLock { $0 } == 1)
         #expect(model.phase == .idle && model.plan == nil)
         #expect(inbox.pending() == [copy])

@@ -34,6 +34,17 @@ class PrivacyTests(unittest.TestCase):
                 self.path.write_bytes(data)
                 check(self.app)
 
+    def test_inbox_and_explicit_file_access(self):
+        for reason in ("C617.1", "3B52.1"):
+            with self.subTest(reason=reason):
+                data = plistlib.loads(self.source.read_bytes())
+                files = next(item for item in data["NSPrivacyAccessedAPITypes"]
+                             if item["NSPrivacyAccessedAPIType"] == "NSPrivacyAccessedAPICategoryFileTimestamp")
+                files["NSPrivacyAccessedAPITypeReasons"].remove(reason)
+                self.path.write_bytes(plistlib.dumps(data))
+                with self.assertRaises(ValueError):
+                    check(self.app)
+
     def test_missing_or_changed_declaration(self):
         for key, value in (
             ("NSPrivacyTracking", True),
