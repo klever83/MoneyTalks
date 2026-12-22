@@ -75,32 +75,40 @@ struct TransactionDetailView: View {
         /// При исправлении знака покупки переносим в возврат только явный выбор
         /// этой формы. При возврате к исходному зачислению выбор для временного
         /// списания не меняет его на возврат. В обратную сторону расходная категория
-        /// подходит списанию. До загрузки каталога сохраняем её вместе с MCC.
+        /// подходит списанию. Неизвестную исходную категорию до проверки каталога
+        /// сохраняем вместе с закреплением и MCC в обоих направлениях.
         mutating func setExpense(_ value: Bool, categories: [FinanceCategory]) {
             guard isExpense != value else { return }
             isExpense = value
             categoryID = selection.id
-            if value {
-                categoryID = compatibleCategory(in: categories)
-            } else if selection.isExpense, let id = selection.id,
-                      !selection.explicit || !original.amount.isNegative {
-                // Недоступный выбор остаётся в форме до явного исправления.
-                if categories.isEmpty || categories.contains(where: { $0.id == id }) { categoryID = nil }
-            }
+            categoryID = compatibleCategory(in: categories)
         }
 
-        /// При поздней загрузке каталога меню проверяет ту же совместимость, что
-        /// и переключатель. Отсутствующий ID оставляем для явной замены или снятия.
+        /// Прежде чем сбросить унаследованную категорию покупки, проверяем,
+        /// что она ещё существует. Смена знака сама по себе не исправляет старую ссылку.
+        var needsPurchaseCategoryCheck: Bool {
+            !isExpense && selection.isExpense && !selection.explicit && categoryID != nil
+        }
+
+        /// Переключатель, меню, пояснение и запись используют одну проверку.
+        /// Недоступный ID оставляем для явной замены или снятия. Выбор в самой
+        /// форме уже был доступен в меню при нажатии.
         func compatibleCategory(in categories: [FinanceCategory]) -> FinanceCategory.ID? {
-            guard isExpense, !selection.isExpense, let id = categoryID else { return categoryID }
-            return categories.first(where: { $0.id == id })?.kind == .income ? nil : id
+            guard let id = categoryID, selection.isExpense != isExpense else { return categoryID }
+            let category = categories.first { $0.id == id }
+            if isExpense { return category?.kind == .income ? nil : id }
+            if selection.explicit && original.amount.isNegative { return id }
+            if categories.isEmpty && selection.explicit { return nil }
+            return category == nil ? id : nil
         }
 
         /// Заново проверяет текущий ввод, в том числе перед сохранением. Пустое название,
         /// ноль и сумма вне диапазона или точности валюты счёта дают `nil`.
         /// Знак задаёт переключатель. Закрепление сохраняется только для самого выбора.
         /// При несовместимом типе пустое значение не наследует даже прежнее закрепление.
-        func applied() -> FinanceTransaction? {
+        /// Без каталога результат предварительный. Для записи передаём сам черновик
+        /// в модель, чтобы она проверила ещё не разрешённую ссылку на категорию.
+        func applied(categories: [FinanceCategory] = []) -> FinanceTransaction? {
             guard let magnitude = AmountInput.money(amountText, currency: original.amount.currency),
                   !magnitude.isZero else { return nil }
             let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -108,6 +116,7 @@ struct TransactionDetailView: View {
             var result = original
             result.amount = isExpense ? magnitude.negated : magnitude
             result.merchantNormalized = trimmed
+            let categoryID = compatibleCategory(in: categories)
             result.categoryID = categoryID
             let keptLock = original.categoryLocked && original.categoryID == categoryID
             result.categoryLocked = selection.id == categoryID && (selection.explicit || keptLock)
@@ -139,7 +148,7 @@ struct TransactionDetailView: View {
         /// Пока сумма или название пусты, показываем варианты для текущего
         /// переключателя и выбора в черновике. Итог считаем только для готовой правки.
         init(_ item: FinanceTransaction?, model: TransactionsViewModel, draft: Draft? = nil) {
-            let current = item?.categoryID ?? draft?.categoryID
+            let current = if let draft { draft.compatibleCategory(in: model.categories) } else { item?.categoryID }
             let kind = model.categories.first { $0.id == current }?.kind
             isCredit = item.map { $0.amount.minorUnits > 0 && $0.kind != .transfer } ?? (draft?.isExpense == false)
             categoryKindPending = current != nil && kind == nil
@@ -183,7 +192,7 @@ struct TransactionDetailView: View {
             set: { binding.wrappedValue.setExpense($0, categories: model.categories) }
         )
         let current = binding.wrappedValue
-        let edited = current.applied()
+        let edited = current.applied(categories: model.categories)
         let stale = model.transaction(id: transactionID) != transaction || model.account(for: transaction) != account
         let isTransfer = transaction.kind == .transfer
         let choice = CategoryChoice(edited, model: model, draft: current)
@@ -282,11 +291,11 @@ struct TransactionDetailView: View {
                     // SwiftUI может ещё показывать разрешённую кнопку от прошлого ввода.
                     // Для записи проверяем актуальную привязку повторно.
                     let current = binding.wrappedValue
-                    guard !stale, let edited = current.applied(), edited != current.original,
-                          save.begin() else { return }
+                    guard !stale, let edited = current.applied(categories: model.categories),
+                          edited != current.original, save.begin() else { return }
                     Task {
                         do {
-                            if let result = try await model.save(edited, original: current.original, account: current.account) {
+                            if let result = try await model.save(current) {
                                 offer = result
                             } else {
                                 dismiss()

@@ -243,13 +243,14 @@ public struct MerchantHistory: Equatable, Sendable {
         item.hasUserCategoryDecision ? categoryKind : compatibilitySide(of: item, categorySide: categoryKind)
     }
 
-    /// MCC возврата ограничивает перенос на покупки даже при явном выборе дохода.
-    /// Пометку банка читаем из исходного холда, если при проведении изменились
-    /// границы слов. Без пометки и исходной покупки связь даёт расходная категория.
+    /// Ограничения по MCC и прежним ключам учитывают пометку возврата в любой
+    /// из двух строк банка. При проведении пробел может как исчезнуть, так и
+    /// появиться. Явный выбор дохода меняет только сторону самой категории.
     package static func compatibilitySide(
         of item: FinanceTransaction, categorySide: FinanceCategory.Kind
     ) -> FinanceCategory.Kind {
-        categorySide == .expense ? .expense : (item.holdDecisionSource ?? item).merchantSide
+        if categorySide == .expense || item.merchantSide == .expense { return .expense }
+        return item.holdDecisionSource?.merchantSide ?? .income
     }
 
     /// Проверяем оба описания независимо. Отпечаток разрешает заменить холд,
@@ -278,24 +279,27 @@ public struct MerchantHistory: Equatable, Sendable {
         }
     }
 
-    /// Для прежних форм учитываем только смену смысла. У каждого проверенного
-    /// ключа отдельно сохраняем сторону категории и сторону ограничения по MCC.
-    /// Платёжный канал по-прежнему не даёт ключа для обучения.
+    /// Старый ключ может указывать на другого продавца как на стороне ручного
+    /// выбора, так и на стороне возврата. На обеих сохраняем только предупреждение
+    /// о смене ключа. Саму категорию учитываем один раз по текущему имени.
     private mutating func observe(
         _ item: FinanceTransaction, category id: FinanceCategory.ID, key: RuleMerchantKey,
         side: FinanceCategory.Kind, matching requested: Set<String>?
     ) {
+        let restrictionSide = Self.compatibilitySide(of: item, categorySide: side)
         for form in key.lookupKeys where requested?.contains(form) != false {
             if form != key.current {
                 choices[form, default: [:]][side, default: Observations()].replacements.insert(key.current)
+                if restrictionSide != side {
+                    choices[form, default: [:]][restrictionSide, default: Observations()].replacements.insert(key.current)
+                }
                 continue
             }
             choices[form, default: [:]][side, default: Observations()].categories.insert(id)
             if let mcc = item.historyMCC {
-                let codeSide = Self.compatibilitySide(of: item, categorySide: side)
-                choices[form, default: [:]][codeSide, default: Observations()].codes.insert(mcc)
+                choices[form, default: [:]][restrictionSide, default: Observations()].codes.insert(mcc)
                 if item.hasUserCategoryDecision {
-                    choices[form, default: [:]][codeSide, default: Observations()].confirmedCodes.insert(mcc)
+                    choices[form, default: [:]][restrictionSide, default: Observations()].confirmedCodes.insert(mcc)
                 }
             }
         }

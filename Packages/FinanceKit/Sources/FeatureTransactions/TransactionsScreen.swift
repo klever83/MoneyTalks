@@ -171,6 +171,15 @@ final class TransactionsViewModel {
         accounts.first { $0.id == transaction.accountID }
     }
 
+    /// Если знак изменили до загрузки категорий, разрешаем сброс категории
+    /// покупки только после чтения каталога. Удалённый ID дойдёт до проверки
+    /// при записи, а действующий не превратит зачисление в возврат без согласия.
+    func save(_ draft: TransactionDetailView.Draft) async throws -> AlwaysOffer? {
+        let catalog = draft.needsPurchaseCategoryCheck ? try await categoryRepository.categories() : categories
+        guard let edited = draft.applied(categories: catalog) else { throw InvalidTransactionAmount() }
+        return try await save(edited, original: draft.original, account: draft.account)
+    }
+
     /// Черновик передаёт явный выбор, включая повторное назначение и снятие, через
     /// `categoryLocked`. При поздней проверке списания отбрасываем несовместимый
     /// доход вместе с закреплением. Недоступный ID проверяет сама транзакция записи.

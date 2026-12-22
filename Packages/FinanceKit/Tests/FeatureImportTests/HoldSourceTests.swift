@@ -106,6 +106,59 @@ extension ImportModelTests {
         #expect(group.conflict?.reason == .mcc && group.conflict?.conflictingMCC == 5812)
     }
 
+    @Test("Пометка возврата и MCC появляются при проведении, затем пользователь выбирает доход",
+          arguments: [5411, 5812, 9999])
+    func refundMarkerAppearsOnPosting(code: Int) async throws {
+        let amount = Money(minorUnits: 500, currency: .byn)
+        let pending = ParsedRow(bookedAt: Self.day, amount: amount, description: "REFUNDLUNA", isPending: true)
+        _ = try await importRow(pending, name: "Холд без пометки")
+        let groceries = FinanceCategory.systemID(for: "groceries")
+        let salary = FinanceCategory.systemID(for: "salary")
+        var hold = try #require(try await transactions.transactions(TransactionQuery()).first)
+        hold.categoryID = groceries
+        hold.categoryLocked = true
+        try await transactions.save([hold])
+
+        let row = ParsedRow(bookedAt: Self.day, amount: amount, description: "REFUND LUNA", mcc: code)
+        let plan = try await importRow(row, name: "Проведение с пометкой")
+        try #require(plan.replacedHolds.map(\.id) == [hold.id])
+        let posted = try #require(try await transactions.transactions(TransactionQuery()).first)
+        try #require(posted.categoryID == groceries && posted.categoryLocked)
+        var edited = posted
+        edited.categoryID = salary
+        try await transactions.saveFromForm(edited, replacing: posted, in: plan.account)
+        let saved = try #require(try await transactions.transactions(TransactionQuery()).first)
+        #expect(saved.mcc == code && saved.confirmedHoldMCC == nil && saved.amount == amount)
+        #expect(saved.holdDecisionSource?.merchantRaw == hold.merchantRaw && saved.categoryLocked)
+
+        let rules = GRDBCategoryRuleRepository(database: database)
+        let history = try await rules.merchantHistory(for: ["luna", "refundluna"])
+        for key in ["luna", "refundluna"] {
+            #expect(history.categories(for: key, side: .income) == [salary])
+            #expect(history.categories(for: key, side: .expense).isEmpty)
+            #expect(history.codes(for: key, side: .expense, onlyConfirmed: true) == [code])
+            #expect(history.codes(for: key, side: .income, onlyConfirmed: false).isEmpty)
+        }
+        let local = FinanceTransaction(accountID: saved.accountID, bookedAt: Self.day, amount: amount.negated,
+                                       merchantRaw: "LUNA", source: .imported)
+        var other = local
+        other.id = FinanceTransaction.ID()
+        other.accountID = Account.ID()
+        let rule = try #require(AlwaysRule.make(for: local, categoryID: groceries, existing: []))
+        try await rules.save(rule)
+        let engine = RuleBasedTransactionCategorizer(repository: rules, builtIn: [])
+        let expected = code == 5411 ? groceries : nil
+        let result = try await engine.categorize([local, other])
+        #expect(result.map(\.categoryID) == [groceries, expected])
+        let rows = [saved, other]
+        let index = QuickReview.SuggestionIndex(rows, categoryKinds: try await rules.categoryKinds())
+        let group = try #require(UncategorizedReview.groups(rows, rules: [rule], index: index).first)
+        #expect(group.conflict?.reason == (code == 5411 ? nil : .mcc))
+        #expect(group.conflict?.conflictingMCC == (code == 5411 ? nil : code))
+        let repeated = try await engine.categorizeHistory(rows)
+        #expect(repeated.map(\.categoryID) == [salary, expected])
+    }
+
     @Test("При смене пробелов в проведении MCC ограничивает перенос по имени холда",
           arguments: [false, true], [" LUNA", "L unA", "LU NA", "lun A", "LUNA ", "l\tu\u{a0}N  a", "lUnA"])
     func originalMerchantAfterPosting(always: Bool, name: String) async throws {
