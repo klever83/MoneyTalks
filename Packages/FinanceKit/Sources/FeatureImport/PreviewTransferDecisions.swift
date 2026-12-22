@@ -202,7 +202,7 @@ struct PreviewTransferDecisions {
                 guard !reservedIDs.contains(id) else { throw ImportCommitError.stalePreview }
                 continue
             }
-            edit.apply(to: &plan.newTransactions[index], categories: categories)
+            edit.apply(to: &plan, at: index, categories: categories)
         }
     }
 }

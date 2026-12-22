@@ -129,6 +129,7 @@ public protocol TransactionRepository: Sendable {
     /// Изменение одной лишь точности суммы также требует проверки остатка после всей записи.
     /// Недопустимая сумма в любой из валют или итоговый остаток затронутого счёта
     /// отклоняет весь набор с `MoneyError.outOfRange`. При переносе проверяются оба счёта.
+    /// Если хотя бы одна итоговая категория удалена или отсутствует, бросает `CategoryError.unavailable`.
     func save(_ transactions: [FinanceTransaction]) async throws
     /// Записывает одну операцию из формы в валюте выбранного счёта.
     /// В той же транзакции сверяет исходный счёт и, при правке, исходную операцию.
@@ -145,7 +146,7 @@ public protocol TransactionRepository: Sendable {
         _ transaction: FinanceTransaction, replacing original: FinanceTransaction?, in account: Account
     ) async throws
     /// Применяет ответ по мерчанту и сохраняет правило одной транзакцией базы.
-    /// При `MoneyError.outOfRange` операция и правило остаются без изменений.
+    /// При `CategoryError.unavailable` или `MoneyError.outOfRange` операция и правило остаются без изменений.
     func save(_ transactions: [FinanceTransaction], with rule: CategoryRule) async throws
     /// Атомарно сверяет исходные операции и сохраняет ответ вместе с правилом.
     ///
@@ -156,7 +157,8 @@ public protocol TransactionRepository: Sendable {
     /// - Throws: ``TransactionReviewError/changed``, если состав или порядок ID различается
     ///   либо исходная операция или зависимость изменилась с момента показа.
     ///   При недопустимой сумме операции или остатке счёта бросает `MoneyError.outOfRange`.
-    ///   В обоих случаях ни правило, ни операции не сохраняются.
+    ///   Отсутствие или удаление категории ответа либо правила вызывает `CategoryError.unavailable`.
+    ///   При ошибке не сохраняется ни одна часть ответа.
     func saveReview(
         _ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction],
         rule: CategoryRule?, checking dependencies: [FinanceTransaction]
@@ -182,8 +184,9 @@ public protocol TransactionRepository: Sendable {
         accountID: Account.ID, bankName: String, period: DateInterval?
     ) async throws -> (earliest: Date?, rows: [FinanceTransaction])
     /// Ставит категории только тем операциям, которые всё ещё её ждут: без категории, не закреплённым,
-    /// не переводам и не удалённым. Из операций берём только категорию и её основание,
-    /// чтобы не перезаписать правки пользователя после чтения.
+    /// не переводам и не удалённым. Передайте считанный снимок, дополненный
+    /// только категорией и основанием. В транзакции записи пропускаем изменённые
+    /// строки и назначения в уже удалённые категории. Правка одной заметки допустима и сохраняется.
     /// - Returns: сколько операций получили категорию.
     func fillCategories(_ transactions: [FinanceTransaction]) async throws -> Int
     /// Отмечает операции переводом без пары (`OwnTransfers`) с теми же условиями, что `fillCategories`:
@@ -235,8 +238,32 @@ public enum CategoryError: Error, Equatable, Sendable {
 /// Правила категоризации пользователя. Встроенные правила живут в коде (`BuiltInRules`) и сюда не пишутся.
 public protocol CategoryRuleRepository: Sendable {
     func rules() async throws -> [CategoryRule]
+    /// Направления уже назначенных категорий, включая скрытые. Позволяют
+    /// распознать возвраты в готовом снимке без повторного чтения операций.
+    func categoryKinds() async throws -> [FinanceCategory.ID: FinanceCategory.Kind]
+    /// Категории и MCC по текущим ключам, признаки расхождения по прежним.
+    /// Исключаем только холды, которые этот план заменит или отменит.
+    /// Их актуальные решения войдут в историю вместе со строками проведения.
+    func merchantHistory(
+        for keys: Set<String>, excludingHolds: Set<FinanceTransaction.ID>
+    ) async throws -> MerchantHistory
+    /// Проверяет доступность категории при записи. Скрытая категория остаётся доступной.
     func save(_ rule: CategoryRule) async throws
     func delete(_ id: CategoryRule.ID) async throws
+}
+
+public extension CategoryRuleRepository {
+    /// Без каталога остаются доступны только признаки самой операции и её выписки.
+    func categoryKinds() async throws -> [FinanceCategory.ID: FinanceCategory.Kind] { [:] }
+
+    func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory {
+        try await merchantHistory(for: keys, excludingHolds: [])
+    }
+
+    /// Хранилище одних правил без истории операций, например в превью.
+    func merchantHistory(
+        for keys: Set<String>, excludingHolds: Set<FinanceTransaction.ID>
+    ) async throws -> MerchantHistory { MerchantHistory() }
 }
 
 /// Проставляет категории операциям по правилам.
@@ -244,6 +271,28 @@ public protocol TransactionCategorizer: Sendable {
     /// Возвращает те же операции, у которых без категории появилась подсказанная.
     /// Переводы, операции с закреплённой или уже выбранной категорией не меняются.
     func categorize(_ transactions: [FinanceTransaction]) async throws -> [FinanceTransaction]
+    /// При наличии изменяемых правил вместе с результатом сохраняем в снимке
+    /// способ проверить автоматические назначения перед записью этой партии.
+    func categorizeForImport(
+        _ transactions: [FinanceTransaction], snapshot: inout ImportSnapshot
+    ) async throws -> [FinanceTransaction]
+    /// Раскладка полного снимка. Назначенные операции уже переданы как контекст,
+    /// поэтому повторно запрашивать их из хранилища не нужно.
+    func categorizeHistory(_ transactions: [FinanceTransaction]) async throws -> [FinanceTransaction]
+}
+
+public extension TransactionCategorizer {
+    /// Категоризатор без зависимостей от содержимого базы не требует повторного чтения.
+    func categorizeForImport(
+        _ transactions: [FinanceTransaction], snapshot: inout ImportSnapshot
+    ) async throws -> [FinanceTransaction] {
+        try await categorize(transactions)
+    }
+
+    /// Категоризаторам без собственного источника истории достаточно обычного вызова.
+    func categorizeHistory(_ transactions: [FinanceTransaction]) async throws -> [FinanceTransaction] {
+        try await categorize(transactions)
+    }
 }
 
 /// Уже сохранённая операция, которая при импорте стала стороной перевода.
@@ -302,6 +351,24 @@ package protocol ImportTransferSnapshot: Sendable {
 /// `ImportCommitError.stalePreview` заново прочитайте историю и постройте план.
 /// Подмена снимка при сохранении старого плана скрыла бы изменения пользователя.
 public struct ImportSnapshot: Sendable {
+    /// В транзакции записи проверяем показанные назначения на актуальных правилах
+    /// и каталоге. Чтение истории синхронное и только по нужным ключам, чтобы
+    /// между проверкой и записью не мог появиться новый конфликт.
+    package typealias CategoryCheck = @Sendable (
+        [FinanceTransaction], [CategoryRule], [FinanceCategory], (Set<String>) throws -> MerchantHistory
+    ) throws -> Bool
+    package var categoryCheck: CategoryCheck?
+
+    /// Только выборы, применённые в текущем превью. При записи они должны
+    /// оставаться видимыми с учётом родителя. Ранее закреплённая категория
+    /// холда может быть скрытой и по-прежнему принадлежать проведению.
+    package var previewSelections: [FinanceTransaction.ID: FinanceCategory.ID] = [:]
+
+    /// Пересчитывает подсказки после правки в превью по тому же снимку правил и истории.
+    /// Принимает банковские строки в исходном порядке, без проводок кошелька.
+    /// Проверка при записи дополнительно учитывает изменения за пределами превью.
+    package var refreshCategories: (@Sendable ([FinanceTransaction]) throws -> [FinanceTransaction])?
+
     /// Счёт до пересчёта начального остатка. Для нового счёта значение равно `nil`.
     public let account: Account?
     /// Собственные отпечатки всего счёта, включая удалённые строки и даты вне выписки.
@@ -317,6 +384,7 @@ public struct ImportSnapshot: Sendable {
     package let usesPostingDatesForBalance: Bool
     public let relatedAccounts: Set<Account>
     public let supersededHolds: [FinanceTransaction]
+    package var supersededHoldIDs: Set<FinanceTransaction.ID> { Set(supersededHolds.map(\.id)) }
     /// До применения связей сохраняем основания автоматического выбора.
     /// Снятые связи сохраняют состав исключений и при проверке конкурентов в базе.
     package var transfers: (any ImportTransferSnapshot)?
@@ -375,6 +443,8 @@ public enum ImportCommitError: Error, Equatable, Sendable {
     /// Ручное назначение изменило подбор пар. Сохраняем правку в обновлённом
     /// превью и ждём согласия на новый состав переводов.
     case transferReviewRequired
+    /// Изменился результат автоматической раскладки. Нужен новый показ и явное подтверждение.
+    case categoriesChanged
 }
 
 /// Единица записи и отката импорта — партия. При подтверждении превью
@@ -387,7 +457,7 @@ public protocol ImportRepository: Sendable {
     /// Сохраняет результат импорта одной транзакцией базы: партию, новые счета и операции, а у уже
     /// сохранённых операций точечно отмечает перевод (только тип, пару и категорию, остальное
     /// не трогается). При прямой записи без снимка, если операция уже удалена, связана
-    /// или пользователь закрепил её категорию, бросает
+    /// или пользователь закрепил категорию, подтвердил её в анкете либо отказался от перевода, бросает
     /// `ImportCommitError.transactionChanged`, и не сохраняется ничего.
     /// При записи по снимку проверяет, что ID всех новых строк свободны, а строки
     /// принадлежат текущей партии. Повторно использовать ID можно после отката.
@@ -396,8 +466,10 @@ public protocol ImportRepository: Sendable {
     /// или потере однозначности возвращает `ImportCommitError.stalePreview`.
     /// Если прежнюю пару изменило только ручное решение в этом превью, возвращает
     /// `ImportCommitError.transferReviewRequired` без записи партии.
+    /// Изменение автоназначений по актуальным правилам и истории продавца
+    /// возвращает категории на повторное подтверждение через `ImportCommitError.categoriesChanged`.
     /// Если с момента открытия изменились партии файла или их получатели, возвращает
-    /// ImportCommitError.stalePreview до записи, в том числе при ручном выборе другого счёта.
+    /// `ImportCommitError.stalePreview` до записи, в том числе при ручном выборе другого счёта.
     /// Подсказка создаётся или заменяется только при явном согласии в снимке и вместе с партией.
     /// При запоминании неизвестный тип получателя в базе отменяет весь импорт
     /// с ошибкой `ImportCommitError.stalePreview`. Прежняя связь сохраняется.

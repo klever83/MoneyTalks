@@ -19,7 +19,7 @@ public struct ImportPlan: Sendable {
     public var statement: ParsedStatement
     public var bank: BankInfo
     public var account: Account
-    public let snapshot: ImportSnapshot
+    public package(set) var snapshot: ImportSnapshot
     public var isNewAccount: Bool
     public var batchID: UUID
     /// Новые операции выписки (уже с отметками переводов).
@@ -197,7 +197,9 @@ public enum ImportPlanner {
     ///     Для счёта без банка и для пересекающихся форматов все операции должны
     ///     принадлежать одной исходной партии этого банка. Подсказка этого не доказывает.
     ///   - walletName: имя для нового кошелька наличных (локализованное).
-    ///   - manualCategories: проверенные ручные решения по ID новых строк до подбора пар.
+    ///   - manualCategories: ручные решения по ID новых строк до подбора пар.
+    ///     Применённый выбор включаем в новый снимок для повторной проверки
+    ///     видимости категории при записи, даже если изменили только связь другой строки.
     ///     Отсутствие ключа разрешает автоматику, значение `nil` закрепляет «Без категории».
     ///   - unavailableCategories: строки, чьи ручные категории стали недоступны.
     ///     Правила могут подсказать новую категорию, но перевод автоматически не назначаем.
@@ -305,7 +307,7 @@ public enum ImportPlanner {
             existing: accountHistory,
             statementFingerprints: split.fingerprints,
             period: statement.period,
-            incomplete: incomplete || split.deferredCount > 0,
+            incomplete: incomplete, hasDeferredRows: split.deferredCount > 0,
             exactOnly: exactOnly, checkCancellation: checkCancellation
         )
         try checkCancellation?()
@@ -313,12 +315,17 @@ public enum ImportPlanner {
         var statement = statement
         let deferredCount = holds.deferred.count + split.deferredCount
         if deferredCount > 0 {
-            // До полной выписки не списываем сумму второй раз и не удаляем старый холд.
-            // Отложенные строки не получают отпечатка и доступны при повторном импорте.
+            // До сверки не списываем сумму второй раз. Отложенные строки
+            // не получают отпечатка, категории, пары перевода или кошелька.
             imported.removeAll { holds.deferred.contains($0.id) }
-            let reason: ParseWarning.Reason = split.deferredCount > 0
-                ? .deferredTransactions(count: deferredCount)
-                : .deferredHolds(count: deferredCount)
+            let reason: ParseWarning.Reason
+            if split.deferredCount > 0 {
+                reason = .deferredTransactions(count: deferredCount)
+            } else if incomplete {
+                reason = .deferredHolds(count: deferredCount)
+            } else {
+                reason = .ambiguousHolds(count: deferredCount)
+            }
             statement.warnings.append(ParseWarning(reason: reason))
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false
@@ -371,12 +378,14 @@ public enum ImportPlanner {
 
         // Ручная категория должна вывести строку из поиска до распределения встречных
         // операций. Снятие отметки уже после поиска лишило бы соседнюю строку её пары.
+        var previewSelections: [FinanceTransaction.ID: FinanceCategory.ID] = [:]
         if !manualCategories.isEmpty {
             for index in imported.indices {
                 try checkCancellation?()
                 guard let categoryID = manualCategories[imported[index].id], imported[index].kind != .transfer else { continue }
                 imported[index].categoryID = categoryID
                 imported[index].categoryLocked = true
+                previewSelections[imported[index].id] = categoryID
             }
         }
 
@@ -487,6 +496,7 @@ public enum ImportPlanner {
             confirmedPostings: confirmedPostings, usedPostingIDs: usedPostingIDs,
             openingBalanceRows: openingBalanceRows, usesPostingDatesForBalance: bank.usesPostingDatesForBalance
         )
+        snapshot.previewSelections = previewSelections
         if !accepted.isEmpty || !excludedSaved.isEmpty, let first = statement.rows.min(by: { $0.bookedAt < $1.bookedAt }),
            let last = statement.rows.max(by: { $0.bookedAt < $1.bookedAt }) {
             let pairIDs = Set(accepted.map(\.id))

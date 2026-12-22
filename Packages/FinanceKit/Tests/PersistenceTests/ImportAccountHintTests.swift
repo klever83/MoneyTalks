@@ -15,10 +15,10 @@ struct ImportAccountHintTests {
     }
 
     /// Проверяем отказ до первой записи и откат уже записанных изменений.
-    enum Failure: CaseIterable { case unverifiedLink, missingHold }
+    enum Failure: CaseIterable { case unverifiedLink, missingHold, lateWrite }
 
-    /// Связь без основания отклоняется до вставки партии. Отсутствие холда
-    /// обнаруживается в конце транзакции, после замены подсказки.
+    /// Связь без основания и несовпадающий снимок холдов проверяются до вставки.
+    /// Отдельный сбой при вставке платежа проверяет откат уже изменённой подсказки.
     @discardableResult
     private func save(
         _ database: AppDatabase, bankID: String = "by.priorbank", currency: Currency = .byn,
@@ -44,7 +44,7 @@ struct ImportAccountHintTests {
         return batch
     }
 
-    @Test("Ошибка перевода или снятия холда отменяет замену подсказки, вставку счёта, платежа и партии",
+    @Test("Сбой до записи или после замены подсказки отменяет всю партию, включая счёт и платёж",
           arguments: Failure.allCases)
     func atomicReplacement(failure: Failure) async throws {
         let database = try AppDatabase.inMemory()
@@ -52,13 +52,30 @@ struct ImportAccountHintTests {
         let first = try await save(database)
         let before = try await imports.accountSelection(for: key())
         try #require(before.hint?.batchID == first.id)
-        await #expect(throws: ImportCommitError.transactionChanged) {
-            try await save(database, failure: failure)
+        switch failure {
+        case .unverifiedLink, .missingHold:
+            let expected: ImportCommitError = failure == .missingHold ? .stalePreview : .transactionChanged
+            await #expect(throws: expected) {
+                try await save(database, failure: failure)
+            }
+        case .lateWrite:
+            // Ошибка срабатывает только после привязки подсказки к новой партии.
+            try await database.writer.write { db in
+                try db.execute(sql: """
+                    CREATE TRIGGER fail_after_new_hint BEFORE INSERT ON transactions
+                    WHEN EXISTS (SELECT 1 FROM importAccountHints WHERE batchID = NEW.importBatchID)
+                    BEGIN SELECT RAISE(ABORT, 'Сбой после замены подсказки'); END
+                    """)
+            }
+            await #expect(throws: DatabaseError.self) {
+                try await save(database, failure: failure)
+            }
         }
         #expect(try await imports.accountSelection(for: key()) == before)
         #expect(try await GRDBTransactionRepository(database: database).transactions(TransactionQuery()).count == 1)
         try await database.writer.read { db in
             #expect(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM importBatches") == 1)
+            #expect(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM accounts") == 1)
             #expect(try String.fetchAll(db, sql: "SELECT digits FROM importAccountHints") == ["0042"])
             try db.checkForeignKeys()
         }

@@ -120,6 +120,24 @@ extension TransactionsViewModelTests {
         #expect(restoredRow.systemImage == "questionmark.circle")
     }
 
+    @Test("Повторная отмена из старой карточки не стирает поздний ответ и заметку")
+    func staleTransferUndo() async throws {
+        let account = try await cardAccount()
+        var row = imported("P2P LUNA", account: account, minor: -700)
+        row.confirmOwnTransfer()
+        try await transactions.save([row])
+        let old = try #require(try await transactions.transactions(TransactionQuery()).first)
+        var newer = try #require(QuickReview.undoTransfer(old)).applying(CategoryEvidence(
+            categoryID: gifts, reason: .user, ruleID: CategoryRule.ID(), rulesVersion: nil, userConfirmed: true
+        ))
+        newer.note = "Последняя правка"
+        try await transactions.save([newer])
+        let saved = try await transactions.transactions(TransactionQuery())
+        await model.undoTransfer(old)
+        #expect(model.errorMessage != nil)
+        #expect(try await transactions.transactions(TransactionQuery()) == saved)
+    }
+
     @Test("Обе стороны парного перевода имеют одну метку, обычная покупка сохраняет категорию")
     func pairedTransferRows() async throws {
         let card = try await cardAccount()

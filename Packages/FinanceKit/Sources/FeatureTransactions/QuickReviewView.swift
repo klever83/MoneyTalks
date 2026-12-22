@@ -4,15 +4,15 @@ import Domain
 import SwiftUI
 
 /// Короткий разбор после импорта или из списка «Без категории».
-/// Каждый успешный ответ уже в базе, поэтому анкету можно закрыть между вопросами.
+/// Порядок вопросов фиксируется при открытии. Причину конфликта и подсказки
+/// берём из текущей модели. Каждый ответ сохраняется до перехода к следующему.
 struct QuickReviewView: View {
     @Environment(\.dismiss) private var dismiss
     let model: TransactionsViewModel
     @AppStorage("quickReview.introSeen") private var introSeen = false
     @State private var session: QuickReviewSession?
     @State private var loadFailed = false
-    @State private var pickingCategory = false
-    @State private var picked: FinanceCategory.ID?
+    @State private var pickingCategoryFor: QuickReview.Question?
 
     private var review: UncategorizedViewModel { model.review }
 
@@ -22,14 +22,14 @@ struct QuickReviewView: View {
                 if !introSeen {
                     intro
                 } else if let session {
-                    if let question = session.current {
+                    if let active = session.active {
                         VStack(alignment: .leading, spacing: 12) {
-                            ProgressView(value: Double(session.index), total: Double(session.questions.count))
-                            Text("\(session.index + 1) из \(session.questions.count)")
+                            ProgressView(value: Double(active.position), total: Double(session.questions.count))
+                            Text("\(active.position + 1) из \(session.questions.count)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            card(question, session: session)
-                                .id(question.id)
+                            card(active.question, session: session)
+                                .id(active.question.id)
                         }
                         .padding()
                         .disabled(session.saving)
@@ -68,7 +68,7 @@ struct QuickReviewView: View {
         ContentUnavailableView {
             Label("Разложим траты по категориям", systemImage: "square.grid.2x2")
         } description: {
-            Text("До пяти вопросов. Категории магазинов запомнятся для следующих выписок. Для платежей через банк отметь нужные операции. Всё остаётся на телефоне.")
+            Text("До пяти вопросов. Запомним категории магазинов и переспросим, если данные банков расходятся. Для платежей через банк отметь нужные операции. Всё остаётся на телефоне.")
         } actions: {
             Button("Начать") { introSeen = true }
                 .buttonStyle(.borderedProminent)
@@ -89,6 +89,9 @@ struct QuickReviewView: View {
                         title: group.merchantKey?.capitalized ?? group.title,
                         count: group.transactions.count, totals: group.currencyTotals
                     )
+                    if let conflict = group.conflict {
+                        MerchantConflictNotice(group: group, model: model, conflict: conflict)
+                    }
                     ForEach(group.transactions.prefix(2)) { item in
                         Text(item.merchantRaw)
                             .font(.footnote)
@@ -108,7 +111,7 @@ struct QuickReviewView: View {
                             .buttonStyle(.bordered)
                         }
                     }
-                    Button("Другая") { pickingCategory = true }
+                    Button("Другая") { pickingCategoryFor = question }
                         .disabled(categories.isEmpty)
                     Text(FinanceCategory.Kind.expense.ruleScope(group.transactions.count))
                         .font(.footnote)
@@ -116,19 +119,17 @@ struct QuickReviewView: View {
                     Text("Ответ запомнится для следующих выписок.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                    Button("Не знаю") { session.skip() }
+                    Button("Не знаю") { session.skip(question.id) }
                         .foregroundStyle(.secondary)
-                    Text("Вернёмся к этому магазину через 30 дней.")
+                    Text("Вернёмся к этому вопросу через 30 дней.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
-            .sheet(isPresented: $pickingCategory, onDismiss: {
-                guard let categoryID = picked else { return }
-                picked = nil
-                Task { await session.answerMerchant(question.id, categoryID: categoryID) }
-            }) {
-                CategoryListSheet(categories: categories) { picked = $0 }
+            .sheet(item: $pickingCategoryFor) { original in
+                CategoryListSheet(categories: categories) { categoryID in
+                    Task { await session.answerMerchant(original.id, categoryID: categoryID) }
+                }
             }
         case .channel(let channel):
             QuickReviewChannelCard(model: model, session: session, channel: channel, questionID: question.id)

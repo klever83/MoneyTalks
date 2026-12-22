@@ -12,12 +12,22 @@ public struct CategoryEvidence: Hashable, Codable, Sendable {
     public let reason: Reason
     public let ruleID: CategoryRule.ID?
     public let rulesVersion: Int?
+    /// Версия ключа правила мерчанта, независимо от версии встроенного справочника.
+    public let merchantKeyVersion: Int?
+    /// true — пользователь ответил за показанные операции, false — сработало правило.
+    /// У старых снимков признак неизвестен. Разовый ручной выбор хранится в categoryLocked.
+    public let userConfirmed: Bool?
 
-    package init(categoryID: FinanceCategory.ID, reason: Reason, ruleID: CategoryRule.ID?, rulesVersion: Int?) {
+    package init(
+        categoryID: FinanceCategory.ID, reason: Reason, ruleID: CategoryRule.ID?, rulesVersion: Int?,
+        merchantKeyVersion: Int? = nil, userConfirmed: Bool? = nil
+    ) {
         self.categoryID = categoryID
         self.reason = reason
         self.ruleID = ruleID
         self.rulesVersion = rulesVersion
+        self.merchantKeyVersion = merchantKeyVersion
+        self.userConfirmed = userConfirmed
     }
 }
 
@@ -54,20 +64,114 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
     /// данные, поэтому в тестовых примерах и диагностике используйте замену.
     public var merchantRaw: String
     public var merchantNormalized: String
-    public var mcc: Int?
+    /// Код из самой строки выписки. Проведение без MCC не получает код холда.
+    public var mcc: Int? {
+        didSet { if let mcc, let confirmedHoldMCC, mcc != confirmedHoldMCC { clearHoldContext() } }
+    }
+    /// Признак канала относится к платежу и переживает смену категории.
+    /// При неизвестном названии запрещаем обучение и общий вопрос анкеты.
+    package struct HoldChannel: Codable, Hashable, Sendable {
+        package let key: String?
+    }
+    package var holdChannel: HoldChannel?
+
+    /// Отпечаток не различает границы слов. Если при проведении пропал
+    /// признак канала, сохраняем только его, без назначения и без MCC.
+    package mutating func retainChannel(from hold: Self) {
+        guard case .channel(let key) = RuleMerchantDescription(hold).identity(for: .holdMatching) else { return }
+        if case .channel = RuleMerchantDescription(self).identity(for: .holdMatching) { return }
+        holdChannel = HoldChannel(key: key)
+    }
+
+    /// Исходные данные подтверждения нужны только для поиска противоречий.
+    /// Границы слов входят в ключ продавца, хотя отпечаток их игнорирует.
+    /// Не подменяем ими описание, MCC или отпечаток проведения.
+    private var confirmedHoldMerchant: String?
+    package private(set) var confirmedHoldMCC: Int?
     /// При смене категории прежнее объяснение автоматического выбора теряет силу.
     public var categoryID: FinanceCategory.ID? {
-        didSet { if categoryID != oldValue { categoryEvidence = nil } }
+        didSet {
+            if categoryID != oldValue { categoryEvidence = nil }
+            if categoryID == nil { clearHoldContext() }
+        }
     }
     /// Категорию выбрал пользователь: правила её больше не трогают.
     public var categoryLocked: Bool {
-        didSet { if categoryLocked { categoryEvidence = nil } }
+        didSet {
+            if categoryLocked { categoryEvidence = nil }
+            if oldValue && !categoryLocked { clearHoldContext() }
+        }
     }
     public var kind: Kind {
-        didSet { if kind == .transfer { categoryEvidence = nil } }
+        didSet {
+            if kind == .transfer {
+                categoryEvidence = nil
+                clearHoldContext()
+            }
+        }
     }
-    /// Основание только для известного автоматического назначения.
+    /// Основание назначения по правилу, включая ответ в анкете.
     public private(set) var categoryEvidence: CategoryEvidence?
+
+    /// Разовый выбор (включая снятие категории) и прямой ответ «всегда так»
+    /// защищают саму операцию. Срабатывание того же правила на другой строке
+    /// не означает, что пользователь подтвердил и её.
+    package var hasUserCategoryDecision: Bool {
+        categoryLocked || categoryEvidence?.userConfirmed == true
+    }
+
+    /// Автоматическая связь меняет тип операции и снимает категорию. План,
+    /// применение готовой пары и запись в базе проверяют один и тот же запрет,
+    /// в том числе для ответа «всегда так» после удаления самого правила.
+    package var canLinkAutomatically: Bool {
+        deletedAt == nil && !isPending && transferPairID == nil && !transferDeclined
+            && !hasUserCategoryDecision && !amount.isZero
+    }
+
+    /// Код для поиска противоречий в истории. Для проверки условий правила
+    /// и подтверждения будущих операций используем только исходное поле mcc.
+    package var historyMCC: Int? {
+        mcc ?? (hasUserCategoryDecision ? confirmedHoldMCC : nil)
+    }
+
+    /// При проведении и повторном выборе в превью берём контекст из того же
+    /// сопоставленного холда. Промежуточное снятие категории очищает его
+    /// у проведения. Автоназначение холда не становится подтверждением.
+    package mutating func retainDecisionContext(from hold: Self) {
+        guard hold.hasUserCategoryDecision, hold.categoryID != nil else { return }
+        retainHoldMCC(hold.mcc, merchantRaw: hold.merchantRaw)
+    }
+
+    /// Сохраняем исходную пару «описание и MCC», если проведение отличается.
+    /// Отсутствие MCC у холда тоже существенно, если банк позже прислал код
+    /// наличных. Несовместимые известные коды не доказывают замену холда.
+    package mutating func retainHoldMCC(_ code: Int?, merchantRaw original: String? = nil) {
+        guard !isPending, kind != .transfer, categoryID != nil, hasUserCategoryDecision else { return }
+        if let mcc, let code, code != mcc { return }
+        let name = original ?? merchantRaw
+        guard name != merchantRaw || code != mcc else { return }
+        confirmedHoldMerchant = name
+        confirmedHoldMCC = code
+    }
+
+    /// Восстанавливаем контекст для обычной проверки имени, стороны и канала.
+    /// Снимок не образует отдельную операцию и не позволяет обучить правило.
+    package var holdDecisionSource: Self? {
+        guard hasUserCategoryDecision, categoryID != nil,
+              confirmedHoldMerchant != nil || confirmedHoldMCC != nil else { return nil }
+        var original = self
+        original.clearHoldContext()
+        original.merchantRaw = confirmedHoldMerchant ?? merchantRaw
+        original.merchantNormalized = original.merchantRaw
+        original.mcc = confirmedHoldMCC
+        return original
+    }
+
+    private mutating func clearHoldContext() {
+        confirmedHoldMerchant = nil
+        confirmedHoldMCC = nil
+    }
+
     /// Общий идентификатор двух сторон перевода между своими счетами.
     public var transferPairID: UUID?
     /// Явный отказ от перевода сохраняется при проведении холда. Автоматический
@@ -143,8 +247,11 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
         transferDeclined = false
     }
 
+    /// Новый прямой ответ может заменить прежний. Автоматический пересчёт
+    /// не заменяет подтверждение, даже если сработало то же правило.
     package func applying(_ evidence: CategoryEvidence) -> Self {
-        guard !categoryLocked, kind != .transfer else { return self }
+        guard !categoryLocked, kind != .transfer,
+              evidence.userConfirmed == true || !hasUserCategoryDecision else { return self }
         var result = self
         result.categoryID = evidence.categoryID
         result.categoryEvidence = evidence

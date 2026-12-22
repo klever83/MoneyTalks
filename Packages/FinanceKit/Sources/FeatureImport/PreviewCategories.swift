@@ -1,5 +1,6 @@
 import Domain
 import Foundation
+import StatementImport
 
 /// Список для меню строится один раз на превью. Имя уже назначенной категории
 /// (например, у проведённого холда) показываем, даже если её скрыли.
@@ -21,6 +22,15 @@ struct PreviewCategories {
     func category(for transaction: FinanceTransaction) -> FinanceCategory? {
         guard let id = transaction.categoryID else { return nil }
         return all.first { $0.id == id }
+    }
+
+    /// У разового выбора и ответа «Всегда так» один признак для значка и
+    /// VoiceOver. Само срабатывание правила на другой строке ответом не является.
+    static func indicator(for transaction: FinanceTransaction) -> (symbol: String?, label: String) {
+        if transaction.hasUserCategoryDecision {
+            return ("lock.fill", String(localized: "Категория выбрана вручную"))
+        }
+        return (nil, String(localized: "Категория"))
     }
 
     func options(for kind: FinanceTransaction.Kind) -> [Item] {
@@ -51,12 +61,18 @@ struct PreviewCategoryEdit {
         return categories.options(for: kind).contains { $0.category.id == categoryID }
     }
 
-    /// Применяет правку сразу при выборе или после снятия ранее показанной связи.
+    /// Одинаковый итоговый выбор даёт один и тот же контекст для соседних
+    /// покупок при правке строки и при полном пересчёте превью.
     @discardableResult
-    func apply(to transaction: inout FinanceTransaction, categories: PreviewCategories) -> Bool {
-        guard transaction.kind == kind, isAvailable(in: categories) else { return false }
-        transaction.categoryID = categoryID
-        transaction.categoryLocked = true
+    func apply(to plan: inout ImportPlan, at index: Int, categories: PreviewCategories) -> Bool {
+        let row = plan.newTransactions[index]
+        guard row.kind == kind, isAvailable(in: categories) else { return false }
+        plan.newTransactions[index].categoryID = categoryID
+        plan.newTransactions[index].categoryLocked = true
+        if let originalHold {
+            plan.newTransactions[index].retainDecisionContext(from: originalHold)
+        }
+        plan.snapshot.previewSelections[row.id] = categoryID
         return true
     }
 }

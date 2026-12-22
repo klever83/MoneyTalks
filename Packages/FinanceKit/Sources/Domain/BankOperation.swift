@@ -7,42 +7,108 @@ package extension FinanceTransaction {
         return merchantRaw.contains(/(?i)\b(?:возврат|refund)\b/) ? .expense : .income
     }
 
-    /// «Возврат» уже исключён нормализатором. Убираем и составную пометку банка,
-    /// не меняя нормализацию сохранённых ключей и отпечатков операций.
-    var ruleMerchantKey: String {
+    /// Запрет из исходного описания сохраняется после отделения заголовка.
+    /// Разделители разбираем только для проверки признаков перевода, без
+    /// изменения имени продавца, сохранённого описания и отпечатка.
+    var allowsMerchantKey: Bool {
         guard kind != .transfer, transferPairID == nil, deletedAt == nil, !amount.isZero,
               !BankOperation.isFee(merchantRaw), !BankOperation.isCashOperation(self),
-              !OwnTransfers.matches(self), !TransferWords.appear(in: merchantRaw) else { return "" }
-        // У некоторых банков вместо названия места остаётся только вид услуги.
-        if merchantRaw.contains(/(?i)\b(?:р2р|person to person|между счетами физических лиц|услуг банка|единого вознаграждения)\b/) {
-            return ""
+              !OwnTransfers.matches(self) else { return false }
+        let text = merchantRaw.split { $0.isWhitespace || "-–—/:_,*".contains($0) }.joined(separator: " ")
+        guard !TransferWords.appear(in: text) else { return false }
+        if text != merchantRaw {
+            var compact = self
+            compact.merchantRaw = text
+            guard !OwnTransfers.matches(compact) else { return false }
         }
-        guard !amount.isNegative else { return MerchantNormalizer.key(merchantRaw) }
-        let name = merchantRaw.replacing(/(?i)\b(?:возврат\s+(?:покупки|товара)|refund)\b/, with: " ")
-        return MerchantNormalizer.key(name)
+        // У некоторых банков вместо названия места остаётся только вид услуги.
+        return !text.contains(/(?i)\b(?:р2р|person to person|между счетами физических лиц|услуг банка|единого вознаграждения)\b/)
+    }
+
+    /// Одни и те же пометки допустимы рядом с местом операции и с именем продавца.
+    /// В исходном описании они нужны для определения стороны и для правил без стороны.
+    static func withoutRefundMarker(_ raw: String) -> String {
+        raw.replacing(/(?i)\b(?:возврат\s+(?:покупки|товара)|refund)\b/, with: " ")
     }
 }
 
 /// Общие признаки для импорта и применения правил к ранее загруженным операциям.
 package enum BankOperation {
-    /// Отдельная строка комиссии Белинвестбанка содержит и название самой покупки.
-    package static func isSeparateFee(_ transaction: FinanceTransaction) -> Bool {
-        guard transaction.amount.isNegative else { return false }
-        let text = transaction.merchantRaw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        return text.contains(/^(?:КОМИССИЯ(?:\s*:|\s+ЗА\b)|ОПЛАТА КОМИССИИ\b)/)
+    /// Находит самый длинный полный маркер в начале фрагмента, сохраняя
+    /// границу в исходном тексте. Пробелы разрешены и между буквами,
+    /// но часть слова вроде COMMISSIONER не считается комиссией.
+    static func marker(in raw: Substring, among names: Set<String>) -> (name: String, rest: Substring)? {
+        var rest = raw
+        var token = ""
+        var result: (String, Substring)?
+        while !rest.isEmpty {
+            let word = rest.prefix { $0.isLetter || $0.isNumber }
+            guard !word.isEmpty else { break }
+            token += word.lowercased()
+            rest = rest[word.endIndex...]
+            if names.contains(token) { result = (token, rest) }
+            guard rest.first?.isWhitespace == true, names.contains(where: { $0.hasPrefix(token) && $0 != token })
+            else { break }
+            rest = rest.drop(while: \.isWhitespace)
+        }
+        return result
+    }
+
+    private static let feeMarkers: Set<String> = [
+        "fee", "commission", "комиссия", "комиссияза", "оплатакомиссии", "оплатакомиссииза",
+    ]
+
+    /// Строку комиссии проверяем целиком и после заголовка, даже если
+    /// последняя буква заголовка и первая буква комиссии попали в одно слово.
+    static func separateFee(in raw: String, header: CardPaymentHeader?) -> (marker: String, payment: String)? {
+        explicitFee(in: raw) ?? header.flatMap { explicitFee(in: $0.recipient) }
+    }
+
+    /// Английская метка и одиночное «Комиссия» требуют двоеточия.
+    /// Перед меткой допустимы только служебные слова и место операции.
+    private static func explicitFee(in raw: String) -> (marker: String, payment: String)? {
+        for word in raw.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+            guard let match = marker(in: raw[word.startIndex...], among: feeMarkers) else { continue }
+            let prefix = String(raw[..<word.startIndex])
+            guard !prefix.contains(/(?i)\bno\s*$/), MerchantNormalizer.isPaymentContext(prefix) else { return nil }
+            let rest = match.rest.drop(while: \.isWhitespace)
+            let label: String
+            switch match.name {
+            case "fee", "commission", "комиссия":
+                guard rest.first == ":" else { return nil }
+                label = match.name.uppercased() + (match.name == "комиссия" ? "" : ":")
+            case "комиссияза": label = "КОМИССИЯ"
+            default: label = "ОПЛАТА КОМИССИИ"
+            }
+            let payment = rest.drop { $0.isWhitespace || ":–—-".contains($0) }
+            return (label, String(payment))
+        }
+        return nil
     }
 
     /// MCC выдачи наличных: в отделении банка и в банкомате.
     static let cashMCC: Set<Int> = [6010, 6011]
 
-    /// Операция с наличными: по MCC или по типу операции в описании банка.
-    /// Комиссия за снятие или перевод — расход, а не сама операция, даже с MCC банкомата.
-    /// «NO FEE» в описании P2P Приорбанка значит обратное и комиссией не считается.
+    /// Признак комиссии исключает автоматическую пару перевода или снятия
+    /// даже с MCC банкомата. Для категории отдельно проверяем метку и знак суммы.
+    /// «NO FEE» и «NO COMMISSION» исключаем до поиска меток, сохраняя
+    /// остальной текст на случай отдельной комиссии за такой платёж.
     package static func isFee(_ text: String) -> Bool {
-        let lowered = text.lowercased().replacingOccurrences(of: "no fee", with: "")
-        return lowered.contains("комисс") || lowered.contains(/\bплата за\b/) || lowered.contains(/\bfee\b/)
+        let lowered = text.lowercased()
+        if lowered.contains("комисс") || lowered.contains(/\bплата\s+за\b/) { return true }
+        let english = lowered.contains("fee") || lowered.contains("commission")
+        guard english || text.contains(":") || lowered.contains("к") else { return false }
+        let header = CardPaymentHeader(text)
+        if separateFee(in: text, header: header) != nil { return true }
+        guard english else { return false }
+        // В «PAYMENTNO FEE» граница отрицания видна только после разбора
+        // заголовка. Отдельная метка позднее в строке остаётся значимой.
+        let recipient = header?.recipient.lowercased() ?? lowered
+        let remaining = recipient.replacing(/\bn\s*o\s*(?:fee|commission)\b/, with: "")
+        return remaining.contains(/\bfee\b|\bcommission\s*:/)
     }
 
+    /// Определяет операции с наличными по MCC, а при его отсутствии по описанию банка.
     package static func isCashOperation(_ transaction: FinanceTransaction) -> Bool {
         if isFee(transaction.merchantRaw) { return false }
         // MCC точнее текста: с кодом покупки («ATM SHOP», магазин «PST 1») это не наличные.

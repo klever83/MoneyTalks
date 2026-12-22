@@ -82,6 +82,246 @@ extension TransactionsViewModelTests {
         #expect(try await rules.rules().count == 1)
     }
 
+    @Test("Откат одной или обеих выписок сохраняет отдельные ответы счетов в анкете и новом импорте",
+          arguments: [false, true], [false, true])
+    func choicesAfterRollback(partial: Bool, reverse: Bool) async throws {
+        let suite = "QuickReviewTests-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let review = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
+        let first = try await cardAccount()
+        let second = try await cardAccount()
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        let a = imported("LUNA", account: first, minor: reverse ? -1000 : -2000)
+        let b = imported("BANK CARD PAYMENT LUNA", account: second, minor: reverse ? -2000 : -1000)
+        // Эти покупки ждали разбора до создания правил по другим выпискам.
+        try await transactions.save([a, b])
+        try await saveSeparateChoices(first: first, second: second, partial: partial)
+
+        let session = try #require(await review.startSession())
+        try #require(session.questions.count == 2)
+        let categories = try await GRDBCategoryRepository(database: database).categories()
+        let original = reverse ? groceries : cafes
+        let remaining = reverse ? cafes : groceries
+        guard case .merchant(let selected) = session.current else { Issue.record("Нет первого вопроса"); return }
+        #expect(selected.transactions.map(\.id) == [reverse ? b.id : a.id])
+        #expect(review.suggestions(for: selected, categories: categories).first == original)
+        await session.answerMerchant(session.questions[0].id, categoryID: gifts)
+        guard case .merchant(let next) = session.current else { Issue.record("Потерян второй вопрос"); return }
+        #expect(next.transactions.map(\.id) == [reverse ? a.id : b.id])
+        #expect(next.conflict?.reason == .categories)
+        #expect(review.suggestions(for: next, categories: categories).first == remaining)
+        session.skip()
+        #expect(try await rules.rules().count == 2)
+        let laterA = imported("LUNA", account: first)
+        let laterB = imported("LUNA", account: second)
+        try await importForReview([laterA], account: first)
+        try await importForReview([laterB], account: second)
+        let rows = try await transactions.transactions(TransactionQuery())
+        #expect(rows.first { $0.id == laterA.id }?.categoryID == (reverse ? cafes : gifts))
+        #expect(rows.first { $0.id == laterB.id }?.categoryID == (reverse ? gifts : groceries))
+        let skipped = try #require(rows.first { $0.id == (reverse ? a.id : b.id) })
+        #expect(skipped.categoryID == nil && !skipped.categoryLocked)
+    }
+
+    private func saveSeparateChoices(first: Account, second: Account, partial: Bool) async throws {
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        for account in [first, second] {
+            try await importForReview([imported("LUNA", account: account)], account: account)
+        }
+        let sources = try await transactions.transactions(TransactionQuery()).filter { $0.importBatchID != nil }
+        try #require(sources.count == 2)
+        for row in sources {
+            let group = try #require(UncategorizedReview.groups([row]).first)
+            let answer = UncategorizedReview.assign(
+                group, to: row.accountID == first.id ? cafes : groceries, always: true, rules: []
+            )
+            try await transactions.saveReview(answer.updated, replacing: [row], rule: answer.rule)
+            if !partial || row.accountID == first.id {
+                try await GRDBImportRepository(database: database).rollback(try #require(row.importBatchID))
+            }
+        }
+    }
+
+    @Test("Скрытие ответа после отката не освобождает его счёт для чужого правила",
+          arguments: [false, true], [false, true])
+    func hiddenChoiceAfterRollback(partial: Bool, hideParent: Bool) async throws {
+        let hidden = try await cardAccount()
+        let visible = try await cardAccount()
+        let third = try await cardAccount()
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        try await saveSeparateChoices(first: hidden, second: visible, partial: partial)
+
+        let catalog = GRDBCategoryRepository(database: database)
+        let engine = RuleBasedTransactionCategorizer(repository: rules, categories: catalog)
+        let categories = try await catalog.categories()
+        if hideParent {
+            var child = try #require(categories.first { $0.id == cafes })
+            child.parentID = gifts
+            try await catalog.save(child)
+        }
+        let target = hideParent ? gifts : cafes
+        var category = try #require(categories.first { $0.id == target })
+        category.isHidden = true
+        try await catalog.save(category)
+        let local = imported("LUNA", account: hidden)
+        let own = imported("BANK CARD PAYMENT LUNA", account: visible)
+        let unconfirmed = imported("LUNA", account: third)
+        let input = [local, own, unconfirmed]
+        let expected: [FinanceCategory.ID?] = [nil, groceries, nil]
+        let result = try await engine.categorize(input)
+        let history = try await transactions.transactions(TransactionQuery())
+        let replay = try await engine.categorizeHistory(input + history)
+        #expect(result.map(\.categoryID) == expected)
+        #expect(replay.prefix(3).map(\.categoryID) == expected)
+        var snapshot = ImportSnapshot(account: hidden, fingerprints: [], earliest: nil,
+                                      relatedAccounts: [], supersededHolds: [])
+        let preview = try await engine.categorizeForImport([local], snapshot: &snapshot)
+        #expect(preview == [local])
+        let check = try #require(snapshot.categoryCheck)
+        let active = try await rules.rules()
+        let current = try await catalog.categories()
+        let known = try await rules.merchantHistory(for: ["luna"])
+        let accepted = try check([local], active, current) { _ in known }
+        #expect(accepted)
+        try await importForReview([local], account: hidden)
+        let saved = try await stored(local)
+        #expect(saved.categoryID == nil)
+        #expect(saved.categoryEvidence == nil)
+        #expect(active.count == 2)
+        let groups = UncategorizedReview.groups(input, rules: active)
+        #expect(groups.count == 3)
+        #expect(groups.allSatisfy { $0.conflict?.reason == .categories })
+
+        category.isHidden = false
+        try await catalog.save(category)
+        let restored = try await engine.categorize(input)
+        #expect(restored.map(\.categoryID) == [cafes, groceries, nil])
+        let updated = try await catalog.categories()
+        let stillValid = try check([local], active, updated) { _ in known }
+        #expect(!stillValid)
+    }
+
+    @Test("Без подписки новое правило разделяет магазин по счёту и MCC, «Не знаю» пропускает только один вопрос")
+    func separateChoicesOnSessionStart() async throws {
+        let suite = "QuickReviewTests-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let review = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
+        let first = try await cardAccount()
+        let second = try await cardAccount()
+        var a = imported("BANK CARD PAYMENT LUNA", account: first, minor: -3000)
+        var b = imported("LUNA", account: first, minor: -2000)
+        var c = imported("LUNA", account: second, minor: -1000)
+        a.mcc = 5812
+        b.mcc = 5814
+        c.mcc = 5812
+        try await transactions.save([a, b, c, imported("MOBILE BANK", account: first)])
+        let combined = try #require(await review.startSession())
+        #expect(combined.questions.map(\.id) == ["merchant-luna", "channel-mobile"])
+
+        // Сохранилось правило из другой выписки. Сами операции не изменились.
+        let source = imported("LUNA", account: try await cardAccount())
+        let rule = try #require(AlwaysRule.make(for: source, categoryID: gifts, existing: []))
+        try await rules.save(rule)
+        let split = try #require(await review.startSession())
+        #expect(split.questions.count == 4 && Set(split.questions.map(\.id)).count == 4)
+        #expect(review.quickQueue().allSatisfy { $0.conflict?.reason == .mcc })
+        #expect(review.quickQueue().flatMap(\.transactions).map(\.id) == [a.id, b.id, c.id])
+        // Устаревший групповой ответ не должен войти в разделённые карточки.
+        #expect(combined.current?.id == "channel-mobile")
+        await combined.answerMerchant("merchant-luna", categoryID: groceries)
+        #expect(review.count == 4)
+        #expect(try await rules.rules() == [rule])
+
+        let skipped = try #require(split.current)
+        split.skip(skipped.id)
+        let next = try #require(await review.startSession())
+        #expect(next.questions.map(\.id) == split.questions.dropFirst().map(\.id))
+        #expect(review.quickQueue().flatMap(\.transactions).map(\.id) == [b.id, c.id])
+        let expiry = try #require(review.snoozedUntil.values.first)
+        #expect(review.quickQueue(now: expiry).flatMap(\.transactions).map(\.id) == [a.id, b.id, c.id])
+    }
+
+    @Test("Два неизвестных MCC на одном счёте различают покупку и возврат после места платежа",
+          arguments: [false, true])
+    func unknownCodesInSession(reverse: Bool) async throws {
+        let suite = "QuickReviewTests-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let review = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
+        let first = try await cardAccount()
+        let second = try await cardAccount()
+        let source = imported("LUNA", account: reverse ? second : first)
+        let rule = try #require(AlwaysRule.make(for: source, categoryID: gifts, existing: []))
+        try await rules.save(rule)
+        let account = reverse ? first : second
+        var sale = imported("Retail KAZ ALMATY BANK CARD PAYMENT LUNA", account: account)
+        var refund = imported("Retail GEO TBILISI REFUND BANK CARD PAYMENT LUNA", account: account, minor: 500)
+        sale.mcc = 9998
+        refund.mcc = 9999
+        try await transactions.save(reverse ? [refund, sale] : [sale, refund])
+        let session = try #require(await review.startSession())
+        try #require(session.questions.count == 2)
+        #expect(session.questions[0].id != session.questions[1].id)
+        for item in [sale, refund] {
+            guard case .merchant(let group) = session.current else {
+                Issue.record("Пропал вопрос по MCC")
+                return
+            }
+            #expect(group.merchantKey == "luna" && group.transactions.map(\.id) == [item.id])
+            #expect(group.conflict?.reason == .mcc && group.conflict?.conflictingMCC == item.mcc)
+            #expect(group.conflict?.categories == [gifts])
+            if item.id == sale.id { session.skip(session.questions[0].id) }
+        }
+        await session.answerMerchant(session.questions[0].id, categoryID: groceries)
+        #expect(session.index == 1 && review.progress.pendingRefundCount == 1)
+        await session.answerMerchant(session.questions[1].id, categoryID: groceries)
+        #expect(session.current == nil && review.progress.pendingRefundCount == 0)
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.first { $0.id == sale.id }?.categoryID == nil)
+        #expect(saved.first { $0.id == refund.id }?.categoryID == groceries)
+        #expect(try await rules.rules().contains(rule))
+    }
+
+    @Test("Изменение канала не добавляет новый платёж и не позволяет частично записать устаревший набор")
+    func liveChannelSelection() async throws {
+        let suite = "QuickReviewTests-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let review = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
+        let account = try await cardAccount()
+        let own = imported("Оплата через MOBILE BANK 123", account: account, minor: -700)
+        var paid = imported("MOBILEBANK 456", account: account, minor: -500)
+        try await transactions.save([own, paid])
+        let session = try #require(await review.startSession())
+        let question = try #require(session.current)
+        #expect(question.id == "channel-mobile")
+
+        paid.categoryID = gifts
+        paid.categoryLocked = true
+        let later = imported("MOBILE BANK 789", account: account, minor: -300)
+        try await transactions.save([paid, later])
+        review.receive(try await transactions.transactions(TransactionQuery()))
+        guard case .channel(let channel) = session.current else {
+            Issue.record("Потерялся вопрос по оставшемуся платежу")
+            return
+        }
+        #expect(channel.transactions.map(\.id) == [own.id])
+        #expect(channel.totals == [own.amount])
+        await session.answerChannel(question.id, answers: [own.id: .ownTransfer, paid.id: .expense(groceries)])
+        #expect(session.current?.id == question.id && session.ownTransfers == 0)
+        let unchanged = try await transactions.transactions(TransactionQuery())
+        #expect(unchanged.first { $0.id == own.id }?.kind == .expense)
+        #expect(unchanged.first { $0.id == paid.id }?.categoryID == gifts)
+
+        await session.answerChannel(question.id, answers: [own.id: .ownTransfer])
+        #expect(session.current == nil && session.ownTransfers == 1)
+        #expect(review.channels.first?.transactions.map(\.id) == [later.id])
+        #expect(review.progress.byCurrency.first?.remainingAmount.minorUnits == 300)
+        #expect(try await rules.rules().isEmpty)
+    }
+
     @Test("Карточка и подтверждение перевода показывают все разряды только отмеченных сумм")
     func largeChannelAmounts() async throws {
         let account = try await cardAccount()
