@@ -123,28 +123,43 @@ struct PageExchange {
             saved = active
         }
 
-        /// При повторной выгрузке одного периода хеш PDF меняется. Если строка
-        /// стыка и ещё одно проведение оказались в одной партии, снова проверяем
-        /// исходный спор. Это может только добавить вопрос, без подмены дублей.
-        func postedTogether(
-            rows: [ParsedRow], current: [String], existing: Set<String>, formerBatches: Set<UUID>,
-            fingerprintBatches: [String: UUID]?, checkCancellation: (() throws -> Void)?
+        /// Прямые повторы могли появиться при частичном ответе, даже если банк
+        /// выпустил другой файл. Временно исключаем их для повторной проверки
+        /// спора. Сами дубли и номера новых строк при этом не меняются.
+        func possibleAnswers(
+            rows: [ParsedRow], previousRows: [ParsedRow], previous: [String], current: [String],
+            existing: Set<String>, boundaries: [Int: [Int]], checkCancellation: (() throws -> Void)?
         ) rethrows -> Set<String> {
-            var groups: [UUID: Set<String>] = [:]
-            var boundaries = Set<UUID>()
+            var answers = Set<String>()
             for index in rows.indices {
                 if index.isMultiple(of: 64) { try checkCancellation?() }
                 let key = current[index]
-                guard !rows[index].isPending, existing.contains(key),
-                      let batch = fingerprintBatches?[key] ?? saved[key]?.importBatchID else { continue }
-                groups[batch, default: []].insert(key)
-                if rows[index].previousPageDescription != nil { boundaries.insert(batch) }
-            }
-            var answers = Set<String>()
-            for (batch, keys) in groups {
-                if formerBatches.contains(batch) || (keys.count >= 2 && boundaries.contains(batch) && archived[batch] == nil) {
-                    answers.formUnion(keys)
+                guard !rows[index].isPending, existing.contains(key) else { continue }
+                if let item = saved[key], let batch = item.importBatchID, let holds = archived[batch] {
+                    var old = item
+                    old.merchantRaw = previousRows[index].description
+                    old.bookedAt = previousRows[index].bookedAt
+                    old.fingerprint = previous[index]
+                    // Уже заменённый холд подтверждает именно своё проведение.
+                    // Отмена постороннего холда той же партией ничего не доказывает.
+                    let settled = try holds.contains { hold in
+                        try checkCancellation?()
+                        return HoldMatcher.matches(hold: hold, posted: item)
+                            || HoldMatcher.matches(hold: hold, posted: old)
+                    }
+                    if settled { continue }
                 }
+                answers.insert(key)
+            }
+            // На уже сохранённой границе одна из старых строк может
+            // совпасть с новым описанием соседа. Если обе прежние строки
+            // есть в истории, а одной нет среди текущих, сохраняем
+            // подтверждение прежнего переноса.
+            let shown = Set(current)
+            for pair in boundaries.values where pair.count >= 2 {
+                guard pair.allSatisfy({ existing.contains(previous[$0]) }),
+                      pair.contains(where: { !shown.contains(previous[$0]) }) else { continue }
+                for index in pair { answers.remove(previous[index]) }
             }
             return answers
         }

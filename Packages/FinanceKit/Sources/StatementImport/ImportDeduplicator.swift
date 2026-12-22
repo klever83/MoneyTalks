@@ -106,7 +106,6 @@ public enum ImportDeduplicator {
     /// При отсутствии предварительного расчёта вычисляем их один раз перед сверкой.
     static func resolve(
         _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>,
-        formerBatches: Set<UUID> = [], fingerprintBatches: [String: UUID]? = nil,
         incomplete: Bool = false, accountHistory: [FinanceTransaction]? = nil, initial: [String]? = nil,
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> Match {
@@ -114,8 +113,7 @@ public enum ImportDeduplicator {
         var result = Match()
         let matched = try matchingFingerprints(
             rows, accountID: accountID, existing: existing, incomplete: incomplete,
-            accountHistory: accountHistory, initial: keys, formerBatches: formerBatches,
-            fingerprintBatches: fingerprintBatches, result: &result, checkCancellation: checkCancellation
+            accountHistory: accountHistory, initial: keys, result: &result, checkCancellation: checkCancellation
         )
         // Ранее буквальный номер с «#» мог обозначать ещё и повтор другой строки.
         // Если в истории только прежний ключ, не записываем вторую копию наугад.
@@ -212,6 +210,44 @@ public enum ImportDeduplicator {
         return components
     }
 
+    /// Код из холда восстанавливаем только для нумерации повторов. В самой
+    /// операции остаётся значение из выписки, в том числе отсутствие MCC.
+    private static func comparisonCode(
+        for item: FinanceTransaction, rows: [ParsedRow], indices: [Int], keys: [String],
+        history: PageExchange.History, pending: [FinanceTransaction],
+        checkCancellation: (() throws -> Void)?
+    ) rethrows -> Int? {
+        guard item.mcc == nil, !item.isPending, item.deletedAt == nil, let batch = item.importBatchID,
+              let archived = history.archived[batch],
+              indices.filter({ history.saved[keys[$0]]?.importBatchID == batch }).count == 1
+        else { return item.mcc }
+        func original(_ index: Int) -> FinanceTransaction {
+            let old = previousRow(rows[index])
+            var candidate = item
+            candidate.merchantRaw = old.description
+            candidate.bookedAt = old.bookedAt
+            return candidate
+        }
+        // В одной партии могут быть и другие проведения. Учитываем только
+        // те холды, которым соответствует эта покупка до исправления переноса.
+        let candidates = try archived.filter { hold in
+            try checkCancellation?()
+            return indices.contains { HoldMatcher.matches(hold: hold, posted: original($0)) }
+        }
+        guard candidates.count == 1, let inferred = candidates.first?.mcc else { return nil }
+        // Нельзя отдать номер строке с таким кодом, когда этот же MCC
+        // подходит ещё не проведённой покупке.
+        let shared = try pending.contains { hold in
+            try checkCancellation?()
+            guard hold.mcc == nil || hold.mcc == inferred else { return false }
+            if HoldMatcher.sameDetails(hold: hold, posted: item) { return true }
+            return indices.contains {
+                rows[$0].previousPageDescription != nil && HoldMatcher.sameDetails(hold: hold, posted: original($0))
+            }
+        }
+        return shared ? nil : inferred
+    }
+
     /// После исправления переноса две разные покупки могут получить одно
     /// описание. Если банк поменял их местами, уже проведённая покупка
     /// сохраняет номер, подтверждённый MCC и валютной суммой. Переставляем
@@ -222,46 +258,46 @@ public enum ImportDeduplicator {
     ) rethrows -> [String] {
         let live = history.saved
         guard !live.isEmpty else { return keys }
+        let pending = live.values.filter(\.isPending)
         let groups = try Dictionary(grouping: rows.indices) { index in
             try checkCancellation?()
             return fingerprint(for: rows[index], accountID: accountID, occurrence: 0)
         }
         var result = keys
         for indices in groups.values where indices.count > 1 {
-            guard indices.contains(where: { rows[$0].previousPageDescription != nil }) else { continue }
+            guard indices.contains(where: { live[keys[$0]] != nil }) else { continue }
             var available = Set(indices)
             var remaining = Set(indices)
             for slot in indices {
                 try checkCancellation?()
                 guard let item = live[keys[slot]] else { continue }
-                // MCC в проведении может появиться позже. Если холд и
-                // его замена в этой партии однозначны, для сверки можно
-                // взять код холда. Само проведение и его MCC не меняются.
-                var code = item.mcc
-                if code == nil, !item.isPending, let batch = item.importBatchID,
-                   let holds = history.archived[batch],
-                   indices.filter({ live[keys[$0]]?.importBatchID == batch }).count == 1 {
-                    // В одной партии могут быть и другие проведения.
-                    // Они не меняют число подходящих холдов этой покупки.
-                    let candidates = try holds.filter { hold in
-                        try checkCancellation?()
-                        return indices.contains { index in
-                            let old = previousRow(rows[index])
-                            var candidate = item
-                            candidate.merchantRaw = old.description
-                            candidate.bookedAt = old.bookedAt
-                            return HoldMatcher.matches(hold: hold, posted: candidate)
-                        }
-                    }
-                    if candidates.count == 1 { code = candidates.first?.mcc }
-                }
+                let code = try comparisonCode(
+                    for: item, rows: rows, indices: indices, keys: keys, history: history,
+                    pending: pending, checkCancellation: checkCancellation
+                )
                 var matches = remaining.filter { index in
                     let row = rows[index]
                     return (row.mcc == nil || code == nil || row.mcc == code) && row.amount == item.amount &&
                         (row.originalAmount == nil || item.originalAmount == nil || row.originalAmount == item.originalAmount)
                 }
-                if matches.count > 1 { matches = matches.filter { rows[$0].mcc == code } }
-                guard matches.count == 1, let winner = matches.first else { continue }
+                // Написание из проведения различает строки даже тогда, когда
+                // внутри имени добавился пробел. Если все имена одинаковы,
+                // банк мог лишь перенести MCC из холда в проведение.
+                if matches.count > 1 {
+                    let literal = matches.filter {
+                        rows[$0].mcc == item.mcc && rows[$0].originalAmount == item.originalAmount
+                            && rows[$0].description == item.merchantRaw
+                    }
+                    if !literal.isEmpty, code == item.mcc { matches = literal }
+                    let exact = matches.filter { rows[$0].mcc == code }
+                    if !exact.isEmpty { matches = exact }
+                    let original = matches.filter { rows[$0].originalAmount == item.originalAmount }
+                    if !original.isEmpty { matches = original }
+                }
+                // При равнозначных покупках храним исходный номер повтора.
+                guard let winner = matches.contains(slot) ? slot : matches.min(), matches.allSatisfy({
+                    rows[$0].mcc == rows[winner].mcc && rows[$0].originalAmount == rows[winner].originalAmount
+                }) else { continue }
                 result[winner] = keys[slot]
                 remaining.remove(winner)
                 available.remove(slot)
@@ -280,12 +316,17 @@ public enum ImportDeduplicator {
     /// не даёт права переносить решение с холда.
     private static func matchingFingerprints(
         _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, incomplete: Bool,
-        accountHistory: [FinanceTransaction]?, initial: [String], formerBatches: Set<UUID>,
-        fingerprintBatches: [String: UUID]?, result: inout Match,
+        accountHistory: [FinanceTransaction]?, initial: [String], result: inout Match,
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [String] {
-        guard !existing.isEmpty, rows.contains(where: { $0.previousPageDescription != nil }),
-              !initial.allSatisfy(existing.contains) else { return initial }
+        guard !existing.isEmpty, !initial.allSatisfy(existing.contains) else { return initial }
+        let hasPages = rows.contains { $0.previousPageDescription != nil }
+        // После частичного ответа следующая выгрузка может уместиться на
+        // одном листе, а совпадающие по секунде списания поменяться местами.
+        let hasHolds = accountHistory?.contains {
+            $0.isPending && $0.deletedAt == nil && $0.accountID == accountID
+        } == true
+        guard hasPages || hasHolds else { return initial }
         let history = PageExchange.History(accountHistory ?? [], accountID: accountID, existing: existing)
         func ordered(_ items: [ParsedRow], keys: [String]? = nil) throws -> [String] {
             let keys = try keys ?? fingerprints(for: items, accountID: accountID, checkCancellation: checkCancellation)
@@ -294,6 +335,7 @@ public enum ImportDeduplicator {
             )
         }
         let current = try ordered(rows, keys: initial)
+        guard hasPages else { return current }
         let previousRows = rows.map(previousRow)
         var previous = try fingerprints(for: previousRows, accountID: accountID, checkCancellation: checkCancellation)
         var selected = rows
@@ -315,10 +357,10 @@ public enum ImportDeduplicator {
         // разрыва на момент первого выбора. Проверяем, какие блокировки
         // были спорными до ответа. Учтённые дубли остаются на своих местах.
         var priorKeys = existing
-        if !incomplete, history.saved.values.contains(where: { $0.isPending }) {
-            let answers = try history.postedTogether(
-                rows: rows, current: current, existing: existing, formerBatches: formerBatches,
-                fingerprintBatches: fingerprintBatches, checkCancellation: checkCancellation
+        if !incomplete, hasHolds {
+            let answers = try history.possibleAnswers(
+                rows: rows, previousRows: previousRows, previous: previous, current: current,
+                existing: existing, boundaries: boundaries, checkCancellation: checkCancellation
             )
             if !answers.isEmpty {
                 priorKeys.subtract(answers)

@@ -283,14 +283,8 @@ public enum ImportPlanner {
         }
         let incomplete = statement.warnings.contains { !$0.isInformational }
         let accountHistory = accountTransactions.filter { $0.accountID == account.id }
-        let formerBatches = Set(previousFileBatches.compactMap { batch -> UUID? in
-            guard batch.accountID == account.id, batch.rolledBackAt == nil, batch.bankName == bank.name,
-                  batch.fileHash?.isEmpty == false else { return nil }
-            return batch.id
-        })
         let split = try ImportDeduplicator.resolve(
             statement.rows, accountID: account.id, existing: existing,
-            formerBatches: formerBatches, fingerprintBatches: fingerprintBatches,
             incomplete: incomplete, accountHistory: accountHistory, initial: ordered, checkCancellation: checkCancellation
         )
         var imported = try split.new.map { row, fingerprint in

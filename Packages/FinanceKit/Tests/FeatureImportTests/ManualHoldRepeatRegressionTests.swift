@@ -673,6 +673,140 @@ extension ImportModelTests {
         #expect(live.filter(\.isPending).map(\.id) == [history[1 - selected].id])
     }
 
+    @Test("При новой выгрузке отложенное проведение сохраняется между партиями и после отмены другого холда",
+          arguments: [false, true])
+    func manualHoldMultipleBatches(cancelTrip: Bool) async throws {
+        var pending = Self.lunaHold
+        pending.description = "STAR LUNA"
+        let metro = ParsedRow(bookedAt: Self.operationDay, amount: Money(minorUnits: -90, currency: .byn),
+                              description: "METRO", mcc: 4111, isPending: true)
+        let history = try await importHistory(cancelTrip ? [pending, metro] : [pending])
+        var hold = try #require(history.first { $0.merchantRaw == pending.description })
+        hold.note = "Другой заказ"
+        hold.categoryLocked = true
+        hold.categoryID = FinanceCategory.systemID(for: "gifts")
+        try await transactions.save([hold])
+
+        var single = Self.lunaPosting
+        single.description = pending.description
+        single.amount = Money(minorUnits: -3_488, currency: .byn)
+        var disputed = disputedLuna()
+        disputed.description = "LUNA"
+        disputed.previousPageDescription = pending.description
+        disputed.bookedAt.addTimeInterval(86_400)
+        let rows = [single, pageCredit(), disputed]
+        if !cancelTrip {
+            let neighbor = try await holdPreview(rows)
+            try #require(neighbor.plan?.newTransactions.map(\.merchantRaw) == ["NOVA STAR"])
+            await neighbor.confirm()
+            try #require(neighbor.phase == .done(imported: 1))
+        }
+        let first = try await holdPreview(rows)
+        let review = try #require(first.plan?.holdReview)
+        let own = try #require(review.rows.first { $0.position == 1 })
+        await first.chooseHold(own.id, decision: .separate, reviewID: review.id)
+        let cancelled = first.plan?.cancelledHolds.map(\.merchantRaw)
+        #expect(cancelled == (cancelTrip ? ["METRO"] : []))
+        await first.confirm()
+        try #require(first.phase == .done(imported: cancelTrip ? 2 : 1))
+
+        for file in ["Проведения", "Новый период"] {
+            let model = try await holdPreview(rows, fileName: file)
+            #expect(model.plan?.duplicates == 2)
+            #expect(!model.canConfirm && model.plan?.supersededHolds.isEmpty == true)
+            #expect(model.plan?.holdReview?.rows.map(\.position) == [3])
+            #expect(model.plan?.holdReview?.rows.first?.candidates.map(\.id) == [hold.id])
+        }
+    }
+
+    @Test("Код исходного холда не вытесняет строку проведения без MCC", arguments: [false, true])
+    func manualHoldMissingMCCInPayment(identical: Bool) async throws {
+        let hold = try await personalHold()
+        var second = Self.lunaHold
+        second.description = "STAR LU NA"
+        second.bookedAt = Self.lunaPosting.bookedAt
+        second.amount = Money(minorUnits: -3_520, currency: .byn)
+        let history = try await holdPreview([Self.lunaHold, second], fileName: "Ещё бронь")
+        await history.confirm()
+        try #require(history.phase == .done(imported: 1))
+        var other = try #require(try await transactions.transactions(TransactionQuery()).first { $0.id != hold.id })
+        other.note = "Бронь на одного"
+        try await transactions.save([other])
+        var full = Self.lunaPosting
+        full.bookedAt.addTimeInterval(86_400)
+        var split = disputedLuna()
+        split.bookedAt = full.bookedAt
+        if identical { full.description = split.description }
+        split.mcc = nil
+        let rows = [pageCredit(), split, full]
+        let preview = try await holdPreview(rows)
+        let first = try #require(preview.plan?.holdReview)
+        let chosen = try #require(first.rows.first { $0.position == 2 })
+        try #require(first.canUse(hold: other.id, for: chosen.id))
+        await preview.chooseHold(chosen.id, decision: .same(other.id), reviewID: first.id)
+        try #require(preview.canConfirm)
+        await preview.confirm()
+        try #require(preview.phase == .done(imported: 2))
+
+        let next = try await holdPreview(rows)
+        let review = try #require(next.plan?.holdReview)
+        let remaining = try #require(review.rows.first)
+        #expect(remaining.position == 3 && remaining.posted.mcc == 5812)
+        #expect(remaining.posted.merchantRaw == full.description)
+        await next.chooseHold(remaining.id, decision: .same(hold.id), reviewID: review.id)
+        await next.confirm()
+        try #require(next.phase == .done(imported: 1))
+        let live = try await transactions.transactions(TransactionQuery())
+        let last = live.first { $0.note == hold.note }
+        #expect(last?.merchantRaw == full.description && last?.mcc == 5812)
+        #expect(live.first { $0.note == other.note }?.merchantRaw == split.description)
+        let final = try await holdPreview(rows)
+        #expect(final.plan?.duplicates == 3 && !final.canConfirm)
+    }
+
+    @Test("Перестановка покупок в ту же секунду не отдаёт отложенной строке чужой MCC или валюту",
+          arguments: [false, true], [false, true])
+    func manualHoldNewOrder(currency: Bool, page: Bool) async throws {
+        let hold = try await personalHold()
+        var wait = disputedLuna()
+        if !page {
+            wait.previousPageDescription = nil
+            wait.previousPageBreaks = []
+        }
+        var separate = Self.lunaPosting
+        if currency { separate.originalAmount = Money(minorUnits: -1_145, currency: .usd) }
+        else { separate.mcc = 5411 }
+        let first = try await holdPreview(page ? [pageCredit(), wait, separate] : [wait, separate])
+        let review = try #require(first.plan?.holdReview)
+        let last = page ? 3 : 2
+        if let row = review.rows.first(where: { $0.position == last }) {
+            await first.chooseHold(row.id, decision: .separate, reviewID: review.id)
+        }
+        try #require(first.canConfirm && first.plan?.supersededHolds.isEmpty == true)
+        await first.confirm()
+        try #require(first.phase == .done(imported: last - 1))
+
+        wait.previousPageDescription = nil
+        wait.previousPageBreaks = []
+        for reverse in [true, false] {
+            var rows = reverse ? [separate, wait] : [wait, separate]
+            if page {
+                var credit = pageCredit()
+                credit.previousPageDescription = nil
+                credit.previousPageBreaks = []
+                rows.insert(credit, at: 0)
+            }
+            let model = try await holdPreview(rows, fileName: reverse ? "Другой порядок" : "Одним листом")
+            let plan = try #require(model.plan)
+            #expect(!model.canConfirm && plan.supersededHolds.isEmpty && plan.newTransactions.isEmpty)
+            #expect(plan.duplicates == last - 1)
+            let left = try #require(plan.holdReview?.rows.first)
+            #expect(left.position == (reverse ? last : last - 1))
+            #expect(left.posted.mcc == wait.mcc && left.posted.originalAmount == wait.originalAmount)
+            #expect(left.posted.merchantRaw == wait.description && left.candidates == [hold])
+        }
+    }
+
     @Test("Повтор отдельного платежа на стыке листов сохраняет холд, с которым совпало прежнее описание",
           arguments: [false, true])
     func manualHoldPreviousDescription(withNeighbor: Bool) async throws {

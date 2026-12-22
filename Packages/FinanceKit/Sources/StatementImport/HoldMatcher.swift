@@ -265,10 +265,14 @@ public enum HoldMatcher {
                 // Если банк уже показал холд и проведение рядом в одной
                 // партии, это разные покупки, например две поездки на метро.
                 if let batch = hold.importBatchID, batch == posting.importBatchID { return false }
-                // Разные MCC разделяют уже восстановленные номера повторов.
-                // Без подтверждения стыка сохраняем исходный спор о проведении.
-                if let incoming, exactOnly.contains(incoming.id) || record.restored,
-                   let a = hold.mcc, let b = posting.mcc, a != b { return false }
+                // Две старые строки на подтверждённом стыке уже
+                // сопоставлены. Их прежнее название могло совпасть
+                // с именем следующей покупки.
+                if let incoming {
+                    if record.restored { return false }
+                    if exactOnly.contains(incoming.id),
+                       let a = hold.mcc, let b = posting.mcc, a != b { return false }
+                }
                 if relation(hold: hold, posted: posting) != .independent { return true }
                 // На неразрешённом стыке сверяли обе версии строки, включая
                 // канал с той же суммой. После ответа «Отдельная операция»
