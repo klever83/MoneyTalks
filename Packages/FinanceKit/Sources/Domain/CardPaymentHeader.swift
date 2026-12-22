@@ -15,7 +15,10 @@ struct CardPaymentHeader {
     /// При слипшихся словах остаток годится для проверки полного маркера
     /// комиссии, перевода или канала, но не как новое имя магазина.
     let recipient: String
-    let afterWord: Substring
+    /// Последнее слово заголовка может целиком принадлежать имени, как в CARDPAYMENTS.
+    let lastWord: Substring
+    /// Место или валюта могут скрыть получателя в исходном ключе.
+    let excludesMerchant: Bool
     private let endsInPayment: Bool
 
     init?(_ raw: String) {
@@ -29,18 +32,44 @@ struct CardPaymentHeader {
                     continue
                 }
                 let leading = String(raw[..<words[start].startIndex])
-                guard MerchantNormalizer.isPaymentContext(FinanceTransaction.withoutRefundMarker(leading))
-                else { return nil }
+                lastWord = words[end]
                 endsInPayment = prefix.hasSuffix("payment")
-                afterWord = raw[words[end].endIndex...]
-                let suffix = afterWord.drop { $0.isWhitespace || "-–—/:_,*".contains($0) }
-                if header == prefix {
-                    name = MerchantNormalizer.withoutPaymentPlace(leading + " " + suffix)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    recipient = MerchantNormalizer.withoutPaymentPlace(String(suffix))
-                } else {
+                let afterWord = raw[lastWord.endIndex...]
+                let hasBoundary = header == prefix
+                let remainder = hasBoundary
+                    ? String(afterWord.drop { $0.isWhitespace || "-–—/:_,*".contains($0) })
+                    : String(header.dropFirst(prefix.count)) + afterWord
+                guard MerchantNormalizer.isPaymentContext(FinanceTransaction.withoutRefundMarker(leading)) else {
+                    // Валюта перед заголовком не разрешает выделить новое имя.
+                    // За кодом страны исходный ключ мог потерять получателя целиком.
+                    let payment = RuleMerchantKey.withoutPaymentMarkers(String(afterWord))
+                    let lostName = MerchantNormalizer.withoutPaymentPlace(payment) != payment
+                        && MerchantNormalizer.isPaymentContext(RuleMerchantKey.withoutPaymentMarkers(leading))
+                    let candidate = leading + " " + remainder
+                    guard lostName || RuleMerchantKey.payByCardWithoutRecipient(in: candidate)
+                            || RuleMerchantKey.payByCardBeforeCity(candidate) != nil else { return nil }
+                    excludesMerchant = true
                     name = nil
-                    recipient = MerchantNormalizer.withoutPaymentPlace(String(header.dropFirst(prefix.count)) + afterWord)
+                    recipient = ""
+                    return
+                }
+                recipient = MerchantNormalizer.withoutPaymentPlace(remainder)
+                let payment = hasBoundary
+                    ? (leading + " " + remainder).trimmingCharacters(in: .whitespacesAndNewlines)
+                    : remainder
+                let cleaned = payment == remainder ? recipient : MerchantNormalizer.withoutPaymentPlace(payment)
+                // Без города за место можно принять «BLR PAY» или «BLR TRANSPORT»,
+                // даже если код страны слипся с последним словом заголовка.
+                let channel = RuleMerchantKey.payByCardBeforeCity(payment)
+                excludesMerchant = channel != nil
+                    || (cleaned != payment && RuleMerchantKey.payByCardWithoutRecipient(in: payment))
+                if !hasBoundary {
+                    name = nil
+                } else if excludesMerchant && CategoryRule.Condition.containsWord("TRANSPORT PAYBYCARD", in: payment) {
+                    // Сохраняем полную фразу проезда, но не имя города вроде SANTA.
+                    name = payment
+                } else {
+                    name = channel ?? cleaned
                 }
                 return
             }

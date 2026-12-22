@@ -208,12 +208,123 @@ package struct RuleMerchantKey: Equatable, Sendable {
         return true
     }
 
+    private static let currencyCodes = Set(Locale.Currency.isoCurrencies.map(\.identifier))
+
+    /// Убираем служебные пометки до разбора места, иначе «REFUND» или валюта
+    /// перед кодом страны могут вытеснить из ключа всё описание платежа.
+    /// Результат годится только для проверки сохранности имени, не для создания ключа.
+    static func withoutPaymentMarkers(_ raw: String) -> String {
+        BankOperation.withoutFeeNegation(FinanceTransaction.withoutRefundMarker(raw))
+            .replacing(/\b\d*([A-Za-z]{3})\d*\b/.wordBoundaryKind(.simple)) { match in
+                currencyCodes.contains(match.1.uppercased()) ? " " : String(match.0)
+            }
+    }
+
+    /// В конце ячейки места банк пишет «>g PINSK BY», «г. Пинск» или только город.
+    /// Возвращаем текст до города лишь для канала без получателя. Так «г. Бар»
+    /// не подскажет кафе, а «LUNA PAYBYCARD.BY г. Пинск» сохранит весь ключ.
+    static func payByCardBeforeCity(_ raw: String) -> String? {
+        guard let start = payByCardStart(raw) else { return nil }
+        let tail = raw[start...]
+        let end: String.Index
+        if let marker = tail.firstMatch(of: /(?i)>|\b[gг](?:\.|\s)/) {
+            end = marker.range.lowerBound
+        } else {
+            // Если место уже известно, отдельное слово после канала может
+            // быть именем. Повторно убирать его после разбора заголовка нельзя.
+            guard let city = possibleCityAfterPayByCard(tail) else { return nil }
+            let before = withoutPaymentMarkers(String(raw[..<start]))
+            guard MerchantNormalizer.withoutPaymentPlace(before) == before else { return nil }
+            end = city
+        }
+        let payment = String(raw[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return payByCardWithoutRecipient(in: payment) ? payment : nil
+    }
+
+    /// Без маркера города неоднозначно только одно слово сразу за каналом.
+    /// В «LUNA BLR PINSK» место указано отдельно, а в «TERMINAL000123 LUNA»
+    /// перед именем стоит терминал. В обоих случаях LUNA остаётся продавцом.
+    private static func possibleCityAfterPayByCard(_ raw: Substring) -> String.Index? {
+        var channel = ""
+        for part in raw.split(whereSeparator: \.isWhitespace) {
+            let word = part.lowercased()
+            let next = channel + word.filter { !$0.isNumber && $0 != "." }
+            if "paybycardby".hasPrefix(next) {
+                channel = next
+                continue
+            }
+            // Одного PAY недостаточно. Длинное имя вроде TERMINALSTORE
+            // не является ни номером терминала, ни обозначением места.
+            guard channel.count >= 4, !word.hasPrefix("terminal"), !word.hasPrefix("терминал"),
+                  let city = part.prefixMatch(of: /\p{L}+(?:[-’']\p{L}+)*/) else { return nil }
+            // «ALMATY,KAZ» и «ALMATY, KAZ» обозначают одно место. Проверяем
+            // остаток с конца города, чтобы не потерять имя в «LUNA,PINSK».
+            let suffix = part[city.range.upperBound...]
+            if let separator = suffix.first, !",，.;/|(".contains(separator) { return nil }
+            let rest = words(withoutPaymentMarkers(String(raw[city.range.upperBound...])))
+            guard rest.allSatisfy({
+                ["by", "belarus", "terminal", "терминал"].contains($0)
+                    || MerchantNormalizer.withoutPaymentPlace(String($0)).isEmpty
+            }) else { return nil }
+            return part.startIndex
+        }
+        return nil
+    }
+
+    private static func payByCardStart(_ raw: String) -> String.Index? {
+        guard raw.contains("p") || raw.contains("P") else { return nil }
+        return raw.split(whereSeparator: { !$0.isLetter })
+            .first(where: { "paybycard".hasPrefix($0.lowercased()) })?.startIndex
+    }
+
+    /// Проверяем обозначение канала целиком, не изменяя ключ продавца.
+    static func payByCardWithoutRecipient(in raw: String) -> Bool {
+        guard raw.contains("p") || raw.contains("P") else { return false }
+        let payment = withoutPaymentMarkers(raw)
+        // В «PAY BY C ARD.B Y» первое BY входит в название, второе — в домен.
+        // Убираем разрывы до нормализации, которая удаляет отдельное BY.
+        let name = payment
+            .replacing(/(?i)\b(?:\d*p\s*a\s*y\s+)?b\s*y\b/.wordBoundaryKind(.simple)) { match in
+                match.output.filter { !$0.isWhitespace }
+            }
+        // В «Retail BLR PAY BYCARD» нет города. Место разбираем до первого
+        // фрагмента канала, иначе PAY исчезнет, а BYCARD станет именем магазина.
+        guard let start = payByCardStart(name) else { return false }
+        let before = MerchantNormalizer.withoutPaymentPlace(String(name[..<start]))
+            .replacing(/(?i)\b[gг](?:\.\s*|\s+)\p{L}+(?:[-’']\p{L}+)*/, with: " ")
+        let key = MerchantNormalizer.key(before) + " " + MerchantNormalizer.key(String(name[start...]))
+        let tokens = recipient(key).split(separator: " ")
+        guard !tokens.contains(["transport", "paybycard"]) else { return false }
+        var prefix = ""
+        var label = ""
+        for token in tokens where !bankWords.contains(token) {
+            let word = token.trimmingCharacters(in: .decimalDigits)
+            if word != "pay", generic.contains(word) { continue }
+            if ["i", "rbo", "bapb", "by"].contains(word) { continue }
+            if "transport".hasPrefix(prefix + word) {
+                prefix += word
+                continue
+            }
+            label += word
+            guard "paybycard".hasPrefix(label) else { return false }
+        }
+        return label.count >= 3
+    }
+
     /// Слабые и явно оборванные описания оставляем для разового ручного выбора.
     /// Номера терминалов и юридическая форма сами по себе не усиливают название.
+    /// `PAYBYCARD` и его сокращения обозначают канал. Без имени получателя
+    /// только полное сочетание `TRANSPORT PAYBYCARD` указывает на проезд.
     static func canLearn(_ key: String, raw: String) -> Bool {
         guard !key.isEmpty, channel(key, raw: raw) == nil, !raw.contains("…"), !raw.contains("...") else { return false }
+        if payByCardWithoutRecipient(in: raw) { return false }
         // Признак сервиса различает имена, но сам не добавляет сведений о продавце.
-        let tokens = recipient(key).split(separator: " ").filter { !bankWords.contains($0) }
+        var tokens = recipient(key).split(separator: " ").filter { !bankWords.contains($0) }
+        if tokens.contains(where: { $0.count >= 4 && "paybycard".hasPrefix($0) }) {
+            if tokens.contains(["transport", "paybycard"]) { return true }
+            // Сокращения и пометку эквайера исключаем только при оценке надёжности.
+            tokens.removeAll { "paybycard".hasPrefix($0) || "transport".hasPrefix($0) || $0 == "bapb" }
+        }
         let name = tokens.joined(separator: " ")
         if names.contains(name) { return true }
         if incomplete.contains(name) { return false }

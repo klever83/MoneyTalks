@@ -19,7 +19,6 @@ package struct RuleMerchantDescription {
         original = item
         var result = item
         header = CardPaymentHeader(item.merchantRaw)
-        let name = header?.name
         // Если заголовок относится к платежу после комиссии, он нужен при
         // проверке канала. Сначала отделяем комиссию по исходному описанию.
         let fee = BankOperation.separateFee(in: item.merchantRaw, header: header)
@@ -27,12 +26,20 @@ package struct RuleMerchantDescription {
         if item.amount.isNegative, let marker = fee?.marker {
             result.merchantRaw = marker
             result.merchantNormalized = marker
-        } else if let name {
+        } else if let name = Self.ruleName(item.merchantRaw, header: header) {
             result.merchantRaw = name
             result.merchantNormalized = item.merchantNormalized == item.merchantRaw
-                ? name : CardPaymentHeader(item.merchantNormalized)?.name ?? item.merchantNormalized
+                ? name : Self.ruleName(item.merchantNormalized, header: CardPaymentHeader(item.merchantNormalized))
+                    ?? item.merchantNormalized
         }
         transaction = result
+    }
+
+    /// Заголовок уже учёл место операции. Повторный разбор мог бы принять
+    /// имя в «CARDPAYMENT BLR MINSK PAYBYCARD.BY LUNA» за второй город.
+    private static func ruleName(_ raw: String, header: CardPaymentHeader?) -> String? {
+        if let header { return header.name }
+        return RuleMerchantKey.payByCardBeforeCity(raw)
     }
 
     /// Канал не даёт ключа продавца. У неоднозначного канала нет и общего
@@ -134,20 +141,32 @@ package struct RuleMerchantDescription {
         let name = header.recipient
         let key = MerchantNormalizer.key(name)
         if let channel = RuleMerchantKey.wholeChannel(key) { return channel }
+        guard !header.excludesMerchant else { return .excluded }
         // Слабое имя за отделённым заголовком оставляем для проверки
         // старого правила. Оно может требовать выбора даже без обучения.
         guard header.name == nil else { return nil }
-        guard RuleMerchantKey.canLearn(key, raw: name) else { return .excluded }
-        // За неоднозначным словом нужен самостоятельный получатель.
-        // Нормализация не должна потерять его за городом или смешать
-        // с банковской услугой из-за BANK в заголовке.
-        let afterWord = header.afterWord
-        let raw = afterWord.base
-        let tail = MerchantNormalizer.withoutPaymentPlace(String(afterWord))
+        let raw = header.lastWord.base
+        let afterWord = raw[header.lastWord.endIndex...]
+        let tail: String
+        let source: String
+        if !RuleMerchantKey.payByCardWithoutRecipient(in: name),
+           RuleMerchantKey.payByCardWithoutRecipient(in: String(afterWord)) {
+            // В «CARDPAYMENTS PAYBYCARD» слово CARDPAYMENTS относится к имени.
+            // В ключе должны остаться оба слова, даже если между ними был город.
+            let payment = RuleMerchantKey.withoutPaymentMarkers(String(afterWord))
+            tail = String(header.lastWord) + " " + MerchantNormalizer.withoutPaymentPlace(payment)
+            source = FinanceTransaction.withoutRefundMarker(raw)
+        } else {
+            guard RuleMerchantKey.canLearn(key, raw: name) else { return .excluded }
+            tail = MerchantNormalizer.withoutPaymentPlace(String(afterWord))
+            source = raw
+        }
+        // Не допускаем потери получателя за городом или смешения
+        // разных банковских сервисов из-за BANK в заголовке.
         let prefixText = String(raw[..<afterWord.startIndex])
         guard !RuleMerchantKey.hasBankMarker(prefixText),
               RuleMerchantKey.isReliableMatch(
-                  saved: MerchantNormalizer.key(raw), current: MerchantNormalizer.key(tail), raw: tail
+                  saved: MerchantNormalizer.key(source), current: MerchantNormalizer.key(tail), raw: tail
               ) else { return .excluded }
         return nil
     }

@@ -89,6 +89,22 @@ package enum BankOperation {
     /// MCC выдачи наличных: в отделении банка и в банкомате.
     static let cashMCC: Set<Int> = [6010, 6011]
 
+    /// Свёрнутые пробелы в NO FEE и NO COMMISSION не меняют смысла пометки.
+    /// Она не обозначает ни отдельную комиссию, ни получателя платежа.
+    static func withoutFeeNegation(_ text: String) -> String {
+        guard text.contains("n") || text.contains("N") else { return text }
+        var rest = text[...]
+        var result = ""
+        for match in text.matches(of: /\b[nN]/) {
+            let start = match.range.lowerBound
+            guard start >= rest.startIndex,
+                  let negation = marker(in: rest[start...], among: ["nofee", "nocommission"]) else { continue }
+            result += rest[..<start] + " "
+            rest = negation.rest
+        }
+        return result.isEmpty ? text : result + rest
+    }
+
     /// Признак комиссии исключает автоматическую пару перевода или снятия
     /// даже с MCC банкомата. Для категории отдельно проверяем метку и знак суммы.
     /// «NO FEE» и «NO COMMISSION» исключаем до поиска меток, сохраняя
@@ -104,7 +120,7 @@ package enum BankOperation {
         // В «PAYMENTNO FEE» граница отрицания видна только после разбора
         // заголовка. Отдельная метка позднее в строке остаётся значимой.
         let recipient = header?.recipient.lowercased() ?? lowered
-        let remaining = recipient.replacing(/\bn\s*o\s*(?:fee|commission)\b/, with: "")
+        let remaining = withoutFeeNegation(recipient)
         return remaining.contains(/\bfee\b|\bcommission\s*:/)
     }
 
