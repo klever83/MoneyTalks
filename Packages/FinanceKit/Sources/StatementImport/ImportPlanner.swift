@@ -292,7 +292,7 @@ public enum ImportPlanner {
             existing: accountHistory,
             statementFingerprints: split.fingerprints,
             period: statement.period,
-            incomplete: incomplete || split.deferredCount > 0,
+            incomplete: incomplete, hasDeferredRows: split.deferredCount > 0,
             exactOnly: exactOnly, checkCancellation: checkCancellation
         )
         try checkCancellation?()

@@ -214,8 +214,7 @@ package struct RuleMerchantKey: Equatable, Sendable {
     /// перед кодом страны могут вытеснить из ключа всё описание платежа.
     /// Результат годится только для проверки сохранности имени, не для создания ключа.
     static func withoutPaymentMarkers(_ raw: String) -> String {
-        FinanceTransaction.withoutRefundMarker(raw)
-            .replacing(/(?i)\bno\s+(?:fee|commission)\b/, with: " ")
+        BankOperation.withoutFeeNegation(FinanceTransaction.withoutRefundMarker(raw))
             .replacing(/\b\d*([A-Za-z]{3})\d*\b/.wordBoundaryKind(.simple)) { match in
                 currencyCodes.contains(match.1.uppercased()) ? " " : String(match.0)
             }

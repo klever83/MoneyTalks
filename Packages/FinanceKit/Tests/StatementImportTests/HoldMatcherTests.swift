@@ -39,6 +39,32 @@ struct HoldMatcherTests {
         #expect(resolution.cancelled.isEmpty && resolution.alreadyPosted.isEmpty)
     }
 
+    @Test("При отложенной строке только исходная точная пара независима от спора",
+          arguments: [false, true])
+    func deferredAndExactPairs(reverse: Bool) {
+        let direct = transaction(-700, "LUNA", pending: true, fingerprint: "ph:first")
+        let reconstructed = transaction(-700, "NOVA", pending: true, fingerprint: "ph:second")
+        let other = transaction(-700, "METRO 123", pending: true, fingerprint: "ph:third")
+        let posted = transaction(-700, "LUNA", fingerprint: "h:first")
+        let restored = transaction(-700, "NOVA", fingerprint: "h:second")
+        let separate = transaction(-700, "METRO 456", fingerprint: "h:fourth")
+        let holds = [direct, reconstructed, other]
+        let postings = [separate, restored, posted]
+        let result = HoldMatcher.resolve(
+            new: reverse ? holds : postings, existing: reverse ? postings : holds,
+            statementFingerprints: [], period: DateInterval(start: start, duration: 60 * day),
+            hasDeferredRows: true, exactOnly: [reverse ? reconstructed.id : restored.id]
+        )
+        #expect(result.cancelled.isEmpty)
+        if reverse {
+            #expect(result.alreadyPosted == [direct.id])
+            #expect(result.deferred == [reconstructed.id])
+        } else {
+            #expect(result.replaced == [posted.id: direct])
+            #expect(result.deferred == [restored.id])
+        }
+    }
+
     @Test("Отмена прерывает сравнение холдов и проведений в обоих направлениях даже без совпадений",
           arguments: [false, true], [false, true])
     func interruptMatching(older: Bool, incomplete: Bool) {
@@ -247,6 +273,36 @@ struct HoldMatcherTests {
         #expect(!HoldMatcher.matches(hold: hold, posted: exact))
     }
 
+    @Test("Заголовок платежа и номер без имени не разрешают перенос заметки без точного отпечатка",
+          arguments: ["BANK CARD PAYMENT 123", "BANKCARDPAYMENT 123", "BANK CARDPAYMENT 123",
+                      "CARD PAY MENT 123", "Оплатакартой 123", "BANKCARDPAYMENT KAZ ALMATY 123",
+                      "BANKCARDPAYMENT123", "ОплатаКартой456", "BANKCARDPAYMENT Commission: 123"])
+    func numericPaymentHeader(_ raw: String) {
+        var hold = transaction(-700, raw, pending: true, fingerprint: "ph:first")
+        hold.note = "Личная заметка"
+        hold.categoryLocked = true
+        hold.categoryID = FinanceCategory.systemID(for: "gifts")
+        let posted = transaction(-700, raw, days: 1, fingerprint: "h:second")
+        #expect(RuleMerchantKey(hold) == nil)
+        #expect(HoldMatcher.relation(hold: hold, posted: posted) == .review)
+        let forward = HoldMatcher.resolve(new: [posted], existing: [hold], statementFingerprints: [], period: nil)
+        let reverse = HoldMatcher.resolve(new: [hold], existing: [posted], statementFingerprints: [], period: nil)
+        #expect(forward.replaced.isEmpty && forward.deferred == [posted.id])
+        #expect(reverse.alreadyPosted.isEmpty && reverse.deferred == [hold.id])
+        let exact = transaction(-700, raw, fingerprint: "h:first")
+        #expect(HoldMatcher.relation(hold: hold, posted: exact) == .exact)
+    }
+
+    @Test("Разные номера поездок и разные имена не становятся одной покупкой из-за заголовка",
+          arguments: [("123", "456"), ("METRO 123", "METRO 456"), ("LUNA", "LUNA BANK"), ("LUNA", "NOVA")])
+    func independentHeaderPayments(_ first: String, _ other: String) {
+        let hold = transaction(-700, "BANKCARDPAYMENT " + first, pending: true)
+        let next = transaction(-700, "BANK CARD PAY MENT " + other, days: 1)
+        #expect(HoldMatcher.relation(hold: hold, posted: next) == .independent)
+        let plan = HoldMatcher.resolve(new: [next], existing: [hold], statementFingerprints: [], period: nil)
+        #expect(plan.replaced.isEmpty && plan.deferred.isEmpty)
+    }
+
     @Test("Только полный известный заголовок с названием канала исключает ключ при слипшихся словах")
     func joinedPaymentHeaders() {
         let channels = [
@@ -319,6 +375,8 @@ struct HoldMatcherTests {
         "BANKCARDPAYMENT Commission: SMS 123", "BANK CARDPAYMENT Fee: INTERNET 123 BLR MINSK",
         "Оплатакартой KAZ ALMATY Комиссия: SMS 123", "Retail GEO TBILISI CARDPAYMENT Commission: SMS 123",
         "BANKCARDPAYMENT Commission: SMS123", "Оплатакартой Комиссия: KAZ ALMATY SMS123",
+        "BANKCARDPAYMENTCOMMISSION: SMS 123", "CARD PAY MENTFEE: INTERNET 456",
+        "ОплатаКартойКомиссия: SMS 123", "BANK CARDPAYMENT Com mission: MOBILE BANK",
         "BANK CARD PAYMENT Fee: INTERNET123 BLR MINSK", "Комиссия: BANKCARDPAYMENT SMS123",
     ], [-700, 700] as [Int64])
     func feeChannel(_ name: String, amount: Int64) {
@@ -360,7 +418,8 @@ struct HoldMatcherTests {
     }
 
     @Test("Пометка об отсутствии комиссии не мешает узнать канал и перевод на свою карту",
-          arguments: ["NO FEE", "NO   FEE:", "No Commission:", "NO   COMMISSION :"])
+          arguments: ["NO FEE", "NO   FEE:", "No Commission:", "NO   COMMISSION :",
+                      "BANKCARDPAYMENTNO FEE:", "CARD PAY MENT N O COMMISSION:", "ОплатакартойNO COMMISSION:"])
     func channelWithoutFee(_ marker: String) {
         let name = "\(marker) MOBILE BANK перевод на свою карту"
         let debit = transaction(-700, name)
