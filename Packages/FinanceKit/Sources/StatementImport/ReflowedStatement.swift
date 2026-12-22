@@ -94,9 +94,16 @@ enum ReflowedStatement {
         let prefix: String
         let cuts: [String.Index]
         let inferred: Bool
+        let checkWhole: Bool
 
-        init(text: String, date: Date, prefix: String, heads: Set<String>, inferred: Bool = false) {
+        init(
+            text: String, date: Date, prefix: String, heads: Set<String>,
+            inferred: Bool = false, originalCard: Bool = false
+        ) {
             self.inferred = inferred
+            // Исходный текст с датой тоже мог быть сохранён целиком,
+            // если в старом PDF строка разрывалась внутри маркера.
+            self.checkWhole = inferred || originalCard
             self.text = text
             self.date = date
             self.prefix = prefix
@@ -159,13 +166,13 @@ enum ReflowedStatement {
         let changesStatus: Bool
         var inferred = false
 
-        init(_ index: Int, name: String, date: Date, pending: Bool, match: Entry?) {
+        init(_ index: Int, name: String, date: Date, pending: Bool, match: Entry?, reserved: Bool) {
             self.index = index
             self.name = match?.item.merchantRaw ?? name
             self.date = match?.item.bookedAt ?? date
             key = match?.key
             batch = match?.batch
-            reserved = match?.reserved == true
+            self.reserved = reserved
             changesStatus = match.map { $0.item.deletedAt == nil && $0.item.isPending != pending } ?? false
         }
     }
@@ -178,8 +185,9 @@ enum ReflowedStatement {
         history: [FinanceTransaction]?, uncertain: inout Set<Int>,
         checkCancellation: (() throws -> Void)?
     ) rethrows -> [ParsedRow] {
-        // Даже у единственной операции может быть окончание на другом листе.
-        guard rows.count > 1 || rows.first?.unassignedPageTail != nil || rows.first?.pageOptionalPrefix != nil,
+        // Даже у единственной операции возможен разрыв названия или маркера.
+        guard rows.count > 1 || rows.first?.unassignedPageTail != nil
+                || rows.first?.pageOptionalPrefix != nil || rows.first?.pageCard != nil,
               !existing.isEmpty, let history, !history.isEmpty,
               rows.contains(where: { $0.pageDetail != nil }), !initial.allSatisfy(existing.contains)
         else { return rows }
@@ -344,13 +352,13 @@ enum ReflowedStatement {
             // Заимствованная валюта не должна скрыть второй старый холд.
             if competing[index] != nil { row.originalAmount = rows[index].originalAmount }
             guard let entries = stored(name, at: index) else { return nil }
-            let found = try candidates(
+            guard let found = try candidates(
                 entries, row: row, date: date, direct: directIndices.contains(index),
                 posted: replacements[index], postings: postings, statuses: statuses, verified: verified,
                 deferOnly: deferOnly, checkCancellation: checkCancellation
-            )
-            guard found.present else { return nil }
-            return Line(index, name: name, date: date, pending: row.isPending, match: found.unique)
+            ) else { return nil }
+            return Line(index, name: name, date: date, pending: row.isPending,
+                        match: found.unique, reserved: found.reserved)
         }
 
         func record(_ lines: [Line]) {
@@ -450,8 +458,37 @@ enum ReflowedStatement {
                 }
             }
         }
+        // В БНБ без шапки фрагмент мог войти в начало следующей покупки.
+        // Перемещаем только напечатанный над датой текст и требуем оба
+        // проверенных ключа. Такой стык не даёт права на автосверку.
+        func checkPrefix(_ left: Int, _ right: Int) throws {
+            guard let raw = rows[left].nextPagePrefix, rows[right].leadingPagePrefix == raw else { return }
+            let prefix = normalized(raw)
+            for source in options[left] where source.text != "-" {
+                let head = source.text.isEmpty ? "" : source.text + " "
+                for target in options[right] where target.text == prefix || target.text.hasPrefix(prefix + " ") {
+                    let limit = target.text.index(target.text.startIndex, offsetBy: prefix.count)
+                    for end in target.cuts + [target.text.endIndex] where end > target.text.startIndex {
+                        try checkCancellation?()
+                        guard end <= limit else { break }
+                        let name = source.prefix + head + target.text[..<end]
+                        guard var first = try line(left, name, source.date, deferOnly: true) else { continue }
+                        let rest = end == target.text.endIndex ? "" : target.tail(end)
+                        // Прочерк сам по себе скрывался. С фрагментом перед
+                        // ним он оставался частью старого названия.
+                        let other = rest == "-" || rest.isEmpty
+                            ? rows[right].pageOptionalPrefix ?? target.prefix : target.prefix + rest
+                        guard let next = try line(right, other, target.date, deferOnly: true) else { continue }
+                        first.inferred = true
+                        record([first, next])
+                    }
+                }
+            }
+        }
         for index in rows.indices.dropLast() {
             try checkCancellation?()
+            try checkPrefix(index, index + 1)
+            try checkPrefix(index + 1, index)
             for left in options[index] {
                 for right in options[index + 1] {
                     try consider(index, index + 1, left, right)
@@ -464,11 +501,13 @@ enum ReflowedStatement {
         // соседней страницы, в том числе после вставки нового платежа.
         for (left, variants) in options.enumerated() where matches[left] == nil || transitions.contains(left) {
             try checkCancellation?()
+            // Укороченная строка могла первой получить точный номер.
+            // Проверяем полное название и тогда, когда этот номер уже занят.
+            let checkRepeat = rows[left].unassignedPageTail != nil || rows[left].pageCard != nil
             for source in variants {
-                // Раньше вся деталь могла помещаться на листе. Без второй
-                // строки требуем проверенный свободный ключ. При нескольких
-                // таких ключах выбирать номер или снимать холд нельзя.
-                if source.inferred, !existing.contains(initial[left]),
+                // Только свободный проверенный ключ оставляет остаток группы
+                // на сверке. Прямые номера и действующий холд сохраняются.
+                if source.checkWhole, checkRepeat || !existing.contains(initial[left]),
                    let whole = try line(left, source.prefix + source.text, source.date, deferOnly: true),
                    !whole.reserved {
                     uncertain.insert(left)
@@ -622,7 +661,7 @@ enum ReflowedStatement {
             result.append(Detail(text: text, date: row.bookedAt, prefix: other, heads: starts, inferred: true))
         }
         if case let .original(raw, date) = row.pageCard {
-            result.append(Detail(text: normalized(raw), date: date, prefix: "", heads: heads))
+            result.append(Detail(text: normalized(raw), date: date, prefix: "", heads: heads, originalCard: true))
         }
         if let tail = row.unassignedPageTail, text != "-" {
             // Старая граница могла проходить до или после новой. Если вся
@@ -675,9 +714,10 @@ enum ReflowedStatement {
         posted: UUID?, postings: [Posting: [Date]], statuses: [Status: Set<Money?>],
         verified: Set<FinanceTransaction.ID>, deferOnly: Bool,
         checkCancellation: (() throws -> Void)?
-    ) rethrows -> (present: Bool, unique: Entry?) {
+    ) rethrows -> (unique: Entry?, reserved: Bool)? {
         var found: Entry?
         var present = false
+        var onlyReserved = true
         for entry in entries {
             try checkCancellation?()
             let saved = entry.item
@@ -706,11 +746,16 @@ enum ReflowedStatement {
                     // Банк не напечатал исходную сумму. Остатка в BYN недостаточно
                     // для выбора между двумя холдами в разных валютах.
                     present = true
+                    onlyReserved = false
                     continue
                 }
             }
             // Без исходной суммы при смене курса можно только предупредить.
             present = true
+            // Время и сумма подходят, но MCC может принадлежать другой покупке.
+            // Занятый прямым повтором номер остаётся занятым и при таком
+            // расхождении. Сам ключ несовместимой строке не передаём.
+            if !entry.reserved || !verified.contains(saved.id) { onlyReserved = false }
             guard payment != .missingOriginal || deferOnly else { continue }
             if saved.deletedAt != nil, !confirmsPosting {
                 // Удаление вручную сохраняет исходный отпечаток. Он
@@ -732,13 +777,15 @@ enum ReflowedStatement {
                 if entry.reserved { continue }
                 // Два проверенных ключа оставляют соседа на сверку,
                 // даже когда для текущей строки есть прямой отпечаток.
-                if !previous.reserved { return (true, nil) }
+                if !previous.reserved { return (nil, false) }
             }
             found = entry
         }
         // Слабое сходство с другой операцией (например, при разном MCC)
         // не оспаривает прямое совпадение и не доказывает принадлежность
         // фрагмента без второй строки. Несколько проверенных ключей учтены выше.
-        return (found != nil || (present && !direct && !deferOnly), found)
+        if let found { return (found, found.reserved) }
+        guard present, !direct, !deferOnly else { return nil }
+        return (nil, onlyReserved)
     }
 }

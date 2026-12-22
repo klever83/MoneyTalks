@@ -68,6 +68,7 @@ public struct BNBBankParser: StatementParser {
 
         var table = PagedStatementTable(descriptionColumn: 3, amountColumns: [4, 5])
         var withoutHeader = Set<Int>()
+        var leadingDetails: [Int: String] = [:]
         var warnings: [ParseWarning] = []
         var lastBoundaries: [CGFloat]?
         for (index, page) in layout.pages.enumerated() {
@@ -120,6 +121,12 @@ public struct BNBBankParser: StatementParser {
                         table.onlyDescription($0, boundaries: boundaries)
                     }
                     let start = table.rows.count
+                    // Вплотную к дате текст уже вошёл в первую операцию.
+                    // Для сверки сохраняем только чистую колонку описания.
+                    if table.previousRowPage == index - 1, !above.isEmpty,
+                       above.allSatisfy({ table.onlyDescription($0, boundaries: boundaries) }) {
+                        leadingDetails[start] = above.map(\.text).joined(separator: " ")
+                    }
                     withoutHeader.formUnion(start..<(start + continuation.rows.count))
                     table.appendPage(
                         continuation.rows, prefix: Array(prefix.reversed()), body: lines[above.startIndex..<body.endIndex],
@@ -135,6 +142,7 @@ public struct BNBBankParser: StatementParser {
         var rows: [ParsedRow] = []
         warnings += table.warnings
         var pendingDates: [Date] = []
+        var lastParsed: Int?
         let purchase = "Безналичная оплата"
         let compactPurchase = purchase.filter { !$0.isWhitespace }
         for (index, cells) in table.rows.enumerated() {
@@ -172,6 +180,12 @@ public struct BNBBankParser: StatementParser {
             ))
             rows[rows.count - 1].pageDetail = cells[3]
             rows[rows.count - 1].unassignedPageTail = table.unassignedTails[index]
+            // Не перескакиваем через пропущенную строку или нулевое начисление.
+            if let leading = leadingDetails[index], lastParsed == index - 1 {
+                rows[rows.count - 2].nextPagePrefix = leading
+                rows[rows.count - 1].leadingPagePrefix = leading
+            }
+            lastParsed = index
             // Правила отображения и сохранённые ключи остаются прежними.
             // Разрыв слова мог помешать скрыть тип в другой версии выписки.
             if cells[2].filter({ !$0.isWhitespace }) == compactPurchase {
