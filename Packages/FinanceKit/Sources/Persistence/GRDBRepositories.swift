@@ -556,12 +556,20 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
     /// При свёртке одинаковых строк разделяем холды, проведения и основания
     /// назначения. Иначе автоматическая строка может скрыть личный ответ.
     /// Проверку снимка категории и прежних ключей оставляем общей проекции истории.
-    public func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory {
+    public func merchantHistory(
+        for keys: Set<String>, excludingHolds: Set<FinanceTransaction.ID>
+    ) async throws -> MerchantHistory {
         guard !keys.isEmpty else { return MerchantHistory() }
-        return try await database.writer.read { db in try Self.merchantHistory(for: keys, in: db) }
+        return try await database.writer.read { db in
+            try Self.merchantHistory(for: keys, excludingHolds: excludingHolds, in: db)
+        }
     }
 
-    fileprivate static func merchantHistory(for keys: Set<String>, in db: Database) throws -> MerchantHistory {
+    /// Холды различаем по ID до исключения. Идентичный ответ на другом счёте
+    /// должен по-прежнему ограничивать перенос. Проведения сворачиваем как раньше.
+    fileprivate static func merchantHistory(
+        for keys: Set<String>, excludingHolds: Set<FinanceTransaction.ID>, in db: Database
+    ) throws -> MerchantHistory {
         let rows = try Row.fetchCursor(db, sql: """
             SELECT t.*, c.kind AS categoryKind FROM transactions t
             JOIN categories c ON c.id = t.categoryID
@@ -569,11 +577,12 @@ public struct GRDBCategoryRuleRepository: CategoryRuleRepository {
               AND (t.isPending = 0 OR t.categoryLocked = 1 OR t.categoryEvidence IS NOT NULL)
               AND t.kind != 'transfer' AND t.transferPairID IS NULL AND t.amountMinor != 0
             GROUP BY t.merchantRaw, t.amountMinor < 0, t.mcc, t.categoryID,
-                     t.isPending, t.categoryLocked, t.categoryEvidence
+                     t.isPending, t.categoryLocked, t.categoryEvidence, CASE WHEN t.isPending THEN t.id END
             """)
         var history = MerchantHistory()
         while let row = try rows.next() {
             let item = try TransactionRecord(row: row).domain
+            if item.isPending, excludingHolds.contains(item.id) { continue }
             let kind = FinanceCategory.Kind(rawValue: row["categoryKind"]) ?? .expense
             let side = MerchantHistory.side(of: item, categoryKind: kind)
             history.record(item, key: RuleMerchantKey(item), side: side, matching: keys)
@@ -641,7 +650,9 @@ public struct GRDBImportRepository: ImportRepository {
         let categoryIDs = Set(transactionRecords.compactMap(\.categoryID))
         try await writeImport { db in
             if let snapshot {
-                guard let batch else { throw ImportCommitError.stalePreview }
+                guard let batch, snapshot.supersededHoldIDs == Set(supersededHolds) else {
+                    throw ImportCommitError.stalePreview
+                }
                 try Self.validate(snapshot, batch: batch, accounts: accounts, transactions: transactions, in: db)
                 if let window = snapshot.holdWindow {
                     guard window.ready, !batch.createdAccount,
@@ -668,13 +679,25 @@ public struct GRDBImportRepository: ImportRepository {
             }
             // Наблюдение за справочником не видит решения на другом счёте.
             // Проверяем правила и историю в той же транзакции до первой записи.
-            if let check = snapshot?.categoryCheck {
-                let rules = try GRDBCategoryRuleRepository.rules(in: db)
+            if let snapshot, snapshot.categoryCheck != nil || !snapshot.previewSelections.isEmpty {
                 let catalog = try GRDBCategoryRepository.request.fetchAll(db).map(\.domain)
-                let valid = try check(transactions, rules, catalog) { keys in
-                    try GRDBCategoryRuleRepository.merchantHistory(for: keys, in: db)
+                // Уведомление о скрытии может запоздать, даже когда все строки
+                // закреплены вручную и автоматический подбор не запускался.
+                if !snapshot.previewSelections.isEmpty {
+                    let visible = Set(FinanceCategory.visible(catalog).map(\.id))
+                    guard snapshot.previewSelections.values.allSatisfy(visible.contains) else {
+                        throw ImportCommitError.categoriesChanged
+                    }
                 }
-                guard valid else { throw ImportCommitError.categoriesChanged }
+                if let check = snapshot.categoryCheck {
+                    let rules = try GRDBCategoryRuleRepository.rules(in: db)
+                    let valid = try check(transactions, rules, catalog) { keys in
+                        try GRDBCategoryRuleRepository.merchantHistory(
+                            for: keys, excludingHolds: snapshot.supersededHoldIDs, in: db
+                        )
+                    }
+                    guard valid else { throw ImportCommitError.categoriesChanged }
+                }
             }
             // Существующий счёт, которому выписка меняет остаток, обновляем точечно
             // после вставки партии: владелец остатка ссылается на неё внешним ключом.

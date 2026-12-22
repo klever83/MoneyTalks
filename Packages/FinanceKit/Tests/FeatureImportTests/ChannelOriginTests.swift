@@ -10,9 +10,19 @@ extension ImportModelTests {
     @Test("Слитный заголовок известного канала запрещает обучение до появления второй выписки и после",
           arguments: [false, true], [false, true])
     func postingFirstChannel(postedFirst: Bool, reverseRows: Bool) async throws {
+        try await checkPostingChannel(postedFirst: postedFirst, reverseRows: reverseRows, suffix: "")
+    }
+
+    @Test("Место после номера не делает слитный заголовок канала продавцом в обоих порядках файлов",
+          arguments: [false, true], [" BLR MINSK", " KAZ ALMATY", " GEO TBILISI"])
+    func channelWithPlaceAfterNumber(postedFirst: Bool, place: String) async throws {
+        try await checkPostingChannel(postedFirst: postedFirst, reverseRows: true, suffix: place)
+    }
+
+    private func checkPostingChannel(postedFirst: Bool, reverseRows: Bool, suffix place: String) async throws {
         let amount = Money(minorUnits: -700, currency: .byn)
         let payments = ["123", "456"].map { suffix in
-            ParsedRow(bookedAt: Self.day, amount: amount, description: "Оплатакартой INTERNET " + suffix)
+            ParsedRow(bookedAt: Self.day, amount: amount, description: "Оплатакартой INTERNET " + suffix + place)
         }
         var pending = payments.map { row in
             var hold = row
@@ -48,6 +58,45 @@ extension ImportModelTests {
         #expect(result.allSatisfy { AlwaysRule.make(for: $0, categoryID: gifts, existing: []) == nil })
         #expect(QuickReview.channelGroups(result).first?.transactions.count == 2)
         if postedFirst { #expect(result == saved) }
+    }
+
+    @Test("Номер и служебная фраза без продавца не образуют правило или общую группу",
+          arguments: ["Оплатакартой", "BANKCARDPAYMENT", "CARD PAYMENT", "PaymentByBankCard",
+                      "ОплатаПоБанковскойКарте", "BANK CARDPAYMENT"])
+    func paymentHeaderAlone(_ header: String) throws {
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        let card = Account.ID()
+        for suffix in ["", " BLR MINSK", " KAZ ALMATY"] {
+            let items = ["123", "456"].map { number in
+                FinanceTransaction(accountID: card, bookedAt: Self.day, amount: Money(minorUnits: -700, currency: .byn),
+                                   merchantRaw: header + " " + number + suffix, source: .imported)
+            }
+            let key = MerchantNormalizer.key(items[0].merchantRaw)
+            let old = CategoryRule(conditions: [.merchantKey(key)], categoryID: gifts, origin: .user)
+            for item in items {
+                #expect(AlwaysRule.merchantKey(for: item) == nil)
+                #expect(AlwaysRule.make(for: item, categoryID: gifts, existing: []) == nil)
+                #expect(RuleCategorizer(rules: [old]).suggest(for: item) == nil)
+            }
+            let groups = UncategorizedReview.groups(items, rules: [old])
+            #expect(groups.allSatisfy { !$0.canCreateRule && $0.transactions.count == 1 })
+        }
+    }
+
+    @Test("Служебное начало не усиливает общее слово, но сохраняет имя продавца",
+          arguments: ["Оплатакартой", "BANKCARDPAYMENT", "CARD PAYMENT"])
+    func headerWithoutDistinctName(_ header: String) {
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        for name in ["SHOP", "Терминал", "LU", "LUNA", "LUNA BANK"] {
+            let item = FinanceTransaction(accountID: Account.ID(), bookedAt: Self.day,
+                                          amount: Money(minorUnits: -700, currency: .byn),
+                                          merchantRaw: header + " " + name + " 123 KAZ ALMATY", source: .imported)
+            let allowed = name.hasPrefix("LUNA")
+            let rule = CategoryRule(conditions: [.merchantKey(MerchantNormalizer.key(item.merchantRaw))],
+                                    categoryID: gifts, origin: .user)
+            #expect((AlwaysRule.merchantKey(for: item) != nil) == allowed, "\(name)")
+            if !allowed { #expect(RuleCategorizer(rules: [rule]).suggest(for: item) == nil) }
+        }
     }
 
     @Test("Скрытый в проведении канал не обучается без ответа, после правки и восстановления",

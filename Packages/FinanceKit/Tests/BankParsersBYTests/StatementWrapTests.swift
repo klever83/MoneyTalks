@@ -712,7 +712,39 @@ struct StatementWrapTests {
         #expect(ambiguous.statement.warnings.contains { $0.message.contains("Отложены") })
         active.removeLast()
         existing.remove(try #require(another.fingerprint))
-        if !delayed {
+        if delayed {
+            let row = incoming.rows[2]
+            let extra = ParsedRow(bookedAt: row.bookedAt.addingTimeInterval(60), amount: row.amount,
+                                  originalAmount: euro, description: hold.merchantRaw, isPending: row.isPending)
+            active[0].note = "Только для точной пары"
+            active[0].categoryID = FinanceCategory.systemID(for: "gifts")
+            active[0].categoryLocked = true
+            var weak = extra
+            weak.description = hold.merchantRaw.replacingOccurrences(of: " ", with: "")
+            for candidate in [extra, weak] {
+                for extraFirst in [false, true] {
+                    for partial in [false, true] {
+                        var nearby = incoming
+                        if extraFirst { nearby.rows.insert(candidate, at: 0) } else { nearby.rows.append(candidate) }
+                        if partial { nearby.warnings.append(ParseWarning(line: 9, reason: .unreadableAmount)) }
+                        let next = plan(nearby)
+                        #expect(next.transactionsToSave.isEmpty)
+                        #expect(next.supersededHolds.isEmpty && next.links.isEmpty)
+                        #expect(next.statement.warnings.contains { $0.message.contains("Отложены") })
+                    }
+                }
+            }
+            // Та же сумма в валюте счёта при другой исходной сумме не создаёт спор.
+            var independent = incoming
+            var other = extra
+            other.originalAmount = Money(minorUnits: -1200, currency: euro.currency)
+            independent.rows.append(other)
+            let checked = plan(independent)
+            #expect(checked.statement.warnings.isEmpty)
+            let separate = try #require(checked.newTransactions.first { $0.bookedAt == other.bookedAt })
+            #expect(separate.note.isEmpty && !separate.hasUserCategoryDecision)
+            #expect(checked.replacedHolds.count == (reverse ? 0 : 1))
+        } else {
             var nearby = incoming
             let row = incoming.rows[2]
             nearby.rows.append(ParsedRow(
