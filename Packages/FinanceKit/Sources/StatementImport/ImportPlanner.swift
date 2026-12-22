@@ -186,7 +186,8 @@ public enum ImportPlanner {
     ///   - recentTransactions: сохранённые операции всех счетов за период выписки с запасом
     ///     в два окна поиска переводов с каждой стороны. Первое охватывает встречные
     ///     операции, второе — их конкурентов. Снимок сохраняет кандидатов до разметки.
-    ///   - accountTransactions: действующие операции счёта за период с запасом `HoldMatcher.window`.
+    ///   - accountTransactions: история счёта за период с запасом `HoldMatcher.window`.
+    ///     Удалённые строки нужны только для сверки исходной разметки листов.
     ///     Для сверки переноса между страницами выборка может также содержать снятые импортом
     ///     холды. При полном повторе состав выписки подтверждают только действующие операции.
     ///     На совпавшее проведение до поиска пар переносятся заметка, закреплённая
@@ -558,8 +559,11 @@ public enum ImportPlanner {
         for transaction in transactions where transaction.accountID == account.id {
             try checkCancellation?()
             if !bank.usesPostingDatesForBalance, !period.contains(transaction.bookedAt) { continue }
-            if transaction.deletedAt != nil, transaction.isPending, transaction.supersededByBatchID != nil { continue }
-            guard transaction.deletedAt == nil, !transaction.isPending, transaction.source == .imported,
+            // Для сверки переноса в выборку входят и удалённые записи других
+            // партий. Остаток сверяем только с действующей историей счёта.
+            // Отсутствие нужной строки выявят количество и проверка ключей ниже.
+            if transaction.deletedAt != nil { continue }
+            guard !transaction.isPending, transaction.source == .imported,
                   let fingerprint = transaction.fingerprint, saved.updateValue(transaction, forKey: fingerprint) == nil
             else { return nil }
         }

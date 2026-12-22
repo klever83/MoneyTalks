@@ -48,14 +48,19 @@ public enum HoldMatcher {
         MerchantNormalizer.channelKeys.contains(key ?? MerchantNormalizer.key(name))
     }
 
+    /// То же окно используем при проверке риска повтора без исходной суммы.
+    static func withinWindow(hold: Date, posted: Date) -> Bool {
+        let offset = posted.timeIntervalSince(hold)
+        return offset >= -86_400 && offset <= window
+    }
+
     /// Эти признаки достаточны, чтобы отложить возможный дубль.
     /// Для замены холда дополнительно нужен положительный результат `matches`.
     static func sameDetails(hold: FinanceTransaction, posted: FinanceTransaction) -> Bool {
         guard hold.accountID == posted.accountID,
               hold.amount.isNegative == posted.amount.isNegative
         else { return false }
-        let offset = posted.bookedAt.timeIntervalSince(hold.bookedAt)
-        guard offset >= -86_400, offset <= window else { return false }
+        guard withinWindow(hold: hold.bookedAt, posted: posted.bookedAt) else { return false }
         guard hold.amount.currency == posted.amount.currency else { return false }
         if let a = hold.originalAmount, let b = posted.originalAmount {
             guard a == b else { return false }

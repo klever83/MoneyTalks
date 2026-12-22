@@ -85,17 +85,56 @@ public enum ImportDeduplicator {
         accountHistory: [FinanceTransaction]? = nil, initial: [String]? = nil,
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> Match {
-        let keys = try initial ?? fingerprints(for: rows, accountID: accountID, checkCancellation: checkCancellation)
+        var keys = try initial ?? fingerprints(for: rows, accountID: accountID, checkCancellation: checkCancellation)
+        // Выделяем точные совпадения до поиска старых переносов. При перестановке
+        // одинаковых покупок номер 0 может оказаться у строки с другим MCC.
+        // В этом случае прямой повтор может занимать второе место в документе.
+        if !existing.isEmpty, !keys.allSatisfy(existing.contains),
+           let accountHistory, rows.contains(where: { $0.pageDetail != nil }) {
+            keys = try alignRepeats(
+                rows, keys: keys, accountID: accountID,
+                history: PageExchange.History(accountHistory, accountID: accountID, existing: existing),
+                checkCancellation: checkCancellation
+            )
+        }
         var result = Match()
-        let matched = try matchingFingerprints(
-            rows, accountID: accountID, existing: existing, incomplete: incomplete,
+        let comparison = try ReflowedStatement.comparison(
+            rows, accountID: accountID, existing: existing, initial: keys,
+            history: accountHistory, uncertain: &result.uncertain, checkCancellation: checkCancellation
+        )
+        var matched = try matchingFingerprints(
+            comparison, accountID: accountID, existing: existing, incomplete: incomplete,
             accountHistory: accountHistory, initial: keys, result: &result, checkCancellation: checkCancellation
         )
         if !result.uncertain.isEmpty {
             for group in try repeatGroups(
                 containing: result.uncertain, in: rows, accountID: accountID, checkCancellation: checkCancellation
             ) {
-                result.uncertain.formUnion(group)
+                // Номер повтора не учитывает MCC. При неполном названии
+                // отделяем только заведомо другие покупки той же группы.
+                // Стыки с заменой ключа и неизвестные коды остаются целиком
+                // на проверке, как и прежде.
+                let seeds = group.filter(result.uncertain.contains)
+                guard group.count > 1, seeds.allSatisfy({ rows[$0].unassignedPageTail != nil }),
+                      group.allSatisfy({ i in
+                          let row = rows[i]
+                          return row.pageDetail != nil && row.mcc != nil && matched[i] == keys[i]
+                              && (row.previousPageDescription == nil || row.previousPageDescription == row.description)
+                              && (row.previousPageDate == nil || row.previousPageDate == row.bookedAt)
+                      }) else {
+                    result.uncertain.formUnion(group)
+                    continue
+                }
+                let codes = Set(seeds.map { rows[$0].mcc })
+                let free = group.filter { !existing.contains(matched[$0]) }.sorted()
+                let deferred = free.filter { codes.contains(rows[$0].mcc) }
+                result.uncertain.formUnion(deferred)
+                // Записываемые покупки идут первыми среди свободных номеров.
+                // Иначе отсрочка оставит пропуск перед новым отпечатком.
+                guard !deferred.isEmpty, deferred.count < free.count else { continue }
+                let independent = free.filter { !result.uncertain.contains($0) }
+                let slots = free.map { matched[$0] }
+                for (i, key) in zip(independent + deferred, slots) { matched[i] = key }
             }
         }
         for (index, fingerprint) in matched.enumerated() {
@@ -164,24 +203,25 @@ public enum ImportDeduplicator {
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [String] {
         let live = history.saved
-        guard !live.isEmpty else { return keys }
+        guard !live.isEmpty || !history.deleted.isEmpty else { return keys }
         let groups = try Dictionary(grouping: rows.indices) { index in
             try checkCancellation?()
             return fingerprint(for: rows[index], accountID: accountID, occurrence: 0)
         }
         var result = keys
         for indices in groups.values where indices.count > 1 {
-            guard indices.contains(where: { rows[$0].previousPageDescription != nil }) else { continue }
+            guard indices.contains(where: { rows[$0].previousPageDescription != nil || rows[$0].pageDetail != nil })
+            else { continue }
             var available = Set(indices)
             var remaining = Set(indices)
             for slot in indices {
                 try checkCancellation?()
-                guard let item = live[keys[slot]] else { continue }
+                guard let item = live[keys[slot]] ?? history.deleted[keys[slot]] else { continue }
                 // MCC в проведении может появиться позже. Если холд и
                 // его замена в этой партии однозначны, для сверки можно
                 // взять код холда. Само проведение и его MCC не меняются.
                 var code = item.mcc
-                if code == nil, !item.isPending, let batch = item.importBatchID,
+                if code == nil, item.deletedAt == nil, !item.isPending, let batch = item.importBatchID,
                    let holds = history.archived[batch],
                    indices.filter({ live[keys[$0]]?.importBatchID == batch }).count == 1 {
                     // В одной партии могут быть и другие проведения.
@@ -203,8 +243,20 @@ public enum ImportDeduplicator {
                     return (row.mcc == nil || code == nil || row.mcc == code) && row.amount == item.amount &&
                         (row.originalAmount == nil || item.originalAmount == nil || row.originalAmount == item.originalAmount)
                 }
-                if matches.count > 1 { matches = matches.filter { rows[$0].mcc == code } }
-                guard matches.count == 1, let winner = matches.first else { continue }
+                // Две одинаковые подходящие покупки не дают права отдать номер
+                // третьей с иным MCC. Из равнозначных выбираем первую прямую
+                // строку, оставляя следующие номера восстановленным описаниям.
+                if matches.count > 1 {
+                    let exact = matches.filter { rows[$0].mcc == code }
+                    if !exact.isEmpty { matches = exact }
+                    let original = matches.filter { rows[$0].originalAmount == item.originalAmount }
+                    if !original.isEmpty { matches = original }
+                    let direct = matches.filter { rows[$0].previousPageDescription == nil }
+                    if !direct.isEmpty { matches = direct }
+                }
+                guard let winner = matches.min(), matches.allSatisfy({
+                    rows[$0].mcc == rows[winner].mcc && rows[$0].originalAmount == rows[winner].originalAmount
+                }) else { continue }
                 result[winner] = keys[slot]
                 remaining.remove(winner)
                 available.remove(slot)
@@ -236,6 +288,10 @@ public enum ImportDeduplicator {
         let current = try ordered(rows, keys: initial)
         let previousRows = rows.map(previousRow)
         var previous = try fingerprints(for: previousRows, accountID: accountID, checkCancellation: checkCancellation)
+        if rows.contains(where: ReflowedStatement.hasReconstructedBoundary) {
+            // Реальный новый платёж мог занять старый номер при смене порядка.
+            previous = try ordered(previousRows, keys: previous)
+        }
         var selected = rows
         var paired: Set<Int> = []
         var changedStatus: Set<Int> = []
@@ -262,21 +318,32 @@ public enum ImportDeduplicator {
         let exchanged = exchange.previous
         let ambiguousExchange = exchange.uncertain
         result.uncertain.formUnion(ambiguousExchange)
+        let currentIndex = Dictionary(zip(current, rows.indices), uniquingKeysWith: { first, _ in first })
         if incomplete {
             // Без соседней строки прежний отпечаток может относиться и к списанию,
             // и к холду. Не записываем спорную строку до проверки полной выписки.
             for index in rows.indices where previous[index] != current[index] {
                 let key = previous[index]
                 let alternate = rows[index].isPending ? String(key.dropFirst()) : "p" + key
-                if existing.contains(key) || existing.contains(alternate) || exchanged[index] != nil {
+                if existing.contains(alternate) || exchanged[index] != nil {
                     result.uncertain.insert(index)
+                    continue
                 }
+                guard existing.contains(key) else { continue }
+                // Если поменялся только номер короткого названия, чужой
+                // прямой повтор не подтверждает ещё один платёж. Свободный
+                // ключ полной строки проверен отдельно при сверке фрагмента.
+                if rows[index].pageDetail != nil,
+                   rows[index].description == previousRows[index].description,
+                   rows[index].bookedAt == previousRows[index].bookedAt,
+                   let other = currentIndex[key], let item = history.saved[key] ?? history.deleted[key],
+                   compatible(rows[other], item) { continue }
+                result.uncertain.insert(index)
             }
         }
         // Удалённая строка защищает от дублей, но не должна подменять
         // описание при поиске действующего холда.
         let saved = accountHistory == nil ? nil : history.saved
-        let currentIndex = Dictionary(zip(current, rows.indices), uniquingKeysWith: { first, _ in first })
         // Новая выписка может быть полной, хотя прежний парсер пропустил
         // соседнюю строку с разбитой суммой. Одного старого описания мало
         // для подтверждения дубля. В плане откладываем спорную строку,

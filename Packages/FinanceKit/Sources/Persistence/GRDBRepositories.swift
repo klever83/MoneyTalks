@@ -398,6 +398,11 @@ public struct GRDBTransactionRepository: TransactionRepository {
         if query.includeSupersededHolds {
             visible = visible || (Column("supersededByBatchID") != nil && Column("isPending") == true)
         }
+        if query.includeDeletedForPageComparison {
+            visible = visible || (Column("importBatchID") != nil && Column("fingerprint") != nil
+                && Column("source") == FinanceTransaction.Source.imported.rawValue
+                && Column("supersededByBatchID") == nil)
+        }
         var request = TransactionRecord.filter(visible)
         if let accountID = query.accountID {
             request = request.filter(Column("accountID") == accountID.rawValue)

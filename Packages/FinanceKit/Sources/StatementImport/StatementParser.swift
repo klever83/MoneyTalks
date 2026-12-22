@@ -96,6 +96,35 @@ public struct ParsedRow: Hashable, Sendable {
     /// Банк ещё не провёл операцию (холд): сумма при проведении может измениться.
     public var isPending: Bool
 
+    /// Часть описания из переносимой колонки. Остальные колонки (например,
+    /// «Оплата» у Беларусбанка) не могли переехать в соседнюю строку.
+    /// При смене вёрстки проверяем прежний стык по обеим сохранённым операциям.
+    /// nil у форматов без такого переноса. На сам отпечаток поле не влияет.
+    package var pageDetail: String?
+    /// Возможное продолжение на следующем листе. Оно не входит в описание
+    /// и отпечаток. Совпадение с его участием может лишь отложить запись.
+    package var unassignedPageTail: String?
+    /// У БНБ строки над датой без шапки могут уже входить в следующую
+    /// покупку. Помечаем оба конца стыка для проверки только этой пары.
+    /// На листе с одной операцией возможны оба стыка.
+    package var nextPagePrefix: String?
+    package var leadingPagePrefix: String?
+    /// Префикс старого описания, если колонка пуста или её значение скрыто при показе.
+    /// Пустая строка означает, что при переносе оставалась только сама деталь.
+    package var pageDetailPrefix: String?
+    /// Тип, который прежний парсер мог скрыть при наличии описания.
+    /// При переносе внутри слова распознавание типа зависело от пробелов.
+    package var pageOptionalPrefix: String?
+    /// В Альфе маркер карточной операции определяет, считать ли первые
+    /// восемь цифр датой. На границе листа возможны оба варианта.
+    package enum PageCard: Hashable, Sendable {
+        /// До переноса дата могла оставаться частью текста.
+        case original(text: String, postedAt: Date)
+        /// Маркер удалось прочитать только с нераспределённым окончанием.
+        case completed(note: String, bookedAt: Date)
+    }
+    package var pageCard: PageCard?
+
     /// Только для чтения старых отпечатков при переносе между соседними страницами.
     /// При новом импорте сохраняется исключительно актуальное описание.
     package var previousPageDescription: String?
@@ -128,6 +157,33 @@ public struct ParsedRow: Hashable, Sendable {
 }
 
 public struct ParsedStatement: Sendable {
+    /// После проведения один из прежних отпечатков хранится только у архивного холда.
+    /// При новом разбиении на страницы стык на том же месте уже не обязателен.
+    package var needsHoldHistory: Bool {
+        rows.contains { $0.previousPageDescription != nil || $0.pageDetail != nil }
+    }
+
+    /// Неоднозначный маркер карты может указывать на дату за пределами периода
+    /// и окна холдов. Включаем в выборку и эту дату без дополнительного запаса.
+    /// На сроки сопоставления холдов и переводов это не влияет.
+    package func historyInterval(first: Date, last: Date) -> DateInterval {
+        var start = min(first, period?.start ?? first).addingTimeInterval(-HoldMatcher.window)
+        var end = max(last, period?.end ?? last).addingTimeInterval(HoldMatcher.window + 1)
+        func include(_ date: Date) {
+            start = min(start, date)
+            // Правая граница выборки по счёту не включается.
+            end = max(end, date.addingTimeInterval(1))
+        }
+        for row in rows {
+            if let date = row.previousPageDate { include(date) }
+            switch row.pageCard {
+            case .original(_, let date), .completed(_, let date): include(date)
+            case nil: break
+            }
+        }
+        return DateInterval(start: start, end: end)
+    }
+
     /// Учитываем только одну явно указанную валюту счёта. Валюта исходной покупки может отличаться.
     package func accountKey(for bank: BankInfo) -> ImportAccountKey? {
         guard bank.hasOverlappingFormats, let source = accountHint.source,

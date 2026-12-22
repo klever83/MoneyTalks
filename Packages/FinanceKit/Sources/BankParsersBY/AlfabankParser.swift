@@ -93,6 +93,19 @@ public struct AlfabankParser: StatementParser {
             }
             let original = try StatementAmount.money(cells[3], originalFor: accountCurrency)
             rows.append(ParsedRow(bookedAt: bookedAt, amount: amount, originalAmount: original, description: note))
+            rows[rows.count - 1].pageDetail = note
+            rows[rows.count - 1].unassignedPageTail = table.unassignedTails[index]
+            if note != cells[1] {
+                rows[rows.count - 1].pageCard = .original(text: cells[1], postedAt: postedAt)
+            } else if cells[1].first?.isNumber == true {
+                // Перенос мог разделить и само слово маркера. Одна строка
+                // с нового листа иногда уже вошла в ячейку, несколько строк
+                // остаются отдельно. Дату проверяем только для предупреждения.
+                let full = [cells[1], table.unassignedTails[index]].compactMap { $0 }.joined(separator: " ")
+                if let card = Self.cardDetails(full, postedAt: postedAt, checkingBreak: true), card.note != full {
+                    rows[rows.count - 1].pageCard = .completed(note: card.note, bookedAt: card.date)
+                }
+            }
             // Маркер «возврат покупки» мог быть разделён страницами. Старое описание
             // могло распознаться с другой датой, поэтому разбираем обе версии независимо.
             if let previous = table.previousCells[index], let last = rows.indices.last,
@@ -128,13 +141,28 @@ public struct AlfabankParser: StatementParser {
         )
     }
 
-    private static func cardDetails(_ text: String, postedAt: Date) -> (date: Date, note: String)? {
+    private static let cardMarkers = [
+        "покупка товара", "получение услуг", "выдача наличных", "снятие наличных", "возврат покупки",
+    ]
+    private static let marker = #"\b(?:"# + cardMarkers.joined(separator: "|") + #")\b"#
+
+    /// Между словами сохраняем разделитель и обе внешние границы маркера.
+    /// Пробелы внутри слов допустимы только при проверке прежнего описания.
+    private static let wrappedMarker = #"\b(?:"# + cardMarkers.map { phrase in
+        phrase.split(separator: " ").map { word in
+            word.map(String.init).joined(separator: #"\s*"#)
+        }.joined(separator: #"\s+"#)
+    }.joined(separator: "|") + #")\b"#
+
+    private static func cardDetails(
+        _ text: String, postedAt: Date, checkingBreak: Bool = false
+    ) -> (date: Date, note: String)? {
         var note = text
         var bookedAt = postedAt
         // Карточная операция: «20261104 MINSK Покупка товара / …», дата совершения в начале.
         // В пределах 60 дней год может отличаться максимум на один. Иначе это просто номер.
         if let match = note.firstMatch(of: /^(\d{4})(\d{2})(\d{2})\s/),
-           note.lowercased().contains(/\b(?:покупка товара|получение услуг|выдача наличных|снятие наличных|возврат покупки)\b/),
+           note.lowercased().range(of: checkingBreak ? wrappedMarker : marker, options: .regularExpression) != nil,
            let year = Int(match.1), abs(year - BYDate.calendar.component(.year, from: postedAt)) <= 1 {
             if let date = BYDate.date(year: match.1, month: match.2, day: match.3) {
                 if abs(date.timeIntervalSince(postedAt)) < 60 * 86_400 {
