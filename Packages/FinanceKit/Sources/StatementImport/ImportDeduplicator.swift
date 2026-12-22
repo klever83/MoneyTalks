@@ -85,7 +85,18 @@ public enum ImportDeduplicator {
         accountHistory: [FinanceTransaction]? = nil, initial: [String]? = nil,
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> Match {
-        let keys = try initial ?? fingerprints(for: rows, accountID: accountID, checkCancellation: checkCancellation)
+        var keys = try initial ?? fingerprints(for: rows, accountID: accountID, checkCancellation: checkCancellation)
+        // Выделяем точные совпадения до поиска старых переносов. При перестановке
+        // одинаковых покупок номер 0 может оказаться у строки с другим MCC.
+        // В этом случае прямой повтор может занимать второе место в документе.
+        if !existing.isEmpty, !keys.allSatisfy(existing.contains),
+           let accountHistory, rows.contains(where: { $0.pageDetail != nil }) {
+            keys = try alignRepeats(
+                rows, keys: keys, accountID: accountID,
+                history: PageExchange.History(accountHistory, accountID: accountID, existing: existing),
+                checkCancellation: checkCancellation
+            )
+        }
         var result = Match()
         let comparison = try ReflowedStatement.comparison(
             rows, accountID: accountID, existing: existing, initial: keys,
@@ -175,7 +186,8 @@ public enum ImportDeduplicator {
         }
         var result = keys
         for indices in groups.values where indices.count > 1 {
-            guard indices.contains(where: { rows[$0].previousPageDescription != nil }) else { continue }
+            guard indices.contains(where: { rows[$0].previousPageDescription != nil || rows[$0].pageDetail != nil })
+            else { continue }
             var available = Set(indices)
             var remaining = Set(indices)
             for slot in indices {
