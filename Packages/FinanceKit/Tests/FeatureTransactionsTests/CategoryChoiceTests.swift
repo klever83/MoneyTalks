@@ -36,8 +36,10 @@ extension TransactionsViewModelTests {
         let period = DateInterval(start: credit.bookedAt.addingTimeInterval(-60), duration: 120)
         let analytics = GRDBAnalyticsRepository(database: database)
         var summaries = analytics.observeSummaries([period], convertingTo: nil).makeAsyncIterator()
-        let total = try #require(try await summaries.next()?.first).incomeExpense(in: .byn)
-        #expect(total.income.isZero && total.expense == credit.amount)
+        let summary = try #require(try await summaries.next()?.first)
+        try #require(!summary.isIncomplete)
+        let total = try #require(summary.incomeExpense(in: .byn))
+        #expect(total.income.isZero && total.expense == credit.amount && total.balance == saved.amount)
         #expect(try await rules.rules().isEmpty)
     }
 
@@ -568,8 +570,11 @@ extension TransactionsViewModelTests {
         let analytics = GRDBAnalyticsRepository(database: database)
         var summaries = analytics.observeSummaries([interval], convertingTo: nil).makeAsyncIterator()
         let summary = try #require(try await summaries.next()?.first)
-        #expect(summary.incomeExpense(in: .byn).income.isZero)
-        #expect(summary.expenses(in: .byn).first { $0.categoryID == gifts }?.amount == credit.amount.negated)
+        try #require(!summary.isIncomplete)
+        let total = try #require(summary.incomeExpense(in: .byn))
+        let expenses = try #require(summary.expenses(in: .byn))
+        #expect(total.income.isZero && total.expense == saved.amount.negated && total.balance == saved.amount)
+        #expect(expenses.first { $0.categoryID == gifts }?.amount == credit.amount.negated)
 
         // Можно вернуться к доходу или снять категорию без смены знака.
         for id in [salary, nil] {

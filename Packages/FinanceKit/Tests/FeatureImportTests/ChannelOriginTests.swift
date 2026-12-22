@@ -7,6 +7,49 @@ import StatementImport
 import Testing
 
 extension ImportModelTests {
+    @Test("Слитный заголовок известного канала запрещает обучение до появления второй выписки и после",
+          arguments: [false, true], [false, true])
+    func postingFirstChannel(postedFirst: Bool, reverseRows: Bool) async throws {
+        let amount = Money(minorUnits: -700, currency: .byn)
+        let payments = ["123", "456"].map { suffix in
+            ParsedRow(bookedAt: Self.day, amount: amount, description: "Оплатакартой INTERNET " + suffix)
+        }
+        var pending = payments.map { row in
+            var hold = row
+            hold.description = row.description.replacingOccurrences(of: "Оплатакартой", with: "Оплата картой")
+            hold.isPending = true
+            return hold
+        }
+        if reverseRows { pending.reverse() }
+        let first = makeModel(FakeParser(rows: postedFirst ? payments : pending))
+        let second = makeModel(FakeParser(rows: postedFirst ? pending : payments))
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        let old = CategoryRule(conditions: [.merchantKey("оплатакартой internet")], categoryID: gifts, origin: .user)
+        try await GRDBCategoryRuleRepository(database: database).save(old)
+        await first.open(try file("первая.csv", "Первая"))
+        await first.confirm()
+        try #require(first.phase == .done(imported: 2))
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.allSatisfy { $0.categoryID == nil && AlwaysRule.merchantKey(for: $0) == nil })
+        let observing = Task { await second.observeAccounts() }
+        defer { observing.cancel() }
+        try await waitUntil { second.accounts.count == 1 }
+        await second.open(try file("вторая.csv", "Вторая"))
+        let plan = try #require(second.plan)
+        if postedFirst {
+            #expect(plan.duplicates == 2 && !plan.hasChanges)
+        } else {
+            #expect(plan.replacedHolds.count == 2)
+            await second.confirm()
+            try #require(second.phase == .done(imported: 2))
+        }
+        let result = try await transactions.transactions(TransactionQuery())
+        #expect(result.count == 2 && result.allSatisfy { !$0.isPending && $0.categoryID == nil })
+        #expect(result.allSatisfy { AlwaysRule.make(for: $0, categoryID: gifts, existing: []) == nil })
+        #expect(QuickReview.channelGroups(result).first?.transactions.count == 2)
+        if postedFirst { #expect(result == saved) }
+    }
+
     @Test("Скрытый в проведении канал не обучается без ответа, после правки и восстановления",
           arguments: [false, true], [false, true])
     func preservedChannel(automatic: Bool, reverse: Bool) async throws {
@@ -94,10 +137,12 @@ extension ImportModelTests {
         try await catalog.save(custom)
         var row = FinanceTransaction(accountID: own.id, bookedAt: Self.day, amount: Money(minorUnits: -700, currency: .byn),
                                      merchantRaw: "Оплатакартой INTERNET 123", source: .imported)
-        var hold = row
-        hold.isPending = true
-        hold.merchantRaw = "Оплата картой INTERNET 123"
-        row.retainChannel(from: hold)
+        // Ранее загруженное проведение уже содержит признак исходного канала,
+        // хотя новая версия узнаёт его и по слитному описанию без подсказки.
+        var record = TransactionRecord(row)
+        record.categoryEvidence = #"{"holdChannel":{"key":"internet"}}"#
+        row = record.domain
+        try #require(row.holdChannel != nil)
         try await transactions.save([row])
         let query = TransactionQuery(accountID: own.id)
         func current() async throws -> FinanceTransaction {
