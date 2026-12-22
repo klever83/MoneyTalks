@@ -28,7 +28,8 @@ public final class AppDatabase: Sendable {
         return try await writer.write(updates)
     }
 
-    /// После миграций исправляет старые связи переводов в отдельной транзакции.
+    /// После миграций исправляет старые связи переводов и удаляет непригодные
+    /// подсказки счёта в одной транзакции. История импорта остаётся доступной.
     /// Если удаление зависимой стороны выводит остаток за допустимые пределы,
     /// исправление откатывается, а открытие завершается ошибкой `MoneyError.outOfRange`.
     public init(_ writer: any DatabaseWriter) throws {
@@ -38,6 +39,7 @@ public final class AppDatabase: Sendable {
         try writer.write { db in
             guard try !migrator.hasBeenSuperseded(db) else { return }
             try repairBrokenTransferPairs(in: db)
+            try discardInvalidImportAccountHints(in: db)
         }
     }
 
