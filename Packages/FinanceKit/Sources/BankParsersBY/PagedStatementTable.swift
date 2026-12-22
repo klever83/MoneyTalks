@@ -13,6 +13,9 @@ struct PagedStatementTable {
     private var pageEndingAtBottom: (index: Int, number: PrintedNumber?)?
     /// Для сверки со старым импортом восстанавливаем обе ячейки на границе листов.
     private(set) var previousCells: [Int: (boundaries: [Int], text: String, values: [String])] = [:]
+    /// Текст из одной колонки над датой, который нельзя уверенно присоединить
+    /// к последней строке прошлого листа. Нужен только для предупреждения о повторе.
+    private(set) var unassignedTails: [Int: String] = [:]
     /// Нераспределённая часть суммы могла изменить обе соседние строки.
     /// Пропускаем их до получения выписки с цельными суммами.
     private(set) var uncertainAmountRows = Set<Int>()
@@ -79,7 +82,8 @@ struct PagedStatementTable {
     ) {
         if let line = prefix.first {
             let column = descriptionColumn
-            let fragment = TableExtractor.cells(of: line, boundaries: boundaries)
+            let before = prefix.map { TableExtractor.cells(of: $0, boundaries: boundaries) }
+            let fragment = before[0]
             let frame = line.frame
             // Для повторного импорта важен и неоднозначный фрагмент. Раньше
             // TableExtractor относил все ячейки перед датой к первой операции.
@@ -87,7 +91,6 @@ struct PagedStatementTable {
             // Эти значения нужны только для сверки пары, а не для новых операций.
             if let last = rows.indices.last, var oldNext = local.first {
                 if previousIncludedPrefix {
-                    let before = prefix.map { TableExtractor.cells(of: $0, boundaries: boundaries) }
                     for i in oldNext.indices {
                         oldNext[i] = (before.map { $0[i] } + [oldNext[i]]).filter { !$0.isEmpty }.joined(separator: " ")
                     }
@@ -116,9 +119,12 @@ struct PagedStatementTable {
                 }
             }
             if !attached {
-                let amountFragment = !amountColumns.isEmpty && prefix.contains { line in
-                    let cells = TableExtractor.cells(of: line, boundaries: boundaries)
-                    return amountColumns.contains { cells[$0].contains(/[0-9+−-]/) }
+                if previousIncludedPrefix, previousRowPage == pageIndex - 1,
+                   let last = rows.indices.last, !local.isEmpty, before.allSatisfy(onlyDescription) {
+                    unassignedTails[last] = before.map { $0[column] }.joined(separator: " ")
+                }
+                let amountFragment = !amountColumns.isEmpty && before.contains { cells in
+                    amountColumns.contains { cells[$0].contains(/[0-9+−-]/) }
                 }
                 if amountFragment, centerColumn != nil {
                     // Пример на стыке листов — «12.3», «4» и «0.01».

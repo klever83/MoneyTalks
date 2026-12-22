@@ -139,6 +139,7 @@ public struct BelarusbankParser: StatementParser {
                 mcc: Int(cell(.mcc))
             ))
             rows[rows.count - 1].pageDetail = cell(.place)
+            rows[rows.count - 1].unassignedPageTail = table.unassignedTails[index]
             // При пустом «Месте» продолжение с прошлого листа шло сразу после названия.
             if cell(.place).isEmpty, !cell(.name).isEmpty {
                 rows[rows.count - 1].pageDetailPrefix = cell(.name)
