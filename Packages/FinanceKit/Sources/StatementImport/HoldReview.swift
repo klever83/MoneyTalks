@@ -50,12 +50,16 @@ package struct HoldReview: Sendable {
     ) rethrows {
         guard !resolution.review.isEmpty, imported.count == positions.count else { return nil }
         var entries: [Row] = []
+        var seen = Set<FinanceTransaction.ID>()
         var applied: [FinanceTransaction.ID: HoldDecision] = [:]
         var owners: [FinanceTransaction.ID: FinanceTransaction.ID] = [:]
         var replacements: [FinanceTransaction.ID: FinanceTransaction] = [:]
         for (item, position) in zip(imported, positions) {
             try checkCancellation?()
             guard let matches = resolution.review[item.id], !matches.isEmpty else { continue }
+            // При совпавших идентификаторах невозможно адресовать ответ одной
+            // строке. Оставляем весь спор отложенным до записи каких-либо решений.
+            guard seen.insert(item.id).inserted else { return nil }
             let candidates = matches.sorted {
                 if $0.bookedAt != $1.bookedAt { return $0.bookedAt < $1.bookedAt }
                 return $0.id.rawValue.uuidString < $1.id.rawValue.uuidString

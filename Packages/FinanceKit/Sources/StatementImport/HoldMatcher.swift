@@ -175,6 +175,27 @@ public enum HoldMatcher {
         exactOnly: Set<FinanceTransaction.ID> = [],
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> Resolution {
+        try resolve(
+            new: new, existing: existing, statementFingerprints: statementFingerprints,
+            period: period, incomplete: incomplete, exactOnly: exactOnly,
+            evidence: nil, checkCancellation: checkCancellation
+        )
+    }
+
+    /// Отпечаток остаётся даже после правки или удаления операции. Связь со
+    /// второй строкой проверяем по тексту самой выписки до переноса решений.
+    struct StatementEvidence {
+        var repeated: [(row: ParsedRow, fingerprint: String)] = []
+        var disputed: [String: ParsedRow] = [:]
+        var atBoundary: Set<String> = []
+        var hasGaps = false
+    }
+
+    static func resolve(
+        new: [FinanceTransaction], existing: [FinanceTransaction], statementFingerprints: Set<String>,
+        period: DateInterval?, incomplete: Bool, exactOnly: Set<FinanceTransaction.ID>,
+        evidence: StatementEvidence?, checkCancellation: (() throws -> Void)?
+    ) rethrows -> Resolution {
         var resolution = Resolution()
         // Одна выписка не показывает одну операцию дважды: холд, который она всё ещё показывает
         // в обработке, не проведён её же строками (соседняя поездка в метро на ту же сумму — другая операция).
@@ -182,7 +203,7 @@ public enum HoldMatcher {
             transaction.fingerprint.map(statementFingerprints.contains) ?? false
         }
         let holds = existing.filter { $0.isPending && $0.deletedAt == nil && !inStatement($0) }
-        let posted = new.filter { !$0.isPending }
+        var posted: [FinanceTransaction] = []
         var unresolved = Set<FinanceTransaction.ID>()
         func deferPair(_ hold: FinanceTransaction, _ posting: FinanceTransaction) {
             unresolved.insert(hold.id)
@@ -191,30 +212,54 @@ public enum HoldMatcher {
                 resolution.review[posting.id, default: []].append(hold)
             }
         }
+        // Сомнительный перенос текста сам по себе не подтверждает проведение.
+        // В полной выписке показываем обе гипотезы для явного ответа. Другие
+        // строки тоже доступны для сверки, даже если одна покупка пропущена.
+        let partial = incomplete || evidence?.hasGaps == true || evidence?.disputed.isEmpty == false
+        for item in new where !item.isPending {
+            try checkCancellation?()
+            guard let key = item.fingerprint, let prior = evidence?.disputed[key] else {
+                posted.append(item)
+                continue
+            }
+            resolution.deferred.insert(item.id)
+            let old = prior.holdCandidate(accountID: item.accountID)
+            for hold in holds {
+                try checkCancellation?()
+                if sameDetails(hold: hold, posted: item) || sameDetails(hold: hold, posted: old) {
+                    deferPair(hold, item)
+                }
+            }
+        }
         let selected = try pairs(
-            holds, posted, exactOnly: exactOnly, incomplete: incomplete,
+            holds, posted, exactOnly: exactOnly, incomplete: partial,
             onReview: deferPair, checkCancellation: checkCancellation
         )
-
-        // Строка, которую на первом проходе записали как отдельный платёж,
-        // во второй раз уже отсечена как дубль. Она остаётся в документе
-        // и не позволяет превратить другую отложенную строку в бесспорную.
-        let repeated = holds.isEmpty ? [] : existing.filter {
-            !$0.isPending && $0.deletedAt == nil && $0.source == .imported && inStatement($0)
-        }
-        func hasCompetitor(_ hold: FinanceTransaction, forPosting: Bool = false) throws -> Bool {
-            try repeated.contains { posting in
+        let repeated = try repeatedPostings(
+            evidence: evidence, holds: holds, existing: existing, inStatement: inStatement,
+            checkCancellation: checkCancellation
+        )
+        func hasCompetitor(_ hold: FinanceTransaction, for incoming: FinanceTransaction? = nil) throws -> Bool {
+            try repeated.contains { record in
+                let posting = record.current
                 try checkCancellation?()
-                // Два уже различимых платежа могут совпасть по времени и
-                // сумме. Подтверждённая покупка с иным кодом не отнимает
-                // проведение у холда со своим MCC на старом стыке страниц.
-                if forPosting, let a = hold.mcc, let b = posting.mcc, a != b { return false }
-                return relation(hold: hold, posted: posting) != .independent
+                // Если банк уже показал холд и проведение рядом в одной
+                // партии, это разные покупки, например две поездки на метро.
+                if let batch = hold.importBatchID, batch == posting.importBatchID { return false }
+                // Разные MCC разделяют уже восстановленные номера повторов.
+                // Без подтверждения стыка сохраняем исходный спор о проведении.
+                if let incoming, exactOnly.contains(incoming.id) || record.restored,
+                   let a = hold.mcc, let b = posting.mcc, a != b { return false }
+                if relation(hold: hold, posted: posting) != .independent { return true }
+                // Пока старое описание не подтверждено, оно защищает от
+                // отмены по сроку, но не мешает проведению отдельной покупки.
+                guard incoming == nil, let old = record.previous else { return false }
+                return sameDetails(hold: hold, posted: old)
             }
         }
         for (hold, transaction) in selected {
             if relation(hold: hold, posted: transaction, exactOnly: exactOnly) != .exact,
-               try hasCompetitor(hold, forPosting: true) {
+               try hasCompetitor(hold, for: transaction) {
                 deferPair(hold, transaction)
             } else {
                 resolution.replaced[transaction.id] = hold
@@ -222,7 +267,7 @@ public enum HoldMatcher {
         }
 
         let replacedIDs = Set(resolution.replaced.values.map(\.id))
-        if !incomplete, let period {
+        if !partial, let period {
             let expired = holds.filter { hold in
                 !replacedIDs.contains(hold.id) && !unresolved.contains(hold.id)
                     && period.contains(hold.bookedAt)
@@ -247,6 +292,45 @@ public enum HoldMatcher {
         )
         resolution.alreadyPosted = Set(prior.map(\.hold.id))
         return resolution
+    }
+
+    private struct RepeatedPosting {
+        var current: FinanceTransaction
+        var restored = false
+        var previous: FinanceTransaction?
+    }
+
+    /// Сохранённая копия могла получить другое время, примечание или признак
+    /// канала. Из неё нужен только номер партии, чтобы узнать две покупки,
+    /// впервые показанные банком вместе. На повторе сравниваем исходные строки,
+    /// включая ранее подтверждённое второе описание и мягко удалённый платёж.
+    private static func repeatedPostings(
+        evidence: StatementEvidence?, holds: [FinanceTransaction], existing: [FinanceTransaction],
+        inStatement: (FinanceTransaction) -> Bool, checkCancellation: (() throws -> Void)?
+    ) rethrows -> [RepeatedPosting] {
+        guard let account = holds.first?.accountID else { return [] }
+        let saved = existing.filter {
+            !$0.isPending && $0.deletedAt == nil && $0.source == .imported && inStatement($0)
+        }
+        guard let evidence else { return saved.map { RepeatedPosting(current: $0) } }
+        var batches: [String: UUID] = [:]
+        for item in saved {
+            if let key = item.fingerprint { batches[key] = item.importBatchID }
+        }
+        var repeated: [RepeatedPosting] = []
+        for (row, key) in evidence.repeated {
+            try checkCancellation?()
+            var candidate = row.holdCandidate(accountID: account, fingerprint: key)
+            candidate.importBatchID = batches[key]
+            var record = RepeatedPosting(current: candidate, restored: evidence.atBoundary.contains(key))
+            if !record.restored, let name = row.previousPageDescription {
+                candidate.merchantRaw = name
+                candidate.bookedAt = row.previousPageDate ?? row.bookedAt
+                record.previous = candidate
+            }
+            repeated.append(record)
+        }
+        return repeated
     }
 
     /// Сначала резервируем взаимно однозначные точные совпадения. Среди

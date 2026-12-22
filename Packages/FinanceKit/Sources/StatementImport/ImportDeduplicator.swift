@@ -17,7 +17,10 @@ public enum ImportDeduplicator {
     private static func postedFingerprint(for row: ParsedRow, accountID: Account.ID, occurrence: Int) -> String {
         if let reference = row.bankReference, !reference.isEmpty {
             // Банк может дать один номер нескольким строкам (операция и её комиссия): различаем по повтору.
-            return occurrence == 0 ? "ref:\(reference)" : "ref:\(reference)#\(occurrence)"
+            // У произвольного кода банка тоже может быть окончание «#1».
+            // Номер повтора ставим перед таким кодом в отдельном пространстве ключей.
+            if referenceHasNumber(reference) { return "ref2:\(occurrence):\(reference)" }
+            return referenceKey(reference, occurrence: occurrence)
         }
         let key = [
             accountID.rawValue.uuidString,
@@ -29,6 +32,19 @@ public enum ImportDeduplicator {
         ].joined(separator: "|")
         let digest = SHA256.hash(data: Data(key.utf8))
         return "h:" + digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Меняем только коды, которые могли совпасть с номером повтора.
+    /// Например, в «ABC#1/fee» окончание однозначно и ключ остаётся прежним.
+    private static func referenceHasNumber(_ reference: String) -> Bool {
+        guard let marker = reference.lastIndex(of: "#") else { return false }
+        let suffix = reference[reference.index(after: marker)...]
+        guard let number = Int(suffix), number > 0 else { return false }
+        return suffix == String(number)
+    }
+
+    private static func referenceKey(_ reference: String, occurrence: Int) -> String {
+        occurrence == 0 ? "ref:\(reference)" : "ref:\(reference)#\(occurrence)"
     }
 
     /// Отпечатки для всех строк выписки с учётом повторов.
@@ -64,6 +80,11 @@ public enum ImportDeduplicator {
         /// Номера в исходной таблице нужны при ручной сверке одинаковых списаний.
         var newPositions: [Int] = []
         var duplicates: [ParsedRow] = []
+        /// Прежняя вёрстка могла затронуть только сопоставление с холдом.
+        /// Спор об уже проведённой покупке по-прежнему блокирует её запись.
+        fileprivate var disputedHolds: Set<Int> = []
+        fileprivate var restored: [Int: ParsedRow] = [:]
+        var evidence = HoldMatcher.StatementEvidence()
         var fingerprints: Set<String> = []
         fileprivate var uncertain: Set<Int> = []
         var deferredCount = 0
@@ -93,24 +114,54 @@ public enum ImportDeduplicator {
             rows, accountID: accountID, existing: existing, incomplete: incomplete,
             accountHistory: accountHistory, initial: keys, result: &result, checkCancellation: checkCancellation
         )
-        if !result.uncertain.isEmpty {
-            for group in try repeatGroups(
-                containing: result.uncertain, in: rows, accountID: accountID, checkCancellation: checkCancellation
-            ) {
+        // Ранее буквальный номер с «#» мог обозначать ещё и повтор другой строки.
+        // Если в истории только прежний ключ, не записываем вторую копию наугад.
+        var numbered: [String: Int] = [:]
+        for (index, row) in rows.enumerated() {
+            if existing.isEmpty { break }
+            if index.isMultiple(of: 64) { try checkCancellation?() }
+            guard let reference = row.bankReference, referenceHasNumber(reference) else { continue }
+            let prefix = row.isPending ? "p" : ""
+            let code = prefix + "ref:" + reference
+            let occurrence = numbered[code, default: 0]
+            numbered[code] = occurrence + 1
+            if existing.contains(prefix + referenceKey(reference, occurrence: occurrence)),
+               !existing.contains(matched[index]) {
+                result.uncertain.insert(index)
+            }
+        }
+        let seeds = result.uncertain.union(result.disputedHolds)
+        for group in try repeatGroups(
+            containing: seeds, in: rows, accountID: accountID, checkCancellation: checkCancellation
+        ) {
+            // Одинаковым списаниям нужен согласованный порядок повторов.
+            // Не даём вручную разрешить лишь часть спорной нумерации.
+            if incomplete || group.contains(where: { result.uncertain.contains($0) || rows[$0].isPending }) {
                 result.uncertain.formUnion(group)
+            } else {
+                result.disputedHolds.formUnion(group)
             }
         }
         for (index, fingerprint) in matched.enumerated() {
             if index.isMultiple(of: 64) { try checkCancellation?() }
             if existing.contains(fingerprint) {
                 result.duplicates.append(rows[index])
+                if !rows[index].isPending {
+                    let row = result.restored[index] ?? rows[index]
+                    result.evidence.repeated.append((row, fingerprint))
+                    if result.restored[index] != nil { result.evidence.atBoundary.insert(fingerprint) }
+                }
             } else if result.uncertain.contains(index) {
                 result.deferredCount += 1
             } else {
                 result.new.append((rows[index], fingerprint))
                 result.newPositions.append(index + 1)
+                if result.disputedHolds.contains(index) {
+                    result.evidence.disputed[fingerprint] = previousRow(rows[index])
+                }
             }
         }
+        result.evidence.hasGaps = result.deferredCount > 0
         result.fingerprints = Set(matched)
         return result
     }
@@ -257,7 +308,7 @@ public enum ImportDeduplicator {
         )
         // Даже подтверждённое соседство не разрешает перенос по слабой паре
         // или каналу. Прямой дубль по-прежнему имеет приоритет над отсрочкой.
-        defer { result.uncertain.formUnion(exchange.unverifiedHolds) }
+        result.disputedHolds = exchange.unverifiedHolds
         // Номер ожидающей операции мог поменяться ещё до текущей
         // выписки. Для проверки стыка нужен номер из исходной истории.
         for (index, group) in exchange.repeatKeys where rows[index].isPending {
@@ -411,6 +462,7 @@ public enum ImportDeduplicator {
         // проверена до сверки со старыми описаниями.
         guard paired.allSatisfy({ existing.contains(corrected[$0]) }),
               existing.intersection(corrected).count >= existing.intersection(current).count else { return current }
+        for index in paired { result.restored[index] = selected[index] }
         result.uncertain.subtract(paired)
         result.uncertain.subtract(changedStatus)
         guard !changedStatus.isEmpty || !repeatKeys.isEmpty else { return corrected }

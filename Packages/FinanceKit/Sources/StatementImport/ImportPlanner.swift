@@ -305,8 +305,8 @@ public enum ImportPlanner {
             existing: accountHistory,
             statementFingerprints: split.fingerprints,
             period: statement.period,
-            incomplete: incomplete || split.deferredCount > 0,
-            exactOnly: exactOnly, checkCancellation: checkCancellation
+            incomplete: incomplete, exactOnly: exactOnly,
+            evidence: split.evidence, checkCancellation: checkCancellation
         )
         try checkCancellation?()
         let review = try HoldReview(
@@ -321,7 +321,7 @@ public enum ImportPlanner {
             // не получают отпечатка, категории, пары перевода или кошелька.
             imported.removeAll { holds.deferred.contains($0.id) }
             let reason: ParseWarning.Reason
-            if split.deferredCount > 0 {
+            if split.deferredCount > 0 || !split.evidence.disputed.isEmpty {
                 reason = .deferredTransactions(count: deferredCount)
             } else if incomplete {
                 reason = .deferredHolds(count: deferredCount)
