@@ -61,6 +61,8 @@ public enum ImportDeduplicator {
 
     struct Match {
         var new: [(row: ParsedRow, fingerprint: String)] = []
+        /// Номера в исходной таблице нужны при ручной сверке одинаковых списаний.
+        var newPositions: [Int] = []
         var duplicates: [ParsedRow] = []
         var fingerprints: Set<String> = []
         fileprivate var uncertain: Set<Int> = []
@@ -106,6 +108,7 @@ public enum ImportDeduplicator {
                 result.deferredCount += 1
             } else {
                 result.new.append((rows[index], fingerprint))
+                result.newPositions.append(index + 1)
             }
         }
         result.fingerprints = Set(matched)

@@ -643,6 +643,23 @@ public struct GRDBImportRepository: ImportRepository {
             if let snapshot {
                 guard let batch else { throw ImportCommitError.stalePreview }
                 try Self.validate(snapshot, batch: batch, accounts: accounts, transactions: transactions, in: db)
+                if let window = snapshot.holdWindow {
+                    guard window.ready, !batch.createdAccount,
+                          Set(supersededHolds) == Set(snapshot.supersededHolds.map(\.id)),
+                          supersededHolds.count == snapshot.supersededHolds.count else {
+                        throw ImportCommitError.stalePreview
+                    }
+                    let posted = transactions.lazy.filter {
+                        $0.accountID == batch.accountID && $0.importBatchID == batch.id && !$0.isPending
+                    }.map(\.id)
+                    let pending = try TransactionRecord.filter(Column("accountID") == batch.accountID.rawValue)
+                        .filter(deletedAt == nil && Column("isPending") == true)
+                        .filter(Column("bookedAt") >= window.interval.start && Column("bookedAt") < window.interval.end)
+                        .fetchAll(db).map(\.domain)
+                    guard Set(pending) == window.pending, window.postings.isSubset(of: Set(posted)) else {
+                        throw ImportCommitError.stalePreview
+                    }
+                }
             }
             // Внешний ключ не защищает от мягкого удаления после показа превью.
             if !categoryIDs.isEmpty {

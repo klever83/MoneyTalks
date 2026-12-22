@@ -331,6 +331,25 @@ public struct ImportSnapshot: Sendable {
     package let usesPostingDatesForBalance: Bool
     public let relatedAccounts: Set<Account>
     public let supersededHolds: [FinanceTransaction]
+
+    /// Перепроверяем также невыбранные холды. Даже незначительное изменение
+    /// другого кандидата может изменить выбор между проведением и новой покупкой.
+    package struct HoldWindow: Sendable, Equatable {
+        package let interval: DateInterval
+        package let pending: Set<FinanceTransaction>
+        package let postings: Set<FinanceTransaction.ID>
+        package let ready: Bool
+
+        package init(interval: DateInterval, pending: Set<FinanceTransaction>,
+                     postings: Set<FinanceTransaction.ID>, ready: Bool) {
+            self.interval = interval
+            self.pending = pending
+            self.postings = postings
+            self.ready = ready
+        }
+    }
+
+    package var holdWindow: HoldWindow?
     /// Исходная история точного файла. Для партии с хешем обязателен даже пустой снимок.
     /// Повторный выбор счёта и пересчёт превью не обновляют его перед записью.
     public var file: ImportFileSnapshot?

@@ -187,9 +187,22 @@ public struct ImportScreen: View {
         }
     }
 
+    /// Даже без новых строк могут остаться изменения остатка, отмены холдов или решения по повторам.
+    private var canFinishWithoutImport: Bool {
+        model.target != .choose && !model.isPlanning && model.plan?.hasChanges == false
+    }
+
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         switch model.phase {
+        case .preview where canFinishWithoutImport:
+            ToolbarItem(placement: .primaryAction) {
+                Button("Готово") {
+                    guard canFinishWithoutImport else { return }
+                    model.reset()
+                }
+                .accessibilityHint("Закрыть превью без импорта")
+            }
         case .preview:
             ToolbarItem(placement: .cancellationAction) {
                 Button("Отмена") { model.reset() }
@@ -327,13 +340,21 @@ private struct BatchRow: View {
 /// мест документа должны оставаться отдельными строками в исходном порядке.
 private struct ImportWarnings: View {
     let warnings: [ParseWarning]
+    var offersHoldReview = false
 
     var body: some View {
         if !warnings.isEmpty {
             Section("Предупреждения") {
                 ForEach(warnings.indices, id: \.self) { index in
-                    Label(warnings[index].localizedMessage(), systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
+                    let warning = warnings[index]
+                    if offersHoldReview, warning.line == nil, case let .ambiguousHolds(count) = warning.reason {
+                        Label("Чтобы не учесть платёж дважды, спорные строки (\(count)) пока не войдут в импорт. Проверьте доступные пары в разделе «Сверка с операциями в обработке».",
+                              systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(FinanceTone.pending)
+                    } else {
+                        Label(warning.localizedMessage(), systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    }
                 }
             }
         }
@@ -348,6 +369,18 @@ struct ImportPreviewView: View {
     let plan: ImportPlan
     let fileName: String
     @Environment(\.locale) private var locale
+
+    /// При смене счёта старый план ещё виден до окончания пересчёта.
+    private var holdReview: HoldReview? {
+        guard model.target == .existing(plan.account.id),
+              model.previousFileAccount == nil || model.previousFileAccount?.id == plan.account.id else { return nil }
+        return plan.holdReview
+    }
+
+    private var deferredCount: Int {
+        guard let holdReview else { return 0 }
+        return holdReview.rows.count - holdReview.choices.count
+    }
 
     var body: some View {
         let titles = PreviewAccountTitles(
@@ -374,6 +407,9 @@ struct ImportPreviewView: View {
                     Label {
                         if model.previousFileAccount == nil {
                             Text("Файл уже загружен, но прежний счёт недоступен. При выборе другого счёта платежи могут повториться.")
+                        } else if holdReview != nil {
+                            Text("Этот файл уже импортирован \(batch.importedAt, format: .dateTime.day().month().year()). Проверьте выбор для платежей в обработке.")
+                                .foregroundStyle(FinanceTone.pending)
                         } else {
                             Text("Этот файл уже импортирован \(batch.importedAt, format: .dateTime.day().month().year()). Повторные операции отсеются как дубли.")
                         }
@@ -422,8 +458,11 @@ struct ImportPreviewView: View {
                 AccountHintSection(model: model, plan: plan, titles: titles)
             }
 
+            if let holdReview {
+                HoldReviewSection(model: model, review: holdReview, accountName: titles[plan.account])
+            }
             if model.target != .choose { review(titles: titles) }
-            ImportWarnings(warnings: plan.statement.warnings)
+            ImportWarnings(warnings: plan.statement.warnings, offersHoldReview: deferredCount > 0)
             if model.target != .choose { operations(titles: titles) }
         }
         .task(id: model.postingQuery) { await model.observePostingMatches() }
@@ -446,6 +485,9 @@ struct ImportPreviewView: View {
 
             Section("Итог") {
                 LabeledContent("Новых операций", value: plan.newTransactions.count, format: .number)
+                if deferredCount > 0 {
+                    LabeledContent("Отложено для сверки", value: deferredCount, format: .number)
+                }
                 if !plan.excludedPostings.isEmpty {
                     LabeledContent("Пропущено по вашему выбору", value: plan.excludedPostings.count, format: .number)
                     if plan.onlyPostingDecisions {
@@ -534,9 +576,11 @@ struct ImportPreviewView: View {
             }
 
             if !plan.newTransactions.isEmpty {
+                // Две одинаковые покупки должны различаться и при выборе категории после сверки.
+                let positions = Dictionary(uniqueKeysWithValues: (holdReview?.rows ?? []).map { ($0.id, $0.position) })
                 Section("Операции") {
                     ForEach(plan.newTransactions) { transaction in
-                        PreviewRow(model: model, transaction: transaction)
+                        PreviewRow(model: model, transaction: transaction, position: positions[transaction.id])
                     }
                 }
             }
@@ -565,16 +609,25 @@ private struct LinkRow: View {
 }
 
 private struct PreviewRow: View {
+    @Environment(\.timeZone) private var timeZone
     let model: ImportModel
     let transaction: FinanceTransaction
+    let position: Int?
 
     var body: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
+                if let position {
+                    Text("Строка \(position)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    MoneyText(transaction.amount)
+                }
                 Text(transaction.merchantRaw)
-                    .lineLimit(2)
+                    .lineLimit(position == nil ? 2 : nil)
                 HStack(spacing: 6) {
                     Text(transaction.bookedAt, format: .dateTime.day().month())
+                        .environment(\.timeZone, position == nil ? timeZone : ExchangeRateKey.minsk)
                     if transaction.kind == .transfer {
                         Text("перевод")
                     }
@@ -586,8 +639,10 @@ private struct PreviewRow: View {
                         .disabled(model.isPlanning)
                 }
             }
-            Spacer()
-            MoneyText(transaction.amount)
+            if position == nil {
+                Spacer()
+                MoneyText(transaction.amount)
+            }
         }
     }
 

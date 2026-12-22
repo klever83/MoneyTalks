@@ -5087,6 +5087,316 @@
           }
         }
       }
+    },
+    "Сверка с операциями в обработке": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review pending payments"
+          }
+        }
+      }
+    },
+    "Сравните каждую строку выписки с платежами на счёте «%@». Выбор действует только для этой строки и не создаёт правила.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare each statement row with the payments in “%@”. Your choice applies only to that row and won’t create a rule."
+          }
+        }
+      }
+    },
+    "Импорт пока недоступен. Выбранный платёж подходит и другой строке. Выберите для неё свободный платёж или «Отдельная операция». Чтобы снять первый выбор, нажмите «Отложить» в той строке.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import is on hold. A payment you selected also matches another row. Choose an available payment or “Separate transaction” for that row. To undo the first choice, tap “Decide later” in the original row."
+          }
+        }
+      }
+    },
+    "Отдельная операция": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Separate transaction"
+          }
+        }
+      }
+    },
+    "Строка %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Row %lld"
+          }
+        }
+      }
+    },
+    "Добавить строку как новый платёж. Правки с операций в обработке не переносятся.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add this row as a new payment. Edits to pending payments won’t carry over."
+          }
+        }
+      }
+    },
+    "Отложить": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Decide later"
+          }
+        }
+      }
+    },
+    "Пропустить строку без изменений на счёте. К сверке можно вернуться позже.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Skip this row without changing the account. You can review it later."
+          }
+        }
+      }
+    },
+    "Строка %lld · Проведено": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Row %lld · Posted"
+          }
+        }
+      }
+    },
+    "При смене ответа сбросится выбранная в превью категория этой строки.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Changing your choice resets the category you picked for this row in the preview."
+          }
+        }
+      }
+    },
+    "Выбран платёж в обработке №%lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selected pending payment #%lld"
+          }
+        }
+      }
+    },
+    "Для этой строки нужен ответ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose an option for this row"
+          }
+        }
+      }
+    },
+    "Отложено": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deferred"
+          }
+        }
+      }
+    },
+    "В обработке №%lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pending payment #%lld"
+          }
+        }
+      }
+    },
+    "Разница для счёта · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Balance change · %@"
+          }
+        }
+      }
+    },
+    "При совпадении строка %lld заменит платёж №%lld и сохранит ваши правки.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If they match, row %lld will replace pending payment #%lld and keep your edits."
+          }
+        }
+      }
+    },
+    "Этот платёж уже выбран для строки %lld. Чтобы выбрать его здесь, отложите решение в той строке.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This payment is already selected for row %lld. To use it here, tap “Decide later” in that row first."
+          }
+        }
+      }
+    },
+    "Это тот же платёж": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Same payment"
+          }
+        }
+      }
+    },
+    "Строка %lld, платёж в обработке №%lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Row %lld, pending payment #%lld"
+          }
+        }
+      }
+    },
+    "Заметка · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Note · %@"
+          }
+        }
+      }
+    },
+    "Ваша категория · %@ (скрыта)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your category · %@ (hidden)"
+          }
+        }
+      }
+    },
+    "Ваша категория · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your category · %@"
+          }
+        }
+      }
+    },
+    "Без описания": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No description"
+          }
+        }
+      }
+    },
+    "MCC %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCC %@"
+          }
+        }
+      }
+    },
+    "В валюте счёта · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Account currency · %@"
+          }
+        }
+      }
+    },
+    "В валюте покупки · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original currency · %@"
+          }
+        }
+      }
+    },
+    "Закрыть превью без импорта": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close the preview without importing"
+          }
+        }
+      }
+    },
+    "Чтобы не учесть платёж дважды, спорные строки (%lld) пока не войдут в импорт. Проверьте доступные пары в разделе «Сверка с операциями в обработке».": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To avoid counting a payment twice, these rows are on hold (%lld). Check the available matches under “Review pending payments”."
+          }
+        }
+      }
+    },
+    "Этот файл уже импортирован %@. Проверьте выбор для платежей в обработке.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You imported this file on %@. Check your choices for pending payments."
+          }
+        }
+      }
+    },
+    "Вы отметили эту строку как повтор. Чтобы добавить её, снимите отметку в разделе «Сравнить платежи».": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You marked this row as a duplicate. To add it, clear that selection under “Compare payments”."
+          }
+        }
+      }
+    },
+    "Отложено для сверки": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deferred for review"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

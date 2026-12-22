@@ -25,6 +25,9 @@ public enum HoldMatcher {
         /// Новые строки для сверки. Они не влияют на остаток и не получают
         /// отметку дубля, чтобы следующая выписка могла уточнить соответствие.
         package var deferred: Set<FinanceTransaction.ID> = []
+        /// Только проведение из полной выписки и живые холды выбранного счёта.
+        /// Откладываем старый входящий холд без предложения менять историю.
+        var review: [FinanceTransaction.ID: [FinanceTransaction]] = [:]
 
         /// Переносит решения только на сопоставленное проведение. У холда перевод
         /// без пары и отказ от него всегда явные. Ответ анкеты остаётся со своим
@@ -186,16 +189,34 @@ public enum HoldMatcher {
             onReview: { hold, posting in
                 unresolved.insert(hold.id)
                 resolution.deferred.insert(posting.id)
+                if !incomplete, hold.source == .imported, hold.transferPairID == nil {
+                    resolution.review[posting.id, default: []].append(hold)
+                }
             }, checkCancellation: checkCancellation
         )
         for (hold, transaction) in selected { resolution.replaced[transaction.id] = hold }
 
         let replacedIDs = Set(resolution.replaced.values.map(\.id))
         if !incomplete, let period {
-            resolution.cancelled = holds.filter { hold in
+            let expired = holds.filter { hold in
                 !replacedIDs.contains(hold.id) && !unresolved.contains(hold.id)
                     && period.contains(hold.bookedAt)
                     && period.end.timeIntervalSince(hold.bookedAt) >= expiry
+            }
+            if !expired.isEmpty {
+                // На повторе ранее выбранная отдельная операция уже отсеяна
+                // как дубль. Её присутствие в самом документе по-прежнему
+                // мешает считать похожий холд отменённым по давности.
+                let repeated = existing.filter {
+                    !$0.isPending && $0.deletedAt == nil && $0.source == .imported && inStatement($0)
+                }
+                resolution.cancelled = try expired.filter { hold in
+                    try checkCancellation?()
+                    return try !repeated.contains { posting in
+                        try checkCancellation?()
+                        return relation(hold: hold, posted: posting) != .independent
+                    }
+                }
             }
         }
 

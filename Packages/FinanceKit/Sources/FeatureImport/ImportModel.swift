@@ -95,6 +95,7 @@ final class ImportModel {
     private var statement: ParsedStatement?
     private var bank: BankInfo?
     private var excluded: Set<UUID> = []
+    private var holdDecisions: [FinanceTransaction.ID: HoldDecision] = [:]
     private var categoryEdits: [FinanceTransaction.ID: PreviewCategoryEdit] = [:]
     private var batchID = UUID()
     /// Переключение связи в превью не должно подтверждать появление второго счёта.
@@ -226,6 +227,26 @@ final class ImportModel {
             invalidatePreview()
             phase = .failed(Self.message(for: error, during: .comparePostings))
         }
+    }
+
+    /// Отдельный ответ по одному списанию. Выбор холда заменяет только эту
+    /// блокировку. Отмена не помечает ни один платёж как уже обработанный.
+    /// Возврат на прежний счёт не восстанавливает старые ответы.
+    func chooseHold(_ posting: FinanceTransaction.ID, decision: HoldDecision?, reviewID: UUID) async {
+        guard phase == .preview, !isPlanning, !Task.isCancelled, session.canWrite, !fileRevoked,
+              let plan, plan.batchID == batchID, target == .existing(plan.account.id),
+              let review = plan.holdReview, review.id == reviewID, review.choices == holdDecisions,
+              review.rows.contains(where: { $0.id == posting }), review.choices[posting] != decision else { return }
+        if case let .same(id) = decision {
+            guard review.canUse(hold: id, for: posting) else { return }
+        }
+        holdDecisions[posting] = decision
+        // Ручное исправление относится к прежней версии платежа. Не переносим
+        // его на другой холд и не возвращаем после отмены выбора.
+        categoryEdits[posting] = nil
+        postingSelection[posting] = nil
+        acceptedOverlap = []
+        await replan()
     }
 
     /// Ручной выбор одной пары, включая неоднозначные группы. Повторно
@@ -585,6 +606,8 @@ final class ImportModel {
     func setTarget(_ target: Target) async {
         guard phase == .preview, !Task.isCancelled, target != .choose, target != self.target else { return }
         rememberAccount = false
+        for id in holdDecisions.keys { categoryEdits[id] = nil }
+        holdDecisions.removeAll()
         plan?.useProposedOpeningBalance(false)
         postingResult = nil
         postingSelection = [:]
@@ -651,7 +674,8 @@ final class ImportModel {
     /// При восстановлении даже план нового счёта без пересечений недействителен.
     var canConfirm: Bool {
         session.canWrite && !fileRevoked && phase == .preview && !isPlanning && !needsCategoryRecovery
-            && plan?.hasChanges == true && !overlapBlocksImport
+            && plan?.hasChanges == true && !overlapBlocksImport && plan?.holdReview?.needsMoreChoices != true
+            && (plan?.holdReview?.choices ?? [:]) == holdDecisions
     }
 
     /// Фиксируем именно показанные платежи до смены фазы и остановки наблюдения.
@@ -745,6 +769,7 @@ final class ImportModel {
         proposedAccount = nil
         bankOptions = []
         excluded = []
+        holdDecisions = [:]
         categoryEdits = [:]
         target = .new
         accountSelection = nil
@@ -856,6 +881,7 @@ final class ImportModel {
         fileSnapshot = nil
         accountSelection = nil
         rememberAccount = false
+        holdDecisions.removeAll()
         acceptedOverlap = []
         plan = nil
         phase = .failed(Self.message(for: ImportCommitError.stalePreview))
@@ -902,7 +928,7 @@ final class ImportModel {
         }
         let build = { @Sendable [
             transactionRepository, accountRepository, categorizer, categoryRepository,
-            excluded, postingSelection, acceptedOverlap, batchID, categoryEdits, previous = plan,
+            excluded, postingSelection, holdDecisions, acceptedOverlap, batchID, categoryEdits, previous = plan,
             previousFileBatches = fileSnapshot.activeBatches
         ] in
             let fingerprints = isNew ? ImportFingerprints()
@@ -955,6 +981,7 @@ final class ImportModel {
                 previousFileBatches: previousFileBatches,
                 walletName: String(localized: "Наличные"),
                 excludedLinks: excluded,
+                holdDecisions: holdDecisions,
                 excludedPostingIDs: Set(postingSelection.keys),
                 batchID: batchID,
                 checkCancellation: Task.checkCancellation
@@ -964,10 +991,15 @@ final class ImportModel {
             try Task.checkCancellation()
             // Пересчёт из-за изменения справочника не должен незаметно
             // заменить снимок проверенных операций или отменяемых и проводимых холдов.
+            guard (plan.holdReview?.choices ?? [:]) == holdDecisions else {
+                throw ImportCommitError.stalePreview
+            }
             if let previous, previous.batchID == plan.batchID, previous.account.id == plan.account.id,
                previous.snapshot.openingBalanceRows != plan.snapshot.openingBalanceRows
                    || Set(previous.cancelledHolds) != Set(plan.cancelledHolds)
-                   || previous.replacedHoldByTransactionID != plan.replacedHoldByTransactionID {
+                   || previous.automaticReplacements != plan.automaticReplacements
+                   || previous.holdReview?.candidates != plan.holdReview?.candidates
+                   || previous.snapshot.holdWindow?.pending != plan.snapshot.holdWindow?.pending {
                 throw ImportCommitError.stalePreview
             }
             // ID строки стабилен в пределах счёта. У перевода правка остаётся в памяти
