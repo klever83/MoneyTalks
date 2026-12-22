@@ -127,10 +127,13 @@ package struct RuleMerchantDescription {
                 header += words[end].lowercased()
                 if let prefix = compactHeaders.first(where: { header.hasPrefix($0) }) {
                     let before = String(raw[..<words[start].startIndex])
-                    guard MerchantNormalizer.isPaymentContext(FinanceTransaction.withoutRefundMarker(before))
-                    else { return nil }
                     let afterWord = raw[words[end].endIndex...]
                     let remainder = String(header.dropFirst(prefix.count)) + " " + afterWord
+                    guard MerchantNormalizer.isPaymentContext(FinanceTransaction.withoutRefundMarker(before)) else {
+                        // Даже с валютой перед заголовком можно исключить платёж
+                        // без получателя. Заново строить ключ по остатку нельзя.
+                        return RuleMerchantKey.payByCardWithoutRecipient(in: before + " " + remainder) ? .excluded : nil
+                    }
                     let name = MerchantNormalizer.withoutPaymentPlace(remainder)
                     // Перед получателем место убирается по подтверждённому
                     // заголовку, после номера — по обычным правилам выписки.
@@ -138,8 +141,8 @@ package struct RuleMerchantDescription {
                     if let channel = RuleMerchantKey.wholeChannel(key) { return channel }
                     // В «CARDPAYMENTS PAYBYCARD» буква S завершает первое слово.
                     // У слитного «CARDPAYMENTPAYBYCARD» канал занимает весь остаток.
-                    if header != prefix, !RuleMerchantKey.payByCardWithoutRecipient(key),
-                       RuleMerchantKey.payByCardWithoutRecipient(MerchantNormalizer.key(String(afterWord))) {
+                    if header != prefix, !RuleMerchantKey.payByCardWithoutRecipient(in: name),
+                       RuleMerchantKey.payByCardWithoutRecipient(in: String(afterWord)) {
                         return nil
                     }
                     // Слитная служебная фраза не должна усиливать пустое

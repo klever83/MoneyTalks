@@ -39,6 +39,11 @@ struct MerchantTypeImportTests {
                     accountID: account, bookedAt: row.bookedAt, amount: row.amount,
                     merchantRaw: row.description, mcc: row.mcc, source: .imported
                 )
+                if item.name == "PAYBYCARD.BY" {
+                    #expect(AlwaysRule.merchantKey(for: payment) == nil, "\(row.description)")
+                } else if item.name == "TRANSPORT PAYBYCARD.BY" {
+                    #expect(AlwaysRule.merchantKey(for: payment) != nil, "\(row.description)")
+                }
                 let result = engine.suggest(for: payment)
                 let expected = item.category.map { FinanceCategory.systemID(for: $0) }
                 #expect(result?.categoryID == expected, "\(item.name)")

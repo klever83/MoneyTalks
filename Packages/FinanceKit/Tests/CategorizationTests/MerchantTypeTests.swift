@@ -75,9 +75,17 @@ extension BuiltInRulesCoverageTests {
 
 extension CategoryBackfillTests {
     @Test("Старое правило PAYBYCARD с MCC автомойки не переносится в другой банк без получателя", arguments: [
-        "PAYBYCARD.BY", "Оплатакартой PAYBYCARD.BY", "PAY BYCARD.BY", "PAYBYCARD000123.BY"
+        ("PAYBYCARD.BY", "REFUND: PAYBYCARD.BY"),
+        ("Оплатакартой PAYBYCARD.BY", "REFUND: Оплатакартой PAYBYCARD.BY"),
+        ("PAY BYCARD.BY", "REFUND: PAY BYCARD.BY"),
+        ("PAYBYCARD000123.BY", "REFUND: PAYBYCARD000123.BY"),
+        ("KAZ ALMATY PAYBYCARD.BY", "REFUND: KAZ ALMATY PAYBYCARD.BY"),
+        ("TRANSP PAY BYCARD.BY", "REFUND: TRANSP PAY BYCARD.BY"),
+        ("BANKCARDPAYMENT PAYBYCARD.BY", "BANKCARDPAYMENT REFUND: PAYBYCARD.BY"),
+        ("BANKCARDPAYMENT KAZ ALMATY PAYBYCARD.BY", "BANKCARDPAYMENT REFUND: KAZ ALMATY PAYBYCARD.BY"),
+        ("GEO TBILISI TRANSP PAY BYCARD.BY USD", "Возврат покупки GEO TBILISI TRANSP PAY BYCARD.BY USD")
     ])
-    func payByCardBackfill(_ raw: String) async throws {
+    func payByCardBackfill(_ raw: String, _ refundRaw: String) async throws {
         let transport = FinanceCategory.systemID(for: "transport")
         let source = transaction(raw) { $0.mcc = 7542 }
         let old = CategoryRule(
@@ -85,7 +93,7 @@ extension CategoryBackfillTests {
             origin: .user, confirmation: .init(keyVersion: 6, contexts: [.init(source)])
         )
         let payment = transaction(raw)
-        let refund = transaction("REFUND: \(raw)") {
+        let refund = transaction(refundRaw) {
             $0.amount.minorUnits = 500
             $0.kind = .income
         }
@@ -94,6 +102,7 @@ extension CategoryBackfillTests {
         let engine = RuleBasedTransactionCategorizer(repository: TransactionCategorizerTests.StubRules([old]))
         #expect(try await CategoryBackfill.run(transactions: store, categorizer: engine) == 0)
         #expect(store.stored == rows)
+        #expect(AlwaysRule.merchantKey(for: refund) == nil)
         #expect(AlwaysRule.make(for: source, categoryID: transport, existing: []) == nil)
     }
 
@@ -107,7 +116,12 @@ extension CategoryBackfillTests {
         "PAYBYCARD000123.BY", "000123PAYBYCARD.BY", "PAYBYCARD.BY TERMINAL000123",
         "TERMINAL 000123 PAYBYCARD.BY", "Оплатакартой PAYBYCARD.BY TERMINAL 000123",
         "PAY BYCARD.BY BANK", "Оплатакартой WWW.PAY BYCARD.BY", "Оплатакартой PAYBYCARD.BY000123",
-        "Терминал000123 PAY BYCARD.BY", "I.-SHOP -WWW.PAY BYCARD.BY-"
+        "Терминал000123 PAY BYCARD.BY", "I.-SHOP -WWW.PAY BYCARD.BY-",
+        "KAZ, ALMATY PAYBYCARD.BY 1 200,50 KZT", "POL,WARSZAWA PAYBYCARD.BY 10.00 PLN",
+        "ОплатаКартой  EUR  GEO TBILISI Pay ByCard.by", "USD BANKCARDPAYMENT PAYBYCARD.BY",
+        "RUB ОплатаКартой KAZ ALMATY TRANSP PAY BYCARD.BY", "TRANSP PAY BYCARD.BY NO COMMISSION",
+        " KAZ\tALMATY   TRANSP PAY  BYCARD.BY TERMINAL000123 BYN", "TRANSP PAY BY CARD.BY",
+        "KAZ ALMATY PAY BYCARD.BY 15.20USD", "TRANSP PAY BYCARD.B Y", "TRAN SP PAY BYCARD.BY"
     ])
     func payByCardWithoutRecipient(_ raw: String) {
         let item = transaction(raw)
@@ -115,12 +129,31 @@ extension CategoryBackfillTests {
         #expect(RuleCategorizer(rules: BuiltInRules.all).suggest(for: item) == nil)
     }
 
-    @Test("Разрыв слова PAYBYCARD в PDF не добавляет получателя")
+    @Test("Комиссия за платёж через PAYBYCARD не переносит категорию покупки", arguments: [
+        "Комиссия: BANKCARDPAYMENT KAZ ALMATY PAYBYCARD.BY USD",
+        "Retail GEO TBILISI Commission: TRANSP PAY BYCARD.BY", "Оплата картой Fee: PAY BYCARD.BY"
+    ])
+    func payByCardFee(_ raw: String) {
+        let fee = transaction(raw) { $0.mcc = 7542 }
+        #expect(AlwaysRule.merchantKey(for: fee) == nil)
+        let suggestion = RuleCategorizer(rules: BuiltInRules.all).suggest(for: fee)
+        #expect(suggestion?.categoryID == FinanceCategory.systemID(for: "fees"))
+        #expect(suggestion?.reason == .bankFee)
+    }
+
+    @Test("Разрывы PAYBYCARD в PDF не добавляют получателя")
     func payByCardWordBreaks() {
         let name = "PAYBYCARD"
-        for index in name.indices.dropFirst() {
-            let raw = name[..<index] + " " + name[index...] + ".BY"
-            #expect(AlwaysRule.merchantKey(for: transaction(String(raw))) == nil, "\(raw)")
+        for mask in 0..<(1 << (name.count - 1)) {
+            var raw = String(name.prefix(1))
+            for (index, letter) in name.dropFirst().enumerated() {
+                if mask & (1 << index) != 0 { raw += " " }
+                raw.append(letter)
+            }
+            for prefix in ["", "TRANSP ", "KAZ ALMATY BANKCARDPAYMENT TRANSP "] {
+                let item = transaction(prefix + raw + ".BY")
+                #expect(AlwaysRule.merchantKey(for: item) == nil, "\(item.merchantRaw)")
+            }
         }
     }
 
@@ -128,10 +161,22 @@ extension CategoryBackfillTests {
         "Оплатакартой LUNA PAYBYCARD.BY", "LUNA PAY BYCARD.BY", "PAYBYCARD.BY TERMINALSTORE",
         "PAYBYCARDINAL", "PAY BYCARDINAL", "CARDPAYMENTS PAYBYCARD.BY", "000123 LUNA PAYBYCARD.BY",
         "TRANSPORT PAYBYCARD.BY 000123", "RBO -TRANSPORT PAYBYCARD.BY- BAPB",
-        "Оплатакартой TRANSPORT PAYBYCARD.BY 000123", "PAYBYCARD.BY TERMINAL000123 LUNA"
+        "Оплатакартой TRANSPORT PAYBYCARD.BY 000123", "PAYBYCARD.BY TERMINAL000123 LUNA",
+        "KAZ ALMATY LUNA PAY BYCARD.BY KZT", "KAZ ALMATY TRANSPORT PAYBYCARD.BY USD",
+        "BANKCARDPAYMENT REFUNDSTUDIO PAYBYCARD.BY", "TRANSPARK PAY BYCARD.BY", "USDMARKET PAYBYCARD.BY",
+        "ALMATY PAYBYCARD.BY", "USA NAILS", "PAYCARD.BY", "KAZ ALMATY PAYCARD.BY",
+        "CARDPAYMENTS PAY BYCARD.BY", "MERCHANT PAYBYCARD.BY", "PAYBYCARDBY", "TRANSPAY BYCARD.BY",
+        "KAZ ALMATY USDSTORE PAY BYCARD.BY", "TRAN SPARK PAY BYCARD.BY"
     ])
-    func payByCardWithRecipient(_ raw: String) {
-        #expect(AlwaysRule.merchantKey(for: transaction(raw)) != nil)
+    func payByCardWithRecipient(_ raw: String) throws {
+        let category = FinanceCategory.systemID(for: "travel")
+        let rule = try #require(AlwaysRule.make(for: transaction(raw), categoryID: category, existing: []))
+        let refund = transaction("REFUND: \(raw)") {
+            $0.amount.minorUnits = 500
+            $0.kind = .income
+        }
+        let engine = RuleCategorizer(rules: [rule] + BuiltInRules.all)
+        #expect(engine.suggest(for: refund)?.ruleID == rule.id)
     }
 
     @Test("Поездки из истории получают категорию один раз. Выбор человека сохраняется")
