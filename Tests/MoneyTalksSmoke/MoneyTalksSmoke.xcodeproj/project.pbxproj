@@ -1,0 +1,100 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		AC0000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			buildConfigurationList = AC0000000000000000000002;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = ru;
+			knownRegions = (ru, en, Base);
+			mainGroup = AC0000000000000000000003;
+			productRefGroup = AC0000000000000000000004;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (AC0000000000000000000005);
+		};
+		AC0000000000000000000002 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (AC0000000000000000000009);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AC0000000000000000000003 = {
+			isa = PBXGroup;
+			children = (
+				AC0000000000000000000007 /* MoneyTalksSmoke.swift */,
+				AC0000000000000000000011 /* SmokeStatement.swift */,
+				AC0000000000000000000012 /* PDFFixture.swift */,
+				AC0000000000000000000004 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		AC0000000000000000000004 /* Products */ = {
+			isa = PBXGroup;
+			children = (AC0000000000000000000008);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		AC0000000000000000000005 /* MoneyTalksSmoke */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AC0000000000000000000006;
+			buildPhases = (AC000000000000000000000E, AC000000000000000000000F, AC0000000000000000000010);
+			buildRules = ();
+			dependencies = ();
+			name = MoneyTalksSmoke;
+			productName = MoneyTalksSmoke;
+			productReference = AC0000000000000000000008;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		AC0000000000000000000006 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (AC000000000000000000000B);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AC0000000000000000000007 /* MoneyTalksSmoke.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoneyTalksSmoke.swift; sourceTree = "<group>"; };
+		AC0000000000000000000008 /* MoneyTalksSmoke.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MoneyTalksSmoke.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		AC0000000000000000000011 /* SmokeStatement.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmokeStatement.swift; sourceTree = "<group>"; };
+		AC0000000000000000000012 /* PDFFixture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../../Packages/FinanceKit/Tests/BankParsersBYTests/PDFFixture.swift"; sourceTree = "<group>"; };
+		AC0000000000000000000009 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = iphonesimulator;
+				SWIFT_VERSION = 5.0;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		AC000000000000000000000B = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = by.klever83.MoneyTalksSmoke;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		AC000000000000000000000D = {isa = PBXBuildFile; fileRef = AC0000000000000000000007; };
+		AC0000000000000000000013 = {isa = PBXBuildFile; fileRef = AC0000000000000000000011; };
+		AC0000000000000000000014 = {isa = PBXBuildFile; fileRef = AC0000000000000000000012; };
+		AC000000000000000000000E = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (AC000000000000000000000D, AC0000000000000000000013, AC0000000000000000000014);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AC000000000000000000000F = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		AC0000000000000000000010 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+	};
+	rootObject = AC0000000000000000000001 /* Project object */;
+}
