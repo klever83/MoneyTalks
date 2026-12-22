@@ -7,6 +7,47 @@ import StatementImport
 import Testing
 
 extension ImportModelTests {
+    @Test("Ручной доход вместо возврата в превью ограничивает соседнюю покупку только по MCC",
+          arguments: [5411, 5812], [false, true])
+    func previewIncomeKeepsRefundMCC(code: Int, reversed: Bool) async throws {
+        let rules = GRDBCategoryRuleRepository(database: database)
+        let catalog = GRDBCategoryRepository(database: database)
+        let groceries = FinanceCategory.systemID(for: "groceries")
+        let salary = FinanceCategory.systemID(for: "salary")
+        let rule = CategoryRule(conditions: [.merchantKey("luna"), .merchantSide(.expense)],
+                                categoryID: groceries, origin: .user)
+        try await rules.save(rule)
+        let credit = ParsedRow(bookedAt: Self.day, amount: Money(minorUnits: 500, currency: .byn),
+                               description: "REFUND LUNA", mcc: code)
+        let debit = ParsedRow(bookedAt: Self.day.addingTimeInterval(60),
+                              amount: Money(minorUnits: -700, currency: .byn), description: "LUNA")
+        let parser = FakeParser(rows: reversed ? [debit, credit] : [credit, debit])
+        let engine = RuleBasedTransactionCategorizer(repository: rules, categories: catalog, builtIn: [])
+        let model = makeModel(parser, categorizer: engine)
+        await model.open(try file())
+        let before = try #require(model.plan)
+        let receipt = try #require(before.newTransactions.first { !$0.amount.isNegative })
+        let purchase = try #require(before.newTransactions.first { $0.amount.isNegative })
+        try #require(purchase.categoryID == groceries)
+
+        model.setCategory(salary, for: receipt.id)
+        let expected = code == 5411 ? groceries : nil
+        let preview = try #require(model.plan?.newTransactions.first { $0.id == purchase.id })
+        #expect(preview.categoryID == expected && !preview.categoryLocked)
+        await model.confirm()
+        try #require(model.phase == .done(imported: 2))
+        let rows = try await transactions.transactions(TransactionQuery())
+        let manual = try #require(rows.first { $0.id == receipt.id })
+        let saved = try #require(rows.first { $0.id == purchase.id })
+        #expect(manual.amount == credit.amount && manual.categoryID == salary && manual.categoryLocked)
+        #expect(saved.categoryID == expected && saved.categoryEvidence == preview.categoryEvidence)
+        #expect(try await rules.rules() == [rule])
+        let history = try await rules.merchantHistory(for: ["luna"])
+        #expect(history.categories(for: "luna", side: .income) == [salary])
+        #expect(history.codes(for: "luna", side: .expense, onlyConfirmed: true) == [code])
+        #expect(try await engine.categorizeHistory(rows) == rows)
+    }
+
     @Test("Правка в превью ограничивает старое правило в обе стороны, отказ от категории отменяет ограничение",
           arguments: [false, true], [false, true])
     func conflictingEditInPreview(reversed: Bool, clear: Bool) async throws {

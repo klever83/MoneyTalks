@@ -230,17 +230,38 @@ public struct MerchantHistory: Equatable, Sendable {
         var categories = Set<FinanceCategory.ID>()
         var codes = Set<Int>()
         var confirmedCodes = Set<Int>()
+        var seenAsCurrent = false
         var replacements = Set<String>()
+
+        /// Одна форма могла встретиться и как самостоятельное имя, и как
+        /// прежнее имя другого продавца. Оба факта сохраняем независимо от категории.
+        mutating func recordKey(_ current: String, for form: String) {
+            if form == current {
+                seenAsCurrent = true
+            } else {
+                replacements.insert(current)
+            }
+        }
     }
 
     private var choices: [String: [FinanceCategory.Kind: Observations]] = [:]
 
     public init() {}
 
-    /// У возврата без пометки банка может не сохраниться исходная покупка.
-    /// Расходная категория уже связывает такое зачисление со стороной покупок.
+    /// Ручной выбор и прямой ответ в анкете определяют сторону категории даже
+    /// вопреки пометке банка. Автоназначение не отменяет признаки возврата.
     package static func side(of item: FinanceTransaction, categoryKind: FinanceCategory.Kind) -> FinanceCategory.Kind {
-        categoryKind == .expense ? .expense : (item.holdDecisionSource ?? item).merchantSide
+        item.hasUserCategoryDecision ? categoryKind : compatibilitySide(of: item, categorySide: categoryKind)
+    }
+
+    /// Ограничения по MCC и прежним ключам учитывают пометку возврата в любой
+    /// из двух строк банка. При проведении пробел может как исчезнуть, так и
+    /// появиться. Явный выбор дохода меняет только сторону самой категории.
+    package static func compatibilitySide(
+        of item: FinanceTransaction, categorySide: FinanceCategory.Kind
+    ) -> FinanceCategory.Kind {
+        if categorySide == .expense || item.merchantSide == .expense { return .expense }
+        return item.holdDecisionSource?.merchantSide ?? .income
     }
 
     /// Проверяем оба описания независимо. Отпечаток разрешает заменить холд,
@@ -269,32 +290,37 @@ public struct MerchantHistory: Equatable, Sendable {
         }
     }
 
-    /// Для прежних форм учитываем только смену смысла. Категорию и MCC
-    /// связываем с проверенным ключом, сохраняя запрет на обучение по каналу.
+    /// На стороне выбора и на стороне банковской пометки проверяем оба вида
+    /// совпадения ключей. Саму категорию сохраняем только на стороне выбора,
+    /// а MCC ограничивает перенос на стороне совместимости.
     private mutating func observe(
         _ item: FinanceTransaction, category id: FinanceCategory.ID, key: RuleMerchantKey,
         side: FinanceCategory.Kind, matching requested: Set<String>?
     ) {
+        let restrictionSide = Self.compatibilitySide(of: item, categorySide: side)
         for form in key.lookupKeys where requested?.contains(form) != false {
-            if form != key.current {
-                choices[form, default: [:]][side, default: Observations()].replacements.insert(key.current)
-                continue
+            choices[form, default: [:]][side, default: Observations()].recordKey(key.current, for: form)
+            if restrictionSide != side {
+                choices[form, default: [:]][restrictionSide, default: Observations()].recordKey(key.current, for: form)
             }
+            guard form == key.current else { continue }
             choices[form, default: [:]][side, default: Observations()].categories.insert(id)
             if let mcc = item.historyMCC {
-                choices[form, default: [:]][side, default: Observations()].codes.insert(mcc)
+                choices[form, default: [:]][restrictionSide, default: Observations()].codes.insert(mcc)
                 if item.hasUserCategoryDecision {
-                    choices[form, default: [:]][side, default: Observations()].confirmedCodes.insert(mcc)
+                    choices[form, default: [:]][restrictionSide, default: Observations()].confirmedCodes.insert(mcc)
                 }
             }
         }
     }
 
-    /// Переход «refund luna» → «luna» безопасен, пока он ведёт к тому же продавцу.
+    /// Старый ключ «покупки luna» может остаться самостоятельным именем
+    /// или перейти в «luna». При разных продавцах требуется новый ответ,
+    /// даже если на проверяемой стороне нет категории или MCC.
     package func hasCollision(saved: String, current: String, side: FinanceCategory.Kind) -> Bool {
         for form in [saved, current] {
             guard let observed = choices[form]?[side] else { continue }
-            if form != current && !observed.categories.isEmpty { return true }
+            if form != current && observed.seenAsCurrent { return true }
             if observed.replacements.contains(where: { $0 != current }) { return true }
         }
         return false

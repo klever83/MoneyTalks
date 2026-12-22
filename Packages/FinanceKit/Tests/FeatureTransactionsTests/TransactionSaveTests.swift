@@ -59,9 +59,9 @@ extension TransactionsViewModelTests {
         try await transactions.save([item])
         let original = try await stored(item)
         var draft = TransactionDetailView.Draft(original, account: account)
-        draft.isExpense = isExpense
+        draft.setExpense(isExpense, categories: model.categories)
         draft.amountText = "92233720368547758,07"
-        draft.categoryID = isExpense ? gifts : FinanceCategory.systemID(for: "salary")
+        draft.selectCategory(isExpense ? gifts : FinanceCategory.systemID(for: "salary"))
         draft.title = "Новое название"
         draft.date = Date(timeIntervalSince1970: 1_700_000_000)
         draft.note = "Заметка"
@@ -156,7 +156,7 @@ extension TransactionsViewModelTests {
         )
         var fields = before.first.map { TransactionDetailView.Draft($0, account: account) }
         fields?.amountText = "92233720368547758,07"
-        fields?.categoryID = selected.id
+        fields?.selectCategory(selected.id)
         fields?.note = draft.note
         fields?.date = date
         func submit() async throws -> AlwaysOffer? {
@@ -194,7 +194,7 @@ extension TransactionsViewModelTests {
 
         state.errorMessage = nil
         draft.categoryID = clear ? nil : gifts
-        fields?.categoryID = draft.categoryID
+        fields?.selectCategory(draft.categoryID)
         #expect(state.begin() == true)
         let offer = try await submit()
         #expect((offer != nil) == (edit && !clear))
@@ -203,8 +203,11 @@ extension TransactionsViewModelTests {
         let saved = try #require(rows.first)
         #expect(saved.id == (before.first?.id ?? draft.id))
         #expect(saved.amount.minorUnits == -700 && saved.bookedAt == date && saved.note == draft.note)
-        #expect(saved.categoryID == draft.categoryID && saved.categoryLocked == !clear)
-        #expect(UncategorizedReview.isPending(saved) == clear)
+        // В карточке «Без категории» — явное снятие, а при добавлении без
+        // категории операция по-прежнему ждёт разбора.
+        let pending = clear && !edit
+        #expect(saved.categoryID == draft.categoryID && saved.categoryLocked == !pending)
+        #expect(UncategorizedReview.isPending(saved) == pending)
     }
 
     @Test("При смене стороны виден выбор черновика, а удалённая категория требует исправления")
@@ -225,36 +228,101 @@ extension TransactionsViewModelTests {
         func picker() throws -> TransactionCategoryPicker {
             let edited = try #require(draft.applied())
             return editor.categoryPicker(
-                for: .init(get: { draft }, set: { draft = $0 }), side: model.review.side(of: edited)
+                for: .init(get: { draft }, set: { draft = $0 }),
+                choice: .init(edited, model: model, draft: draft)
             )
         }
 
         let expense = try picker()
         try #require(expense.selection == nil && expense.items.contains { $0.category.id == gifts })
         expense.selection = gifts
-        draft.isExpense = false
+        let selected = try #require(expense.selected)
+        draft.setExpense(false, categories: model.categories)
         let income = try picker()
         #expect(income.selection == gifts && income.unavailableID == nil)
-        #expect(income.items.filter { $0.category.kind == .expense }.map { $0.category.id } == [gifts])
+        #expect(income.selected == selected)
+        #expect(income.items.contains { $0.category.id == groceries })
+        var hidden = selected
+        hidden.isHidden = true
+        try await categories.save(hidden)
+        try await waitUntil { model.categories.contains { $0.id == gifts && $0.isHidden } }
+        let refund = try picker()
+        #expect(refund.selected?.id == gifts && refund.unavailableID == nil)
+        let corrected = try #require(draft.applied())
+        #expect(corrected.categoryLocked && corrected.categoryID == gifts)
+        #expect(TransactionDetailView.CategoryChoice(corrected, model: model).expenseReduction == corrected.amount)
         try #require(income.items.contains { $0.category.id == bonus.id })
 
-        income.selection = bonus.id
+        refund.selection = bonus.id
         try await categories.delete(bonus.id)
         try await waitUntil { !model.categories.contains { $0.id == bonus.id } }
         let unavailable = try picker()
         #expect(unavailable.unavailableID == bonus.id)
         #expect(!unavailable.items.contains { $0.category.id == gifts })
+        draft.setExpense(true, categories: model.categories)
+        #expect(try picker().unavailableID == bonus.id)
         let edited = try #require(draft.applied())
         await #expect(throws: CategoryError.unavailable) {
             try await model.save(edited, original: original, account: account)
         }
         #expect(try await stored(item) == original)
+        draft.setExpense(false, categories: model.categories)
         unavailable.selection = nil
         #expect(draft.categoryID == nil && unavailable.unavailableID == nil)
+        let cleared = try #require(draft.applied())
+        #expect(try await model.save(cleared, original: original, account: account) == nil)
+        let saved = try await stored(item)
+        #expect(saved.amount == original.amount.negated && saved.categoryLocked && saved.categoryID == nil)
+        #expect(!saved.canLinkAutomatically && !UncategorizedReview.isPending(saved))
     }
 
-    @Test("Старую привязку к удалённой категории можно убрать или заменить в редакторе", arguments: [false, true])
-    func repairOrphanedCategory(clear: Bool) async throws {
+    @Test("После отказа по остатку исправление знака сохраняет только явный выбор возврата",
+          arguments: [false, true])
+    func retryRefundAfterSideChange(explicit: Bool) async throws {
+        let account = try await cardAccount(opening: 1)
+        let item = imported("LUNA", account: account, minor: -500)
+        let rule = try #require(AlwaysRule.make(for: item, categoryID: groceries, existing: []))
+        try await transactions.save([item.applying(rule.evidence(userConfirmed: false))])
+        let original = try await stored(item)
+        let observing = Task { await model.observe() }
+        defer { observing.cancel() }
+        try await waitUntil { model.categories.contains { $0.id == groceries } }
+
+        let editor = TransactionDetailView(model: model, transactionID: original.id)
+        var draft = TransactionDetailView.Draft(original, account: account)
+        func picker() -> TransactionCategoryPicker {
+            editor.categoryPicker(
+                for: .init(get: { draft }, set: { draft = $0 }),
+                choice: .init(draft.applied(), model: model, draft: draft)
+            )
+        }
+        let category = try #require(picker().selected)
+        if explicit { picker().selection = category.id }
+        draft.title = "Луна"
+        draft.setExpense(false, categories: model.categories)
+        draft.amountText = "92233720368547758,07"
+        let invalid = try #require(draft.applied())
+        await #expect(throws: MoneyError.outOfRange) {
+            try await model.save(invalid, original: draft.original, account: draft.account)
+        }
+        #expect(try await stored(item) == original)
+        #expect(picker().selected == (explicit ? category : nil))
+        #expect(picker().unavailableID == nil && draft.title == "Луна")
+
+        draft.amountText = "5"
+        let edited = try #require(draft.applied())
+        #expect(try await model.save(edited, original: draft.original, account: draft.account) == nil)
+        let saved = try await stored(item)
+        #expect(saved.amount == item.amount.negated && saved.merchantNormalized == draft.title)
+        #expect(saved.categoryID == (explicit ? groceries : nil) && saved.categoryLocked == explicit)
+        #expect(saved.categoryEvidence == nil && saved.canLinkAutomatically == !explicit)
+        #expect(UncategorizedReview.isPending(saved) == !explicit)
+        #expect(try await rules.rules().isEmpty)
+    }
+
+    @Test("Старую привязку к удалённой категории можно убрать или заменить только явно",
+          arguments: [false, true], [false, true])
+    func repairOrphanedCategory(clear: Bool, switchBeforeCatalog: Bool) async throws {
         let categories = GRDBCategoryRepository(database: database)
         let removed = FinanceCategory(name: "Старая", systemImage: "cart", colorHex: "123456", kind: .expense)
         try await categories.save(removed)
@@ -268,28 +336,76 @@ extension TransactionsViewModelTests {
         let original = try await stored(item)
         try #require(original.categoryID == removed.id && original.categoryLocked)
 
+        var draft = TransactionDetailView.Draft(original, account: account)
+        let editor = TransactionDetailView(model: model, transactionID: original.id)
+        if switchBeforeCatalog {
+            try #require(model.categories.isEmpty)
+            draft.setExpense(false, categories: model.categories)
+            let pending = try #require(draft.applied())
+            #expect(pending.categoryID == removed.id && pending.categoryLocked)
+            let choice = TransactionDetailView.CategoryChoice(pending, model: model, draft: draft)
+            #expect(choice.categoryKindPending && !choice.countsAsIncome && !choice.isRefund)
+            let loading = editor.categoryPicker(for: .init(get: { draft }, set: { draft = $0 }), choice: choice)
+            #expect(loading.selection == removed.id && loading.unavailableID == nil)
+            await #expect(throws: CategoryError.unavailable) { try await model.save(draft) }
+            try #require(try await stored(item) == original)
+            draft.setExpense(true, categories: model.categories)
+            #expect(draft.applied() == original)
+            draft.setExpense(false, categories: model.categories)
+        }
         let observing = Task { await model.observe() }
         defer { observing.cancel() }
         try await waitUntil { model.categories.contains { $0.id == gifts } }
-        var draft = TransactionDetailView.Draft(original, account: account)
-        let editor = TransactionDetailView(model: model, transactionID: original.id)
-        let picker = editor.categoryPicker(for: .init(get: { draft }, set: { draft = $0 }), side: .expense)
+        let picker = editor.categoryPicker(
+            for: .init(get: { draft }, set: { draft = $0 }),
+            choice: .init(draft.applied(), model: model, draft: draft)
+        )
         #expect(picker.unavailableID == removed.id)
         draft.note = "Исправлено"
-        let stale = try #require(draft.applied())
-        await #expect(throws: CategoryError.unavailable) {
-            try await model.save(stale, original: original, account: account)
-        }
+        await #expect(throws: CategoryError.unavailable) { try await model.save(draft) }
         #expect(try await stored(item) == original)
 
         picker.selection = clear ? nil : gifts
         #expect(picker.unavailableID == nil)
         #expect(draft.categoryID == (clear ? nil : gifts))
-        let edited = try #require(draft.applied())
-        let offer = try await model.save(edited, original: original, account: account)
-        #expect((offer == nil) == clear)
+        let offer = try await model.save(draft)
+        #expect((offer == nil) == (clear || switchBeforeCatalog))
         let saved = try await stored(item)
+        #expect(saved.amount == (switchBeforeCatalog ? original.amount.negated : original.amount))
         #expect(saved.note == draft.note && saved.categoryID == draft.categoryID)
+        #expect(saved.categoryLocked && !UncategorizedReview.isPending(saved))
+    }
+
+    @Test("Смена знака до загрузки каталога сохраняет возврат только при явном выборе",
+          arguments: [false, true], [false, true])
+    func purchaseBeforeCatalog(waitForCatalog: Bool, explicit: Bool) async throws {
+        let account = try await cardAccount()
+        let item = imported("LUNA", account: account, minor: -500, categoryID: groceries, locked: true)
+        try await transactions.save([item])
+        let original = try await stored(item)
+        var draft = TransactionDetailView.Draft(original, account: account)
+        try #require(model.categories.isEmpty)
+        if explicit { draft.selectCategory(groceries) }
+        draft.setExpense(false, categories: model.categories)
+        let pending = try #require(draft.applied())
+        #expect(pending.categoryID == groceries && pending.categoryLocked)
+        let editor = TransactionDetailView(model: model, transactionID: original.id)
+        let observing = Task { if waitForCatalog { await model.observe() } }
+        defer { observing.cancel() }
+        if waitForCatalog {
+            try await waitUntil { model.categories.contains { $0.id == groceries } }
+            let choice = TransactionDetailView.CategoryChoice(pending, model: model, draft: draft)
+            let picker = editor.categoryPicker(for: .init(get: { draft }, set: { draft = $0 }), choice: choice)
+            #expect(picker.selection == (explicit ? groceries : nil) && picker.unavailableID == nil)
+            #expect(choice.isRefund == explicit && choice.countsAsIncome == !explicit)
+            #expect(choice.expenseReduction == (explicit ? pending.amount : nil))
+        }
+        #expect(try await model.save(draft) == nil)
+        let saved = try await stored(item)
+        #expect(saved.amount == item.amount.negated && saved.kind == .income)
+        #expect(saved.categoryID == (explicit ? groceries : nil) && saved.categoryLocked == explicit)
+        #expect(UncategorizedReview.isPending(saved) == !explicit && saved.canLinkAutomatically == !explicit)
+        #expect(try await rules.rules().isEmpty)
     }
 
     @Test("Скрытую, но действующую категорию можно оставить при правке заметки")
@@ -346,7 +462,7 @@ extension TransactionsViewModelTests {
         let original = try #require(model.transaction(id: item.id))
         var draft = TransactionDetailView.Draft(original, account: account)
         draft.note = "Моя заметка"
-        draft.categoryID = gifts
+        draft.selectCategory(gifts)
         if delete {
             try await transactions.delete(item.id)
         } else {

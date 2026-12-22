@@ -93,7 +93,7 @@ struct TransactionsViewModelTests {
             await #expect(throws: InvalidTransactionAmount.self) { try await model.addManual(invalid) }
             let transaction = imported("Тест", account: account)
             var draft = TransactionDetailView.Draft(transaction, account: account)
-            draft.isExpense = isExpense
+            draft.setExpense(isExpense, categories: model.categories)
             draft.amountText = "5,55"
             #expect(draft.applied() != nil)
             draft.amountText = text

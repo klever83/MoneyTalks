@@ -438,6 +438,30 @@ extension QuickReviewTests {
         }
     }
 
+    @Test("Пропуск MCC у возврата не разбивает другие доходы, даже если на возврате вручную выбрали зарплату",
+          arguments: [nil, 5812, 9998] as [Int?], [false, true])
+    func refundWithoutIncomeCode(code: Int?, fromHold: Bool) throws {
+        let salary = FinanceCategory.systemID(for: "salary")
+        let kinds: [FinanceCategory.ID: FinanceCategory.Kind] = [salary: .income]
+        var refund = transaction("REFUND LUNA", minor: 500, mcc: code) {
+            $0.categoryID = salary
+            $0.categoryLocked = true
+        }
+        if fromHold {
+            refund.merchantRaw = "LUNA"
+            refund.retainHoldMCC(code, merchantRaw: "REFUND LUNA")
+        }
+        let first = transaction("LUNA", minor: 800, mcc: 9999)
+        let second = transaction("LUNA", minor: 900, account: otherBank, mcc: 9999)
+        for items in [[refund, first, second], [second, first, refund]] {
+            let index = QuickReview.SuggestionIndex(items, categoryKinds: kinds)
+            let groups = UncategorizedReview.groups(items, index: index)
+            try #require(groups.count == 1)
+            #expect(groups[0].conflict == nil && !groups[0].isExpense)
+            #expect(Set(groups[0].transactions.map(\.id)) == [first.id, second.id])
+        }
+    }
+
     @Test("Разные неизвестные MCC требуют отдельных ответов, одинаковые совместимы")
     func separateUnknownCodes() throws {
         let first = transaction("LUNA", mcc: 9999)
@@ -574,6 +598,75 @@ extension QuickReviewTests {
         let hints = QuickReview.suggestions(for: group, transactions: items, categories: options)
         #expect(hints.first == cafes)
         #expect(QuickReview.suggestions(for: group, transactions: [target], categories: options).first == groceries)
+    }
+
+    @Test("При совпадении старого ключа с чужим именем новый ответ действует в обоих направлениях",
+          arguments: [false, true], [false, true])
+    func legacyRefundKeyDirections(reverse: Bool, pending: Bool) throws {
+        let salary = FinanceCategory.systemID(for: "salary")
+        let kinds: [FinanceCategory.ID: FinanceCategory.Kind] = [salary: .income, cafes: .expense, groceries: .expense]
+        let shop = "ПОКУПКИ LUNA: возврат"
+        let refund = "Возврат покупки LUNA"
+        let receipt = transaction(reverse ? "LUNA" : "ПОКУПКИ LUNA", minor: 500)
+        let answer = try #require(AlwaysRule.make(for: receipt, categoryID: salary, existing: []))
+        // Уточнение описания банком не отменяет прямой ответ анкеты.
+        var saved = receipt.applying(answer.evidence(userConfirmed: true))
+        saved.merchantRaw = reverse ? refund : shop
+        saved.isPending = pending
+        let target = transaction(reverse ? shop : refund, minor: 500, account: otherBank)
+        // В смешанной истории одна форма встречается в обеих ролях.
+        let sameMerchant = transaction(target.merchantRaw, minor: 400) {
+            $0.categoryID = salary
+            $0.categoryLocked = true
+        }
+        let old = CategoryRule(conditions: [.merchantKey("покупки luna")], categoryID: cafes, origin: .user)
+        let current = try #require(AlwaysRule.make(for: target, categoryID: groceries, existing: [old]))
+        for rows in [[saved, target], [target, saved], [saved, sameMerchant, target], [target, sameMerchant, saved]] {
+            let index = QuickReview.SuggestionIndex(rows, categoryKinds: kinds)
+            let group = try #require(UncategorizedReview.groups(rows, rules: [old], index: index).first)
+            #expect(group.conflict?.reason == .keyVersion && group.conflict?.categories == [cafes])
+            #expect(RuleCategorizer(rules: [old]).apply(to: rows, categoryKinds: kinds) == rows)
+            for rules in [[old, current], [current, old]] {
+                let result = RuleCategorizer(rules: rules).apply(to: rows, categoryKinds: kinds)
+                #expect(result.first { $0.id == saved.id } == saved)
+                #expect(result.first { $0.id == target.id }?.categoryEvidence?.ruleID == current.id)
+            }
+        }
+    }
+
+    @Test("Старое и новое правила учитывают только категории своей стороны", arguments: [
+        ("ПОКУПКИ LUNA: возврат", "ПОКУПКИ LUNA", -800, true),
+        ("Возврат покупки LUNA", "Возврат покупки LUNA", 800, true),
+        ("ПОКУПКИ LUNA", "Возврат покупки LUNA", 800, true),
+        ("Возврат покупки LUNA", "LUNA", 800, false),
+        ("ПОКУПКИ LUNA", "ПОКУПКИ LUNA", 800, false),
+    ])
+    func refundKeySideIsolation(name: String, raw: String, minor: Int, manualIncome: Bool) throws {
+        let salary = FinanceCategory.systemID(for: "salary")
+        let otherIncome = FinanceCategory.systemID(for: "other_income")
+        let catalog = [category("salary", kind: .income), category("other_income", kind: .income),
+                       category("groceries"), category("cafes")]
+        let kinds = Dictionary(uniqueKeysWithValues: catalog.map { ($0.id, $0.kind) })
+        let saved = transaction(name, minor: 500) {
+            $0.categoryID = manualIncome ? salary : groceries
+            $0.categoryLocked = true
+        }
+        let target = transaction(raw, minor: Int64(minor), account: otherBank)
+        let expected = manualIncome ? cafes : otherIncome
+        let old = CategoryRule(conditions: [.merchantKey(MerchantNormalizer.key(raw))], categoryID: expected, origin: .user)
+        let source = transaction(raw, minor: Int64(minor))
+        let current = try #require(AlwaysRule.make(for: source, categoryID: expected, existing: []))
+        for rows in [[saved, target], [target, saved]] {
+            let index = QuickReview.SuggestionIndex(rows, categoryKinds: kinds)
+            for rule in [old, current] {
+                let group = try #require(UncategorizedReview.groups(rows, rules: [rule], index: index).first)
+                #expect(group.conflict == nil && group.isExpense == manualIncome)
+                let choices = QuickReview.suggestions(for: group, index: index, categories: catalog)
+                #expect(choices.first == expected && !choices.contains(manualIncome ? salary : groceries))
+                let result = RuleCategorizer(rules: [rule]).apply(to: rows, categoryKinds: kinds)
+                #expect(result.first { $0.id == target.id }?.categoryEvidence?.ruleID == rule.id)
+            }
+        }
     }
 
     @Test("История старого правила допускает совместимый MCC, но не подтверждает неизвестный")

@@ -202,13 +202,57 @@ extension CategoryEvidenceTests {
         #expect(try await rules.rules() == [old])
     }
 
+    @Test("Старое правило возврата не переносится, если прежний ключ остался именем другого продавца",
+          arguments: [false, true], [false, true])
+    func reverseLegacyRefundCollision(reverse: Bool, withCatalog: Bool) async throws {
+        let db = try AppDatabase.inMemory()
+        let other = Account(name: "Другой банк", kind: .card, currency: .byn, bankID: "test.b")
+        let rules = GRDBCategoryRuleRepository(database: db)
+        let transactions = GRDBTransactionRepository(database: db)
+        let salary = FinanceCategory.systemID(for: "salary")
+        let key = "покупки luna"
+        let old = CategoryRule(conditions: [.merchantKey(key)], categoryID: gifts, origin: .user)
+        var saved = refund("ПОКУПКИ LUNA: возврат", category: salary)
+        saved.accountID = reverse ? other.id : card.id
+        var target = refund("Возврат покупки LUNA")
+        target.accountID = reverse ? card.id : other.id
+        try #require(AlwaysRule.merchantKey(for: saved) == key && AlwaysRule.merchantKey(for: target) == "luna")
+        try #require(old.matches(target) && saved.mcc == nil && target.mcc == nil)
+        try await GRDBImportRepository(database: db).commitImport(accounts: [card, other], transactions: [saved], links: [])
+        try await rules.save(old)
+
+        let history = try await rules.merchantHistory(for: [key])
+        #expect(history.hasCollision(saved: key, current: "luna", side: .expense))
+        #expect(history.categories(for: key, side: .expense).isEmpty)
+        #expect(history.categories(for: key, side: .income) == [salary])
+        let engine = RuleBasedTransactionCategorizer(
+            repository: rules, categories: withCatalog ? GRDBCategoryRepository(database: db) : nil, builtIn: []
+        )
+        #expect(try await engine.categorize([target]) == [target])
+        let kinds = try await rules.categoryKinds()
+        let rows = reverse ? [target, saved] : [saved, target]
+        #expect(try await engine.categorizeHistory(rows) == rows)
+        let index = QuickReview.SuggestionIndex(rows, categoryKinds: kinds)
+        let group = try #require(UncategorizedReview.groups(rows, rules: [old], index: index).first)
+        #expect(group.conflict?.reason == .keyVersion && group.conflict?.categories == [gifts])
+        #expect(AlwaysRule.affected(by: old, in: rows, categoryKinds: kinds).isEmpty)
+
+        try await transactions.save([target])
+        #expect(try await CategoryBackfill.run(transactions: transactions, categorizer: engine) == 0)
+        // Без второго продавца переход между формами имени снова однозначен.
+        try await transactions.delete(saved.id)
+        #expect(try await engine.categorize([target]).first?.categoryEvidence?.ruleID == old.id)
+        #expect(try await rules.rules() == [old])
+    }
+
     @Test("После восстановления прежний общий ключ магазина и банка требует нового подтверждения", arguments: [
-        ("OZON BANK", "OZON", false), ("WILDBERRIES BANK", "WILDBERRIES", true),
-        ("REFUND LUNA BANK", "REFUND LUNA", false),
-        ("LUNA BANK", "BANK CARD PAYMENT LUNA", true),
-        ("REFUND LUNA BANK", "REFUND BANK CARD PAYMENT LUNA", false),
+        ("OZON BANK", "OZON", false, false), ("WILDBERRIES BANK", "WILDBERRIES", true, false),
+        ("REFUND LUNA BANK", "REFUND LUNA", false, false),
+        ("REFUND LUNA BANK", "REFUND LUNA", false, true),
+        ("LUNA BANK", "BANK CARD PAYMENT LUNA", true, false),
+        ("REFUND LUNA BANK", "REFUND BANK CARD PAYMENT LUNA", false, false),
     ])
-    func oldServiceKey(bankName: String, name: String, scoped: Bool) async throws {
+    func oldServiceKey(bankName: String, name: String, scoped: Bool, manualIncome: Bool) async throws {
         let source = try AppDatabase.inMemory()
         let other = Account(name: "Другой банк", kind: .card, currency: .byn, bankID: "test.b")
         let isRefund = bankName.hasPrefix("REFUND")
@@ -227,6 +271,17 @@ extension CategoryEvidenceTests {
         let rules = GRDBCategoryRuleRepository(database: db)
         let transactions = GRDBTransactionRepository(database: db)
         let engine = RuleBasedTransactionCategorizer(repository: rules, categories: GRDBCategoryRepository(database: db))
+        if manualIncome {
+            let original = try #require(try await transactions.transactions(TransactionQuery()).first)
+            let salary = FinanceCategory.systemID(for: "salary")
+            var edited = original
+            edited.categoryID = salary
+            try await transactions.saveReview([edited], replacing: [original], rule: nil)
+            let service = try #require(AlwaysRule.merchantKey(for: edited))
+            let history = try await rules.merchantHistory(for: [service])
+            #expect(history.categories(for: service, side: .expense).isEmpty)
+            #expect(history.categories(for: service, side: .income) == [salary])
+        }
         let sameAccount = isRefund ? refund(name) : purchase(name)
         var target = isRefund ? refund(name) : purchase(name)
         target.accountID = other.id
@@ -236,9 +291,11 @@ extension CategoryEvidenceTests {
         let before = try await transactions.transactions(TransactionQuery())
         #expect(try await CategoryBackfill.run(transactions: transactions, categorizer: engine) == 0)
         #expect(Set(try await transactions.transactions(TransactionQuery())) == Set(before))
-        let group = try #require(UncategorizedReview.groups(before, rules: [old]).first)
+        let kinds = try await rules.categoryKinds()
+        let index = QuickReview.SuggestionIndex(before, categoryKinds: kinds)
+        let group = try #require(UncategorizedReview.groups(before, rules: [old], index: index).first)
         #expect(group.conflict?.reason == .keyVersion && group.transactions.map(\.id) == [target.id])
-        #expect(AlwaysRule.affected(by: old, in: before).isEmpty)
+        #expect(AlwaysRule.affected(by: old, in: before, categoryKinds: kinds).isEmpty)
         let answer = UncategorizedReview.assign(group, to: groceries, always: true, rules: [old])
         let current = try #require(answer.rule)
         #expect(current.id != old.id && current.confirmation?.keyVersion == RuleMerchantKey.version)

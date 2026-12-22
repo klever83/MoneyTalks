@@ -140,13 +140,36 @@ struct TransactionCategoryPicker: View {
     @Binding var selection: FinanceCategory.ID?
     let items: [(category: FinanceCategory, depth: Int)]
 
-    /// Пункт исчезает сразу после выбора другой категории или снятия привязки.
+    /// В карточке отдельные действия позволяют подтвердить даже текущее значение.
+    /// Форма добавления использует обычный выбор одной категории.
+    enum Style {
+        case standard
+        case detail(isCredit: Bool, loading: Bool)
+    }
+    var style: Style = .standard
+
+    /// Название берём по текущему ID черновика, включая уже выбранную скрытую категорию.
+    var selected: FinanceCategory? {
+        guard let selection else { return nil }
+        return items.first { $0.category.id == selection }?.category
+    }
+
+    /// Отсутствие каталога при открытии карточки ещё не означает удаление категории.
     var unavailableID: FinanceCategory.ID? {
-        guard let selection, !items.contains(where: { $0.category.id == selection }) else { return nil }
-        return selection
+        if case .detail(_, true) = style { return nil }
+        return selected == nil ? selection : nil
     }
 
     var body: some View {
+        switch style {
+        case .detail(let isCredit, let loading):
+            detailMenu(isCredit: isCredit, loading: loading)
+        case .standard:
+            picker
+        }
+    }
+
+    private var picker: some View {
         Picker("Категория", selection: $selection) {
             if let unavailableID {
                 Text("Категория недоступна").tag(Optional(unavailableID)).disabled(true)

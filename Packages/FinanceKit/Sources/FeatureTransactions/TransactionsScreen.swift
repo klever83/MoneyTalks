@@ -87,15 +87,14 @@ final class TransactionsViewModel {
         pickerCategories(kind: isExpense ? .expense : .income)
     }
 
-    /// Для спорного зачисления доступны обе стороны. В `current` передаётся выбор
-    /// черновика, чтобы показать его даже после скрытия категории или смены стороны.
-    /// Удалённых категорий в списке репозитория уже нет.
+    /// У зачисления доступны доходы и возвраты. Совместимый выбор черновика
+    /// показываем даже после скрытия категории. Удалённых категорий в списке нет.
     func pickerCategories(
         kind: FinanceCategory.Kind?, current: FinanceCategory.ID? = nil
     ) -> [(category: FinanceCategory, depth: Int)] {
         let hidden = FinanceCategory.hiddenIDs(categories)
         return FinanceCategory.tree(categories.filter {
-            $0.id == current || ((kind == nil || $0.kind == kind) && !hidden.contains($0.id))
+            (kind == nil || $0.kind == kind) && ($0.id == current || !hidden.contains($0.id))
         })
     }
 
@@ -172,28 +171,53 @@ final class TransactionsViewModel {
         accounts.first { $0.id == transaction.accountID }
     }
 
-    /// Закрепляет ручную смену категории. Ошибка означает, что правка не записана.
-    /// После записи возвращает предложение «Всегда так» или nil. Сбой подбора
-    /// правила сообщаем отдельно, чтобы не предлагать повторную запись платежа.
+    /// Если знак изменили до загрузки категорий, разрешаем сброс категории
+    /// покупки только после чтения каталога. Удалённый ID дойдёт до проверки
+    /// при записи, а действующий не превратит зачисление в возврат без согласия.
+    func save(_ draft: TransactionDetailView.Draft) async throws -> AlwaysOffer? {
+        let catalog = draft.needsPurchaseCategoryCheck ? try await categoryRepository.categories() : categories
+        guard let edited = draft.applied(categories: catalog) else { throw InvalidTransactionAmount() }
+        return try await save(edited, original: draft.original, account: draft.account)
+    }
+
+    /// Черновик передаёт явный выбор, включая повторное назначение и снятие, через
+    /// `categoryLocked`. При поздней проверке списания отбрасываем несовместимый
+    /// доход вместе с закреплением. Недоступный ID проверяет сама транзакция записи.
+    /// Ошибка оставляет черновик в форме. После записи сбой подбора правила
+    /// сообщаем отдельно, чтобы не предлагать повторную запись платежа.
+    /// «Всегда так» предлагаем лишь при смене категории и совпадении сторон по
+    /// выписке и по категории. Возврат без признаков в выписке остаётся разовым.
     func save(
         _ edited: FinanceTransaction, original: FinanceTransaction, account: Account
     ) async throws -> AlwaysOffer? {
         var edited = edited
-        let categoryChanged = edited.categoryID != original.categoryID
-        if categoryChanged { edited.categoryLocked = true }
         if edited.kind != .transfer {
+            if edited.amount.isNegative, let id = edited.categoryID,
+               !original.amount.isNegative || id != original.categoryID {
+                let category = try await categoryRepository.categories().first { $0.id == id }
+                if category?.kind == .income {
+                    edited.categoryID = nil
+                    edited.categoryLocked = false
+                }
+            }
             edited.kind = edited.amount.isNegative ? .expense : .income
         }
+        let categoryChanged = edited.categoryID != original.categoryID
+        if categoryChanged, edited.categoryID != nil { edited.categoryLocked = true }
         try await transactionRepository.saveFromForm(edited, replacing: original, in: account)
         do {
             guard categoryChanged, let categoryID = edited.categoryID,
                   let key = AlwaysRule.merchantKey(for: edited) else { return nil }
-            let rules = try await ruleRepository.rules()
+            // Подписка на каталог может ещё не доставить категорию или её скрытие.
+            let catalog = try await categoryRepository.categories()
+            guard let category = FinanceCategory.visible(catalog).first(where: { $0.id == categoryID }) else { return nil }
             let all = try await transactionRepository.transactions(TransactionQuery())
-            let category = categories.first { $0.id == categoryID }
-            guard let side = MerchantSides(all).side(of: edited),
-                  category == nil || category?.kind == side,
-                  let rule = AlwaysRule.make(for: [edited], side: side, categoryID: categoryID, existing: rules) else { return nil }
+            guard let side = MerchantSides(all).side(of: edited), category.kind == side else { return nil }
+            let rules = try await ruleRepository.rules()
+            guard let rule = AlwaysRule.make(
+                for: [edited], side: side, categoryID: categoryID, existing: rules
+            ) else { return nil }
+            let categoryKinds = Dictionary(uniqueKeysWithValues: catalog.map { ($0.id, $0.kind) })
             let past = AlwaysRule.affected(by: rule, in: all, existing: rules, categoryKinds: categoryKinds)
             return AlwaysOffer(
                 rule: rule,
@@ -208,13 +232,9 @@ final class TransactionsViewModel {
         }
     }
 
-    /// В проверке прежних назначений участвуют и скрытые категории.
-    private var categoryKinds: [FinanceCategory.ID: FinanceCategory.Kind] {
-        Dictionary(uniqueKeysWithValues: categories.map { ($0.id, $0.kind) })
-    }
-
     /// «Всегда так»: сохраняет правило и, если попросили, меняет категорию прошлых операций мерчанта.
-    /// Прошлые операции не закрепляются: это решение правила, а не ручной выбор.
+    /// Перед записью повторно проверяем прежние решения по актуальным типам категорий.
+    /// На прошлых операциях сохраняем основание правила без ручного закрепления.
     /// При отказе правила исходная ручная правка уже сохранена и не повторяется.
     func acceptAlways(_ offer: AlwaysOffer, applyToPast: Bool) async {
         do {
@@ -226,7 +246,7 @@ final class TransactionsViewModel {
             let shown = Set(offer.past.map(\.id))
             let past = AlwaysRule.affected(
                 by: offer.rule, in: try await transactionRepository.transactions(TransactionQuery()),
-                existing: try await ruleRepository.rules(), categoryKinds: categoryKinds
+                existing: try await ruleRepository.rules(), categoryKinds: try await ruleRepository.categoryKinds()
             )
             let matching = past.filter { shown.contains($0.id) }
             let updated = matching.map { $0.applying(offer.rule.evidence(userConfirmed: true)) }

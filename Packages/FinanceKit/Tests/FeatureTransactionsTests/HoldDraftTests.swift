@@ -30,7 +30,7 @@ extension TransactionsViewModelTests {
 
         var draft = TransactionDetailView.Draft(sorted[0], account: account)
         draft.note = "Разовый платёж"
-        draft.categoryID = gifts
+        draft.selectCategory(gifts)
         let edited = try #require(draft.applied())
         let offer = try await model.save(edited, original: draft.original, account: account)
         #expect(offer == nil)
@@ -40,10 +40,11 @@ extension TransactionsViewModelTests {
         #expect(try await stored(recent) == sorted[1])
 
         var clear = TransactionDetailView.Draft(saved, account: account)
-        clear.categoryID = nil
+        clear.selectCategory(nil)
         _ = try await model.save(try #require(clear.applied()), original: saved, account: account)
         let cleared = try await stored(large)
-        #expect(cleared.categoryID == nil && AlwaysRule.merchantKey(for: cleared) == nil)
+        #expect(cleared.categoryID == nil && cleared.categoryLocked && !cleared.canLinkAutomatically)
+        #expect(AlwaysRule.merchantKey(for: cleared) == nil)
         #expect(try await rules.rules().isEmpty)
     }
 }

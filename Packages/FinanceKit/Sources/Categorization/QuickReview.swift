@@ -121,22 +121,48 @@ public enum QuickReview {
     public struct SuggestionIndex: Sendable {
         package let sides: MerchantSides
         let history: MerchantHistory
-        /// Операции по ключу и стороне мерчанта, без удалённых и переводов.
-        let byMerchant: [UncategorizedReview.Group.ID: [FinanceTransaction]]
+        /// Операции группируем по выбору пользователя, коды — по признакам
+        /// продавца. У одной строки эти стороны могут различаться.
+        fileprivate struct Merchant {
+            var items: [FinanceTransaction] = []
+            /// Код из холда ограничивает перенос, но сам по себе не даёт
+            /// подсказку для новой операции без конфликта.
+            var codes: [(value: Int, fromHold: Bool)] = []
+            /// Отсутствие MCC ограничивает перенос неизвестного кода на той
+            /// же стороне, что и сам код, даже при ручной смене категории.
+            var missingCode = false
+
+            /// Сначала частые категории продавца. При равной частоте порядок
+            /// по идентификатору не зависит от порядка операций в истории.
+            var categoriesByFrequency: [FinanceCategory.ID] {
+                var counts: [FinanceCategory.ID: Int] = [:]
+                for item in items {
+                    if let id = item.categoryID { counts[id, default: 0] += 1 }
+                }
+                let ranked = counts.sorted { lhs, rhs in
+                    if lhs.value != rhs.value { return lhs.value > rhs.value }
+                    return lhs.key.rawValue < rhs.key.rawValue
+                }
+                return ranked.map(\.key)
+            }
+        }
+
+        fileprivate let byMerchant: [UncategorizedReview.Group.ID: Merchant]
         /// Категории расходов по числу операций, самые частые первыми.
         let frequentExpense: [FinanceCategory.ID]
         /// Категории поступлений по числу операций, самые частые первыми.
         let frequentIncome: [FinanceCategory.ID]
 
         /// Индексируем продавцов независимо от текущего списка правил.
-        /// Типы уже назначенных категорий нужны для возвратов без пометки банка.
+        /// По типу категории распознаём возврат без пометки банка и учитываем
+        /// явный выбор дохода вопреки пометке. MCC проверяем отдельно.
         public init(
             _ transactions: [FinanceTransaction], categoryKinds: [FinanceCategory.ID: FinanceCategory.Kind] = [:]
         ) {
             let live = transactions.filter { $0.deletedAt == nil && $0.kind != .transfer }
             let sides = MerchantSides(live)
             self.sides = sides
-            var grouped: [UncategorizedReview.Group.ID: [FinanceTransaction]] = [:]
+            var grouped: [UncategorizedReview.Group.ID: Merchant] = [:]
             var expenses: [FinanceCategory.ID] = []
             var income: [FinanceCategory.ID] = []
             var history = MerchantHistory()
@@ -145,8 +171,16 @@ public enum QuickReview {
                 let key = RuleMerchantKey(item)
                 history.record(item, key: key, side: side)
                 guard let key else { continue }
-                let id: UncategorizedReview.Group.ID = side == .expense ? .merchant(key.current) : .income(key.current)
-                grouped[id, default: []].append(item)
+                func groupID(_ side: FinanceCategory.Kind) -> UncategorizedReview.Group.ID {
+                    side == .expense ? .merchant(key.current) : .income(key.current)
+                }
+                grouped[groupID(side), default: Merchant()].items.append(item)
+                let codeSide = MerchantHistory.compatibilitySide(of: item, categorySide: side)
+                if let code = item.historyMCC {
+                    grouped[groupID(codeSide), default: Merchant()].codes.append((code, item.mcc == nil))
+                } else {
+                    grouped[groupID(codeSide), default: Merchant()].missingCode = true
+                }
                 guard let category = item.categoryID else { continue }
                 if side == .expense { expenses.append(category) } else { income.append(category) }
             }
@@ -163,7 +197,7 @@ public enum QuickReview {
             including answers: [FinanceTransaction.ID: CategoryRule]
         ) -> [UncategorizedReview.Group.ID: MerchantConflict] {
             var result: [UncategorizedReview.Group.ID: MerchantConflict] = [:]
-            for (group, items) in byMerchant {
+            for (group, merchant) in byMerchant {
                 let key: String
                 let side: FinanceCategory.Kind
                 switch group {
@@ -175,7 +209,7 @@ public enum QuickReview {
                 var codes = history.codes(for: key, side: side, onlyConfirmed: false)
                 var contexts = Set<CategoryRule.Context>()
                 var sharedScope: Set<CategoryRule.Context>?
-                for item in items {
+                for item in merchant.items {
                     if let id = item.categoryID {
                         categories.insert(id)
                     } else if !answers.isEmpty, UncategorizedReview.isPending(item) {
@@ -188,8 +222,10 @@ public enum QuickReview {
                             }
                         }
                     }
-                    if let code = item.historyMCC { codes.insert(code) }
                 }
+                // В истории есть коды исходных холдов. У текущих строк, включая
+                // ещё не разобранные, берём коды только со стороны совместимости.
+                for (code, _) in merchant.codes { codes.insert(code) }
                 var unknown = false
                 for code in codes {
                     if let id = BuiltInRules.category(forMCC: code) { categories.insert(id) }
@@ -197,7 +233,7 @@ public enum QuickReview {
                 }
                 if categories.count > 1 {
                     result[group] = MerchantConflict(.categories, categories.sorted { $0.rawValue < $1.rawValue })
-                } else if unknown, codes.count > 1 || items.contains(where: { $0.historyMCC == nil }) {
+                } else if unknown, codes.count > 1 || merchant.missingCode {
                     // Неизвестный MCC совместим лишь с самим собой.
                     result[group] = MerchantConflict(.mcc, [])
                 } else if let sharedScope, !contexts.isSubset(of: sharedScope) {
@@ -216,17 +252,17 @@ public enum QuickReview {
         }
     }
 
-    /// Предлагаем до `limit` категорий. Выбор правила для текущего счёта и кода
-    /// имеет приоритет перед чужой историей. Затем учитываем другие операции
-    /// продавца, MCC и частые категории того же типа.
-    /// - Parameter categories: категории, которые можно предлагать (видимые, нужного типа).
+    /// Сначала предлагаем ответ для текущего счёта и варианты конфликта.
+    /// Оставшиеся места до `limit` заполняем по истории продавца, MCC и частоте.
+    /// Из каталога берём только видимые категории нужной стороны.
     public static func suggestions(
         for group: UncategorizedReview.Group,
         index: SuggestionIndex,
         categories: [FinanceCategory],
         limit: Int = 3
     ) -> [FinanceCategory.ID] {
-        let allowed = Set(categories.map(\.id))
+        let kind: FinanceCategory.Kind = group.isExpense ? .expense : .income
+        let allowed = Set(FinanceCategory.visible(categories).filter { $0.kind == kind }.map(\.id))
         var result: [FinanceCategory.ID] = []
         func add(_ id: FinanceCategory.ID?) {
             guard let id, allowed.contains(id), !result.contains(id), result.count < limit else { return }
@@ -239,28 +275,30 @@ public enum QuickReview {
             return result
         }
         guard let key = group.merchantKey else { return result }
-        let sameMerchant = index.byMerchant[group.isExpense ? .merchant(key) : .income(key)] ?? []
+        let merchant = index.byMerchant[group.isExpense ? .merchant(key) : .income(key)]
         add(group.ruleCategoryID)
-        // При явном конфликте показываем обе стороны, даже если исходная выписка уже удалена.
-        if group.conflict?.reason == .mcc || group.conflict?.reason == .keyVersion {
-            group.conflict?.categories.forEach(add)
+        let known: [FinanceCategory.ID] = merchant?.categoriesByFrequency ?? []
+        if let conflict = group.conflict {
+            // История может упорядочить спорные категории, но не вытеснить их.
+            // У конфликта с MCC порядок уже задан парой «правило, код».
+            if conflict.reason == .categories {
+                let candidates = Set(conflict.categories)
+                known.filter(candidates.contains).forEach(add)
+            }
+            conflict.categories.forEach(add)
         }
         // 1. Тот же мерчант уже разложен в другой операции.
-        let known = Dictionary(grouping: sameMerchant.compactMap(\.categoryID)) { $0 }
-        known.sorted {
-            $0.value.count == $1.value.count ? $0.key.rawValue < $1.key.rawValue : $0.value.count > $1.value.count
-        }.forEach { add($0.key) }
-        group.conflict?.categories.forEach(add)
+        known.forEach(add)
         // 2. MCC из операции, где он есть.
-        for transaction in sameMerchant {
-            add(transaction.mcc.flatMap(BuiltInRules.category(forMCC:)))
+        for (code, fromHold) in merchant?.codes ?? [] where !fromHold {
+            add(BuiltInRules.category(forMCC: code))
         }
         // 3. Частые категории пользователя. На первом импорте истории может ещё не быть.
         frequent.forEach(add)
         if group.isExpense {
             for key in ["groceries", "cafes", "transport"] { add(FinanceCategory.systemID(for: key)) }
-            // Базовые категории могли скрыть. Список для выбора уже отфильтрован экраном.
-            categories.filter { $0.kind == .expense }.forEach { add($0.id) }
+            // Если базовые категории скрыты, заполняем оставшиеся места по каталогу.
+            categories.forEach { add($0.id) }
         }
         return result
     }
