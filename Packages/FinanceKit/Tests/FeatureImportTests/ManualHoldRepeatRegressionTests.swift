@@ -21,7 +21,7 @@ extension ImportModelTests {
     /// Для повтора сохраняем имя и содержимое файла. После чтения останавливаем
     /// наблюдение, чтобы проверка актуальности при записи работала самостоятельно.
     private func holdPreview(
-        _ rows: [ParsedRow], history: Bool = false, overlapping: Bool = false
+        _ rows: [ParsedRow], history: Bool = false, overlapping: Bool = false, fileName: String? = nil
     ) async throws -> ImportModel {
         let bank = BankInfo(id: "test.bank", name: "Тестбанк", country: "BY", hasOverlappingFormats: overlapping)
         let parser = FakeParser(bank: bank, rows: rows, period: Self.fullPeriod)
@@ -37,7 +37,7 @@ extension ImportModelTests {
         if !history {
             try await waitUntil { model.accounts.count == 1 && !model.batches.isEmpty }
         }
-        let name = history ? "История" : "Проведения"
+        let name = fileName ?? (history ? "История" : "Проведения")
         await model.open(try file(name + ".csv", name))
         try #require(model.phase == .preview)
         if history {
@@ -394,6 +394,116 @@ extension ImportModelTests {
         credit.previousPageDescription = "NOVA"
         credit.previousPageBreaks = [2]
         return credit
+    }
+
+    private func disputedLuna() -> ParsedRow {
+        var row = Self.lunaPosting
+        row.description = "LU NA"
+        row.previousPageDescription = "STAR LU NA"
+        row.previousPageBreaks = [2]
+        return row
+    }
+
+    /// Отпечаток различает эти покупки только порядковым номером.
+    /// Холду соответствует исходная сумма в евро в обоих порядках строк.
+    @Test("Спор на границе листов не скрывает одновременную покупку в другой валюте",
+          arguments: [false, true], ["same", "separate", "later"])
+    func manualHoldOtherCurrency(reverse: Bool, answer: String) async throws {
+        let hold = try await personalHold()
+        var other = Self.lunaPosting
+        other.originalAmount = Money(minorUnits: -1_000, currency: .usd)
+        let rows = reverse ? [other, pageCredit(), disputedLuna()] : [pageCredit(), disputedLuna(), other]
+        let model = try await holdPreview(rows)
+        let review = try #require(model.plan?.holdReview)
+        try #require(review.rows.count == 1)
+        let row = try #require(review.rows.first)
+        #expect(row.position == (reverse ? 3 : 2) && row.candidates == [hold])
+        if answer != "later" {
+            await model.chooseHold(row.id, decision: answer == "same" ? .same(hold.id) : .separate, reviewID: review.id)
+        }
+        let plan = try #require(model.plan)
+        #expect(plan.newTransactions.count == (answer == "later" ? 2 : 3))
+        #expect(plan.newTransactions.contains { $0.originalAmount == other.originalAmount && $0.note.isEmpty })
+        await model.confirm()
+        let live = try await transactions.transactions(TransactionQuery())
+        let balance = live.reduce(Int64(0)) { $0 + $1.amount.minorUnits }
+        let expected: Int64 = answer == "same" ? -6_696 : (answer == "separate" ? -10_206 : -6_708)
+        #expect(balance == expected)
+        let repeated = try await holdPreview(rows)
+        let again = try #require(repeated.plan)
+        #expect(again.duplicates == (answer == "later" ? 2 : 3))
+        #expect(!again.hasChanges && !repeated.canConfirm)
+        #expect(again.holdReview?.rows.map(\.id) ?? [] == (answer == "later" ? [row.id] : []))
+    }
+
+    @Test("Отмена давней поездки не зависит от того, записан ли ответ по другому продавцу",
+          arguments: [false, true])
+    func manualHoldMetroAtPage(choose: Bool) async throws {
+        let ride = ParsedRow(bookedAt: Self.operationDay.addingTimeInterval(2 * 3_600),
+                             amount: Money(minorUnits: -90, currency: .byn), description: "METRO", mcc: 4111)
+        var pending = ride
+        pending.bookedAt.addTimeInterval(3_600)
+        pending.isPending = true
+        let first = try await importHistory([ride, pending])
+        let metro = try #require(first.first { $0.isPending })
+        let second = try await holdPreview([ride, pending, Self.lunaHold], fileName: "Ещё бронь")
+        await second.confirm()
+        try #require(second.phase == .done(imported: 1))
+        let rows = [ride, pageCredit(), disputedLuna()]
+        let model = try await holdPreview(rows)
+        let review = try #require(model.plan?.holdReview)
+        let row = try #require(review.rows.first)
+        let hold = try #require(row.candidates.first)
+        try #require(hold.merchantRaw == "LUNA" && hold.importBatchID != metro.importBatchID)
+        if choose {
+            await model.chooseHold(row.id, decision: .same(hold.id), reviewID: review.id)
+        }
+        #expect(model.plan?.cancelledHolds.map(\.id) == [metro.id])
+        await model.confirm()
+        let live = try await transactions.transactions(TransactionQuery())
+        #expect(live.reduce(Int64(0)) { $0 + $1.amount.minorUnits } == (choose ? -3_288 : -3_300))
+        let repeated = try await holdPreview(rows)
+        #expect(repeated.plan?.hasChanges == false)
+        #expect(repeated.plan?.cancelledHolds.isEmpty == true)
+        #expect(repeated.plan?.holdReview?.rows.count ?? 0 == (choose ? 0 : 1))
+    }
+
+    @Test("Ответ по LUNA не переводит отложенную покупку VEGA на автоматическое проведение",
+          arguments: [false, true], [false, true])
+    func manualHoldStableReview(separate: Bool, differentSpelling: Bool) async throws {
+        let luna = try await personalHold()
+        var vega = Self.lunaHold
+        vega.description = "VEGA"
+        vega.amount = Money(minorUnits: -3_520, currency: .byn)
+        vega.bookedAt.addTimeInterval(86_400)
+        let second = try await holdPreview([Self.lunaHold, vega], fileName: "Две брони")
+        await second.confirm()
+        try #require(second.phase == .done(imported: 1))
+        var hold = try #require(try await transactions.transactions(TransactionQuery()).first { $0.id != luna.id })
+        hold.note = "Другой заказ"
+        hold.categoryLocked = true
+        hold.categoryID = FinanceCategory.systemID(for: "travel")
+        try await transactions.save([hold])
+        var posted = Self.lunaPosting
+        posted.description = differentSpelling ? "VE GA" : "VEGA"
+        posted.amount = Money(minorUnits: -3_488, currency: .byn)
+        posted.bookedAt.addTimeInterval(86_400)
+        let rows = [pageCredit(), disputedLuna(), posted]
+        let model = try await holdPreview(rows)
+        let review = try #require(model.plan?.holdReview)
+        let row = try #require(review.rows.first { $0.position == 2 })
+        let deferred = review.rows.first { $0.position == 3 }
+        #expect((deferred != nil) == differentSpelling)
+        await model.chooseHold(row.id, decision: separate ? .separate : .same(luna.id), reviewID: review.id)
+        await model.confirm()
+        let live = try await transactions.transactions(TransactionQuery())
+        #expect(live.filter { $0.note == hold.note }.count == 1)
+        #expect(live.first { $0.note == hold.note }?.isPending == (deferred != nil))
+        let repeated = try await holdPreview(rows)
+        let again = try #require(repeated.plan)
+        #expect(!again.hasChanges && !repeated.canConfirm)
+        #expect(again.supersededHolds.isEmpty)
+        #expect(again.holdReview?.rows.map(\.id) ?? [] == [deferred?.id].compactMap { $0 })
     }
 
     @Test("В полной выписке спор о двух холдах на стыке не скрывает независимую строку",

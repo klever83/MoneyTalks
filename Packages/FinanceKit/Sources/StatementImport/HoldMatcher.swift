@@ -211,10 +211,10 @@ public enum HoldMatcher {
                 resolution.review[posting.id, default: []].append(hold)
             }
         }
-        // Сомнительный перенос текста сам по себе не подтверждает проведение.
-        // В полной выписке показываем обе гипотезы для явного ответа. Другие
-        // строки тоже доступны для сверки, даже если одна покупка пропущена.
-        let partial = incomplete || evidence?.hasGaps == true || evidence?.disputed.isEmpty == false
+        // Потеря строки делает неполной всю выписку. Спор на стыке листов
+        // ограничивает только связанные холды. Иначе после ответа по одному
+        // продавцу повтор автоматически проводил отложенный платёж другого.
+        let partial = incomplete || evidence?.hasGaps == true
         for item in new where !item.isPending {
             try checkCancellation?()
             guard let key = item.fingerprint, let prior = evidence?.disputed[key] else {
@@ -231,7 +231,7 @@ public enum HoldMatcher {
             }
         }
         let selected = try pairs(
-            holds, posted, exactOnly: exactOnly, incomplete: partial,
+            holds, posted, exactOnly: exactOnly, incomplete: partial, disputed: unresolved,
             onReview: deferPair, checkCancellation: checkCancellation
         )
         let repeated = try repeatedPostings(
@@ -344,6 +344,7 @@ public enum HoldMatcher {
     static func pairs(
         _ holds: [FinanceTransaction], _ posted: [FinanceTransaction],
         exactOnly: Set<FinanceTransaction.ID> = [], incomplete: Bool = false,
+        disputed: Set<FinanceTransaction.ID> = [],
         onReview: (FinanceTransaction, FinanceTransaction) -> Void = { _, _ in },
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [(hold: FinanceTransaction, posted: FinanceTransaction)] {
@@ -361,7 +362,10 @@ public enum HoldMatcher {
                 if incomplete {
                     onReview(hold, transaction)
                 } else {
-                    edges.append(Edge(hold: h, posted: p, relation: match))
+                    // Соседний платёж не может занять холд, по которому
+                    // уже ждём явного ответа, даже при точном совпадении.
+                    let allowed: Relation = disputed.contains(hold.id) ? .review : match
+                    edges.append(Edge(hold: h, posted: p, relation: allowed))
                 }
             }
         }

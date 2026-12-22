@@ -134,12 +134,11 @@ public enum ImportDeduplicator {
         for group in try repeatGroups(
             containing: seeds, in: rows, accountID: accountID, checkCancellation: checkCancellation
         ) {
-            // Одинаковым списаниям нужен согласованный порядок повторов.
-            // Не даём вручную разрешить лишь часть спорной нумерации.
+            // Риск повторной записи касается всей нумерации. Спор о холде
+            // касается только его кандидатов. У покупки с соседним номером
+            // могут совпадать секунды и сумма в BYN, но отличаться валюта покупки.
             if incomplete || group.contains(where: { result.uncertain.contains($0) || rows[$0].isPending }) {
                 result.uncertain.formUnion(group)
-            } else {
-                result.disputedHolds.formUnion(group)
             }
         }
         for (index, fingerprint) in matched.enumerated() {
