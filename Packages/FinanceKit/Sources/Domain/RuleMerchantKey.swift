@@ -210,10 +210,17 @@ package struct RuleMerchantKey: Equatable, Sendable {
 
     /// Слабые и явно оборванные описания оставляем для разового ручного выбора.
     /// Номера терминалов и юридическая форма сами по себе не усиливают название.
+    /// `PAYBYCARD` и его сокращения обозначают канал. Без имени получателя
+    /// только полное сочетание `TRANSPORT PAYBYCARD` указывает на проезд.
     private static func canLearn(_ key: String, raw: String) -> Bool {
         guard !key.isEmpty, channel(key, raw: raw) == nil, !raw.contains("…"), !raw.contains("...") else { return false }
         // Признак сервиса различает имена, но сам не добавляет сведений о продавце.
-        let tokens = recipient(key).split(separator: " ").filter { !bankWords.contains($0) }
+        var tokens = recipient(key).split(separator: " ").filter { !bankWords.contains($0) }
+        if tokens.contains(where: { $0.count >= 4 && "paybycard".hasPrefix($0) }) {
+            if tokens.contains(["transport", "paybycard"]) { return true }
+            // Сокращения и пометку эквайера исключаем только при оценке надёжности.
+            tokens.removeAll { "paybycard".hasPrefix($0) || "transport".hasPrefix($0) || $0 == "bapb" }
+        }
         let name = tokens.joined(separator: " ")
         if names.contains(name) { return true }
         if incomplete.contains(name) { return false }
