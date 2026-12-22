@@ -381,7 +381,22 @@ extension ImportModelTests {
     @Test("Сразу после правки изменившуюся пару нужно показать заново, сохранив ручной выбор",
           arguments: [false, true], [false, true])
     func transferDecisionDirectReview(incoming: Bool, unrelated: Bool) async throws {
+        try await checkTransferReview(incoming: incoming, unrelated: unrelated, restore: false)
+    }
+
+    @Test("После выключения и возврата пары ручная правка меняет встречную операцию только через новое превью",
+          arguments: [false, true], [false, true])
+    func transferDecisionRestoredReview(incoming: Bool, unrelated: Bool) async throws {
+        try await checkTransferReview(incoming: incoming, unrelated: unrelated, restore: true)
+    }
+
+    private func checkTransferReview(incoming: Bool, unrelated: Bool, restore: Bool) async throws {
         let (model, original, free, partners) = try await ambiguousTransferPreview(incoming: incoming)
+        let initial = try #require(model.plan)
+        if restore {
+            try await restoreTransfer(original, in: model)
+            try #require(model.plan?.transferLinks.map(\.transactionID) == [partners[1].id])
+        }
         let category = FinanceCategory.systemID(for: incoming ? "gifts" : "salary")
         model.setCategory(category, for: free.id)
         if unrelated {
@@ -396,7 +411,9 @@ extension ImportModelTests {
         #expect(model.errorMessage == ImportModel.message(for: ImportCommitError.transferReviewRequired))
         #expect(try await transactions.transactions(TransactionQuery()) == before)
         let refreshed = try #require(model.plan)
-        #expect(refreshed.links.first?.id != original.id)
+        #expect(refreshed.batchID == initial.batchID && refreshed.account.id == initial.account.id)
+        let replacement = try #require(refreshed.links.first)
+        #expect(!replacement.isExcluded && replacement.id != original.id)
         #expect(refreshed.transferLinks.map(\.transactionID) == [partners[0].id])
         let edited = try #require(refreshed.newTransactions.first { $0.id == free.id })
         #expect(edited.categoryLocked && edited.categoryID == category)
@@ -404,7 +421,133 @@ extension ImportModelTests {
         try #require(model.phase == .done(imported: 2))
         let saved = try await transactions.transactions(TransactionQuery())
         #expect(saved.first { $0.id == partners[1].id }?.transferPairID == nil)
-        #expect(saved.first { $0.id == free.id }?.categoryID == category)
+        #expect(saved.first { $0.id == partners[0].id }?.transferPairID == replacement.id)
+        #expect(saved.filter { $0.transferPairID == replacement.id }.count == 2)
+        let manual = try #require(saved.first { $0.id == free.id })
+        #expect(manual.categoryLocked && manual.categoryID == category && manual.transferPairID == nil)
+    }
+
+    /// Возвращаем именно снятую пару через актуальный переключатель превью.
+    private func restoreTransfer(_ link: ImportLink, in model: ImportModel) async throws {
+        await model.setIncluded(false, link: link)
+        let excluded = try #require(model.plan?.links.first { $0.id == link.id })
+        try #require(excluded.isExcluded)
+        await model.setIncluded(true, link: excluded)
+        try #require(model.plan?.links.contains { $0.id == link.id && !$0.isExcluded } == true)
+    }
+
+    @Test("При смене пары на пересчёте отложенная категория остаётся у строки, снятие и возврат новой пары обратимы",
+          arguments: [false, true], [ExcludedCategoryChoice.category, .cleared, .hidden])
+    func transferDecisionReplacementToggle(incoming: Bool, choice: ExcludedCategoryChoice) async throws {
+        let (model, original, free, partners) = try await ambiguousTransferPreview(incoming: incoming)
+        let paired = incoming ? original.incoming : original.outgoing
+        let deferred = FinanceCategory.systemID(for: incoming ? "salary" : "gifts")
+        await model.setIncluded(false, link: original)
+        model.setCategory(deferred, for: paired.id)
+        await model.setIncluded(true, link: original)
+        try #require(model.plan?.transferLinks.map(\.transactionID) == [partners[1].id])
+
+        let key = incoming ? "gifts" : "salary"
+        let category = choice == .cleared ? nil : FinanceCategory.systemID(for: key)
+        model.setCategory(category, for: free.id)
+        try await hideTransferCategory(choice == .hidden ? key : "taxi", in: model)
+        let replacement = try #require(model.plan?.links.first)
+        try #require(replacement.id != original.id && !replacement.isExcluded)
+        try #require(model.plan?.transferLinks.map(\.transactionID) == [partners[0].id])
+        try await hideTransferCategory("travel", in: model)
+        try #require(model.plan?.links.first?.id == replacement.id)
+        try await restoreTransfer(replacement, in: model)
+        await model.setIncluded(false, link: replacement)
+        let plan = try #require(model.plan)
+        #expect(plan.links.count == 1 && plan.links.first?.isExcluded == true)
+        let released = try #require(plan.newTransactions.first { $0.id == paired.id })
+        #expect(released.categoryLocked && released.categoryID == deferred)
+        let edited = try #require(plan.newTransactions.first { $0.id == free.id })
+        #expect(edited.categoryLocked == (choice != .hidden))
+        if choice != .hidden { #expect(edited.categoryID == category) }
+        let before = try await transactions.transactions(TransactionQuery())
+        await model.confirm()
+        try #require(model.phase == .done(imported: 2))
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.count == 4 && saved.allSatisfy { $0.transferPairID == nil })
+        #expect(saved.first { $0.id == paired.id }?.categoryID == deferred)
+        #expect(saved.first { $0.id == free.id }?.categoryID == edited.categoryID)
+        try await GRDBImportRepository(database: database).rollback(plan.batchID)
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+    }
+
+    @Test("Если после ручной правки у строки больше нет пары, возвращаем её отложенную категорию",
+          arguments: [false, true], [false, true])
+    func transferDecisionRestoredWithoutPartner(incoming: Bool, own: Bool) async throws {
+        let amount = Money(minorUnits: incoming ? 10_000 : -10_000, currency: .byn)
+        let first = Account(name: "Банк Б", kind: .card, currency: .byn)
+        let second = Account(name: "Банк В", kind: .card, currency: .byn)
+        try await accounts.save(first)
+        try await accounts.save(second)
+        let partner = FinanceTransaction(accountID: first.id, bookedAt: Self.day, amount: amount.negated,
+                                         merchantRaw: "Перевод P2P из кошелька", source: .manual)
+        let rival = FinanceTransaction(accountID: second.id, bookedAt: Self.day, amount: amount,
+                                       merchantRaw: "Перевод P2P", source: .manual)
+        try await transactions.save([partner, rival])
+        let before = try await transactions.transactions(TransactionQuery())
+        // Изначально у операции банка В два равноудалённых кандидата. После
+        // выбора категории остаётся только банк Б. Обе сохранённые строки
+        // участвуют в поиске, но связывать их между собой этот импорт не может.
+        let model = makeModel(FakeParser(rows: [
+            ParsedRow(bookedAt: Self.day, amount: amount.negated, description: "Перевод P2P"),
+            ParsedRow(bookedAt: Self.day.addingTimeInterval(900), amount: amount,
+                      description: own ? "Перевод на свою карту из кошелька" : "Перевод P2P")
+        ]))
+        await model.open(try file())
+        let plan = try #require(model.plan)
+        let original = try #require(plan.links.first)
+        let free = try #require(plan.newTransactions.first { $0.transferPairID == nil })
+        let paired = try #require(plan.newTransactions.first { $0.transferPairID == original.id })
+        let deferred = FinanceCategory.systemID(for: incoming ? "salary" : "gifts")
+        await model.setIncluded(false, link: original)
+        model.setCategory(deferred, for: paired.id)
+        await model.setIncluded(true, link: original)
+        try #require(model.plan?.transferLinks.map(\.transactionID) == [partner.id])
+        model.setCategory(FinanceCategory.systemID(for: incoming ? "gifts" : "salary"), for: free.id)
+        await model.confirm()
+        try #require(model.phase == .preview && model.plan?.links.isEmpty == true)
+        #expect(model.errorMessage == ImportModel.message(for: ImportCommitError.transferReviewRequired))
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+        #expect(model.plan?.newTransactions.first { $0.id == paired.id }?.categoryID == deferred)
+        await model.confirm()
+        try #require(model.phase == .done(imported: 2))
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(Set(before).isSubset(of: saved))
+        #expect(saved.filter(\.categoryLocked).count == 2 && saved.allSatisfy { $0.transferPairID == nil })
+        try await checkTransferTotals(20_000)
+        try await GRDBImportRepository(database: database).rollback(plan.batchID)
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+    }
+
+    @Test("Изменение исходной стороны или конкурент новой пары отменяют запись и после явного возврата",
+          arguments: [false, true], [false, true])
+    func transferDecisionRestoredHistory(incoming: Bool, afterReview: Bool) async throws {
+        let (model, original, free, partners) = try await ambiguousTransferPreview(incoming: incoming)
+        try await restoreTransfer(original, in: model)
+        model.setCategory(nil, for: free.id)
+        if afterReview {
+            await model.confirm()
+            try #require(model.phase == .preview && model.plan?.transferLinks.map(\.transactionID) == [partners[0].id])
+            let third = Account(name: "Банк В", kind: .card, currency: .byn)
+            try await accounts.save(third)
+            let rival = FinanceTransaction(accountID: third.id, bookedAt: partners[0].bookedAt,
+                                           amount: partners[0].amount, merchantRaw: "Перевод P2P", source: .manual)
+            try await transactions.save([rival])
+        } else {
+            var changed = partners[1]
+            changed.amount.minorUnits += 1
+            try await transactions.save([changed])
+        }
+        let before = try await transactions.transactions(TransactionQuery())
+        await model.confirm()
+        #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        #expect(model.plan == nil && !model.canConfirm)
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
     }
 
     @Test("Повтор после отката допускает новый кошелёк вместо удалённого")

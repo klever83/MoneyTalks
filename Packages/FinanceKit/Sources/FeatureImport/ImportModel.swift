@@ -94,7 +94,7 @@ final class ImportModel {
     private var statement: ParsedStatement?
     private var bank: BankInfo?
     /// Сохраняем обе стороны явного решения. Повторное включение допустимо лишь
-    /// для той же пары, если её снова подтвердит обычный поиск.
+    /// для той же пары. После её публикации дальнейший подбор проверяет снимок.
     private var linkDecisions: [UUID: ImportLink] = [:]
     private var categoryEdits: [FinanceTransaction.ID: PreviewCategoryEdit] = [:]
     private var batchID = UUID()
@@ -871,8 +871,8 @@ final class ImportModel {
     /// Ручной выбор, включая «Без категории», исключает строку из автоматического
     /// поиска до распределения пар. Скрытие категории отменяет только назначение.
     /// Обе стороны снятых связей остаются занятыми до явного возврата той же пары.
-    /// Обновление категорий и переключение связей не должны подменить исходную
-    /// сторону уже показанного перевода. Проверяем её на фоновой задаче по той же выборке.
+    /// На фоновой задаче сверяем историю уже показанных пар. Результат нового
+    /// подбора и относящиеся к нему решения публикуем вместе после всех проверок.
     /// Поиск переводов видит обычную историю. В снимок для записи входят только
     /// те холды, которые этот план заменяет или отменяет.
     /// Только опубликованный план получает предупреждение об откате, даже при смене наблюдателя.
@@ -955,15 +955,10 @@ final class ImportModel {
             let categories = PreviewCategories(try await categoryRepository.categories())
             try Task.checkCancellation()
             let skipped = Set(postingSelection.keys)
-            let decisions = PreviewTransferDecisions(
-                accountID: account.id, batchID: batchID, previous: previous, decisions: linkDecisions,
-                categoryEdits: categoryEdits, categories: categories, skipped: skipped
+            let decisions = try PreviewTransferDecisions(
+                accountID: account.id, batchID: batchID, previous: previous, recent: recent,
+                decisions: linkDecisions, categoryEdits: categoryEdits, categories: categories, skipped: skipped
             )
-            if let previous, previous.batchID == batchID, previous.account.id == account.id {
-                try previous.snapshot.transfers?.validateHistory(
-                    recent, newTransactions: previous.newTransactions, check: .replan(reserved: decisions.reservedIDs)
-                )
-            }
             var plan = try ImportPlanner.plan(
                 statement: statement,
                 bank: bank,
@@ -981,13 +976,14 @@ final class ImportModel {
                 walletName: String(localized: "Наличные"),
                 manualCategories: decisions.manualCategories,
                 unavailableCategories: decisions.unavailableCategories,
+                deferredCategoryIDs: decisions.deferredCategoryIDs,
                 excludedLinks: decisions.excludedLinks,
                 excludedPostingIDs: skipped,
                 batchID: batchID,
                 checkCancellation: Task.checkCancellation
             )
             try Task.checkCancellation()
-            try decisions.validate(plan, recent: recent)
+            let updatedLinks = try decisions.validatedLinks(for: plan)
             // Категории по правилам. Переводы не категоризуются; снятая в превью связь
             // снова делает операции расходом и доходом, и они получают категорию при пересчёте.
             plan.newTransactions = try await categorizer.categorize(plan.newTransactions)
@@ -1019,14 +1015,16 @@ final class ImportModel {
                       Set(plan.excludedPostings.map(\.id)) == Set(postingSelection.keys)
                 else { throw ImportCommitError.stalePreview }
             }
-            return (plan, categories)
+            return (plan, categories, updatedLinks)
         }
         do {
-            guard let (plan, categories) = try await perform(build, keepPreviewOnCancel: keepPreviewOnCancel) else { return }
+            guard let (plan, categories, updatedLinks) = try await perform(build, keepPreviewOnCancel: keepPreviewOnCancel)
+            else { return }
             // За время расчёта могли измениться сам счёт и состав пересекающихся партий.
             guard isNew ? matchingAccountIDs == initialAccountIDs : accounts.contains(account),
                   postingSelection.isEmpty || postingMatches != nil else { throw ImportCommitError.stalePreview }
             let before = self.plan
+            linkDecisions = updatedLinks
             self.categories = categories
             self.plan = plan
             checkOpeningBalanceOverlap()

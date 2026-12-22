@@ -201,6 +201,8 @@ public enum ImportPlanner {
     ///     Отсутствие ключа разрешает автоматику, значение `nil` закрепляет «Без категории».
     ///   - unavailableCategories: строки, чьи ручные категории стали недоступны.
     ///     Правила могут подсказать новую категорию, но перевод автоматически не назначаем.
+    ///   - deferredCategoryIDs: строки с отложенным ручным выбором. Разрешаем подбор
+    ///     пары, но без неё сохраняем вид операции для возврата категории в превью.
     ///   - excludedLinks: снятые связи текущего счёта с обеими исходными операциями.
     ///     Даже когда одну из строк временно зачли как повтор, вторая сторона
     ///     остаётся исключённой. При возврате строки восстанавливаем переключатель.
@@ -224,6 +226,7 @@ public enum ImportPlanner {
         walletName: String,
         manualCategories: [FinanceTransaction.ID: FinanceCategory.ID?] = [:],
         unavailableCategories: Set<FinanceTransaction.ID> = [],
+        deferredCategoryIDs: Set<FinanceTransaction.ID> = [],
         excludedLinks: [ImportLink] = [],
         excludedPostingIDs: Set<FinanceTransaction.ID> = [],
         batchID: UUID = UUID(),
@@ -452,9 +455,11 @@ public enum ImportPlanner {
         }
         let applied = TransferMatcher.apply(accepted, to: pool, now: now)
         // Перевод на свой счёт, вторая сторона которого в импорт не попала: тоже не расход.
-        // Стороны связи, снятой пользователем в превью, остаются как есть.
+        // У снятой или распавшейся пары ручная категория имеет приоритет
+        // перед автоматической отметкой перевода без встречной операции.
         newTransactions = applied.prefix(newTransactions.count).map { transaction in
-            unlinked.contains(transaction.id) ? transaction : OwnTransfers.marked(transaction)
+            if unlinked.contains(transaction.id) || deferredCategoryIDs.contains(transaction.id) { return transaction }
+            return OwnTransfers.marked(transaction)
         }
         let updatedTransactions = zip(saved, applied.dropFirst(newTransactions.count))
             .filter { original, updated in original.transferPairID != updated.transferPairID }
