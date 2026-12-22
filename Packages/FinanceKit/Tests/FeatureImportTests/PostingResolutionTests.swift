@@ -10,13 +10,14 @@ extension ImportModelTests {
         BankInfo(id: "test.bank", name: "Тестбанк", country: "BY", hasOverlappingFormats: true)
     }
 
-    private func payment(_ title: String, _ amount: Int64 = -500) -> ParsedRow {
+    /// Дата проведения остаётся общей и при изменении времени покупки в тесте.
+    func payment(_ title: String, _ amount: Int64 = -500) -> ParsedRow {
         ParsedRow(bookedAt: Self.day, postedAt: Self.day, amount: Money(minorUnits: amount, currency: .byn),
                   description: title)
     }
 
     /// Уже проведённые платежи с настоящей нумерацией одинаковых отпечатков.
-    private func history(_ rows: [ParsedRow], accountID: Account.ID? = nil) async throws -> ImportBatch {
+    func history(_ rows: [ParsedRow], accountID: Account.ID? = nil) async throws -> ImportBatch {
         let account = Account(name: "Карта", kind: .card, currency: .byn, bankID: prior.id, maskedNumber: "1234",
                               openingBalance: Money(minorUnits: 10_000, currency: .byn))
         let id = accountID ?? account.id
@@ -34,9 +35,18 @@ extension ImportModelTests {
         return batch
     }
 
+    /// При возврате на счёт нужно дождаться новой сверки, прежде чем давать согласие.
+    func loadPostingMatches(in model: ImportModel) async throws {
+        let task = Task { await model.observePostingMatches() }
+        defer { task.cancel() }
+        try await waitUntil { model.postingMatches != nil }
+        task.cancel()
+        await task.value
+    }
+
     /// После получения превью останавливаем потоки. Изменения с этого момента
     /// может заметить только проверка внутри транзакции записи.
-    private func comparison(
+    func comparison(
         _ rows: [ParsedRow], batches: Int = 1, fileName: String = "Вторая.csv", opening: Int64 = 10_000
     ) async throws -> ImportModel {
         let model = makeModel(FakeParser(bank: prior, openingBalance: Money(minorUnits: opening, currency: .byn), rows: rows))
@@ -46,12 +56,7 @@ extension ImportModelTests {
         try await waitUntil { !model.accounts.isEmpty && model.batches.count == batches }
         await model.open(try file(fileName, fileName))
         try #require(model.phase == .preview)
-        if model.postingQuery != nil {
-            let c = Task { await model.observePostingMatches() }
-            try await waitUntil { model.postingMatches != nil }
-            c.cancel()
-            await c.value
-        }
+        if model.postingQuery != nil { try await loadPostingMatches(in: model) }
         a.cancel()
         b.cancel()
         await a.value
@@ -687,7 +692,7 @@ extension ImportModelTests {
 
     /// Две строки выписки и платёж другого банка равноудалены. Скрытие одной
     /// строки снимает неоднозначность, её возврат восстанавливает исходный выбор.
-    private func ambiguousPostingTransfers(
+    func ambiguousPostingTransfers(
         incoming: Bool, fallback: Bool = false
     ) async throws -> (ImportModel, PostingMatches, FinanceTransaction) {
         _ = try await history([payment("Покупка", -10_000), payment("Зарплата", 10_000)])
@@ -723,6 +728,32 @@ extension ImportModelTests {
         }
     }
 
+    /// Меняем только отметки повторов, проверяя также состав промежуточного плана.
+    func cyclePostings(
+        _ steps: PostingSequence, in model: ImportModel, review: PostingMatches,
+        checkSingle: (FinanceTransaction) throws -> Void
+    ) async throws {
+        func apply(_ order: PostingOrder, skip: Bool) async throws {
+            if order == .together {
+                await model.setAllSinglePostings(skip, reviewID: review.id)
+                return
+            }
+            let debitFirst = order == .debitFirst
+            let first = try #require(review.groups.first { $0.incoming[0].amount.isNegative == debitFirst })
+            let last = try #require(review.groups.first { $0.id != first.id })
+            await model.setPosting(first.incoming[0].id, matching: skip ? first.saved[0].id : nil, reviewID: review.id)
+            let visible = skip ? last.incoming[0] : first.incoming[0]
+            try #require(model.plan?.newTransactions.map(\.id) == [visible.id])
+            try checkSingle(visible)
+            await model.setPosting(last.incoming[0].id, matching: skip ? last.saved[0].id : nil, reviewID: review.id)
+        }
+
+        try await apply(steps.skip, skip: true)
+        try #require(model.plan?.onlyPostingDecisions == true && model.postingSelection.count == 2)
+        try await apply(steps.restore, skip: false)
+        try #require(model.phase == .preview && model.postingSelection.isEmpty)
+    }
+
     @Test("Сброс отметок возвращает исходную неоднозначность при любом порядке зачёта и возврата строк",
           arguments: [false, true], PostingSequence.all)
     func postingTransferReset(incoming: Bool, steps: PostingSequence) async throws {
@@ -740,26 +771,10 @@ extension ImportModelTests {
         let initial = try #require(model.plan)
         let before = try await transactions.transactions(TransactionQuery())
 
-        func apply(_ order: PostingOrder, skip: Bool) async throws {
-            if order == .together {
-                await model.setAllSinglePostings(skip, reviewID: review.id)
-                return
-            }
-            let debitFirst = order == .debitFirst
-            let first = try #require(review.groups.first { $0.incoming[0].amount.isNegative == debitFirst })
-            let last = try #require(review.groups.first { $0.id != first.id })
-            await model.setPosting(first.incoming[0].id, matching: skip ? first.saved[0].id : nil, reviewID: review.id)
-            let visible = skip ? last.incoming[0] : first.incoming[0]
-            try #require(model.plan?.newTransactions.map(\.id) == [visible.id])
+        try await cyclePostings(steps, in: model, review: review) { visible in
             let hasPartner = visible.amount == partner.amount.negated
             #expect(model.plan?.transferLinks.map(\.transactionID) == (hasPartner ? [partner.id] : []))
-            await model.setPosting(last.incoming[0].id, matching: skip ? last.saved[0].id : nil, reviewID: review.id)
         }
-
-        try await apply(steps.skip, skip: true)
-        try #require(model.plan?.onlyPostingDecisions == true && model.postingSelection.count == 2)
-        try await apply(steps.restore, skip: false)
-        try #require(model.phase == .preview && model.postingSelection.isEmpty)
         let plan = try #require(model.plan)
         #expect(plan.batchID == initial.batchID && plan.newTransactions.map(\.id) == initial.newTransactions.map(\.id))
         #expect(plan.links.map(\.id) == initial.links.map(\.id) && plan.transferLinks == initial.transferLinks)

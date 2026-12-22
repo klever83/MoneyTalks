@@ -582,6 +582,8 @@ final class ImportModel {
 
     /// Смена получателя отменяет сверку и оба согласия — на замену остатка и запоминание
     /// счёта. Быстрый возврат к прежнему счёту до конца расчёта не возвращает согласия.
+    /// Ответы по переводам и категориям привязаны к счёту. При возврате сверяем
+    /// историю и подбираем пары для полного состава строк без прежних отметок.
     func setTarget(_ target: Target) async {
         guard phase == .preview, !Task.isCancelled, target != .choose, target != self.target else { return }
         rememberAccount = false
@@ -615,19 +617,23 @@ final class ImportModel {
 
     /// Связь с парой определяем по сохранённому решению, включая скрытый
     /// переключатель. Ручная правка при пропуске одной стороны снимает пару
-    /// до её явного возврата после отмены пропуска.
+    /// до её явного возврата после отмены пропуска. Новое назначение на свободной
+    /// строке заменяет отложенное и исключает её из следующего подбора.
     func setCategory(_ categoryID: FinanceCategory.ID?, for id: FinanceTransaction.ID) {
         guard phase == .preview, !isPlanning, var plan,
               let index = plan.newTransactions.firstIndex(where: { $0.id == id })
         else { return }
-        let edit = PreviewCategoryEdit(categoryID: categoryID, kind: plan.newTransactions[index].kind,
-                                       originalHold: plan.replacedHoldByTransactionID[id], accountID: plan.account.id)
-        guard edit.apply(to: &plan.newTransactions[index], categories: categories) else { return }
-        if let link = transferSelection.links.values.first(where: {
+        let link = transferSelection.reserved.first {
             ($0.outgoing.id == id && $0.outgoing.importBatchID == batchID)
                 || ($0.incoming.id == id && $0.incoming.importBatchID == batchID)
-        }) {
-            transferSelection.links[link.id]?.isExcluded = true
+        }
+        let edit = PreviewCategoryEdit(categoryID: categoryID, kind: plan.newTransactions[index].kind,
+                                       originalHold: plan.replacedHoldByTransactionID[id], accountID: plan.account.id,
+                                       isDeferred: link != nil)
+        guard edit.apply(to: &plan.newTransactions[index], categories: categories) else { return }
+        if var link {
+            link.isExcluded = true
+            transferSelection.choices[link.id] = link
         }
         categoryEdits[id] = edit
         self.plan = plan
@@ -644,7 +650,7 @@ final class ImportModel {
               link.outgoing.importBatchID == batchID || link.incoming.importBatchID == batchID,
               var current = plan.links.first(where: { $0.id == link.id }) else { return }
         current.isExcluded = !included
-        transferSelection.links[current.id] = current
+        transferSelection.choices[current.id] = current
         await replan()
     }
 
@@ -1036,7 +1042,7 @@ final class ImportModel {
         } catch let unavailable as PreviewTransferDecisions.UnavailableLink {
             // Отменяем только запрос на возврат этой пары. За время расчёта
             // пользователь мог переключить и другие связи, их тоже учитываем.
-            transferSelection.links[unavailable.id]?.isExcluded = true
+            transferSelection.choices[unavailable.id]?.isExcluded = true
             let batch = batchID
             await replan(keepPreviewOnCancel: keepPreviewOnCancel)
             if batchID == batch, phase == .preview, plan?.links.contains(where: {

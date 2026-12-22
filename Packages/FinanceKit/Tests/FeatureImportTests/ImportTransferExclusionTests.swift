@@ -20,13 +20,14 @@ extension ImportModelTests {
     }
 
     /// Проверяем итог аналитики за все дни, включая операции на соседних счетах.
-    private func checkTransferTotals(_ minorUnits: Int64) async throws {
+    func checkTransferTotals(_ minorUnits: Int64) async throws {
         let period = DateInterval(start: Self.day, duration: 6 * 86_400)
         let analytics = GRDBAnalyticsRepository(database: database)
         var summaries = analytics.observeSummaries([period], convertingTo: nil).makeAsyncIterator()
         let summary = try #require(try await summaries.next()?.first)
         let totals = try #require(summary.incomeExpense(in: .byn))
-        #expect(totals.expense.minorUnits == minorUnits && totals.income.minorUnits == minorUnits)
+        #expect(totals.expense.minorUnits == minorUnits)
+        #expect(totals.income.minorUnits == minorUnits)
     }
 
     @Test("Скрытие первой категории не отдаёт другой паре ни одну сторону снятой связи",

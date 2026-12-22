@@ -202,7 +202,8 @@ public enum ImportPlanner {
     ///   - unavailableCategories: строки, чьи ручные категории стали недоступны.
     ///     Правила могут подсказать новую категорию, но перевод автоматически не назначаем.
     ///   - deferredCategoryIDs: строки с отложенным ручным выбором. Разрешаем подбор
-    ///     пары, но без неё сохраняем вид операции для возврата категории в превью.
+    ///     пары. Строки, оставшиеся без пары, получают категорию и выбывают
+    ///     из подбора до фиксации остальных связей и их снимка для записи.
     ///   - excludedLinks: снятые связи текущего счёта с обеими исходными операциями.
     ///     Даже когда одну из строк временно зачли как повтор, вторая сторона
     ///     остаётся исключённой. При возврате строки восстанавливаем переключатель.
@@ -438,13 +439,25 @@ public enum ImportPlanner {
         // времени, поэтому их ищем по ID. Сохранённые стороны сверяем целиком.
         let unlinked = Set(excludedSides.map(\.id)).union(unavailableCategories).intersection(importedIDs)
         let excludedSaved = Set(excludedSides.filter { !importedIDs.contains($0.id) && byID[$0.id] == $0 })
-        let transferCandidates = try TransferMatcher.candidates(
+        var transferCandidates = try TransferMatcher.candidates(
             in: pool, excluding: excludedSaved.union(unlinked.union(missing).compactMap { byID[$0] }),
             checkCancellation: checkCancellation
         )
-        // Пары только с участием новых строк: старые операции между собой этот импорт не трогает.
-        let accepted = try TransferMatcher.pairs(among: transferCandidates, checkCancellation: checkCancellation)
-            .filter { importedIDs.contains($0.outgoing) || importedIDs.contains($0.incoming) }
+        let deferred = deferredCategoryIDs.intersection(importedIDs)
+        var accepted: [TransferMatcher.Pair]
+        while true {
+            // Старые операции конкурируют с новыми, но между собой их не связываем.
+            accepted = try TransferMatcher.pairs(among: transferCandidates, checkCancellation: checkCancellation)
+                .filter { importedIDs.contains($0.outgoing) || importedIDs.contains($0.incoming) }
+            guard !deferred.isEmpty else { break }
+            // Свободной строке вернётся ручная категория. До показа соседних пар
+            // исключаем такие строки так же, как при записи. Каждый следующий
+            // проход убирает хотя бы одного кандидата и не возвращает выбывших.
+            let paired = Set(accepted.flatMap { [$0.outgoing, $0.incoming] })
+            let count = transferCandidates.count
+            transferCandidates.removeAll { deferred.contains($0.id) && !paired.contains($0.id) }
+            if transferCandidates.count == count { break }
+        }
         try checkCancellation?()
         for pair in accepted {
             guard let outgoing = byID[pair.outgoing], let incoming = byID[pair.incoming] else { continue }
