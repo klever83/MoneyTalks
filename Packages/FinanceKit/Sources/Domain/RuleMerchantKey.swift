@@ -227,11 +227,17 @@ package struct RuleMerchantKey: Equatable, Sendable {
         let payment = withoutPaymentMarkers(raw)
         // В «PAY BY C ARD.B Y» первое BY входит в название, второе — в домен.
         // Убираем разрывы до нормализации, которая удаляет отдельное BY.
-        let name = MerchantNormalizer.withoutPaymentPlace(payment)
+        let name = payment
             .replacing(/(?i)\b(?:\d*p\s*a\s*y\s+)?b\s*y\b/.wordBoundaryKind(.simple)) { match in
                 match.output.filter { !$0.isWhitespace }
             }
-        let tokens = recipient(MerchantNormalizer.key(name)).split(separator: " ")
+        // В «Retail BLR PAY BYCARD» нет города. Место разбираем до первого
+        // фрагмента канала, иначе PAY исчезнет, а BYCARD станет именем магазина.
+        guard let start = name.split(whereSeparator: { !$0.isLetter })
+            .first(where: { "paybycard".hasPrefix($0.lowercased()) })?.startIndex else { return false }
+        let before = MerchantNormalizer.withoutPaymentPlace(String(name[..<start]))
+        let key = MerchantNormalizer.key(before) + " " + MerchantNormalizer.key(String(name[start...]))
+        let tokens = recipient(key).split(separator: " ")
         guard !tokens.contains(["transport", "paybycard"]) else { return false }
         var prefix = ""
         var label = ""
@@ -239,7 +245,7 @@ package struct RuleMerchantKey: Equatable, Sendable {
             let word = token.trimmingCharacters(in: .decimalDigits)
             if word != "pay", generic.contains(word) { continue }
             if ["i", "rbo", "bapb", "by"].contains(word) { continue }
-            if label.isEmpty, "transport".hasPrefix(prefix + word) {
+            if "transport".hasPrefix(prefix + word) {
                 prefix += word
                 continue
             }

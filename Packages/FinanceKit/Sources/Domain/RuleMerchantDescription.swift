@@ -160,9 +160,17 @@ package struct RuleMerchantDescription {
                 }
                 if header == prefix {
                     let suffix = afterWord.drop { $0.isWhitespace || "-–—/:_,*".contains($0) }
-                    let name = MerchantNormalizer.withoutPaymentPlace(leading + " " + suffix)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    return PaymentHeader(name: name, restriction: channelAfterHeader(String(suffix)))
+                    let payment = (leading + " " + suffix).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let name = MerchantNormalizer.withoutPaymentPlace(payment)
+                    let channel = channelAfterHeader(String(suffix))
+                    // Без города за место можно принять «BLR PAY» или «BLR TRANSPORT».
+                    // Для проезда сохраняем полную фразу. В остальных случаях город
+                    // не должен стать названием магазина для встроенных правил.
+                    if channel == nil, name != payment, RuleMerchantKey.payByCardWithoutRecipient(in: payment) {
+                        let trip = CategoryRule.Condition.containsWord("TRANSPORT PAYBYCARD", in: payment)
+                        return PaymentHeader(name: trip ? payment : name, restriction: .excluded)
+                    }
+                    return PaymentHeader(name: name, restriction: channel)
                 }
 
                 // Если заголовок слит ещё и со следующим словом, границу
