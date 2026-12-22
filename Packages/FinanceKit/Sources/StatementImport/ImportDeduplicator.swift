@@ -160,7 +160,6 @@ public enum ImportDeduplicator {
                 }
             }
         }
-        result.evidence.hasGaps = result.deferredCount > 0
         result.fingerprints = Set(matched)
         return result
     }

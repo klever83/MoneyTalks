@@ -229,7 +229,8 @@ extension ImportModelTests {
 
     @Test("Комиссия канала остаётся расходом даже с MCC наличных, заметка не переходит соседу",
           arguments: ["Комиссия: MOBILE BANK", "Commission: INTERNET BANK", "Оплата картой Fee: SMS BANK",
-                      "Оплата комиссии за МОБИЛЬНЫЙ БАНК", "Fee: MOBILE BANK на свою карту"], [false, true])
+                      "Оплата комиссии за МОБИЛЬНЫЙ БАНК", "Fee: MOBILE BANK на свою карту",
+                      "BANKCARDPAYMENTCOMMISSION: SMS 123", "Оп лата кар тойКомис сия: MOBILE BANK"], [false, true])
     func channelFeeImport(name: String, holdFirst: Bool) async throws {
         let fees = FinanceCategory.systemID(for: "fees")
         let hold = ParsedRow(bookedAt: Self.day, amount: Money(minorUnits: -120, currency: .byn),

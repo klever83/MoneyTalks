@@ -79,6 +79,8 @@ struct MerchantKeyConsistencyTests {
         "CARD PAYMENT PAYMENT   FROM LUNA", "Оплата картой Перевод LUNA",
         "CARD PAYMENT P2P LUNA", "Оплата картой ПОСТУПЛЕНИЕ  НА  КОНТРАКТ LUNA",
         "Card-Payment: FROM LUNA", "Retail KAZ ALMATY BANK CARD PAYMENT FROM LUNA",
+        "CARD PAY MENT FROM LUNA", "BANKCARDPAYMENT FROM LUNA", "CARD PAYMENTFROM LUNA",
+        "CARD PAYMENT FR OM LUNA", "Retail KAZ ALMATY CARD PA YMENTF ROM LUNA",
     ])
     func transferPermutations(raw: String) throws {
         for code: Int? in [nil, 5812] {
@@ -89,6 +91,63 @@ struct MerchantKeyConsistencyTests {
             #expect(RuleCategorizer(rules: [rule]).apply(to: [row]) == [row])
             #expect(AlwaysRule.affected(by: rule, in: [row]).isEmpty)
             #expect(UncategorizedReview.groups([row], rules: [rule]).first?.canCreateRule == false)
+        }
+    }
+
+    /// В PDF может исчезнуть любой пробел или появиться разрыв внутри слова.
+    /// Меняем только служебную часть, окончание имени сохраняем буквально.
+    private func splitVariants(_ phrase: String) -> [String] {
+        let compact = phrase.filter { !$0.isWhitespace }
+        var result = [phrase, compact, compact.map(String.init).joined(separator: " ")]
+        for index in compact.indices.dropFirst() {
+            result.append(String(compact[..<index]) + " \t" + compact[index...])
+        }
+        return result
+    }
+
+    @Test("Граница заголовка и комиссии не меняет тип операции, MCC наличных или канал", arguments: [
+        "BANK CARD PAYMENT Commission", "CARD PAYMENT Fee", "Оплата картой Комиссия",
+        "Оплата по банковской карте Оплата комиссии за",
+    ])
+    func feeMarkerBoundaries(_ source: String) {
+        let rules = RuleCategorizer(rules: BuiltInRules.all)
+        let fees = FinanceCategory.systemID(for: "fees")
+        for marker in splitVariants(source) {
+            let raw = marker + ": SMS 123"
+            let payment = item(raw, b, 6011)
+            #expect(HoldMatcher.isChannel(payment), "\(raw)")
+            #expect(!CashWithdrawals.isCashOperation(payment), "\(raw)")
+            #expect(rules.suggest(for: payment)?.categoryID == fees, "\(raw)")
+            #expect(AlwaysRule.merchantKey(for: payment) == nil, "\(raw)")
+        }
+    }
+
+    @Test("Пропуск пробелов в полном маркере перевода не открывает обучение", arguments: [
+        "BANK CARD PAYMENT FROM", "CARD PAYMENT P2P", "Оплата картой Перевод",
+        "Оплата картой Поступление на контракт",
+    ])
+    func transferMarkerBoundaries(_ source: String) {
+        for marker in splitVariants(source) {
+            let raw = marker + " LUNA"
+            let payment = item(raw, b)
+            #expect(AlwaysRule.merchantKey(for: payment) == nil, "\(raw)")
+            #expect(!CategoryRule.Condition.merchantKey("luna").matches(payment), "\(raw)")
+        }
+    }
+
+    @Test("Общая часть названия не делает покупку комиссией, переводом или каналом", arguments: [
+        "BANK CARD PAYMENT COFFEE: LUNA", "CARD PAY MENT FROMAGE LUNA", "CARD PAYMENT FROMAGE LUNA",
+        "CARDPAYMENT COMMISSIONER LUNA", "SHOP BANKCARDPAYMENTCOMMISSION: LUNA",
+        "Оплатакартой ПЕРЕУЛОК LUNA", "CARDPAYMENT A1 INTERNET 123",
+    ])
+    func serviceWordInMerchant(_ raw: String) {
+        let payment = item(raw, a)
+        #expect(!CashWithdrawals.isFee(raw) && !HoldMatcher.isChannel(payment))
+        #expect(RuleMerchantDescription(payment).hasHoldName)
+        if raw.contains("A1 INTERNET") {
+            #expect(AlwaysRule.merchantKey(for: payment) == nil)
+        } else {
+            #expect(AlwaysRule.merchantKey(for: payment) != nil)
         }
     }
 

@@ -414,6 +414,8 @@ struct StatementWrapTests {
         ("MINSK", "Оплата комиссии за KAZ ALMATY INTERNET 123", nil),
         ("Commission: BANK CARD PAYMENT", "KAZ ALMATY INTE RNET 123", nil),
         ("BANKCARDPAYMENT Commission:", "SMS 123", nil),
+        ("BANKCARDPAYMENTCOMMISSION:", "SMS 123", nil),
+        ("Оп лата кар тойКомис сия:", "INTERNET 123", nil),
         ("MINSK", "Оплатакартой KAZ ALMATY Комиссия: SMS 123", nil),
         ("MINSK", "MOB ILE BANK", "MINSK MOBILE BANK"),
         ("MINSK", "Оплатакартой INTERNET 123", "MINSK Оплата картой INTERNET 123"),
@@ -668,6 +670,120 @@ struct StatementWrapTests {
         let old = CategoryRule(conditions: [.merchantKey(merchant)], categoryID: gifts, origin: .user)
         let question = try #require(UncategorizedReview.groups([posted, next], rules: [old]).first)
         #expect(question.conflict?.reason == .mcc && question.conflict?.conflictingMCC == 5812)
+    }
+
+    @Test("Точный отпечаток текущего описания важнее совпадения в группе прежних повторов",
+          arguments: [false, true], [false, true])
+    func previousGroupDirectMatch(incomingHold: Bool, otherFirst: Bool) throws {
+        var file = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+        let euro = Money(minorUnits: -1000, currency: .eur)
+        var row = file.rows[2]
+        row.originalAmount = euro
+        row.amount = Money(minorUnits: -3498, currency: .byn)
+        row.isPending = incomingHold
+        file.rows[2] = row
+        let (account, _, old) = try previousHold(in: file)
+        var history = file.rows
+        history[1].description = "EAST"
+        history[2].description = old.merchantRaw
+        history[2].amount = Money(minorUnits: -3510, currency: .byn)
+        history[2].bookedAt.addTimeInterval(incomingHold ? 86_400 : -86_400)
+        history[2].isPending = !incomingHold
+        var current = row
+        current.isPending = !incomingHold
+        history.append(current)
+        let keys = ImportDeduplicator.fingerprints(for: history, accountID: account.id)
+        var first = history[2].holdCandidate(accountID: account.id, fingerprint: keys[2])
+        first.note = "Чужая заметка"
+        first.categoryID = FinanceCategory.systemID(for: "gifts")
+        first.categoryLocked = true
+        var direct = current.holdCandidate(accountID: account.id, fingerprint: keys[3])
+        direct.note = "Точная пара"
+        let other = ParsedRow(
+            bookedAt: row.bookedAt.addingTimeInterval(60), amount: row.amount,
+            originalAmount: Money(minorUnits: -1200, currency: .eur), description: old.merchantRaw, isPending: incomingHold
+        )
+        file.rows.insert(other, at: otherFirst ? 0 : file.rows.endIndex)
+        let third = FinanceTransaction(
+            accountID: account.id, bookedAt: first.bookedAt.addingTimeInterval(-60), amount: first.amount,
+            originalAmount: euro, merchantRaw: first.merchantRaw, mcc: 5912, source: .imported,
+            fingerprint: incomingHold ? "h:third" : "ph:third", isPending: !incomingHold
+        )
+        // В этой выписке сдвиг на минуту назад пересекает срок отмены.
+        // Отдельно проверяем третьего действующего и истёкшего кандидата.
+        var active = third
+        active.bookedAt = first.bookedAt.addingTimeInterval(60)
+        for saved in [[first, direct], [direct, first], [third, direct, first], [first, active, direct]] {
+            let existing = Set(keys).union(saved.compactMap(\.fingerprint))
+            let result = ImportPlanner.plan(
+                statement: file, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
+                existingFingerprints: existing, existingAccounts: [account], earliestTransactionDate: history[0].bookedAt,
+                recentTransactions: [], accountTransactions: saved, walletName: "Наличные"
+            )
+            let expired = !incomingHold && saved.contains(third)
+            #expect(result.statement.warnings.isEmpty)
+            #expect(result.cancelledHolds == (expired ? [third] : []))
+            #expect(result.newTransactions.count == (incomingHold ? 1 : 2))
+            let separate = try #require(result.newTransactions.first { $0.originalAmount == other.originalAmount })
+            #expect(separate.note.isEmpty && !separate.hasUserCategoryDecision)
+            if incomingHold {
+                #expect(result.replacedHolds.isEmpty && result.duplicates == 3)
+            } else {
+                #expect(result.replacedHolds.map(\.id) == [direct.id])
+                let posted = try #require(result.newTransactions.first { $0.originalAmount == euro })
+                #expect(posted.note == direct.note && !posted.hasUserCategoryDecision)
+                #expect(posted.amount == direct.amount)
+            }
+        }
+    }
+
+    @Test("Независимая покупка не меняет решение при конфликте старого и текущего описаний",
+          arguments: [false, true], [false, true])
+    func previousGroupUnresolved(incomingHold: Bool, conflict: Bool) throws {
+        var file = try parse(fixture(.bnb, .pageWrap), bank: .bnb)
+        let (account, _, old) = try previousHold(in: file)
+        var row = file.rows[2]
+        row.originalAmount = Money(minorUnits: -1000, currency: .eur)
+        row.amount = Money(minorUnits: -3498, currency: .byn)
+        row.mcc = 5411
+        row.isPending = incomingHold
+        file.rows[2] = row
+        var earlier = row
+        earlier.description = old.merchantRaw
+        earlier.isPending.toggle()
+        earlier.mcc = nil
+        earlier.amount = Money(minorUnits: -3510, currency: .byn)
+        earlier.bookedAt.addTimeInterval(incomingHold ? 3600 : -3600)
+        var current = row
+        current.isPending.toggle()
+        if conflict {
+            current.mcc = 5812
+        } else {
+            current.bookedAt.addTimeInterval(incomingHold ? 60 : -60)
+        }
+        let history = [earlier, current]
+        let keys = ImportDeduplicator.fingerprints(for: history, accountID: account.id)
+        var saved = history.indices.map { history[$0].holdCandidate(accountID: account.id, fingerprint: keys[$0]) }
+        saved[0].note = "Только для старой покупки"
+        var credit = file.rows[1]
+        credit.description = "EAST"
+        let existing = Set(keys + ImportDeduplicator.fingerprints(for: [file.rows[0], credit], accountID: account.id))
+        var other = ParsedRow(bookedAt: row.bookedAt.addingTimeInterval(60), amount: row.amount,
+                              description: old.merchantRaw, isPending: incomingHold)
+        other.originalAmount = Money(minorUnits: -1200, currency: .eur)
+        for extra in [false, true] {
+            var input = file
+            if extra { input.rows.append(other) }
+            let result = ImportPlanner.plan(
+                statement: input, bank: BankParsersBY.bnb, account: account, isNewAccount: false,
+                existingFingerprints: existing, existingAccounts: [account], earliestTransactionDate: file.rows[0].bookedAt,
+                recentTransactions: [], accountTransactions: saved, walletName: "Наличные"
+            )
+            #expect(result.supersededHolds.isEmpty, "Дополнительная покупка \(extra)")
+            #expect(result.statement.warnings.contains { $0.message.contains("Отложены") })
+            #expect(result.newTransactions.map(\.originalAmount) == (extra ? [other.originalAmount] : []))
+            #expect(result.newTransactions.allSatisfy { $0.note.isEmpty })
+        }
     }
 
     @Test("Переоценка валютного холда сохраняет вторую строку стыка при повторной загрузке",

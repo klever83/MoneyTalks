@@ -312,8 +312,8 @@ public enum ImportPlanner {
             existing: accountHistory,
             statementFingerprints: split.fingerprints,
             period: statement.period,
-            incomplete: incomplete, exactOnly: exactOnly,
-            evidence: evidence, checkCancellation: checkCancellation
+            incomplete: incomplete, hasDeferredRows: split.deferredCount > 0,
+            exactOnly: exactOnly, evidence: evidence, checkCancellation: checkCancellation
         )
         try checkCancellation?()
         let review = try HoldReview(
