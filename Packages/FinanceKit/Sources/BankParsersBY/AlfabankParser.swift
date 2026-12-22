@@ -96,7 +96,15 @@ public struct AlfabankParser: StatementParser {
             rows[rows.count - 1].pageDetail = note
             rows[rows.count - 1].unassignedPageTail = table.unassignedTails[index]
             if note != cells[1] {
-                rows[rows.count - 1].pageCard = ParsedRow.PageCard(raw: cells[1], date: postedAt)
+                rows[rows.count - 1].pageCard = .original(text: cells[1], postedAt: postedAt)
+            } else if let tail = table.unassignedTails[index] {
+                // На другом листе могло остаться второе слово маркера.
+                // Проверяем дату по тем же правилам, что у цельной ячейки.
+                // Дату и текст самой операции это предположение не меняет.
+                let full = [cells[1], tail].filter { !$0.isEmpty }.joined(separator: " ")
+                if let card = Self.cardDetails(full, postedAt: postedAt), card.note != full {
+                    rows[rows.count - 1].pageCard = .completed(note: card.note, bookedAt: card.date)
+                }
             }
             // Маркер «возврат покупки» мог быть разделён страницами. Старое описание
             // могло распознаться с другой датой, поэтому разбираем обе версии независимо.

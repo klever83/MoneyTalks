@@ -132,8 +132,11 @@ struct PagedStatementTable {
                 }
             }
             if !attached {
-                if previousIncludedPrefix, previousRowPage == pageIndex - 1,
-                   let last = rows.indices.last, !local.isEmpty, before.allSatisfy(onlyDescription) {
+                // Для проверки риска повтора достаточно текста в одной колонке.
+                // Наличие новой даты и правила старого парсера определяют только
+                // прежние описания пары, а не сохранность окончания на этом листе.
+                if previousRowPage == pageIndex - 1, let last = rows.indices.last,
+                   before.allSatisfy(onlyDescription) {
                     unassignedTails[last] = before.map { $0[column] }.joined(separator: " ")
                 }
                 let amountFragment = !amountColumns.isEmpty && before.contains { cells in
@@ -161,6 +164,10 @@ struct PagedStatementTable {
         } else {
             pageEndingAtBottom = nil
         }
+    }
+
+    func onlyDescription(_ line: TextLine, boundaries: [CGFloat]) -> Bool {
+        onlyDescription(TableExtractor.cells(of: line, boundaries: boundaries))
     }
 
     private func onlyDescription(_ cells: [String]) -> Bool {

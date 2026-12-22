@@ -178,7 +178,9 @@ enum ReflowedStatement {
         history: [FinanceTransaction]?, uncertain: inout Set<Int>,
         checkCancellation: (() throws -> Void)?
     ) rethrows -> [ParsedRow] {
-        guard rows.count >= 2, !existing.isEmpty, let history, !history.isEmpty,
+        // Даже у единственной операции может быть окончание на другом листе.
+        guard rows.count > 1 || rows.first?.unassignedPageTail != nil || rows.first?.pageOptionalPrefix != nil,
+              !existing.isEmpty, let history, !history.isEmpty,
               rows.contains(where: { $0.pageDetail != nil }), !initial.allSatisfy(existing.contains)
         else { return rows }
 
@@ -337,7 +339,7 @@ enum ReflowedStatement {
             try checkCancellation?()
             return details(row, heads: heads, printed: printed)
         }
-        func line(_ index: Int, _ name: String, _ date: Date, requireVerified: Bool = false) throws -> Line? {
+        func line(_ index: Int, _ name: String, _ date: Date, deferOnly: Bool = false) throws -> Line? {
             var row = observed[index]
             // Заимствованная валюта не должна скрыть второй старый холд.
             if competing[index] != nil { row.originalAmount = rows[index].originalAmount }
@@ -345,7 +347,7 @@ enum ReflowedStatement {
             let found = try candidates(
                 entries, row: row, date: date, direct: directIndices.contains(index),
                 posted: replacements[index], postings: postings, statuses: statuses, verified: verified,
-                requireVerified: requireVerified, checkCancellation: checkCancellation
+                deferOnly: deferOnly, checkCancellation: checkCancellation
             )
             guard found.present else { return nil }
             return Line(index, name: name, date: date, pending: row.isPending, match: found.unique)
@@ -467,7 +469,7 @@ enum ReflowedStatement {
                 // строки требуем проверенный свободный ключ. При нескольких
                 // таких ключах выбирать номер или снимать холд нельзя.
                 if source.inferred, !existing.contains(initial[left]),
-                   let whole = try line(left, source.prefix + source.text, source.date, requireVerified: true),
+                   let whole = try line(left, source.prefix + source.text, source.date, deferOnly: true),
                    !whole.reserved {
                     uncertain.insert(left)
                 }
@@ -619,8 +621,8 @@ enum ReflowedStatement {
             let other = prefix.isEmpty ? normalized(type) + " " : ""
             result.append(Detail(text: text, date: row.bookedAt, prefix: other, heads: starts, inferred: true))
         }
-        if let card = row.pageCard {
-            result.append(Detail(text: normalized(card.raw), date: card.date, prefix: "", heads: heads))
+        if case let .original(raw, date) = row.pageCard {
+            result.append(Detail(text: normalized(raw), date: date, prefix: "", heads: heads))
         }
         if let tail = row.unassignedPageTail, text != "-" {
             // Старая граница могла проходить до или после новой. Если вся
@@ -630,6 +632,10 @@ enum ReflowedStatement {
                 let full = $0.text.isEmpty ? continuation : $0.text + " " + continuation
                 return Detail(text: full, date: $0.date, prefix: $0.prefix, heads: heads, inferred: true)
             }
+        }
+        if case let .completed(note, date) = row.pageCard {
+            // Вариант уже содержит окончание. Его достаточно лишь для предупреждения.
+            result.append(Detail(text: normalized(note), date: date, prefix: "", heads: heads, inferred: true))
         }
         return result
     }
@@ -667,7 +673,7 @@ enum ReflowedStatement {
     private static func candidates(
         _ entries: [Entry], row: ParsedRow, date: Date, direct: Bool,
         posted: UUID?, postings: [Posting: [Date]], statuses: [Status: Set<Money?>],
-        verified: Set<FinanceTransaction.ID>, requireVerified: Bool,
+        verified: Set<FinanceTransaction.ID>, deferOnly: Bool,
         checkCancellation: (() throws -> Void)?
     ) rethrows -> (present: Bool, unique: Entry?) {
         var found: Entry?
@@ -705,16 +711,17 @@ enum ReflowedStatement {
             }
             // Без исходной суммы при смене курса можно только предупредить.
             present = true
-            guard payment != .missingOriginal else { continue }
+            guard payment != .missingOriginal || deferOnly else { continue }
             if saved.deletedAt != nil, !confirmsPosting {
                 // Удаление вручную сохраняет исходный отпечаток. Он
                 // подтверждает повтор, но не разрешает менять статус.
                 guard saved.supersededByBatchID == nil, saved.isPending == row.isPending else { continue }
             }
-            // У архивного холда есть второе подтверждение — прямой отпечаток
-            // проведения именно из заменившей его партии. Банк мог допечатать
-            // MCC позднее. Два разных известных кода по-прежнему несовместимы.
-            guard saved.mcc == row.mcc || (confirmsPosting && (saved.mcc == nil || row.mcc == nil)),
+            // Пропуск MCC допустим для предупреждения по полному названию
+            // или при прямом подтверждении архивного холда. Заменять активный
+            // холд по такому предположению нельзя. Разные известные коды исключены.
+            let missingCode = saved.mcc == nil || row.mcc == nil
+            guard saved.mcc == row.mcc || (missingCode && (deferOnly || confirmsPosting)),
                   saved.postedAt == row.postedAt,
                   saved.originalAmount == nil || row.originalAmount == nil || saved.originalAmount == row.originalAmount
             else { continue }
@@ -732,6 +739,6 @@ enum ReflowedStatement {
         // Слабое сходство с другой операцией (например, при разном MCC)
         // не оспаривает прямое совпадение и не доказывает принадлежность
         // фрагмента без второй строки. Несколько проверенных ключей учтены выше.
-        return (found != nil || (present && !direct && !requireVerified), found)
+        return (found != nil || (present && !direct && !deferOnly), found)
     }
 }

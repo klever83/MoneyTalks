@@ -944,9 +944,8 @@ final class ImportModel {
                 try Task.checkCancellation()
                 if !isNew {
                     // Холды счёта, которые выписка может провести или отменить, и уже проведённые операции.
-                    let start = min(first, statement.period?.start ?? first).addingTimeInterval(-HoldMatcher.window)
-                    let end = max(last, statement.period?.end ?? last).addingTimeInterval(HoldMatcher.window + 1)
-                    var query = TransactionQuery(interval: DateInterval(start: start, end: end), accountID: account.id)
+                    let history = statement.historyInterval(first: first, last: last)
+                    var query = TransactionQuery(interval: history, accountID: account.id)
                     query.includeSupersededHolds = statement.needsHoldHistory
                     query.includeDeletedForPageComparison = statement.rows.contains { $0.pageDetail != nil }
                     accountTransactions = try await transactionRepository.transactions(query)

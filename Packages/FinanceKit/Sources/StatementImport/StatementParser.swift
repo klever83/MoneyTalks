@@ -130,19 +130,15 @@ public struct ParsedRow: Hashable, Sendable {
     /// Тип, который прежний парсер мог скрыть при наличии описания.
     /// При переносе внутри слова распознавание типа зависело от пробелов.
     package var pageOptionalPrefix: String?
-    /// Исходная колонка Альфы нужна только для сверки старой версии, которая
-    /// не узнала дату в тексте из-за разделённого страницами маркера покупки.
-    package struct PageCard: Hashable, Sendable {
-        package let raw: String
-        package let date: Date
-
-        package init(raw: String, date: Date) {
-            self.raw = raw
-            self.date = date
-        }
+    /// В Альфе маркер карточной операции определяет, считать ли первые
+    /// восемь цифр датой. На границе листа возможны оба варианта.
+    package enum PageCard: Hashable, Sendable {
+        /// До переноса дата могла оставаться частью текста.
+        case original(text: String, postedAt: Date)
+        /// Маркер удалось прочитать только с нераспределённым окончанием.
+        case completed(note: String, bookedAt: Date)
     }
     package var pageCard: PageCard?
-
 
     /// Только для чтения старых отпечатков при переносе между соседними страницами.
     /// При новом импорте сохраняется исключительно актуальное описание.
@@ -180,6 +176,27 @@ public struct ParsedStatement: Sendable {
     /// При новом разбиении на страницы стык на том же месте уже не обязателен.
     package var needsHoldHistory: Bool {
         rows.contains { $0.previousPageDescription != nil || $0.pageDetail != nil }
+    }
+
+    /// Неоднозначный маркер карты может указывать на дату за пределами периода
+    /// и окна холдов. Включаем в выборку и эту дату без дополнительного запаса.
+    /// На сроки сопоставления холдов и переводов это не влияет.
+    package func historyInterval(first: Date, last: Date) -> DateInterval {
+        var start = min(first, period?.start ?? first).addingTimeInterval(-HoldMatcher.window)
+        var end = max(last, period?.end ?? last).addingTimeInterval(HoldMatcher.window + 1)
+        func include(_ date: Date) {
+            start = min(start, date)
+            // Правая граница выборки по счёту не включается.
+            end = max(end, date.addingTimeInterval(1))
+        }
+        for row in rows {
+            if let date = row.previousPageDate { include(date) }
+            switch row.pageCard {
+            case .original(_, let date), .completed(_, let date): include(date)
+            case nil: break
+            }
+        }
+        return DateInterval(start: start, end: end)
     }
 
     /// Учитываем только одну явно указанную валюту счёта. Валюта исходной покупки может отличаться.
