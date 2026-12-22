@@ -290,6 +290,7 @@ extension ImportModelTests {
              "credits of 1 and debits of 2. The calculated amounts are 3 and 4"),
             (.debitsMismatch(debited: 2, credited: 1, actualDebit: 4, actualCredit: 3),
              "debits of 2 and credits of 1. The calculated amounts are 4 and 3"),
+            (.commissionMismatch(expected: 12, actual: 10), "The statement shows 12 and the transactions add up to 10"),
             (.principalRepayment, "Principal repayment"),
             (.overdraftRepayments(count: 2), "Skipped: 2"),
             (.settledOverdraft(count: 6), "Skipped: 6"),

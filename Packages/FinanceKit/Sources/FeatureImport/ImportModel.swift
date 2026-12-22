@@ -347,7 +347,8 @@ final class ImportModel {
     /// После отдельного подтверждения забываем связь без импорта. Выбранный в открытом
     /// превью получатель и решения о платежах сохраняются до отмены или смены счёта.
     /// Команда из закрытого диалога не может удалить связь в новом превью с той же маской.
-    /// Как и при импорте, удерживаем сеанс до возврата в превью с обновлённым выбором.
+    /// До возврата в превью сверяем периоды с поступившей за время записи историей.
+    /// При пересечении нужно отдельное согласие на остаток даже после ошибки удаления.
     func forgetAccountHint(_ shown: ImportAccountSelection, for request: UUID) async {
         guard phase == .preview, !Task.isCancelled, !isPlanning, !fileRevoked, request == batchID,
               shown == accountSelection, shown.hint != nil, session.beginWrite() else { return }
@@ -358,16 +359,16 @@ final class ImportModel {
             guard request == batchID else { return }
             accountSelection?.hint = nil
             rememberAccount = false
-            phase = .preview
         } catch {
             guard request == batchID else { return }
             if error as? ImportCommitError == .stalePreview {
                 invalidatePreview()
-            } else {
-                phase = .preview
-                errorMessage = Self.message(for: error, during: .forgetHint)
+                return
             }
+            errorMessage = Self.message(for: error, during: .forgetHint)
         }
+        checkOpeningBalanceOverlap()
+        phase = .preview
     }
 
     /// Подтверждение относится к текущему набору партий и к текущему итогу.
@@ -397,13 +398,24 @@ final class ImportModel {
         if phase == .preview, !postingSelection.isEmpty, postingMatches == nil { invalidatePreview() }
     }
 
-    /// Изменение состава пересекающихся партий требует новой сверки.
+    /// В начале периода банка может не быть операций. Если выписки одного
+    /// счёта пересекаются только в эти дни, по дате первого проведения это
+    /// не видно. Проверяем и при построении плана, и при поздней доставке партий.
+    private func checkOpeningBalanceOverlap() {
+        guard let plan, plan.bank.usesPostingDatesForBalance, plan.updatesOpeningBalance,
+              plan.proposedOpeningBalance == nil, overlaps.contains(where: { $0.accountID == plan.account.id })
+        else { return }
+        self.plan?.requireOpeningBalanceConsent()
+    }
+
+    /// Изменение состава пересекающихся партий требует новой сверки остатка и повторов.
     func observeBatches() async {
         do {
             for try await items in importRepository.observeBatches() {
                 guard !Task.isCancelled else { return }
                 batches = items
                 hasBatches = true
+                if phase == .preview { checkOpeningBalanceOverlap() }
                 checkPostingSelection()
             }
         } catch {
@@ -837,6 +849,8 @@ final class ImportModel {
     /// Фиксируем счёт, выписку и решения до первого ожидания. Расчёт читает только
     /// этот снимок и репозитории. Новая команда прерывает предыдущий поиск пар.
     /// Для проверки полного повтора берём все действующие партии из исходного снимка файла.
+    /// Для выписок по дате проведения читаем начало всей истории отдельно от окна
+    /// покупок. Состав периода нужен только при возможном повторе того же файла.
     /// Снятые холды нужны только для сверки стыков страниц по счёту выписки.
     /// Поиск переводов видит обычную историю. В снимок для записи входят только
     /// те холды, которые этот план заменяет или отменяет.
@@ -879,7 +893,17 @@ final class ImportModel {
             let fingerprints = isNew ? ImportFingerprints()
                 : try await transactionRepository.importFingerprints(accountID: account.id)
             try Task.checkCancellation()
-            let earliest = isNew ? nil : try await transactionRepository.earliestBookedAt(accountID: account.id)
+            var earliest: Date?
+            var postingPeriodRows: [FinanceTransaction] = []
+            if !isNew, bank.usesPostingDatesForBalance {
+                let sameFile = previousFileBatches.first?.accountID == account.id
+                let repeatPeriod = sameFile && statement.openingBalance != account.openingBalance ? statement.period : nil
+                (earliest, postingPeriodRows) = try await transactionRepository.postingHistory(
+                    accountID: account.id, bankName: bank.name, period: repeatPeriod
+                )
+            } else if !isNew {
+                earliest = try await transactionRepository.earliestBookedAt(accountID: account.id)
+            }
             try Task.checkCancellation()
             let dates = statement.rows.map(\.bookedAt)
             let window = TransferMatcher.defaultWindow
@@ -912,6 +936,7 @@ final class ImportModel {
                 deletedAccountIDs: deletedAccounts,
                 recentTransactions: recent,
                 accountTransactions: accountTransactions,
+                postingPeriodRows: postingPeriodRows,
                 previousFileBatches: previousFileBatches,
                 walletName: String(localized: "Наличные"),
                 excludedLinks: excluded,
@@ -966,12 +991,6 @@ final class ImportModel {
                       Set(plan.excludedPostings.map(\.id)) == Set(postingSelection.keys)
                 else { throw ImportCommitError.stalePreview }
             }
-            // Пересчёт категорий и переводов не отменяет отдельное согласие на остаток.
-            if let before = previous, before.account.id == plan.account.id, before.updatesOpeningBalance,
-               let proposed = before.proposedOpeningBalance, plan.proposedOpeningBalance == proposed,
-               before.excludedPostings.map(\.id) == plan.excludedPostings.map(\.id) {
-                plan.useProposedOpeningBalance(true)
-            }
             return (plan, categories)
         }
         do {
@@ -979,8 +998,17 @@ final class ImportModel {
             // За время расчёта могли измениться сам счёт и состав пересекающихся партий.
             guard isNew ? matchingAccountIDs == initialAccountIDs : accounts.contains(account),
                   postingSelection.isEmpty || postingMatches != nil else { throw ImportCommitError.stalePreview }
+            let before = self.plan
             self.categories = categories
             self.plan = plan
+            checkOpeningBalanceOverlap()
+            // Сначала учитываем актуальные периоды. При неизменных получателе, сумме
+            // и выборе пар пересчёт категорий и переводов не отменяет отдельное согласие.
+            if let before, before.account.id == plan.account.id, before.updatesOpeningBalance,
+               let proposed = before.proposedOpeningBalance, self.plan?.proposedOpeningBalance == proposed,
+               before.excludedPostings.map(\.id) == plan.excludedPostings.map(\.id) {
+                self.plan?.useProposedOpeningBalance(true)
+            }
             phase = .preview
             if needsCategoryRecovery {
                 needsCategoryRecovery = false
