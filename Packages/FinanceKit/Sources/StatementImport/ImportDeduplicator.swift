@@ -82,7 +82,7 @@ public enum ImportDeduplicator {
         var duplicates: [ParsedRow] = []
         /// Прежняя вёрстка могла затронуть только сопоставление с холдом.
         /// Спор об уже проведённой покупке по-прежнему блокирует её запись.
-        fileprivate var disputedHolds: Set<Int> = []
+        fileprivate var disputedHolds: [Int: Set<FinanceTransaction.ID>] = [:]
         fileprivate var restored: [Int: ParsedRow] = [:]
         var evidence = HoldMatcher.StatementEvidence()
         var fingerprints: Set<String> = []
@@ -92,7 +92,8 @@ public enum ImportDeduplicator {
 
         /// Для замены холда по прежнему описанию требуем обе строки на стыке.
         func forHoldMatching(_ item: FinanceTransaction) -> FinanceTransaction {
-            guard let key = item.fingerprint, let previous = previousStatus[key] else { return item }
+            guard let key = item.fingerprint, evidence.disputed[key] == nil,
+                  let previous = previousStatus[key] else { return item }
             var copy = item
             copy.fingerprint = previous.fingerprint
             copy.merchantRaw = previous.description
@@ -104,15 +105,17 @@ public enum ImportDeduplicator {
     /// `initial` содержит исходные отпечатки тех же строк в том же порядке и для того же счёта.
     /// При отсутствии предварительного расчёта вычисляем их один раз перед сверкой.
     static func resolve(
-        _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, incomplete: Bool = false,
-        accountHistory: [FinanceTransaction]? = nil, initial: [String]? = nil,
+        _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>,
+        formerBatches: Set<UUID> = [], fingerprintBatches: [String: UUID]? = nil,
+        incomplete: Bool = false, accountHistory: [FinanceTransaction]? = nil, initial: [String]? = nil,
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> Match {
         let keys = try initial ?? fingerprints(for: rows, accountID: accountID, checkCancellation: checkCancellation)
         var result = Match()
         let matched = try matchingFingerprints(
             rows, accountID: accountID, existing: existing, incomplete: incomplete,
-            accountHistory: accountHistory, initial: keys, result: &result, checkCancellation: checkCancellation
+            accountHistory: accountHistory, initial: keys, formerBatches: formerBatches,
+            fingerprintBatches: fingerprintBatches, result: &result, checkCancellation: checkCancellation
         )
         // Ранее буквальный номер с «#» мог обозначать ещё и повтор другой строки.
         // Если в истории только прежний ключ, не записываем вторую копию наугад.
@@ -130,7 +133,7 @@ public enum ImportDeduplicator {
                 result.uncertain.insert(index)
             }
         }
-        let seeds = result.uncertain.union(result.disputedHolds)
+        let seeds = result.uncertain.union(result.disputedHolds.keys)
         for group in try repeatGroups(
             containing: seeds, in: rows, accountID: accountID, checkCancellation: checkCancellation
         ) {
@@ -155,9 +158,11 @@ public enum ImportDeduplicator {
             } else {
                 result.new.append((rows[index], fingerprint))
                 result.newPositions.append(index + 1)
-                if result.disputedHolds.contains(index) {
-                    result.evidence.disputed[fingerprint] = previousRow(rows[index])
-                }
+            }
+            if !rows[index].isPending, let possible = result.disputedHolds[index] {
+                // На повторе решение по одной строке не должно превращать
+                // отложенную соседнюю строку в автоматическое проведение.
+                result.evidence.disputed[fingerprint] = possible
             }
         }
         result.fingerprints = Set(matched)
@@ -275,7 +280,8 @@ public enum ImportDeduplicator {
     /// не даёт права переносить решение с холда.
     private static func matchingFingerprints(
         _ rows: [ParsedRow], accountID: Account.ID, existing: Set<String>, incomplete: Bool,
-        accountHistory: [FinanceTransaction]?, initial: [String], result: inout Match,
+        accountHistory: [FinanceTransaction]?, initial: [String], formerBatches: Set<UUID>,
+        fingerprintBatches: [String: UUID]?, result: inout Match,
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [String] {
         guard !existing.isEmpty, rows.contains(where: { $0.previousPageDescription != nil }),
@@ -304,9 +310,27 @@ public enum ImportDeduplicator {
             rows: rows, previousRows: previousRows, accountID: accountID, history: history,
             previous: previous, current: current, existing: existing, checkCancellation: checkCancellation
         )
-        // Даже подтверждённое соседство не разрешает перенос по слабой паре
-        // или каналу. Прямой дубль по-прежнему имеет приоритет над отсрочкой.
         result.disputedHolds = exchange.unverifiedHolds
+        // Сохранённое решение по соседней строке не доказывает положение
+        // разрыва на момент первого выбора. Проверяем, какие блокировки
+        // были спорными до ответа. Учтённые дубли остаются на своих местах.
+        var priorKeys = existing
+        if !incomplete, history.saved.values.contains(where: { $0.isPending }) {
+            let answers = try history.postedTogether(
+                rows: rows, current: current, existing: existing, formerBatches: formerBatches,
+                fingerprintBatches: fingerprintBatches, checkCancellation: checkCancellation
+            )
+            if !answers.isEmpty {
+                priorKeys.subtract(answers)
+                let prior = try PageExchange.resolve(
+                    rows: rows, previousRows: previousRows, accountID: accountID, history: history.excluding(answers),
+                    previous: previous, current: current, existing: priorKeys, checkCancellation: checkCancellation
+                )
+                for (index, candidates) in prior.unverifiedHolds where !rows[index].isPending {
+                    result.disputedHolds[index, default: []].formUnion(candidates)
+                }
+            }
+        }
         // Номер ожидающей операции мог поменяться ещё до текущей
         // выписки. Для проверки стыка нужен номер из исходной истории.
         for (index, group) in exchange.repeatKeys where rows[index].isPending {
@@ -314,13 +338,12 @@ public enum ImportDeduplicator {
         }
         let currentExchange = exchange.current
         let exchanged = exchange.previous
-        // Если спорят только холды за одно проведение, решение может принять
-        // пользователь. Прежняя проведённая покупка с тем же ключом или пропуск
-        // суммы оставляют риск повторной записи независимо от выбранного холда.
+        // Пользователь может решить спор о холде. Старое проведение или
+        // пропуск суммы всё ещё означают риск двойной записи. Прямой дубль
+        // не должен блокировать следующий номер покупки с тем же описанием.
         let manual = exchange.uncertain.filter { index in
             !incomplete && !rows[index].isPending && !rows[index].previouslySkippedAmount
-                && !existing.contains(previous[index]) && !existing.contains(current[index])
-                && exchange.unverifiedHolds.contains(index)
+                && !priorKeys.contains(previous[index]) && result.disputedHolds[index] != nil
         }
         let ambiguousExchange = exchange.uncertain.subtracting(manual)
         result.uncertain.formUnion(ambiguousExchange)

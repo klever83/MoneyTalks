@@ -195,7 +195,8 @@ public enum HoldMatcher {
     struct StatementEvidence {
         var repeated: [(row: ParsedRow, fingerprint: String)] = []
         var batches: [String: UUID]?
-        var disputed: [String: ParsedRow] = [:]
+        /// Претенденты каждой строки, включая дубли после частичного выбора.
+        var disputed: [String: Set<FinanceTransaction.ID>] = [:]
         var atBoundary: Set<String> = []
     }
 
@@ -225,16 +226,26 @@ public enum HoldMatcher {
         // продавцу повтор автоматически проводил отложенный платёж другого.
         for item in new where !item.isPending {
             try checkCancellation?()
-            guard let key = item.fingerprint, let prior = evidence?.disputed[key] else {
+            guard let key = item.fingerprint, let candidates = evidence?.disputed[key] else {
                 posted.append(item)
                 continue
             }
             resolution.deferred.insert(item.id)
-            let old = prior.holdCandidate(accountID: item.accountID)
-            for hold in holds {
+            for hold in holds where candidates.contains(hold.id) {
                 try checkCancellation?()
-                if sameDetails(hold: hold, posted: item) || sameDetails(hold: hold, posted: old) {
-                    deferPair(hold, item)
+                deferPair(hold, item)
+            }
+        }
+        // Подтверждённая отдельная покупка уже попала в дубли. Она всё
+        // ещё участвует в споре за тот же холд, даже если его второе
+        // проведение точно совпало с отпечатком банковского канала.
+        if let evidence, !evidence.disputed.isEmpty {
+            for (_, key) in evidence.repeated {
+                try checkCancellation?()
+                guard let candidates = evidence.disputed[key] else { continue }
+                for hold in holds where candidates.contains(hold.id) {
+                    if let batch = hold.importBatchID, batch == evidence.batches?[key] { continue }
+                    unresolved.insert(hold.id)
                 }
             }
         }

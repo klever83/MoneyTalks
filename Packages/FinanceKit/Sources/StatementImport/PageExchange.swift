@@ -13,7 +13,9 @@ struct PageExchange {
     var uncertain: Set<Int> = []
     /// Откладываем только саму строку с недостаточным подтверждением.
     /// Сходство с холдом не должно заблокировать соседнюю покупку на стыке.
-    private(set) var unverifiedHolds: Set<Int> = []
+    /// Каждая строка помнит своих кандидатов. У других холдов с похожими
+    /// реквизитами уже могут быть собственные точные проведения.
+    private(set) var unverifiedHolds: [Int: Set<FinanceTransaction.ID>] = [:]
 
     /// Номера продолжающих действовать холдов и соответствующих им проведений.
     /// Принимаются только вместе с подтверждённым стыком в той же группе.
@@ -105,7 +107,7 @@ struct PageExchange {
     /// может заменить холд. Уже заменённый холд служит только подтверждением
     /// старого описания или MCC для проведения из той же партии.
     struct History {
-        let saved: [String: FinanceTransaction]
+        private(set) var saved: [String: FinanceTransaction]
         var archived: [UUID: [FinanceTransaction]] = [:]
 
         init(_ items: [FinanceTransaction], accountID: Account.ID, existing: Set<String>) {
@@ -119,6 +121,40 @@ struct PageExchange {
                 }
             }
             saved = active
+        }
+
+        /// При повторной выгрузке одного периода хеш PDF меняется. Если строка
+        /// стыка и ещё одно проведение оказались в одной партии, снова проверяем
+        /// исходный спор. Это может только добавить вопрос, без подмены дублей.
+        func postedTogether(
+            rows: [ParsedRow], current: [String], existing: Set<String>, formerBatches: Set<UUID>,
+            fingerprintBatches: [String: UUID]?, checkCancellation: (() throws -> Void)?
+        ) rethrows -> Set<String> {
+            var groups: [UUID: Set<String>] = [:]
+            var boundaries = Set<UUID>()
+            for index in rows.indices {
+                if index.isMultiple(of: 64) { try checkCancellation?() }
+                let key = current[index]
+                guard !rows[index].isPending, existing.contains(key),
+                      let batch = fingerprintBatches?[key] ?? saved[key]?.importBatchID else { continue }
+                groups[batch, default: []].insert(key)
+                if rows[index].previousPageDescription != nil { boundaries.insert(batch) }
+            }
+            var answers = Set<String>()
+            for (batch, keys) in groups {
+                if formerBatches.contains(batch) || (keys.count >= 2 && boundaries.contains(batch) && archived[batch] == nil) {
+                    answers.formUnion(keys)
+                }
+            }
+            return answers
+        }
+
+        /// Убираем только прямые повторы проведений из этого файла.
+        /// Архив снятых холдов по другим строкам по-прежнему нужен.
+        func excluding(_ posted: Set<String>) -> History {
+            var prior = self
+            for key in posted { prior.saved.removeValue(forKey: key) }
+            return prior
         }
     }
 
@@ -269,7 +305,9 @@ struct PageExchange {
                             hold: row.isPending ? candidate : item, posted: row.isPending ? item : candidate
                         )
                     }
-                    if sameDetails(old) || sameDetails(fresh) { result.unverifiedHolds.insert(index) }
+                    if sameDetails(old) || sameDetails(fresh) {
+                        result.unverifiedHolds[index, default: []].insert(item.id)
+                    }
                     continue
                 }
                 let direct = relation(fresh)
@@ -313,11 +351,17 @@ struct PageExchange {
         // всех претендентов на тот же холд, иначе оставшаяся строка займёт
         // его при повторной сверке уже без конкурентов.
         unresolved.subtract(result.assigned.values.filter { $0.exact && !$0.legacy }.map(\.key))
-        for (index, choices) in options where choices.contains(where: { unresolved.contains($0.key) }) {
-            result.unverifiedHolds.insert(index)
+        func record(_ key: String, at index: Int) {
+            let other = rows[index].isPending ? String(key.dropFirst()) : "p" + key
+            if unresolved.contains(key), let item = saved[other] {
+                result.unverifiedHolds[index, default: []].insert(item.id)
+            }
         }
-        for (index, keys) in doubtful where result.assigned[index] == nil && !keys.isDisjoint(with: unresolved) {
-            result.unverifiedHolds.insert(index)
+        for (index, choices) in options {
+            for option in choices { record(option.key, at: index) }
+        }
+        for (index, keys) in doubtful where result.assigned[index] == nil {
+            for key in keys { record(key, at: index) }
         }
         for index in boundaries {
             if let choice = result.assigned[index] {

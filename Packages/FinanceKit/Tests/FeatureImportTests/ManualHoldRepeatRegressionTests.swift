@@ -506,6 +506,145 @@ extension ImportModelTests {
         #expect(again.holdReview?.rows.map(\.id) ?? [] == [deferred?.id].compactMap { $0 })
     }
 
+    /// Вторая загрузка приносит снимок той же выписки. Все решения,
+    /// принятые по другим покупкам, уже находятся в истории.
+    private func repeatAfterSeparate(
+        _ rows: [ParsedRow], separate: Int, postponed: Int, nextFileName: String? = nil,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async throws {
+        let model = try await holdPreview(rows)
+        let first = try #require(model.plan?.holdReview, sourceLocation: sourceLocation)
+        let paid = try #require(first.rows.first { $0.position == separate }, sourceLocation: sourceLocation)
+        let pending = try #require(first.rows.first { $0.position == postponed }, sourceLocation: sourceLocation)
+        await model.chooseHold(paid.id, decision: .separate, reviewID: first.id)
+        try #require(model.canConfirm && model.plan?.newTransactions.count == rows.count - 1, sourceLocation: sourceLocation)
+        try #require(model.plan?.supersededHolds.isEmpty == true, sourceLocation: sourceLocation)
+        await model.confirm()
+        try #require(model.phase == .done(imported: rows.count - 1), sourceLocation: sourceLocation)
+        let before = try await transactions.transactions(TransactionQuery())
+        let next = try await holdPreview(rows, fileName: nextFileName)
+        let plan = try #require(next.plan, sourceLocation: sourceLocation)
+        #expect(plan.duplicates == rows.count - 1, sourceLocation: sourceLocation)
+        #expect(!next.canConfirm && !plan.hasChanges, sourceLocation: sourceLocation)
+        #expect(plan.supersededHolds.isEmpty && plan.newTransactions.isEmpty, sourceLocation: sourceLocation)
+        let review = try #require(plan.holdReview, sourceLocation: sourceLocation)
+        #expect(review.rows.map(\.position) == [postponed], sourceLocation: sourceLocation)
+        let left = try #require(review.rows.first, sourceLocation: sourceLocation)
+        #expect(left.candidates == pending.candidates, sourceLocation: sourceLocation)
+        let chosen = try #require(pending.candidates.first)
+        await next.confirm()
+        let untouched = try await transactions.transactions(TransactionQuery())
+        #expect(Set(untouched) == Set(before), sourceLocation: sourceLocation)
+        await next.chooseHold(left.id, decision: .same(chosen.id), reviewID: review.id)
+        try #require(next.canConfirm && next.plan?.supersededHolds == [chosen.id], sourceLocation: sourceLocation)
+        await next.confirm()
+        try #require(next.phase == .done(imported: 1), sourceLocation: sourceLocation)
+        let final = try await holdPreview(rows)
+        #expect(final.plan?.duplicates == rows.count && !final.canConfirm, sourceLocation: sourceLocation)
+    }
+
+    @Test("Повтор не переопределяет покупку, у которой по разные стороны переноса есть два холда")
+    func manualHoldBothNamesAfterSeparate() async throws {
+        _ = try await personalHold()
+        var second = Self.lunaHold
+        second.description = "STAR LU NA"
+        second.bookedAt.addTimeInterval(86_400)
+        second.amount = Money(minorUnits: -3_520, currency: .byn)
+        let history = try await holdPreview([Self.lunaHold, second], fileName: "Ещё бронь")
+        await history.confirm()
+        try #require(history.phase == .done(imported: 1))
+        var single = Self.lunaPosting
+        single.description = "STAR LUNA"
+        single.amount = Money(minorUnits: -3_488, currency: .byn)
+        var disputed = disputedLuna()
+        disputed.bookedAt.addTimeInterval(86_400)
+        try await repeatAfterSeparate([single, pageCredit(), disputed], separate: 1, postponed: 3)
+    }
+
+    @Test("Ответ и соседняя строка той же выписки не подтверждают старое положение разрыва",
+          arguments: [false, true], [false, true])
+    func manualHoldPageAfterFirstChoice(foreign: Bool, first: Bool) async throws {
+        var pending = Self.lunaHold
+        pending.description = "STAR LUNA"
+        var single = Self.lunaPosting
+        single.description = pending.description
+        var disputed = disputedLuna()
+        disputed.description = "LUNA"
+        disputed.previousPageDescription = pending.description
+        disputed.bookedAt.addTimeInterval(86_400)
+        if foreign {
+            single.amount = Money(minorUnits: -3_488, currency: .byn)
+        } else {
+            pending.amount = disputed.amount
+            pending.originalAmount = nil
+            single.originalAmount = nil
+            disputed.originalAmount = nil
+        }
+        _ = try await importHistory([pending])
+        let rows = first ? [single, pageCredit(), disputed] : [pageCredit(), disputed, single]
+        try await repeatAfterSeparate(
+            rows, separate: first ? 1 : 3, postponed: first ? 3 : 2,
+            nextFileName: first ? nil : "Выгрузка за тот же период"
+        )
+    }
+
+    @Test("Прежний текст на стыке совпал с отпечатком отдельной покупки из этой же партии",
+          arguments: [false, true])
+    func manualHoldSeparateMatchesPrior(newFile: Bool) async throws {
+        _ = try await personalHold()
+        var second = Self.lunaHold
+        second.description = "STAR LUNA"
+        second.bookedAt = Self.lunaPosting.bookedAt
+        second.amount = Money(minorUnits: -3_520, currency: .byn)
+        let history = try await holdPreview([Self.lunaHold, second], fileName: "Ещё бронь")
+        await history.confirm()
+        try #require(history.phase == .done(imported: 1))
+        var single = Self.lunaPosting
+        single.description = "STAR LU NA"
+        var disputed = disputedLuna()
+        disputed.description = "LUNA"
+        disputed.previousPageDescription = second.description
+        try await repeatAfterSeparate(
+            [pageCredit(), disputed, single], separate: 3, postponed: 2,
+            nextFileName: newFile ? "Новый файл" : nil
+        )
+    }
+
+    @Test("Новое решение по первой из двух равных покупок не лишает вторую выбора",
+          arguments: [false, true], [false, true])
+    func manualHoldSameSecondAtBoundary(separateFirst: Bool, reverseNames: Bool) async throws {
+        _ = try await personalHold()
+        var first = disputedLuna()
+        var last = Self.lunaPosting
+        if !reverseNames {
+            first.description = "LUNA"
+            first.previousPageDescription = "STAR LUNA"
+            last.description = "LU NA"
+        }
+        try await repeatAfterSeparate(
+            [pageCredit(), first, last], separate: separateFirst ? 2 : 3, postponed: separateFirst ? 3 : 2
+        )
+    }
+
+    @Test("Точный отпечаток канала не переносит личную заметку после ответа соседу на стыке")
+    func manualHoldExactChannelWithNeighbor() async throws {
+        var pending = Self.lunaHold
+        pending.description = "MOBILE BANK BLR, MINSK"
+        let first = try await importHistory([pending])
+        var hold = try #require(first.first)
+        hold.note = "Другой получатель"
+        hold.categoryLocked = true
+        hold.categoryID = FinanceCategory.systemID(for: "gifts")
+        try await transactions.save([hold])
+        var direct = pending
+        direct.isPending = false
+        var disputed = disputedLuna()
+        disputed.description = pending.description
+        disputed.previousPageDescription = "STAR " + pending.description
+        disputed.bookedAt.addTimeInterval(86_400)
+        try await repeatAfterSeparate([direct, pageCredit(), disputed], separate: 3, postponed: 1)
+    }
+
     @Test("В полной выписке спор о двух холдах на стыке не скрывает независимую строку",
           arguments: [0, 1])
     func manualHoldTwoAtPage(selected: Int) async throws {
