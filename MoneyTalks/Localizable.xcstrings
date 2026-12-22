@@ -1,6 +1,16 @@
 {
   "sourceLanguage": "ru",
   "strings": {
+    "Выбор касается расходов и возвратов этого магазина за выбранный месяц на всех счетах.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your choice applies to purchases and refunds at this store for the selected month across all accounts."
+          }
+        }
+      }
+    },
     "Вся история": {
       "localizations": {
         "en": {

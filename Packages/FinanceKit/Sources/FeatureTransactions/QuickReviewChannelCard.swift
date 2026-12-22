@@ -263,7 +263,7 @@ private struct ChannelPaymentForm: View {
     private func paymentRow(_ item: FinanceTransaction) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(item.amount.reviewAmount).font(.headline.monospacedDigit())
-            Text(item.bookedAt, format: Date.FormatStyle(timeZone: ExchangeRateKey.minsk).day().month().year().hour().minute())
+            Text(item.bookedAt, format: .dateTime.day().month().year().hour().minute())
             if item.isPending { Text("В обработке").foregroundStyle(.orange) }
             if let title = accountTitles[item.accountID] { Text(verbatim: title) }
             Text(item.merchantRaw)

@@ -57,6 +57,7 @@ struct QuickReviewView: View {
                 }
             }
         }
+        .environment(\.timeZone, ExchangeRateKey.minsk)
         .interactiveDismissDisabled(session?.saving == true)
         .task(id: introSeen) { if introSeen { await load() } }
         .errorAlert(Binding(get: { review.errorMessage }, set: { review.errorMessage = $0 }))
@@ -85,7 +86,7 @@ struct QuickReviewView: View {
     }
 
     private func monthTitle(_ month: DateInterval) -> Text {
-        Text(month.start, format: Date.FormatStyle(timeZone: ExchangeRateKey.minsk).month(.wide).year())
+        Text(month.start, format: .dateTime.month(.wide).year())
     }
 
     private func select(_ month: DateInterval?, in active: QuickReviewSession) {
@@ -139,9 +140,15 @@ struct QuickReviewView: View {
                     }
                     Button("Другая") { pickingCategory = true }
                         .disabled(categories.isEmpty)
-                    Text(FinanceCategory.Kind.expense.ruleScope(group.transactions.count))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    Group {
+                        if session.month == nil {
+                            Text(FinanceCategory.Kind.expense.ruleScope(group.transactions.count))
+                        } else {
+                            Text("Выбор касается расходов и возвратов этого магазина за выбранный месяц на всех счетах.")
+                        }
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
                     Text("Ответ запомнится для следующих выписок.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
