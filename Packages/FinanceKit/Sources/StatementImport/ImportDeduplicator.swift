@@ -316,7 +316,15 @@ public enum ImportDeduplicator {
         }
         let currentExchange = exchange.current
         let exchanged = exchange.previous
-        let ambiguousExchange = exchange.uncertain
+        // Если спорят только холды за одно проведение, решение может принять
+        // пользователь. Прежняя проведённая покупка с тем же ключом или пропуск
+        // суммы оставляют риск повторной записи независимо от выбранного холда.
+        let manual = exchange.uncertain.filter { index in
+            !incomplete && !rows[index].isPending && !rows[index].previouslySkippedAmount
+                && !existing.contains(previous[index]) && !existing.contains(current[index])
+                && exchange.unverifiedHolds.contains(index)
+        }
+        let ambiguousExchange = exchange.uncertain.subtracting(manual)
         result.uncertain.formUnion(ambiguousExchange)
         if incomplete {
             // Без соседней строки прежний отпечаток может относиться и к списанию,

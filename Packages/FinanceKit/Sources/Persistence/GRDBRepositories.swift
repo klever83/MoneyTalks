@@ -391,9 +391,17 @@ public struct GRDBTransactionRepository: TransactionRepository {
     /// История привязана к счёту. Дата покупки может лежать за пределами
     /// окна поиска переводов, поэтому исходный отпечаток читаем здесь же.
     fileprivate static func importFingerprints(accountID: Account.ID, in db: Database) throws -> ImportFingerprints {
-        let exact = try String.fetchSet(db, sql: """
-            SELECT fingerprint FROM transactions WHERE accountID = ? AND fingerprint IS NOT NULL
+        let original = try Row.fetchCursor(db, sql: """
+            SELECT fingerprint, importBatchID FROM transactions
+            WHERE accountID = ? AND fingerprint IS NOT NULL
             """, arguments: [accountID.rawValue])
+        var exact = Set<String>()
+        var batches: [String: UUID] = [:]
+        while let row = try original.next() {
+            let key: String = row["fingerprint"]
+            exact.insert(key)
+            if let batch: UUID = row["importBatchID"] { batches[key] = batch }
+        }
         let rows = try Row.fetchCursor(db, sql: """
             SELECT e.fingerprint, e.transactionID, e.batchID, t.fingerprint AS original
             FROM importPostingExclusions e JOIN transactions t ON t.id = e.transactionID
@@ -406,7 +414,9 @@ public struct GRDBTransactionRepository: TransactionRepository {
                 originalFingerprint: row["original"], batchID: row["batchID"]
             )
         }
-        return ImportFingerprints(exact: exact, confirmed: confirmed)
+        var result = ImportFingerprints(exact: exact, confirmed: confirmed)
+        result.batches = batches
+        return result
     }
 
     fileprivate static func request(for query: TransactionQuery) -> QueryInterfaceRequest<TransactionRecord> {
@@ -856,7 +866,8 @@ public struct GRDBImportRepository: ImportRepository {
             }
         }
         let fingerprints = try GRDBTransactionRepository.importFingerprints(accountID: batch.accountID, in: db)
-        guard fingerprints.exact == snapshot.fingerprints, fingerprints.confirmed == snapshot.confirmedPostings else {
+        guard fingerprints.exact == snapshot.fingerprints, fingerprints.confirmed == snapshot.confirmedPostings,
+              snapshot.holdBatches.map({ $0 == fingerprints.batches }) ?? true else {
             throw ImportCommitError.stalePreview
         }
     }

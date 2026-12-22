@@ -1016,6 +1016,7 @@ final class ImportModel {
                 previousFileBatches: previousFileBatches,
                 walletName: String(localized: "Наличные"),
                 excludedLinks: excluded,
+                fingerprintBatches: fingerprints.batches,
                 holdDecisions: holdDecisions,
                 excludedPostingIDs: Set(postingSelection.keys),
                 batchID: batchID,
@@ -1034,7 +1035,8 @@ final class ImportModel {
                    || Set(previous.cancelledHolds) != Set(plan.cancelledHolds)
                    || previous.automaticReplacements != plan.automaticReplacements
                    || previous.holdReview?.candidates != plan.holdReview?.candidates
-                   || previous.snapshot.holdWindow?.pending != plan.snapshot.holdWindow?.pending {
+                   || previous.snapshot.holdWindow?.pending != plan.snapshot.holdWindow?.pending
+                   || previous.snapshot.holdBatches != plan.snapshot.holdBatches {
                 throw ImportCommitError.stalePreview
             }
             // ID строки стабилен в пределах счёта. У перевода правка остаётся в памяти

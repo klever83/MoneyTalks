@@ -111,8 +111,9 @@ extension ImportModelTests {
         #expect(leaked?.isEmpty == true)
     }
 
-    @Test("Повтор MOBILE BANK не снимает оставшийся холд после ручного выбора первого")
-    func manualHoldMobileBank() async throws {
+    @Test("Повтор MOBILE BANK не снимает оставшийся холд после ручного выбора первого",
+          arguments: [false, true], [0, 1])
+    func manualHoldMobileBank(atPage: Bool, selected: Int) async throws {
         var first = Self.lunaHold
         first.description = "MOBILE BANK BLR, MINSK"
         var second = first
@@ -122,25 +123,33 @@ extension ImportModelTests {
         var posted = second
         posted.isPending = false
         posted.bookedAt.addTimeInterval(86_400)
-        posted.description = "MOBILEBANKBLR, MINSK"
-        let model = try await holdPreview([posted])
+        var rows: [ParsedRow] = []
+        if atPage {
+            rows.append(pageCredit())
+            posted.previousPageDescription = "STAR " + posted.description
+            posted.previousPageBreaks = [2]
+        } else {
+            posted.description = "MOBILEBANKBLR, MINSK"
+        }
+        rows.append(posted)
+        let model = try await holdPreview(rows)
         let review = try #require(model.plan?.holdReview)
         let row = try #require(review.rows.first)
         try #require(row.candidates == history)
-        await model.chooseHold(row.id, decision: .same(history[0].id), reviewID: review.id)
-        try #require(model.plan?.supersededHolds == [history[0].id])
+        await model.chooseHold(row.id, decision: .same(history[selected].id), reviewID: review.id)
+        try #require(model.plan?.supersededHolds == [history[selected].id])
         await model.confirm()
-        try #require(model.phase == .done(imported: 1))
+        try #require(model.phase == .done(imported: rows.count))
 
-        let repeated = try await holdPreview([posted])
+        let repeated = try await holdPreview(rows)
         let plan = try #require(repeated.plan)
-        try #require(plan.duplicates == 1 && plan.newTransactions.isEmpty)
+        try #require(plan.duplicates == rows.count && plan.newTransactions.isEmpty)
         #expect(plan.cancelledHolds.map(\.id).isEmpty)
         #expect(!repeated.canConfirm)
         await repeated.confirm()
         let live = try await transactions.transactions(TransactionQuery())
-        #expect(live.filter(\.isPending).map(\.id) == [history[1].id])
-        #expect(live.map(\.amount.minorUnits).reduce(0, +) == -7_020)
+        #expect(live.filter(\.isPending).map(\.id) == [history[1 - selected].id])
+        #expect(live.map(\.amount.minorUnits).reduce(0, +) == (atPage ? -6_720 : -7_020))
     }
 
     private func saveOnePosting() async throws -> (hold: FinanceTransaction, saved: FinanceTransaction) {
@@ -296,8 +305,9 @@ extension ImportModelTests {
         #expect(live.map(\.merchantRaw).sorted() == ["LUNA", "NOVA STAR", "VE GA"])
     }
 
-    @Test("Первая поездка METRO из общей партии не мешает отменить просроченный холд второй")
-    func manualHoldMetroExpiry() async throws {
+    @Test("Первая поездка METRO из общей партии не мешает отменить просроченный холд второй",
+          arguments: ["initial", "delete", "edit"])
+    func manualHoldMetroExpiry(change: String) async throws {
         let ride = ParsedRow(bookedAt: Self.operationDay.addingTimeInterval(2 * 3_600),
                              amount: Money(minorUnits: -90, currency: .byn), description: "METRO", mcc: 4111)
         var pending = ride
@@ -307,6 +317,13 @@ extension ImportModelTests {
         let hold = try #require(history.first { $0.isPending })
         let saved = try #require(history.first { !$0.isPending })
         try #require(hold.importBatchID != nil && hold.importBatchID == saved.importBatchID)
+        if change == "delete" {
+            try await transactions.delete(saved.id)
+        } else if change == "edit" {
+            var moved = saved
+            moved.bookedAt.addTimeInterval(80 * 86_400)
+            try await transactions.save([moved])
+        }
         let model = try await holdPreview([ride])
         let plan = try #require(model.plan)
         try #require(plan.duplicates == 1 && plan.newTransactions.isEmpty)
@@ -315,8 +332,10 @@ extension ImportModelTests {
         await model.confirm()
         #expect(model.phase == .done(imported: 0))
         var balances = accounts.observeBalances().makeAsyncIterator()
-        #expect(try await balances.next()?[hold.accountID]?.minorUnits == -90)
-        #expect(try await transactions.transactions(TransactionQuery()).map(\.id) == [saved.id])
+        let amount = try await balances.next()?[hold.accountID]?.minorUnits ?? 0
+        #expect(amount == (change == "delete" ? 0 : -90))
+        let remaining = try await transactions.transactions(TransactionQuery())
+        #expect(remaining.map(\.id) == (change == "delete" ? [] : [saved.id]))
     }
 
     @Test("Выбор отдельной LU NA сохраняет подтверждённую пару NOVA и OLD в превью и при записи")
@@ -368,8 +387,46 @@ extension ImportModelTests {
         let live = try await transactions.transactions(TransactionQuery())
         #expect(Set(live.map(\.id)) == [original.id, hold.id, row.id])
     }
-    @Test("Повтор отдельного платежа на стыке листов сохраняет холд, с которым совпало прежнее описание")
-    func manualHoldPreviousDescription() async throws {
+
+    private func pageCredit() -> ParsedRow {
+        var credit = ParsedRow(bookedAt: Self.operationDay.addingTimeInterval(60),
+                               amount: Money(minorUnits: 300, currency: .byn), description: "NOVA STAR")
+        credit.previousPageDescription = "NOVA"
+        credit.previousPageBreaks = [2]
+        return credit
+    }
+
+    @Test("В полной выписке спор о двух холдах на стыке не скрывает независимую строку",
+          arguments: [0, 1])
+    func manualHoldTwoAtPage(selected: Int) async throws {
+        var second = Self.lunaHold
+        second.amount = Money(minorUnits: -3_520, currency: .byn)
+        second.bookedAt.addTimeInterval(86_400)
+        let history = try await importHistory([Self.lunaHold, second])
+        var posted = Self.lunaPosting
+        posted.bookedAt.addTimeInterval(86_400)
+        posted.previousPageDescription = "STAR " + posted.description
+        posted.previousPageBreaks = [2]
+        let rows = [pageCredit(), posted]
+        let model = try await holdPreview(rows)
+        #expect(model.plan?.newTransactions.map(\.merchantRaw) == ["NOVA STAR"])
+        let review = try #require(model.plan?.holdReview)
+        let row = try #require(review.rows.first)
+        try #require(row.position == 2 && row.candidates == history)
+        await model.chooseHold(row.id, decision: .same(history[selected].id), reviewID: review.id)
+        try #require(model.plan?.supersededHolds == [history[selected].id])
+        await model.confirm()
+        try #require(model.phase == .done(imported: 2))
+        let repeated = try await holdPreview(rows)
+        let plan = try #require(repeated.plan)
+        #expect(plan.duplicates == 2 && !plan.hasChanges)
+        let live = try await transactions.transactions(TransactionQuery())
+        #expect(live.filter(\.isPending).map(\.id) == [history[1 - selected].id])
+    }
+
+    @Test("Повтор отдельного платежа на стыке листов сохраняет холд, с которым совпало прежнее описание",
+          arguments: [false, true])
+    func manualHoldPreviousDescription(withNeighbor: Bool) async throws {
         let hold = try await personalHold()
         var credit = ParsedRow(bookedAt: Self.operationDay.addingTimeInterval(60),
                                amount: Money(minorUnits: 300, currency: .byn), description: "NOVA LU")
@@ -379,7 +436,13 @@ extension ImportModelTests {
         disputed.description = "NA"
         disputed.previousPageDescription = "LU NA"
         disputed.previousPageBreaks = [2]
-        let rows = [credit, disputed]
+        var rows = [credit, disputed]
+        if withNeighbor {
+            var other = Self.lunaPosting
+            other.bookedAt.addTimeInterval(86_400)
+            other.amount = Money(minorUnits: -3_488, currency: .byn)
+            rows.append(other)
+        }
         let first = try await holdPreview(rows)
         let review = try #require(first.plan?.holdReview)
         let entry = try #require(review.rows.first)
@@ -390,6 +453,10 @@ extension ImportModelTests {
         let repeated = try await holdPreview(rows)
         let plan = try #require(repeated.plan)
         #expect(plan.duplicates == 2 && plan.transactionsToSave.isEmpty)
+        if withNeighbor {
+            #expect(plan.holdReview?.rows.map(\.position) == [3])
+            #expect(plan.holdReview?.rows.first?.candidates == [hold])
+        }
         #expect(plan.supersededHolds.isEmpty)
         #expect(!repeated.canConfirm)
     }

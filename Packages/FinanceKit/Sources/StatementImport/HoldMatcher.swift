@@ -184,6 +184,7 @@ public enum HoldMatcher {
     /// второй строкой проверяем по тексту самой выписки до переноса решений.
     struct StatementEvidence {
         var repeated: [(row: ParsedRow, fingerprint: String)] = []
+        var batches: [String: UUID]?
         var disputed: [String: ParsedRow] = [:]
         var atBoundary: Set<String> = []
         var hasGaps = false
@@ -249,10 +250,11 @@ public enum HoldMatcher {
                 if let incoming, exactOnly.contains(incoming.id) || record.restored,
                    let a = hold.mcc, let b = posting.mcc, a != b { return false }
                 if relation(hold: hold, posted: posting) != .independent { return true }
-                // Пока старое описание не подтверждено, оно защищает от
-                // отмены по сроку, но не мешает проведению отдельной покупки.
-                guard incoming == nil, let old = record.previous else { return false }
-                return sameDetails(hold: hold, posted: old)
+                // На неразрешённом стыке сверяли обе версии строки, включая
+                // канал с той же суммой. После ответа «Отдельная операция»
+                // они по-прежнему защищают соседний платёж и отложенный холд.
+                guard let old = record.previous else { return false }
+                return sameDetails(hold: hold, posted: posting) || sameDetails(hold: hold, posted: old)
             }
         }
         for (hold, transaction) in selected {
@@ -307,13 +309,17 @@ public enum HoldMatcher {
         inStatement: (FinanceTransaction) -> Bool, checkCancellation: (() throws -> Void)?
     ) rethrows -> [RepeatedPosting] {
         guard let account = holds.first?.accountID else { return [] }
-        let saved = existing.filter {
-            !$0.isPending && $0.deletedAt == nil && $0.source == .imported && inStatement($0)
+        guard let evidence else {
+            return existing.compactMap {
+                guard !$0.isPending, $0.deletedAt == nil, $0.source == .imported, inStatement($0) else { return nil }
+                return RepeatedPosting(current: $0)
+            }
         }
-        guard let evidence else { return saved.map { RepeatedPosting(current: $0) } }
-        var batches: [String: UUID] = [:]
-        for item in saved {
-            if let key = item.fingerprint { batches[key] = item.importBatchID }
+        var batches = evidence.batches ?? [:]
+        if evidence.batches == nil {
+            for item in existing where !item.isPending && item.source == .imported && inStatement(item) {
+                if let key = item.fingerprint { batches[key] = item.importBatchID }
+            }
         }
         var repeated: [RepeatedPosting] = []
         for (row, key) in evidence.repeated {

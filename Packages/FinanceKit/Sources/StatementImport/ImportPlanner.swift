@@ -207,6 +207,8 @@ public enum ImportPlanner {
     ///     принадлежать одной исходной партии этого банка. Подсказка этого не доказывает.
     ///   - walletName: имя для нового кошелька наличных (локализованное).
     ///   - excludedLinks: связи, которые пользователь снял в превью.
+    ///   - fingerprintBatches: исходные партии отпечатков, включая удалённые
+    ///     и перемещённые за пределы периода покупки. Сверяем при записи вместе с ключами.
     ///   - holdDecisions: решения для спорных проведений этого счёта. Возможные пары
     ///     строятся заново. При расхождении нужно отклонить устаревшие решения.
     ///   - excludedPostingIDs: только подтверждённые повторы на существующем счёте.
@@ -228,6 +230,7 @@ public enum ImportPlanner {
         previousFileBatches: [ImportBatch] = [],
         walletName: String,
         excludedLinks: Set<UUID> = [],
+        fingerprintBatches: [String: UUID]? = nil,
         holdDecisions: [FinanceTransaction.ID: HoldDecision] = [:],
         excludedPostingIDs: Set<FinanceTransaction.ID> = [],
         batchID: UUID = UUID(),
@@ -300,13 +303,17 @@ public enum ImportPlanner {
         })
         // Если строка могла пропасть, соседняя покупка на ту же сумму не доказывает
         // проведение холда. Не снимаем его ни по совпадению, ни по давности.
+        var evidence = split.evidence
+        if !evidence.repeated.isEmpty, accountHistory.contains(where: { $0.isPending && $0.deletedAt == nil }) {
+            evidence.batches = fingerprintBatches
+        }
         var holds = try HoldMatcher.resolve(
             new: split.previousStatus.isEmpty ? imported : imported.map(split.forHoldMatching),
             existing: accountHistory,
             statementFingerprints: split.fingerprints,
             period: statement.period,
             incomplete: incomplete, exactOnly: exactOnly,
-            evidence: split.evidence, checkCancellation: checkCancellation
+            evidence: evidence, checkCancellation: checkCancellation
         )
         try checkCancellation?()
         let review = try HoldReview(
@@ -477,6 +484,7 @@ public enum ImportPlanner {
             replacedHoldByTransactionID: holds.replaced,
             cancelledHolds: holds.cancelled
         )
+        plan.snapshot.holdBatches = evidence.batches
         if let review, let first = review.rows.map(\.posted.bookedAt).min(),
            let last = review.rows.map(\.posted.bookedAt).max() {
             let interval = DateInterval(start: first.addingTimeInterval(-HoldMatcher.window),
