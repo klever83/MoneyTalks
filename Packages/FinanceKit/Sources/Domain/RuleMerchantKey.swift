@@ -208,12 +208,31 @@ package struct RuleMerchantKey: Equatable, Sendable {
         return true
     }
 
+    /// Проверяем целиком остаток после заголовка или самостоятельное описание.
+    /// При разрыве в PDF «PAY BY CARD» может оставить только «pay» после
+    /// нормализации. Склейку используем только для запрета, ключ не меняем.
+    static func payByCardWithoutRecipient(_ key: String) -> Bool {
+        guard key.contains("p") else { return false }
+        let tokens = recipient(key).split(separator: " ")
+        guard !tokens.contains(["transport", "paybycard"]) else { return false }
+        var label = ""
+        for token in tokens where !bankWords.contains(token) {
+            let word = token.trimmingCharacters(in: .decimalDigits)
+            if word != "pay", generic.contains(word) { continue }
+            if ["i", "rbo", "bapb", "by"].contains(word) { continue }
+            label += word
+            guard "paybycard".hasPrefix(label) else { return false }
+        }
+        return label.count >= 3
+    }
+
     /// Слабые и явно оборванные описания оставляем для разового ручного выбора.
     /// Номера терминалов и юридическая форма сами по себе не усиливают название.
     /// `PAYBYCARD` и его сокращения обозначают канал. Без имени получателя
     /// только полное сочетание `TRANSPORT PAYBYCARD` указывает на проезд.
     private static func canLearn(_ key: String, raw: String) -> Bool {
         guard !key.isEmpty, channel(key, raw: raw) == nil, !raw.contains("…"), !raw.contains("...") else { return false }
+        if payByCardWithoutRecipient(key) { return false }
         // Признак сервиса различает имена, но сам не добавляет сведений о продавце.
         var tokens = recipient(key).split(separator: " ").filter { !bankWords.contains($0) }
         if tokens.contains(where: { $0.count >= 4 && "paybycard".hasPrefix($0) }) {

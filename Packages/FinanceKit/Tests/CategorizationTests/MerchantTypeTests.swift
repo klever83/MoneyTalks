@@ -74,16 +74,18 @@ extension BuiltInRulesCoverageTests {
 }
 
 extension CategoryBackfillTests {
-    @Test("Старое правило PAYBYCARD с MCC автомойки не переносится в другой банк без получателя")
-    func payByCardBackfill() async throws {
+    @Test("Старое правило PAYBYCARD с MCC автомойки не переносится в другой банк без получателя", arguments: [
+        "PAYBYCARD.BY", "Оплатакартой PAYBYCARD.BY", "PAY BYCARD.BY", "PAYBYCARD000123.BY"
+    ])
+    func payByCardBackfill(_ raw: String) async throws {
         let transport = FinanceCategory.systemID(for: "transport")
-        let source = transaction("PAYBYCARD.BY") { $0.mcc = 7542 }
+        let source = transaction(raw) { $0.mcc = 7542 }
         let old = CategoryRule(
-            conditions: [.merchantKey("paybycard"), .merchantSide(.expense)], categoryID: transport,
+            conditions: [.merchantKey(MerchantNormalizer.key(raw)), .merchantSide(.expense)], categoryID: transport,
             origin: .user, confirmation: .init(keyVersion: 6, contexts: [.init(source)])
         )
-        let payment = transaction("PAYBYCARD.BY")
-        let refund = transaction("REFUND: PayByCard.by") {
+        let payment = transaction(raw)
+        let refund = transaction("REFUND: \(raw)") {
             $0.amount.minorUnits = 500
             $0.kind = .income
         }
@@ -99,7 +101,13 @@ extension CategoryBackfillTests {
         "paybycard", "PAYBYCARD.BY g MINSK", "Retail BLR MINSK BANK CARD PAYMENT PayByCard.by",
         "БАНК PAYBYCARD", "PAYBYCARD BANK", "RBO -PAYBYCARD.BY- BAPB BLR, MINSK",
         "I.-SHOP -WWW.PAYBYCARD.BY-", "PAYBYCAR", "PAYBYCA BAPB", "PAYBYC…",
-        "TRANSPORT PAYBYCAR", "TRANSP PAYBYCARD.BY"
+        "TRANSPORT PAYBYCAR", "TRANSP PAYBYCARD.BY", "Оплатакартой PAYBYCARD.BY", "PAY BYCARD.BY",
+        "BANKCARDPAYMENTPAYBYCARD.BY", "Оп лата кар той PAY BY CARD.BY",
+        "Retail BLR MINSK PaymentByBankCard PAY BYCARD.BY 000123 KAZ ALMATY",
+        "PAYBYCARD000123.BY", "000123PAYBYCARD.BY", "PAYBYCARD.BY TERMINAL000123",
+        "TERMINAL 000123 PAYBYCARD.BY", "Оплатакартой PAYBYCARD.BY TERMINAL 000123",
+        "PAY BYCARD.BY BANK", "Оплатакартой WWW.PAY BYCARD.BY", "Оплатакартой PAYBYCARD.BY000123",
+        "Терминал000123 PAY BYCARD.BY", "I.-SHOP -WWW.PAY BYCARD.BY-"
     ])
     func payByCardWithoutRecipient(_ raw: String) {
         let item = transaction(raw)
@@ -107,10 +115,28 @@ extension CategoryBackfillTests {
         #expect(RuleCategorizer(rules: BuiltInRules.all).suggest(for: item) == nil)
     }
 
+    @Test("Разрыв слова PAYBYCARD в PDF не добавляет получателя")
+    func payByCardWordBreaks() {
+        let name = "PAYBYCARD"
+        for index in name.indices.dropFirst() {
+            let raw = name[..<index] + " " + name[index...] + ".BY"
+            #expect(AlwaysRule.merchantKey(for: transaction(String(raw))) == nil, "\(raw)")
+        }
+    }
+
+    @Test("Полный продавец и проезд сохраняют право на своё правило", arguments: [
+        "Оплатакартой LUNA PAYBYCARD.BY", "LUNA PAY BYCARD.BY", "PAYBYCARD.BY TERMINALSTORE",
+        "PAYBYCARDINAL", "PAY BYCARDINAL", "CARDPAYMENTS PAYBYCARD.BY", "000123 LUNA PAYBYCARD.BY",
+        "TRANSPORT PAYBYCARD.BY 000123", "RBO -TRANSPORT PAYBYCARD.BY- BAPB",
+        "Оплатакартой TRANSPORT PAYBYCARD.BY 000123", "PAYBYCARD.BY TERMINAL000123 LUNA"
+    ])
+    func payByCardWithRecipient(_ raw: String) {
+        #expect(AlwaysRule.merchantKey(for: transaction(raw)) != nil)
+    }
+
     @Test("Поездки из истории получают категорию один раз. Выбор человека сохраняется")
     func typeBackfill() async throws {
         let trip = transaction("TRANSPORT PAYBYCARD.BY")
-        #expect(AlwaysRule.merchantKey(for: transaction("RBO -TRANSPORT PAYBYCARD.BY- BAPB")) != nil)
         #expect(AlwaysRule.merchantKey(for: transaction("LUNA PAYBYCARD.BY")) == "luna paybycard")
         let manual = FinanceCategory.systemID(for: "travel")
         let fixed = transaction("TRANSPORT PAYBYCARD.BY") {

@@ -131,7 +131,8 @@ package struct RuleMerchantDescription {
                     else { return nil }
                     let remainder = String(header.dropFirst(prefix.count)) + " " + raw[words[end].endIndex...]
                     let name = MerchantNormalizer.withoutPaymentPlace(remainder)
-                    return RuleMerchantKey.wholeChannel(name)
+                    if let channel = RuleMerchantKey.wholeChannel(name) { return channel }
+                    return RuleMerchantKey.payByCardWithoutRecipient(MerchantNormalizer.key(name)) ? .excluded : nil
                 }
                 if !compactHeaders.contains(where: { $0.hasPrefix(header) }) { break }
             }
