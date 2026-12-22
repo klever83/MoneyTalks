@@ -18,7 +18,7 @@ extension TransactionsViewModelTests {
         let rows = (0..<3).map { _ in imported("MOBILE BANK", account: card, minor: -750) }
         let neighbor = imported("MOBILE BANK", account: other, minor: -750)
         try await transactions.save(rows + [neighbor])
-        let session = try #require(await review.startSession())
+        let session = try #require(await review.startSession(allHistory: true))
         let question = try #require(session.current)
         let channel = try #require(review.channels.first)
         let list = channel.paymentList(in: .frequent)
@@ -63,7 +63,7 @@ extension TransactionsViewModelTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let review = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
         try await transactions.save(rows + [dollars])
-        let session = try #require(await review.startSession())
+        let session = try #require(await review.startSession(allHistory: true))
         let question = try #require(session.current)
         let channel = try #require(review.channels.first)
         let answers: ChannelPaymentReply.Answers = [
@@ -102,7 +102,7 @@ extension TransactionsViewModelTests {
         let payment = imported("MOBILE BANK", account: card)
         let removed = imported("MOBILE BANK", account: card)
         try await transactions.save([own, payment, removed])
-        let session = try #require(await review.startSession())
+        let session = try #require(await review.startSession(allHistory: true))
         let question = try #require(session.current)
         let original = try #require(review.channels.first)
         let choice = try #require(ChannelPaymentReply([own.id: .ownTransfer, payment.id: .expense(gifts)], in: original))

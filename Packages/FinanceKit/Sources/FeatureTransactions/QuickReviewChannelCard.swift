@@ -57,27 +57,21 @@ private struct ChannelPaymentForm: View {
     var body: some View {
         let marked = channel.selecting(mixed ? Set(answers.keys) : selected)
         VStack(spacing: 12) {
-            GeometryReader { space in
-                VStack(spacing: 12) {
-                    ScrollView { rows }
-                    Divider()
-                    ChannelPaymentSummary(
-                        marked: marked, count: channel.transactions.count, availableHeight: space.size.height
-                    )
+            if session.month != nil, let item = channel.transactions.first {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        paymentRow(item)
+                        Text("Кому ушли деньги?").font(.headline)
+                        actions(for: .selection([item.id]))
+                        Text("Ответ касается только этого платежа.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.bordered)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-            }
-            if mixed {
-                Button("Сохранить") { submit(answers) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(marked == nil)
             } else {
-                ViewThatFits(in: .horizontal) {
-                    HStack { actions(for: nil) }.fixedSize()
-                    Menu("Выбрать ответ") { actions(for: nil) }
-                }
-                .font(.subheadline)
-                .buttonStyle(.bordered)
-                .disabled(marked == nil)
+                groupForm(marked: marked)
             }
             Button("Пропустить") { session.skip() }
                 .foregroundStyle(.secondary)
@@ -111,6 +105,32 @@ private struct ChannelPaymentForm: View {
             Button("Отмена", role: .cancel) {}
         } message: { choice in
             if let own = choice.own { Text(session.review.transfersSummary(own)) }
+        }
+    }
+
+    @ViewBuilder
+    private func groupForm(marked: QuickReview.ChannelGroup?) -> some View {
+        GeometryReader { space in
+            VStack(spacing: 12) {
+                ScrollView { rows }
+                Divider()
+                ChannelPaymentSummary(
+                    marked: marked, count: channel.transactions.count, availableHeight: space.size.height
+                )
+            }
+        }
+        if mixed {
+            Button("Сохранить") { submit(answers) }
+                .buttonStyle(.borderedProminent)
+                .disabled(marked == nil)
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack { actions(for: .selection(selected)) }.fixedSize()
+                Menu("Выбрать ответ") { actions(for: .selection(selected)) }
+            }
+            .font(.subheadline)
+            .buttonStyle(.bordered)
+            .disabled(marked == nil)
         }
     }
 
@@ -219,7 +239,7 @@ private struct ChannelPaymentForm: View {
         if mixed {
             paymentRow(item)
             Menu {
-                actions(for: item.id)
+                actions(for: .row(item.id))
                 if answers[item.id] != nil {
                     Button("Снять отметку") { answers[item.id] = nil }
                 }
@@ -255,8 +275,7 @@ private struct ChannelPaymentForm: View {
     }
 
     @ViewBuilder
-    private func actions(for row: FinanceTransaction.ID?) -> some View {
-        let target = row.map(ChannelAnswerTarget.row) ?? .selection(selected)
+    private func actions(for target: ChannelAnswerTarget) -> some View {
         Button("На свои счета") { choose(.ownTransfer, for: target) }
         let people = FinanceCategory.systemID(for: "transfers_people")
         if categories.contains(where: { $0.category.id == people }) {

@@ -50,7 +50,11 @@ public enum UncategorizedReview {
     /// Группы операций без категории: сначала мерчанты с наибольшим числом операций,
     /// потом операции без мерчанта, новые сверху.
     public static func groups(_ transactions: [FinanceTransaction]) -> [Group] {
-        let sides = MerchantSides(transactions)
+        groups(transactions, sides: MerchantSides(transactions))
+    }
+
+    /// Для разбора за месяц учитываем и покупки из других месяцев при поиске возвратов.
+    package static func groups(_ transactions: [FinanceTransaction], sides: MerchantSides) -> [Group] {
         let pending = transactions.filter(isPending).sorted { $0.bookedAt > $1.bookedAt }
         var order: [Group.ID] = []
         var buckets: [Group.ID: [FinanceTransaction]] = [:]
