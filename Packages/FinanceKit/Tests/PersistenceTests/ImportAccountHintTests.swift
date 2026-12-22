@@ -92,6 +92,14 @@ struct ImportAccountHintTests {
         #expect(try await imports.accountSelection(for: key()).hint == nil)
     }
 
+    /// Имитируем входной файл старой версии. Штатный экспорт исключает повреждённые
+    /// привязки, поэтому проверку отказа при восстановлении запускаем на прямом снимке SQLite.
+    private func rawBackup(_ database: AppDatabase, to url: URL) throws {
+        let copy = try DatabaseQueue(path: url.path)
+        try database.writer.backup(to: copy)
+        try copy.close()
+    }
+
     @Test("Подсказки с одним ключом в разных регистрах не дают выбрать произвольного владельца")
     func duplicateHintOwners() async throws {
         let database = try AppDatabase.inMemory()
@@ -107,12 +115,21 @@ struct ImportAccountHintTests {
         await #expect(throws: ImportCommitError.stalePreview) { try await imports.accountSelection(for: key()) }
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
         defer { try? FileManager.default.removeItem(at: file) }
-        try database.exportBackup(to: file)
+        try rawBackup(database, to: file)
         let target = try AppDatabase.inMemory()
         let original = try await save(target)
         #expect(throws: BackupError.notBackup) { try target.restoreBackup(from: file) }
         let selection = try await GRDBImportRepository(database: target).accountSelection(for: key())
         #expect(selection.hint?.batchID == original.id)
+
+        let clean = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: clean) }
+        try database.exportBackup(to: clean)
+        try target.restoreBackup(from: clean)
+        let restored = try await GRDBImportRepository(database: target).accountSelection(for: key())
+        #expect(restored.hint == nil && restored.candidates.count == 2)
+        #expect(try await GRDBTransactionRepository(database: target).transactions(TransactionQuery()).count == 2)
+        await #expect(throws: ImportCommitError.stalePreview) { try await imports.accountSelection(for: key()) }
     }
 
     @Test("База отвергает привязку к чужому банку или валюте, включая неверную точность")
@@ -195,12 +212,38 @@ struct ImportAccountHintTests {
         #expect(!valid)
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
         defer { try? FileManager.default.removeItem(at: file) }
-        try source.exportBackup(to: file)
+        try rawBackup(source, to: file)
+        let originalFile = try Data(contentsOf: file)
         let target = try AppDatabase.inMemory()
         let original = try await save(target)
         #expect(throws: BackupError.notBackup) { try target.restoreBackup(from: file) }
         let batches = try await GRDBImportRepository(database: target).observeBatches().first { _ in true }
         #expect(batches?.map(\.id) == [original.id])
+        #expect(try Data(contentsOf: file) == originalFile)
+        // При запуске подсказка удаляется. Неизвестный тип счёта остаётся ошибкой
+        // даже без неё, а известный тип и неподдерживаемая валюта без подсказки допустимы.
+        let working = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: working) }
+        try FileManager.default.copyItem(at: file, to: working)
+        let opened = try AppDatabase.open(at: working)
+        defer { try? opened.writer.close() }
+        #expect(try await opened.writer.read { try hasValidImportAccountHints(in: $0) })
+        let output = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: output) }
+        if kind == "invalid" {
+            try target.exportBackup(to: output)
+            let previous = try Data(contentsOf: output)
+            for db in [source, opened] {
+                #expect(throws: BackupError.notBackup) { try db.exportBackup(to: output) }
+                #expect(try Data(contentsOf: output) == previous)
+            }
+        } else {
+            try opened.exportBackup(to: output)
+            try target.restoreBackup(from: output)
+            let accounts = try await GRDBAccountRepository(database: target).observeAccounts().first { _ in true }
+            #expect(accounts?.map(\.currency) == [Currency(code: code)])
+        }
+        #expect(try Data(contentsOf: file) == originalFile)
     }
 
     @Test("Все валюты подсказок восстанавливаются независимо от регистра кода", arguments: Currency.supported)
@@ -272,8 +315,20 @@ struct ImportAccountHintTests {
             }
         }
         try queue.close()
+        let input = try Data(contentsOf: file)
         #expect(throws: BackupError.notBackup) { try database.restoreBackup(from: file) }
         #expect(try await imports.accountSelection(for: key()) == initial)
+        #expect(try Data(contentsOf: file) == input)
+
+        let failed = FileManager.default.temporaryDirectory.appendingPathComponent("Recovery-\(UUID())")
+        try AppDatabase.prepareDirectory(failed)
+        defer { try? FileManager.default.removeItem(at: failed) }
+        let path = failed.appendingPathComponent(AppDatabase.databaseName)
+        let marker = Data("Сбой запуска".utf8)
+        try marker.write(to: path)
+        #expect(throws: BackupError.notBackup) { try AppDatabase.recover(from: file, in: failed) }
+        #expect(try Data(contentsOf: path) == marker)
+        #expect(try Data(contentsOf: file) == input)
     }
 
     /// В #141 подтверждение категории хранится внутри существующих полей JSON схемы v19.
@@ -319,7 +374,7 @@ struct ImportAccountHintTests {
     }
 
     @Test("После восстановления v19 и переименования только явный выбор создаёт подсказку для новой копии",
-          arguments: ["BYN", "byn"])
+          arguments: ["BYN", "byn", "bYn"])
     func oldBackup(code: String) async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
         defer { try? FileManager.default.removeItem(at: file) }
@@ -335,13 +390,23 @@ struct ImportAccountHintTests {
             try ImportBatchRecord(batch).insert(db)
         }
         try queue.close()
+        let input = try Data(contentsOf: file)
         let database = try AppDatabase.inMemory()
         try await save(database)
         try database.restoreBackup(from: file)
+        #expect(try Data(contentsOf: file) == input)
         let selection = try await GRDBImportRepository(database: database).accountSelection(for: key())
         #expect(selection.hint == nil && selection.originals.isEmpty)
         #expect(selection.candidates.map(\.id) == [account.id])
         #expect(selection.candidates.first?.maskedNumber == account.maskedNumber)
+
+        // Открытие рабочей базы v19 и восстановление её копии дают один и тот же выбор.
+        let working = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: working) }
+        try FileManager.default.copyItem(at: file, to: working)
+        let opened = try AppDatabase.open(at: working)
+        #expect(try await GRDBImportRepository(database: opened).accountSelection(for: key()) == selection)
+        try opened.writer.close()
 
         let accounts = GRDBAccountRepository(database: database)
         let original = try #require(selection.candidates.first)
@@ -368,9 +433,12 @@ struct ImportAccountHintTests {
         #expect(storedCode == code && hintCode == "BYN")
         let remembered = try await imports.accountSelection(for: key())
         #expect(remembered.hint == .init(accountID: renamed.id, batchID: owner.id))
-        try database.exportBackup(to: file)
+        let migrated = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: migrated) }
+        try database.exportBackup(to: migrated)
         let restored = try AppDatabase.inMemory()
-        try restored.restoreBackup(from: file)
+        try restored.restoreBackup(from: migrated)
+        #expect(try Data(contentsOf: file) == input)
         let restoredImports = GRDBImportRepository(database: restored)
         #expect(try await restoredImports.accountSelection(for: key()) == remembered)
         let restoredAccounts = GRDBAccountRepository(database: restored)
