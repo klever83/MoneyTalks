@@ -47,11 +47,21 @@ public struct BankInfo: Hashable, Sendable {
     /// У банка несколько представлений одного счёта с несовместимыми отпечатками.
     public let hasOverlappingFormats: Bool
 
-    public init(id: String, name: String, country: String, hasOverlappingFormats: Bool = false) {
+    /// Банк определяет период и остатки по дате проведения. Само наличие нескольких
+    /// форматов или заполненного поля `postedAt` этого не гарантирует.
+    public let usesPostingDatesForBalance: Bool
+
+    /// По умолчанию границы истории определяет дата операции. Дату проведения
+    /// включаем только для банков с проверенным правилом формирования выписки.
+    public init(
+        id: String, name: String, country: String, hasOverlappingFormats: Bool = false,
+        usesPostingDatesForBalance: Bool = false
+    ) {
         self.id = id
         self.name = name
         self.country = country
         self.hasOverlappingFormats = hasOverlappingFormats
+        self.usesPostingDatesForBalance = usesPostingDatesForBalance
     }
 }
 

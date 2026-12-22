@@ -494,6 +494,79 @@ extension ImportModelTests {
         #expect(hint?.batchID == (rememberCurrent ? current.batchID : nil))
     }
 
+    /// В день пересечения проводок нет. Только история партий, доставленная
+    /// во время удаления подсказки, показывает, что периоды пересекаются.
+    @Test("После забывания подсказки согласие на пересечение не заменяет согласия на остаток",
+          arguments: [false, true], [false, true])
+    func forgetHintWithLateOverlap(replace: Bool, failForget: Bool) async throws {
+        let bank = BankInfo(id: hintBank.id, name: hintBank.name, country: "BY",
+                            hasOverlappingFormats: true, usesPostingDatesForBalance: true)
+        let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: bank.id,
+                           openingBalance: Money(minorUnits: 8_000, currency: .byn))
+        try await accounts.save(card)
+        var later = hintParser(1, bank: bank)
+        later.rows[0].postedAt = later.rows[0].bookedAt
+        later.period = DateInterval(start: Self.day, duration: 2 * 86_400 - 1)
+        let first = makeModel(later)
+        let initialHistory = Task { await first.observeBatches() }
+        defer { initialHistory.cancel() }
+        await first.open(try file("Позже.csv", "Позже"))
+        try await waitUntil { first.canConfirm }
+        let source = try await remember(first, on: card)
+
+        var earlier = hintParser(0, bank: bank)
+        earlier.period = DateInterval(start: Self.day, duration: 86_399)
+        earlier.rows[0].postedAt = Self.day
+        earlier.openingBalance = Money(minorUnits: 10_000, currency: .byn)
+        earlier.closingBalance = Money(minorUnits: 9_880, currency: .byn)
+        let repository = DelayedHintRepository(database: database)
+        let model = makeModel(earlier, imports: repository)
+        await model.open(try file("Раньше.csv", "Раньше"))
+        let before = try #require(model.plan)
+        let shown = try #require(model.accountSelection)
+        try #require(shown.hint?.batchID == source && model.target == .existing(card.id))
+        try #require(before.updatesOpeningBalance && before.proposedOpeningBalance == nil && !model.canConfirm)
+
+        repository.pause = true
+        repository.failForget = failForget
+        let forgetting = Task { await model.forgetAccountHint(shown, for: before.batchID) }
+        try await waitUntil { repository.waiting != nil }
+        let history = Task { await model.observeBatches() }
+        defer { history.cancel() }
+        try await waitUntil { model.batches.first?.id == source }
+        #expect(model.phase == .working && !model.canConfirm)
+        repository.pause = false
+        repository.waiting?.resume()
+        await forgetting.value
+
+        try #require(model.phase == .preview && model.target == .existing(card.id))
+        #expect((model.errorMessage != nil) == failForget)
+        #expect((model.suggestedAccount != nil) == failForget)
+        #expect(model.plan?.proposedOpeningBalance?.minorUnits == 10_000)
+        #expect(model.plan?.updatesOpeningBalance == false && model.plan?.accountsToSave.isEmpty == true)
+        let watch = Task { await model.observePostingMatches() }
+        defer { watch.cancel() }
+        try await waitUntil { model.postingMatches != nil }
+        model.overlapAccepted = true
+        try #require(model.canConfirm)
+        if replace {
+            model.setOpeningBalanceFromStatement(true)
+            #expect(!model.canConfirm)
+            model.overlapAccepted = true
+        }
+        await model.confirm()
+        try #require(model.phase == .done(imported: 1))
+        let imports = GRDBImportRepository(database: database)
+        try await waitUntil { model.batches.count == 2 }
+        let batch = try #require(model.batches.first { $0.id == before.batchID })
+        #expect(batch.previousOpeningBalanceMinor == (replace ? 8_000 : nil))
+        #expect(batch.appliedOpeningBalanceMinor == (replace ? 10_000 : nil))
+        var stream = accounts.observeBalances().makeAsyncIterator()
+        let balances = try await stream.next()
+        #expect(balances?[card.id]?.minorUnits == (replace ? 9_760 : 7_760))
+        #expect(try await imports.accountSelection(for: shown.key).hint?.batchID == (failForget ? source : nil))
+    }
+
     @Test("Забыть подсказку можно без выбора получателя. Старый диалог не применяется к другому файлу")
     func forgetAccountHintInPreview() async throws {
         let account = Account(name: "Основной", kind: .card, currency: .byn, bankID: hintBank.id)
@@ -618,6 +691,8 @@ private final class DelayedHintRepository: ImportRepository {
     private let base: GRDBImportRepository
     nonisolated var session: DatabaseSession { base.session }
     var pause = false
+    /// Отказ записи после задержки возвращает превью с прежней подсказкой.
+    var failForget = false
     private(set) var waiting: CheckedContinuation<Void, Never>?
     private(set) var cancelled = false
 
@@ -638,6 +713,7 @@ private final class DelayedHintRepository: ImportRepository {
     }
     func forgetAccountHint(_ selection: ImportAccountSelection) async throws {
         if pause { await withCheckedContinuation { waiting = $0 } }
+        if failForget { throw CocoaError(.fileWriteUnknown) }
         try await base.forgetAccountHint(selection)
     }
     func rollback(_ id: UUID) async throws -> [FinanceTransaction] { try await base.rollback(id) }
