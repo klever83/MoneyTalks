@@ -6,6 +6,7 @@ package struct RuleMerchantDescription {
     private let original: FinanceTransaction
     package let transaction: FinanceTransaction
     private let feePayment: String?
+    private let header: PaymentHeader?
 
     /// Только списание может получить категорию комиссии. При возврате её
     /// описание всё равно определяет канал для сверки с холдом.
@@ -17,7 +18,8 @@ package struct RuleMerchantDescription {
     package init(_ item: FinanceTransaction) {
         original = item
         var result = item
-        let name = Self.withoutPaymentPrefix(item.merchantRaw)
+        header = Self.paymentHeader(item.merchantRaw)
+        let name = header?.name
         // Если заголовок относится к платежу после комиссии, он нужен при
         // проверке канала. Сначала отделяем комиссию по исходному описанию.
         let fee = BankOperation.separateFee(in: item.merchantRaw) ?? name.flatMap { BankOperation.separateFee(in: $0) }
@@ -28,7 +30,7 @@ package struct RuleMerchantDescription {
         } else if let name {
             result.merchantRaw = name
             result.merchantNormalized = item.merchantNormalized == item.merchantRaw
-                ? name : Self.withoutPaymentPrefix(item.merchantNormalized) ?? item.merchantNormalized
+                ? name : Self.paymentHeader(item.merchantNormalized)?.name ?? item.merchantNormalized
         }
         transaction = result
     }
@@ -68,9 +70,15 @@ package struct RuleMerchantDescription {
         let initial = originalKey ?? MerchantNormalizer.key(original.merchantRaw)
         if let channel = RuleMerchantKey.channel(initial, raw: original.merchantRaw) { return channel }
         let raw: String
+        let payment: PaymentHeader?
         if purpose == .holdMatching, let feePayment {
-            raw = Self.withoutPaymentPrefix(feePayment) ?? feePayment
+            // Метка комиссии между заголовком и получателем не отменяет
+            // контекст карточного платежа, в том числе у «SMS123».
+            if header?.name != nil, let channel = Self.channelAfterHeader(feePayment) { return channel }
+            payment = Self.paymentHeader(feePayment)
+            raw = payment?.name ?? feePayment
         } else {
+            payment = header
             raw = transaction.merchantRaw
         }
         let changed = raw != original.merchantRaw
@@ -82,7 +90,7 @@ package struct RuleMerchantDescription {
         }
         // Даже правильно отделённый заголовок важен для «INTERNET123»:
         // без контекста платежа такое имя может принадлежать магазину.
-        if let restriction = Self.restrictionAfterHeader(feePayment ?? original.merchantRaw) { return restriction }
+        if let restriction = payment?.restriction { return restriction }
         guard !isSeparateFee, original.allowsMerchantKey, !changed || transaction.allowsMerchantKey else { return .excluded }
 
         var unscoped = RuleMerchantKey.preservingService(cleaned, raw: raw)
@@ -105,31 +113,54 @@ package struct RuleMerchantDescription {
         return .candidate(scoped: scoped, unscoped: unscoped)
     }
 
-    /// Порядок слов существенен. Неполную фразу и аналогичный текст внутри
-    /// названия не удаляем. Пометка возврата остаётся для правил без стороны.
-    private static let paymentPrefixes = [
+    /// У распознанного заголовка один раз определяем и имя для правил,
+    /// и ограничения канала. Слабое имя тоже сохраняем для проверки старого
+    /// правила: совпадение может требовать выбора, даже когда обучение запрещено.
+    private struct PaymentHeader {
+        let name: String?
+        let restriction: Identity?
+    }
+
+    private static let compactHeaders = [
         "bank card payment", "payment by bank card", "card payment",
         "оплата банковской картой", "оплата по банковской карте", "оплата картой",
-    ].map { $0.split(separator: " ").map(String.init) }
+    ].map { $0.filter { !$0.isWhitespace } }
 
-    private static let compactHeaders = paymentPrefixes.map { $0.joined() }
+    private static func channelAfterHeader(_ raw: String) -> Identity? {
+        let recipient = MerchantNormalizer.withoutPaymentPlace(raw)
+        return RuleMerchantKey.wholeChannel(MerchantNormalizer.key(recipient))
+    }
 
-    /// Отпечаток игнорирует пробелы. Проверяем остаток после полного известного
-    /// заголовка уже в первом файле, независимо от присутствия холда в истории.
-    /// Такая проверка только запрещает обучение. Новый ключ магазина по слитному
-    /// заголовку не строим, чтобы случайно не объединить разные названия.
-    private static func restrictionAfterHeader(_ raw: String) -> Identity? {
+    /// Пробелы внутри служебной фразы могут пропасть при извлечении текста.
+    /// Удаляем её только после служебной части строки и до границы слова.
+    /// Сохраняем пометку возврата, пунктуацию имени и BANK самого продавца.
+    private static func paymentHeader(_ raw: String) -> PaymentHeader? {
         let words = raw.split { !$0.isLetter && !$0.isNumber }
         var header = ""
         for start in words.indices {
             header.removeAll(keepingCapacity: true)
             for end in words.indices[start...] {
                 header += words[end].lowercased()
-                if let prefix = compactHeaders.first(where: { header.hasPrefix($0) }) {
-                    let before = String(raw[..<words[start].startIndex])
-                    guard MerchantNormalizer.isPaymentContext(FinanceTransaction.withoutRefundMarker(before))
-                    else { return nil }
-                    let remainder = String(header.dropFirst(prefix.count)) + " " + raw[words[end].endIndex...]
+                guard let prefix = compactHeaders.first(where: { header.hasPrefix($0) }) else {
+                    if !compactHeaders.contains(where: { $0.hasPrefix(header) }) { break }
+                    continue
+                }
+                let leading = String(raw[..<words[start].startIndex])
+                guard MerchantNormalizer.isPaymentContext(FinanceTransaction.withoutRefundMarker(leading))
+                else { return nil }
+                let afterWord = raw[words[end].endIndex...]
+                if header == prefix {
+                    let suffix = afterWord.drop { $0.isWhitespace || "-–—/:_,*".contains($0) }
+                    let name = MerchantNormalizer.withoutPaymentPlace(leading + " " + suffix)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    return PaymentHeader(name: name, restriction: channelAfterHeader(String(suffix)))
+                }
+
+                // Если заголовок слит ещё и со следующим словом, границу
+                // продавца восстановить нельзя. Остаток может только запретить
+                // обучение или указать канал, как в «ОплатаКартойINTERNET123».
+                func restrictionAfterHeader() -> Identity? {
+                    let remainder = String(header.dropFirst(prefix.count)) + " " + afterWord
                     let name = MerchantNormalizer.withoutPaymentPlace(remainder)
                     // Перед получателем место убирается по подтверждённому
                     // заголовку, после номера — по обычным правилам выписки.
@@ -137,31 +168,20 @@ package struct RuleMerchantDescription {
                     if let channel = RuleMerchantKey.wholeChannel(key) { return channel }
                     // Слитная служебная фраза не должна усиливать пустое
                     // имя, номер терминала или общее слово вроде SHOP.
-                    return RuleMerchantKey.canLearn(key, raw: name) ? nil : .excluded
+                    guard RuleMerchantKey.canLearn(key, raw: name) else { return .excluded }
+                    // За неоднозначным словом нужен самостоятельный получатель.
+                    // Проверяем, что нормализация исходной строки его не потеряла
+                    // за городом, а BANK в заголовке не смешал разные сервисы.
+                    let tail = MerchantNormalizer.withoutPaymentPlace(String(afterWord))
+                    let prefixText = String(raw[..<afterWord.startIndex])
+                    guard !RuleMerchantKey.hasBankMarker(prefixText),
+                          RuleMerchantKey.isReliableMatch(
+                              saved: MerchantNormalizer.key(raw), current: MerchantNormalizer.key(tail), raw: tail
+                          ) else { return .excluded }
+                    return nil
                 }
-                if !compactHeaders.contains(where: { $0.hasPrefix(header) }) { break }
+                return PaymentHeader(name: nil, restriction: restrictionAfterHeader())
             }
-        }
-        return nil
-    }
-
-    /// Заголовок может идти до или после страны и города. Проверяем служебную
-    /// часть до удаления, чтобы не убрать слово BANK из названия продавца.
-    /// Пометку возврата сохраняем для правил без условия стороны.
-    private static func withoutPaymentPrefix(_ raw: String) -> String? {
-        let words = raw.split { $0.isWhitespace || "-–—/:_,*".contains($0) }
-        let tokens = words.map { $0.lowercased() }
-        for offset in tokens.indices {
-            let tail = tokens[offset...]
-            guard let prefix = paymentPrefixes.first(where: { tail.starts(with: $0) }) else { continue }
-            let leading = raw[..<words[offset].startIndex]
-            let end = offset + prefix.count
-            let start = end < words.count ? words[end].startIndex : raw.endIndex
-            let name = String(raw[start...])
-            let context = FinanceTransaction.withoutRefundMarker(String(leading))
-            guard MerchantNormalizer.isPaymentContext(context) else { return nil }
-            return MerchantNormalizer.withoutPaymentPlace(String(leading) + " " + name)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return nil
     }

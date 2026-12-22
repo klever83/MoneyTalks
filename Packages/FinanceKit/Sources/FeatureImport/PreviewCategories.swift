@@ -47,6 +47,8 @@ struct PreviewCategoryEdit {
     let categoryID: FinanceCategory.ID?
     let originalHold: FinanceTransaction?
 
+    /// Одинаковый итоговый выбор даёт один и тот же контекст для соседних
+    /// покупок при правке строки и при полном пересчёте превью.
     @discardableResult
     func apply(to plan: inout ImportPlan, at index: Int, categories: PreviewCategories) -> Bool {
         let row = plan.newTransactions[index]
@@ -56,6 +58,9 @@ struct PreviewCategoryEdit {
         }
         plan.newTransactions[index].categoryID = categoryID
         plan.newTransactions[index].categoryLocked = true
+        if let originalHold {
+            plan.newTransactions[index].retainDecisionContext(from: originalHold)
+        }
         plan.snapshot.previewSelections[row.id] = categoryID
         return true
     }

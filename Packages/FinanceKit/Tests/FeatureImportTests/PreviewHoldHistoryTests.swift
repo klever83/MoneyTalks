@@ -159,14 +159,83 @@ extension ImportModelTests {
         #expect(try await engine.categorizeHistory(saved) == saved)
     }
 
-    private func savedHoldForPreview(name: String, amount: Int64, category: String) async throws -> FinanceTransaction {
+    @Test("Повторный выбор после снятия категории возвращает исходные имя и MCC подтверждённого холда",
+          arguments: ["LUNA", "LU NA"], [false, true])
+    func reselectHoldCategory(postedName: String, refresh: Bool) async throws {
+        let hold = try await savedHoldForPreview(name: "LUNA", amount: -500, category: "gifts", code: 5812)
+        let gifts = try #require(hold.categoryID)
+        let rules = GRDBCategoryRuleRepository(database: database)
+        let old = CategoryRule(conditions: [.merchantKey("luna")], categoryID: gifts, origin: .user)
+        try await rules.save(old)
+        let model = try await previewReplacing(hold, neighbor: -800, reversed: refresh, postedName: postedName)
+        let plan = try #require(model.plan)
+        let posted = try #require(plan.newTransactions.first { $0.amount == hold.amount })
+        let neighbor = try #require(plan.newTransactions.first { $0.id != posted.id })
+        try #require(posted.confirmedHoldMCC == 5812 && posted.mcc == nil)
+        try #require(neighbor.categoryID == nil)
+        model.setCategory(nil, for: posted.id)
+        let cleared = try #require(model.plan?.newTransactions.first { $0.id == posted.id })
+        #expect(cleared.holdDecisionSource == nil && cleared.categoryID == nil)
+        #expect(model.plan?.newTransactions.first { $0.id == neighbor.id }?.categoryID == gifts)
+        model.setCategory(gifts, for: posted.id)
+        let edited = try #require(model.plan?.newTransactions)
+        #expect(edited.first { $0.id == posted.id }?.confirmedHoldMCC == 5812)
+        #expect(edited.first { $0.id == neighbor.id }?.categoryID == nil)
+        if refresh {
+            let observing = Task { await model.observePreviewCategories() }
+            defer { observing.cancel() }
+            var other = try #require(model.categories.all.first { $0.id == FinanceCategory.systemID(for: "taxi") })
+            other.isHidden = true
+            try await GRDBCategoryRepository(database: database).save(other)
+            try await waitUntil { model.categories.all.contains { $0.id == other.id && $0.isHidden } }
+            let refreshed = try #require(model.plan?.newTransactions)
+            #expect(refreshed.map(\.categoryID) == edited.map(\.categoryID))
+            #expect(refreshed.map(\.historyMCC) == edited.map(\.historyMCC))
+        }
+        await model.confirm()
+        try #require(model.phase == .done(imported: 2))
+        let saved = try await transactions.transactions(TransactionQuery())
+        let item = try #require(saved.first { $0.id == posted.id })
+        #expect(item.categoryID == gifts && item.categoryLocked)
+        #expect(item.mcc == nil && item.merchantRaw == postedName && item.fingerprint == posted.fingerprint)
+        #expect(item.confirmedHoldMCC == 5812 && item.holdDecisionSource?.merchantRaw == hold.merchantRaw)
+        #expect(saved.first { $0.id == neighbor.id }?.categoryID == nil)
+        let engine = RuleBasedTransactionCategorizer(repository: rules)
+        #expect(try await engine.categorizeHistory(saved) == saved)
+        try await GRDBImportRepository(database: database).rollback(plan.batchID)
+        let restored = try await transactions.transactions(TransactionQuery())
+        #expect(restored.first?.id == hold.id && restored.first?.mcc == 5812)
+    }
+
+    @Test("Выбор по проведению не подтверждает прежнее автоматическое назначение холда",
+          arguments: [false, true])
+    func reselectWithoutHoldAnswer(automatic: Bool) async throws {
+        var hold = try await savedHoldForPreview(name: "LUNA", amount: -500, category: "gifts", code: 5812)
+        let gifts = try #require(hold.categoryID)
+        hold.categoryLocked = false
+        if !automatic { hold.categoryID = nil }
+        try await transactions.save([hold])
+        let model = try await previewReplacing(hold, neighbor: nil, reversed: false, postedName: "LU NA")
+        let posted = try #require(model.plan?.newTransactions.first)
+        model.setCategory(nil, for: posted.id)
+        model.setCategory(gifts, for: posted.id)
+        await model.confirm()
+        try #require(model.phase == .done(imported: 1))
+        let item = try #require(try await transactions.transactions(TransactionQuery()).first)
+        #expect(item.categoryID == gifts && item.categoryLocked)
+        #expect(item.mcc == nil && item.holdDecisionSource == nil)
+    }
+
+    private func savedHoldForPreview(
+        name: String, amount: Int64, category: String, code: Int? = nil
+    ) async throws -> FinanceTransaction {
         let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "test.bank", maskedNumber: "1234")
         try await accounts.save(card)
         let row = ParsedRow(bookedAt: Self.day, amount: Money(minorUnits: amount, currency: .byn),
-                            description: name, isPending: true)
+                            description: name, mcc: code, isPending: true)
         let key = ImportDeduplicator.fingerprint(for: row, accountID: card.id, occurrence: 0)
         var hold = FinanceTransaction(accountID: card.id, bookedAt: Self.day, amount: row.amount,
-                                      merchantRaw: name, source: .imported, fingerprint: key, isPending: true)
+                                      merchantRaw: name, mcc: code, source: .imported, fingerprint: key, isPending: true)
         hold.categoryID = FinanceCategory.systemID(for: category)
         hold.categoryLocked = true
         try await transactions.save([hold])
@@ -174,9 +243,9 @@ extension ImportModelTests {
     }
 
     private func previewReplacing(
-        _ hold: FinanceTransaction, neighbor: Int64?, reversed: Bool
+        _ hold: FinanceTransaction, neighbor: Int64?, reversed: Bool, postedName: String? = nil
     ) async throws -> ImportModel {
-        var input = [ParsedRow(bookedAt: Self.day, amount: hold.amount, description: hold.merchantRaw)]
+        var input = [ParsedRow(bookedAt: Self.day, amount: hold.amount, description: postedName ?? hold.merchantRaw)]
         if let neighbor {
             input.append(ParsedRow(bookedAt: Self.day.addingTimeInterval(60),
                                    amount: Money(minorUnits: neighbor, currency: .byn), description: "LUNA"))

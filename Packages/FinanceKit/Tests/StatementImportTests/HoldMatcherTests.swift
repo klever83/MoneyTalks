@@ -297,6 +297,7 @@ struct HoldMatcherTests {
         ("MOBILEBANK", "MOBILE BANK"),
         ("Оплатакартой INTERNET 123", "Оплата картой INTERNET 123"),
         ("Комиссия: Оплатакартой SMS 123", "Комиссия: Оплата картой SMS 123"),
+        ("BANKCARDPAYMENT Commission: SMS 123", "BANK CARD PAYMENT Commission: SMS 123"),
     ])
     func channelWhitespace(joined: String, spaced: String) {
         var compact = transaction(-700, joined, pending: true)
@@ -315,6 +316,10 @@ struct HoldMatcherTests {
         "BANK CARD PAYMENT GEO TBILISI Комиссия: SMS 456", "Оплата комиссии: KAZ ALMATY INTERNET 123",
         "Комиссия: Оплата картой GEO TBILISI SMS 123", "Commission: MOB ILE BANK",
         "Оплата комиссии за — GEO TBILISI SMS 123", "Commission: MOBILE BANK P2P NO FEE",
+        "BANKCARDPAYMENT Commission: SMS 123", "BANK CARDPAYMENT Fee: INTERNET 123 BLR MINSK",
+        "Оплатакартой KAZ ALMATY Комиссия: SMS 123", "Retail GEO TBILISI CARDPAYMENT Commission: SMS 123",
+        "BANKCARDPAYMENT Commission: SMS123", "Оплатакартой Комиссия: KAZ ALMATY SMS123",
+        "BANK CARD PAYMENT Fee: INTERNET123 BLR MINSK", "Комиссия: BANKCARDPAYMENT SMS123",
     ], [-700, 700] as [Int64])
     func feeChannel(_ name: String, amount: Int64) {
         for code: Int? in [nil, 5812, 6011] {
@@ -345,7 +350,9 @@ struct HoldMatcherTests {
     }
 
     @Test("Комиссия за услугу конкретного банка сама по себе не означает платёжный канал",
-          arguments: ["Комиссия: БАНК NOVA", "Fee: LUNA BANK", "Commission: NOVA INTERNET"])
+          arguments: ["Комиссия: БАНК NOVA", "Fee: LUNA BANK", "Commission: NOVA INTERNET",
+                      "BANKCARDPAYMENT Fee: LUNA BANK", "ОплатаКартой Commission: NOVA INTERNET",
+                      "BANKCARDPAYMENT Fee: NOVA INTERNET123", "Комиссия: INTERNET123"])
     func feeForMerchant(_ name: String) {
         let hold = transaction(-700, name, pending: true)
         #expect(!HoldMatcher.isChannel(hold))

@@ -49,9 +49,7 @@ public enum HoldMatcher {
             } else if let evidence = hold.categoryEvidence, evidence.userConfirmed == true {
                 posted = posted.applying(evidence)
             }
-            if hold.hasUserCategoryDecision {
-                posted.retainHoldMCC(hold.mcc, merchantRaw: hold.merchantRaw)
-            }
+            posted.retainDecisionContext(from: hold)
         }
     }
 

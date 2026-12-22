@@ -134,6 +134,14 @@ public struct FinanceTransaction: Identifiable, Hashable, Codable, Sendable {
         mcc ?? (hasUserCategoryDecision ? confirmedHoldMCC : nil)
     }
 
+    /// При проведении и повторном выборе в превью берём контекст из того же
+    /// сопоставленного холда. Промежуточное снятие категории очищает его
+    /// у проведения. Автоназначение холда не становится подтверждением.
+    package mutating func retainDecisionContext(from hold: Self) {
+        guard hold.hasUserCategoryDecision, hold.categoryID != nil else { return }
+        retainHoldMCC(hold.mcc, merchantRaw: hold.merchantRaw)
+    }
+
     /// Сохраняем исходную пару «описание и MCC», если проведение отличается.
     /// Отсутствие MCC у холда тоже существенно, если банк позже прислал код
     /// наличных. Несовместимые известные коды не доказывают замену холда.
