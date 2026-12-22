@@ -438,6 +438,30 @@ extension QuickReviewTests {
         }
     }
 
+    @Test("Пропуск MCC у возврата не разбивает другие доходы, даже если на возврате вручную выбрали зарплату",
+          arguments: [nil, 5812, 9998] as [Int?], [false, true])
+    func refundWithoutIncomeCode(code: Int?, fromHold: Bool) throws {
+        let salary = FinanceCategory.systemID(for: "salary")
+        let kinds: [FinanceCategory.ID: FinanceCategory.Kind] = [salary: .income]
+        var refund = transaction("REFUND LUNA", minor: 500, mcc: code) {
+            $0.categoryID = salary
+            $0.categoryLocked = true
+        }
+        if fromHold {
+            refund.merchantRaw = "LUNA"
+            refund.retainHoldMCC(code, merchantRaw: "REFUND LUNA")
+        }
+        let first = transaction("LUNA", minor: 800, mcc: 9999)
+        let second = transaction("LUNA", minor: 900, account: otherBank, mcc: 9999)
+        for items in [[refund, first, second], [second, first, refund]] {
+            let index = QuickReview.SuggestionIndex(items, categoryKinds: kinds)
+            let groups = UncategorizedReview.groups(items, index: index)
+            try #require(groups.count == 1)
+            #expect(groups[0].conflict == nil && !groups[0].isExpense)
+            #expect(Set(groups[0].transactions.map(\.id)) == [first.id, second.id])
+        }
+    }
+
     @Test("Разные неизвестные MCC требуют отдельных ответов, одинаковые совместимы")
     func separateUnknownCodes() throws {
         let first = transaction("LUNA", mcc: 9999)

@@ -128,6 +128,9 @@ public enum QuickReview {
             /// Код из холда ограничивает перенос, но сам по себе не даёт
             /// подсказку для новой операции без конфликта.
             var codes: [(value: Int, fromHold: Bool)] = []
+            /// Отсутствие MCC ограничивает перенос неизвестного кода на той
+            /// же стороне, что и сам код, даже при ручной смене категории.
+            var missingCode = false
 
             /// Сначала частые категории продавца. При равной частоте порядок
             /// по идентификатору не зависит от порядка операций в истории.
@@ -172,9 +175,11 @@ public enum QuickReview {
                     side == .expense ? .merchant(key.current) : .income(key.current)
                 }
                 grouped[groupID(side), default: Merchant()].items.append(item)
+                let codeSide = MerchantHistory.compatibilitySide(of: item, categorySide: side)
                 if let code = item.historyMCC {
-                    let codeSide = MerchantHistory.compatibilitySide(of: item, categorySide: side)
                     grouped[groupID(codeSide), default: Merchant()].codes.append((code, item.mcc == nil))
+                } else {
+                    grouped[groupID(codeSide), default: Merchant()].missingCode = true
                 }
                 guard let category = item.categoryID else { continue }
                 if side == .expense { expenses.append(category) } else { income.append(category) }
@@ -228,7 +233,7 @@ public enum QuickReview {
                 }
                 if categories.count > 1 {
                     result[group] = MerchantConflict(.categories, categories.sorted { $0.rawValue < $1.rawValue })
-                } else if unknown, codes.count > 1 || merchant.items.contains(where: { $0.historyMCC == nil }) {
+                } else if unknown, codes.count > 1 || merchant.missingCode {
                     // Неизвестный MCC совместим лишь с самим собой.
                     result[group] = MerchantConflict(.mcc, [])
                 } else if let sharedScope, !contexts.isSubset(of: sharedScope) {
