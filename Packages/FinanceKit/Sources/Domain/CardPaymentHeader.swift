@@ -45,8 +45,9 @@ struct CardPaymentHeader {
                     let payment = RuleMerchantKey.withoutPaymentMarkers(String(afterWord))
                     let lostName = MerchantNormalizer.withoutPaymentPlace(payment) != payment
                         && MerchantNormalizer.isPaymentContext(RuleMerchantKey.withoutPaymentMarkers(leading))
-                    guard lostName || RuleMerchantKey.payByCardWithoutRecipient(in: leading + " " + remainder)
-                    else { return nil }
+                    let candidate = leading + " " + remainder
+                    guard lostName || RuleMerchantKey.payByCardWithoutRecipient(in: candidate)
+                            || RuleMerchantKey.payByCardBeforeCity(candidate) != nil else { return nil }
                     excludesMerchant = true
                     name = nil
                     recipient = ""
@@ -59,14 +60,16 @@ struct CardPaymentHeader {
                 let cleaned = payment == remainder ? recipient : MerchantNormalizer.withoutPaymentPlace(payment)
                 // Без города за место можно принять «BLR PAY» или «BLR TRANSPORT»,
                 // даже если код страны слипся с последним словом заголовка.
-                excludesMerchant = cleaned != payment && RuleMerchantKey.payByCardWithoutRecipient(in: payment)
+                let channel = RuleMerchantKey.payByCardBeforeCity(payment)
+                excludesMerchant = channel != nil
+                    || (cleaned != payment && RuleMerchantKey.payByCardWithoutRecipient(in: payment))
                 if !hasBoundary {
                     name = nil
                 } else if excludesMerchant && CategoryRule.Condition.containsWord("TRANSPORT PAYBYCARD", in: payment) {
                     // Сохраняем полную фразу проезда, но не имя города вроде SANTA.
                     name = payment
                 } else {
-                    name = cleaned
+                    name = channel ?? cleaned
                 }
                 return
             }

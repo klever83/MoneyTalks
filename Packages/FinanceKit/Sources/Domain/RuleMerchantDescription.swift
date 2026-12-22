@@ -19,7 +19,6 @@ package struct RuleMerchantDescription {
         original = item
         var result = item
         header = CardPaymentHeader(item.merchantRaw)
-        let name = header?.name
         // Если заголовок относится к платежу после комиссии, он нужен при
         // проверке канала. Сначала отделяем комиссию по исходному описанию.
         let fee = BankOperation.separateFee(in: item.merchantRaw, header: header)
@@ -27,12 +26,20 @@ package struct RuleMerchantDescription {
         if item.amount.isNegative, let marker = fee?.marker {
             result.merchantRaw = marker
             result.merchantNormalized = marker
-        } else if let name {
+        } else if let name = Self.ruleName(item.merchantRaw, header: header) {
             result.merchantRaw = name
             result.merchantNormalized = item.merchantNormalized == item.merchantRaw
-                ? name : CardPaymentHeader(item.merchantNormalized)?.name ?? item.merchantNormalized
+                ? name : Self.ruleName(item.merchantNormalized, header: CardPaymentHeader(item.merchantNormalized))
+                    ?? item.merchantNormalized
         }
         transaction = result
+    }
+
+    /// Заголовок уже учёл место операции. Повторный разбор мог бы принять
+    /// имя в «CARDPAYMENT BLR MINSK PAYBYCARD.BY LUNA» за второй город.
+    private static func ruleName(_ raw: String, header: CardPaymentHeader?) -> String? {
+        if let header { return header.name }
+        return RuleMerchantKey.payByCardBeforeCity(raw)
     }
 
     /// Канал не даёт ключа продавца. У неоднозначного канала нет и общего

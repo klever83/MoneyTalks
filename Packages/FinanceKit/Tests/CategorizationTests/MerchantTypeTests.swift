@@ -8,6 +8,7 @@ extension BuiltInRulesCoverageTests {
         ("Retail BLR MINSK TRANSPORT PAYBYCARD.BY", "transport"),
         ("Retail BLR TRANSPORT PAYBYCARD.BY", "transport"),
         ("CARDPAYMENT BLR TRANSPORT PAYBYCARD.BY", "transport"),
+        ("TRANSPORT PAYBYCARD.BY >g PINSK BY", "transport"),
         ("Оплата товаров и услуг TRANSPORT PAYBYCARD", "transport"),
         ("Автомойка Север", "transport"),
         ("RBO -BISTRO SVET-", "cafes"),
@@ -78,6 +79,10 @@ extension BuiltInRulesCoverageTests {
 extension CategoryBackfillTests {
     @Test("Старое правило PAYBYCARD с MCC автомойки не переносится в другой банк без получателя", arguments: [
         ("PAYBYCARD.BY", "REFUND: PAYBYCARD.BY"),
+        ("PAYBYCARD.BY g PINSK", "REFUND: PAYBYCARD.BY g PINSK"),
+        ("PAYBYCARD.BY KOBRIN", "REFUND: PAYBYCARD.BY KOBRIN"),
+        ("PAY BYCARD.BY >г. ЛИДА BY", "Возврат покупки PAY BYCARD.BY >г. ЛИДА BY"),
+        ("CARDPAYMENT PAYBYCARD.BY VILNIUS BY", "REFUND: CARDPAYMENT PAYBYCARD.BY VILNIUS BY"),
         ("Оплатакартой PAYBYCARD.BY", "REFUND: Оплатакартой PAYBYCARD.BY"),
         ("PAY BYCARD.BY", "REFUND: PAY BYCARD.BY"),
         ("PAYBYCARD000123.BY", "REFUND: PAYBYCARD000123.BY"),
@@ -118,6 +123,15 @@ extension CategoryBackfillTests {
 
     @Test("Канал и сокращённое название без получателя не дают общего правила", arguments: [
         "paybycard", "PAYBYCARD.BY g MINSK", "Retail BLR MINSK BANK CARD PAYMENT PayByCard.by",
+        "PayByCard.by >g Pinsk BY", "PAYBYCARD.BY г.Берёза", "PAYBYCARD.BY Г.\u{202F}ЖЛОБИН 10 BYN",
+        "PAY BY CARD.B Y G. BOBRUISK", "PAYBYCARD.BY Полоцк", "TRANSP PAY BYCARD.BY KOBRIN BY",
+        "PAYBYCARD.BY Усть-Каменогорск", "PAYBYCARD.BY >NOVY DVOR BY", "PAYBYCARD.BY г. Новый Двор",
+        "g PINSK PAYBYCARD.BY", "PAYBYCARD000123.BY PINSK", "BANKCARDPAYMENT PAYBYCARD.BY G LIDA",
+        "PAYBYCARD.BY TERMINAL000123 g PINSK", "PAYBYCARD.BY PINSK TERMINAL 000123",
+        "PAYBYCAR g LIDA", "PAYBYCAR LIDA", "PAYBYCARD.BY g Лида NO COMMISSION",
+        "PAYBYCARD.BY СВЕТЛОГОРСК 12,00 BYN", "PAYBYCARD.BY Жлобин 000123 BY",
+        "PAYBYCARD.BY PINSK BY NO FEE", "PAYBYCARD.BY >g. Молодечно BY", "PAYBYCARD.BY ALMATY KAZ",
+        "PAYBYCARD.BY г. Бар", "PAYBYCARD.BY SANTA", "CARDPAYMENT PAYBYCARD.BY >g SANTA BY",
         "БАНК PAYBYCARD", "PAYBYCARD BANK", "RBO -PAYBYCARD.BY- BAPB BLR, MINSK",
         "I.-SHOP -WWW.PAYBYCARD.BY-", "PAYBYCAR", "PAYBYCA BAPB", "PAYBYC…",
         "TRANSPORT PAYBYCAR", "TRANSP PAYBYCARD.BY", "Оплатакартой PAYBYCARD.BY", "PAY BYCARD.BY",
@@ -155,6 +169,7 @@ extension CategoryBackfillTests {
 
     @Test("Комиссия за платёж через PAYBYCARD не переносит категорию покупки", arguments: [
         "Комиссия: BANKCARDPAYMENT KAZ ALMATY PAYBYCARD.BY USD",
+        "Комиссия: PAYBYCARD.BY g PINSK",
         "Retail GEO TBILISI Commission: TRANSP PAY BYCARD.BY", "Оплата картой Fee: PAY BYCARD.BY",
         "CARDPAYMENT FRA\u{202F}PARIS Commission\u{202F}: PAYBYCARD.BY EUR",
         "Оплата\u{00A0}картой RUS MOSCOW Комиссия: PAY BYCARD.BY RUB",
@@ -195,11 +210,37 @@ extension CategoryBackfillTests {
         }
     }
 
-    @Test("Разрывы PAYBYCARD.BY с городом и без него не добавляют получателя", arguments: [
-        "", "TRANSP ", "KAZ ALMATY BANKCARDPAYMENT TRANSP ",
-        "Retail BLR ", "Retail BLR MINSK ", "CARDPAYMENT KAZ ", "CARDPAYMENTKAZ "
+    @Test("Город рядом с PAYBYCARD не объединяет названных получателей", arguments: [
+        ("", " PAYBYCARD.BY g PINSK"), ("", " PAY BYCARD.BY Лида BY"),
+        ("PAYBYCARD.BY ", " г. Пинск"), ("PAYBYCARD.BY ", " PINSK"),
+        ("PAYBYCARD.BY ", " MINSK"), ("PAYBYCARD.BY ", " KAZ ALMATY"),
+        ("PAYBYCARD.BY ", " BLR PINSK"), ("PAYBYCARD.BY ", " >g LIDA BY"),
+        ("PAYBYCARD.BY*", ""), ("PAYBYCARD.BY TERMINAL000123 ", ""),
+        ("PAYBYCARD.BY * ", ""), ("PAYBYCARD.BY: ", ""),
+        ("PAYBYCARD.BY SHOP ", ""), ("PAYBYCARD.BY ", " STORE"), ("Retail BLR PAYBYCARD.BY ", ""),
+        ("CARDPAYMENT BLR MINSK PAYBYCARD.BY ", ""), ("BANK CARD PAYMENT KAZ ALMATY PAY BYCARD.BY ", ""),
     ])
-    func payByCardWordBreaks(_ prefix: String) throws {
+    func payByCardCityAndShop(_ prefix: String, _ suffix: String) throws {
+        let first = transaction(prefix + "LUNA" + suffix)
+        let second = transaction(prefix + "NOVA" + suffix)
+        let travel = FinanceCategory.systemID(for: "travel")
+        let rule = try #require(AlwaysRule.make(for: first, categoryID: travel, existing: []))
+        #expect(try #require(AlwaysRule.merchantKey(for: first)).contains("luna"))
+        #expect(try #require(AlwaysRule.merchantKey(for: second)).contains("nova"))
+        #expect(rule.matches(first) && !rule.matches(second))
+        let refund = transaction("REFUND: " + first.merchantRaw) {
+            $0.amount.minorUnits = 500
+            $0.kind = .income
+        }
+        #expect(rule.matches(refund))
+    }
+
+    @Test("Разрывы PAYBYCARD.BY с городом и без него не добавляют получателя", arguments: [
+        ("", ""), ("", " PINSK"), ("", " >g LIDA BY"),
+        ("TRANSP ", ""), ("KAZ ALMATY BANKCARDPAYMENT TRANSP ", ""),
+        ("Retail BLR ", ""), ("Retail BLR MINSK ", ""), ("CARDPAYMENT KAZ ", ""), ("CARDPAYMENTKAZ ", "")
+    ])
+    func payByCardWordBreaks(_ prefix: String, _ suffix: String) throws {
         let name = "PAYBYCARD.BY"
         for mask in 0..<(1 << (name.count - 1)) {
             var raw = String(name.prefix(1))
@@ -207,7 +248,7 @@ extension CategoryBackfillTests {
                 if mask & (1 << index) != 0 { raw += " " }
                 raw.append(letter)
             }
-            let item = transaction(prefix + raw)
+            let item = transaction(prefix + raw + suffix)
             try #require(AlwaysRule.merchantKey(for: item) == nil, "\(item.merchantRaw)")
         }
     }
@@ -216,6 +257,7 @@ extension CategoryBackfillTests {
         "Оплатакартой LUNA PAYBYCARD.BY", "LUNA PAY BYCARD.BY", "PAYBYCARD.BY TERMINALSTORE",
         "PAYBYCARDINAL", "PAY BYCARDINAL", "CARDPAYMENTS PAYBYCARD.BY", "000123 LUNA PAYBYCARD.BY",
         "TRANSPORT PAYBYCARD.BY 000123", "RBO -TRANSPORT PAYBYCARD.BY- BAPB",
+        "TRANSPORT PAYBYCARD.BY PINSK", "TRANSPORT PAYBYCARD.BY г. Пинск", "PAYBYCARDINAL g PINSK",
         "Оплатакартой TRANSPORT PAYBYCARD.BY 000123", "PAYBYCARD.BY TERMINAL000123 LUNA",
         "KAZ ALMATY LUNA PAY BYCARD.BY KZT", "KAZ ALMATY TRANSPORT PAYBYCARD.BY USD",
         "BANKCARDPAYMENT REFUNDSTUDIO PAYBYCARD.BY", "TRANSPARK PAY BYCARD.BY", "USDMARKET PAYBYCARD.BY",

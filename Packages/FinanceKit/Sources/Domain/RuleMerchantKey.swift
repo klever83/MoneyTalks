@@ -220,6 +220,59 @@ package struct RuleMerchantKey: Equatable, Sendable {
             }
     }
 
+    /// В конце ячейки места банк пишет «>g PINSK BY», «г. Пинск» или только город.
+    /// Возвращаем текст до города лишь для канала без получателя. Так «г. Бар»
+    /// не подскажет кафе, а «LUNA PAYBYCARD.BY г. Пинск» сохранит весь ключ.
+    static func payByCardBeforeCity(_ raw: String) -> String? {
+        guard let start = payByCardStart(raw) else { return nil }
+        let tail = raw[start...]
+        let end: String.Index
+        if let marker = tail.firstMatch(of: /(?i)>|\b[gг](?:\.|\s)/) {
+            end = marker.range.lowerBound
+        } else {
+            // Если место уже известно, отдельное слово после канала может
+            // быть именем. Повторно убирать его после разбора заголовка нельзя.
+            guard let city = possibleCityAfterPayByCard(tail) else { return nil }
+            let before = withoutPaymentMarkers(String(raw[..<start]))
+            guard MerchantNormalizer.withoutPaymentPlace(before) == before else { return nil }
+            end = city
+        }
+        let payment = String(raw[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return payByCardWithoutRecipient(in: payment) ? payment : nil
+    }
+
+    /// Без маркера города неоднозначно только одно слово сразу за каналом.
+    /// В «LUNA BLR PINSK» место указано отдельно, а в «TERMINAL000123 LUNA»
+    /// перед именем стоит терминал. В обоих случаях LUNA остаётся продавцом.
+    private static func possibleCityAfterPayByCard(_ raw: Substring) -> String.Index? {
+        var channel = ""
+        for part in raw.split(whereSeparator: \.isWhitespace) {
+            let word = part.lowercased()
+            let next = channel + word.filter { !$0.isNumber && $0 != "." }
+            if "paybycardby".hasPrefix(next) {
+                channel = next
+                continue
+            }
+            // Одного PAY недостаточно. Длинное имя вроде TERMINALSTORE
+            // не является ни номером терминала, ни обозначением места.
+            guard channel.count >= 4, !word.hasPrefix("terminal"), !word.hasPrefix("терминал"),
+                  word.wholeMatch(of: /\p{L}+(?:[-’']\p{L}+)*/) != nil else { return nil }
+            let rest = words(withoutPaymentMarkers(String(raw[part.endIndex...])))
+            guard rest.allSatisfy({
+                ["by", "belarus", "terminal", "терминал"].contains($0)
+                    || MerchantNormalizer.withoutPaymentPlace(String($0)).isEmpty
+            }) else { return nil }
+            return part.startIndex
+        }
+        return nil
+    }
+
+    private static func payByCardStart(_ raw: String) -> String.Index? {
+        guard raw.contains("p") || raw.contains("P") else { return nil }
+        return raw.split(whereSeparator: { !$0.isLetter })
+            .first(where: { "paybycard".hasPrefix($0.lowercased()) })?.startIndex
+    }
+
     /// Проверяем обозначение канала целиком, не изменяя ключ продавца.
     static func payByCardWithoutRecipient(in raw: String) -> Bool {
         guard raw.contains("p") || raw.contains("P") else { return false }
@@ -232,9 +285,9 @@ package struct RuleMerchantKey: Equatable, Sendable {
             }
         // В «Retail BLR PAY BYCARD» нет города. Место разбираем до первого
         // фрагмента канала, иначе PAY исчезнет, а BYCARD станет именем магазина.
-        guard let start = name.split(whereSeparator: { !$0.isLetter })
-            .first(where: { "paybycard".hasPrefix($0.lowercased()) })?.startIndex else { return false }
+        guard let start = payByCardStart(name) else { return false }
         let before = MerchantNormalizer.withoutPaymentPlace(String(name[..<start]))
+            .replacing(/(?i)\b[gг](?:\.\s*|\s+)\p{L}+(?:[-’']\p{L}+)*/, with: " ")
         let key = MerchantNormalizer.key(before) + " " + MerchantNormalizer.key(String(name[start...]))
         let tokens = recipient(key).split(separator: " ")
         guard !tokens.contains(["transport", "paybycard"]) else { return false }
