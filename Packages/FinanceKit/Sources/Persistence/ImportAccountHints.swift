@@ -2,19 +2,21 @@ import Domain
 import Foundation
 import GRDB
 
-/// Проверяем исходные значения до преобразования неизвестного типа счёта в текущий.
+/// Один список допустимых типов для проверки сохранённых связей и записи по новому согласию.
+/// В доменной модели неизвестный тип уже неотличим от текущего счёта.
+private let hintRecipientKinds = Account.Kind.allCases.filter { $0 != .cash }.map(\.rawValue)
+
 /// Маску и формат сверяем только для партии, создавшей счёт. Позднее пользователь
 /// может явно привязать другую карту или договор к этому же счёту.
 /// У Приорбанка проверяем пару кода и точности из разрешённых для ключа валют.
 /// У других банков сохраняем прежний допуск в два знака.
 private let checkedImportAccountHints: SQL = {
-    let kinds = Account.Kind.allCases.filter { $0 != .cash }.map(\.rawValue)
     let currencies = Currency.supported.map { currency -> SQL in
         "(\(currency.code), \(currency.minorUnitDigits))"
     }.joined(separator: ", ")
     return """
         SELECT h.*, b.accountID, b.bankName,
-            (b.rolledBackAt IS NOT NULL OR a.deletedAt IS NOT NULL OR a.kind NOT IN \(kinds)
+            (b.rolledBackAt IS NOT NULL OR a.deletedAt IS NOT NULL OR a.kind NOT IN \(hintRecipientKinds)
             OR a.bankID IS NOT h.bankID OR a.currencyCode COLLATE NOCASE != h.currencyCode
             OR CASE WHEN h.bankID = 'by.priorbank'
                 THEN (h.currencyCode COLLATE NOCASE, a.currencyDigits) NOT IN (VALUES \(currencies))
@@ -75,7 +77,8 @@ extension GRDBImportRepository {
     }
 
     /// При чтении и записи сравниваем код ISO без учёта регистра. Ключ в схеме v20
-    /// различает регистр, поэтому проверяем, что у подсказки ровно один владелец.
+    /// различает регистр. До ограничения выборки отбрасываем повреждённые строки,
+    /// чтобы они не скрывали действующую связь и не создавали ложную неоднозначность.
     /// При неоднозначности или несовпадении названия банка отклоняем превью.
     /// При записи сверяем тот же набор полей, что и при первом показе.
     static func accountSelection(
@@ -87,13 +90,13 @@ extension GRDBImportRepository {
                 AND rolledBackAt IS NULL AND bankName = ?
             """, arguments: [key.source.rawValue, key.bankName])
         let request: SQLRequest<Row> = """
-            SELECT batchID, accountID, bankName, invalid FROM (\(checkedImportAccountHints))
-            WHERE \(matchesHint(key)) LIMIT 2
+            SELECT batchID, accountID, bankName FROM (\(checkedImportAccountHints))
+            WHERE NOT invalid AND \(matchesHint(key)) LIMIT 2
             """
         let rows = try request.fetchAll(db)
         guard rows.count <= 1 else { throw ImportCommitError.stalePreview }
         var hint: ImportAccountSelection.Hint?
-        if let row = rows.first, !row["invalid"] {
+        if let row = rows.first {
             let id = Account.ID(row["accountID"])
             guard row["bankName"] == key.bankName, candidates.contains(where: { $0.id == id })
             else { throw ImportCommitError.stalePreview }
@@ -136,8 +139,10 @@ extension GRDBImportRepository {
 
     /// После проверки снимка и вставки партии регистрируем формат исходной маски.
     /// Без отдельного согласия ни новую маску, ни новую связь со счётом не храним.
+    /// Перед созданием или заменой связи сверяем исходный тип получателя в той же
+    /// транзакции. При недопустимом типе откатываем всю партию и сохраняем прежний выбор.
     /// Для замены используем уникальный идентификатор партии из проверенного снимка.
-    /// При новом согласии освобождаем ключ от испорченной после запуска строки.
+    /// Перед вставкой освобождаем ключ от повреждённых после запуска строк.
     /// Иначе вставка могла бы завершиться ошибкой или оставить две подсказки в разных регистрах.
     static func saveAccountSelection(
         _ selection: ImportAccountSelection, remember: Bool, batch: ImportBatch, in db: Database
@@ -148,6 +153,9 @@ extension GRDBImportRepository {
                            arguments: [key.source.rawValue, batch.id])
         }
         guard remember else { return }
+        let recipient = AccountRecord.filter(key: batch.accountID.rawValue)
+            .filter(hintRecipientKinds.contains(Column("kind")))
+        guard try !recipient.isEmpty(db) else { throw ImportCommitError.stalePreview }
         if let previous = selection.hint {
             try db.execute(sql: "UPDATE importAccountHints SET batchID = ? WHERE batchID = ?",
                            arguments: [batch.id, previous.batchID])

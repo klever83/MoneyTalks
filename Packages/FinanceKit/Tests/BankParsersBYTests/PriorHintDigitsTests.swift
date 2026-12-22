@@ -153,6 +153,33 @@ final class PriorHintDigitsTests {
         #expect(retry.target == .choose && retry.suggestedAccount == nil && !retry.canConfirm)
     }
 
+    @Test("Повреждённая исходная маска не скрывает действующую связь другой карты до перезапуска")
+    func validHintAlongsideDamagedOriginal() async throws {
+        let db = try AppDatabase.inMemory()
+        let (original, owner) = try await seed(db)
+        let other = try await preview(statement("7777", day: 2), in: db)
+        await other.setTarget(.existing(original))
+        let consent = try await remember(other, on: original)
+        try await db.writer.write { db in
+            try db.execute(sql: "UPDATE importAccountHints SET currencyCode = 'bYn' WHERE batchID = ?",
+                           arguments: [consent])
+            try #require(db.changesCount == 1)
+        }
+        try await damage(db, batchID: owner)
+
+        let next = try await preview(statement("7777", day: 3), in: db)
+        #expect(next.target == .existing(original) && next.suggestedAccount?.maskedNumber == "•• 0042")
+        #expect(next.accountSelection?.hint?.batchID == consent && !next.rememberAccount)
+        await next.confirm()
+        try #require(next.phase == .done(imported: 1))
+        let imports = GRDBImportRepository(database: db)
+        let key = try #require(next.accountSelection?.key)
+        #expect(try await imports.accountSelection(for: key).hint?.batchID == consent)
+        // Чтение и импорт без нового согласия не удаляют и не переписывают ни одну привязку.
+        let owners = try await db.writer.read { try UUID.fetchSet($0, sql: "SELECT batchID FROM importAccountHints") }
+        #expect(owners == [owner, consent])
+    }
+
     @Test("Новое согласие после повреждения заменяет только неверную связь. Старое превью отклоняется",
           arguments: ["BYN", "bYn"])
     func consentAfterDamage(code: String) async throws {

@@ -100,6 +100,34 @@ struct ImportAccountHintTests {
         try copy.close()
     }
 
+    @Test("При трёх совпадениях ограничение выборки учитывает только действующие подсказки",
+          arguments: [[], [0], [1], [2], [0, 1], [0, 2], [1, 2], [0, 1, 2]])
+    func validOwnersBeforeLimit(valid: [Int]) async throws {
+        let database = try AppDatabase.inMemory()
+        let owners = try await [save(database), save(database), save(database)]
+        try await database.writer.write { db in
+            // Последнее согласие оставило одну связь BYN. Возвращаем две прежние в другом регистре.
+            for (index, code) in ["ByN", "byn"].enumerated() {
+                try db.execute(sql: """
+                    INSERT INTO importAccountHints (bankID, currencyCode, source, digits, batchID)
+                    SELECT bankID, ?, source, digits, ? FROM importAccountHints WHERE currencyCode = 'BYN'
+                    """, arguments: [code, owners[index].id])
+                try #require(db.changesCount == 1)
+            }
+            for index in owners.indices where !valid.contains(index) {
+                try db.execute(sql: "UPDATE importBatches SET createdAccountSource = 'account' WHERE id = ?",
+                               arguments: [owners[index].id])
+            }
+        }
+        let imports = GRDBImportRepository(database: database)
+        if valid.count > 1 {
+            await #expect(throws: ImportCommitError.stalePreview) { try await imports.accountSelection(for: key()) }
+        } else {
+            let selection = try await imports.accountSelection(for: key())
+            #expect(selection.hint?.batchID == valid.first.map { owners[$0].id })
+        }
+    }
+
     @Test("Подсказки с одним ключом в разных регистрах не дают выбрать произвольного владельца")
     func duplicateHintOwners() async throws {
         let database = try AppDatabase.inMemory()
@@ -244,6 +272,44 @@ struct ImportAccountHintTests {
             #expect(accounts?.map(\.currency) == [Currency(code: code)])
         }
         #expect(try Data(contentsOf: file) == originalFile)
+    }
+
+    @Test("Неизвестный тип счёта отменяет импорт при создании и замене подсказки",
+          arguments: [false, true])
+    func rejectUnknownRecipientKind(replacing: Bool) async throws {
+        let database = try await hintDatabase(currency: .byn, kind: "card", remember: replacing)
+        let key = try key()
+        let account = Account(name: "Получатель", kind: .current, currency: .byn, bankID: key.bankID)
+        try await database.writer.write { db in
+            var stored = AccountRecord(account)
+            stored.kind = "invalid"
+            try stored.insert(db)
+        }
+        let imports = GRDBImportRepository(database: database)
+        let before = try await imports.accountSelection(for: key)
+        try #require((before.hint != nil) == replacing)
+        let recipient = try #require(before.candidates.first { $0.id == account.id })
+        try #require(recipient.kind == .current)
+        let batch = ImportBatch(id: UUID(), accountID: recipient.id, bankName: key.bankName, fileName: "Тест.pdf",
+                                period: DateInterval(start: day, duration: 1), transactionCount: 1)
+        let row = FinanceTransaction(accountID: recipient.id, bookedAt: day, amount: Money(-1, currency: .byn),
+                                     merchantRaw: "Чай", source: .imported, importBatchID: batch.id)
+        var snapshot = ImportSnapshot(account: recipient, fingerprints: [], earliest: nil,
+                                      relatedAccounts: [], supersededHolds: [])
+        snapshot.acceptedOverlap = []
+        snapshot.accountSelection = before
+        snapshot.rememberAccount = true
+        await #expect(throws: ImportCommitError.stalePreview) {
+            try await imports.commitImport(batch: batch, accounts: [], transactions: [row],
+                                           links: [], supersededHolds: [], snapshot: snapshot)
+        }
+        #expect(try await imports.accountSelection(for: key) == before)
+        try await database.writer.read { db in
+            try db.checkForeignKeys()
+            #expect(try hasValidImportAccountHints(in: db))
+            #expect(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM importBatches") == 1)
+            #expect(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM transactions") == 0)
+        }
     }
 
     @Test("Все валюты подсказок восстанавливаются независимо от регистра кода", arguments: Currency.supported)
