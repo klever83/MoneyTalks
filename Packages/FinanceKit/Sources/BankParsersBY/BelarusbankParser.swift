@@ -14,7 +14,7 @@ public struct BelarusbankParser: StatementParser {
     public let bank = BankParsersBY.belarusbank
     public let formats: Set<StatementFormat> = [.pdf]
 
-    private enum Column: Int, CaseIterable {
+    enum Column: Int, CaseIterable {
         case card, performedAt, postedAt, name, place, currency, direction, amount, accountAmount, balance, mcc
     }
 
@@ -67,13 +67,14 @@ public struct BelarusbankParser: StatementParser {
         let headerBoundaries = TableExtractor.columnBoundaries(for: headerLines)
         guard headerBoundaries.count == Column.allCases.count - 1 else { throw .missingTableColumns }
 
-        // Колонтитулов и текста после таблицы в выписке нет (проверено на реальных выписках),
-        // поэтому таблица идёт от шапки до конца каждой страницы.
+        // Номер у нижнего поля не входит в последнюю операцию и не задаёт
+        // границы колонок. Для проверки соседства сохраняем исходный лист.
         let pages = layout.pages.map { page in
-            TableExtractor.tableLines(
+            let footer = PagedStatementTable.PrintedNumber(page) == nil ? nil : page.lines.last
+            return TableExtractor.tableLines(
                 in: TextLayout(pages: [page]),
                 isHeader: { $0.text == "по счету" },
-                isFooter: { _ in false }
+                isFooter: { $0 == footer && $0.frame.minY >= page.size.height * 0.95 }
             )
         }
         // Шапка центрирована и уже данных: длинное «Место» может перейти середину просвета шапки
@@ -91,11 +92,7 @@ public struct BelarusbankParser: StatementParser {
             descriptionColumn: Column.place.rawValue, centerColumn: Column.direction.rawValue,
             amountColumns: [Column.amount.rawValue, Column.accountAmount.rawValue]
         )
-        for (index, page) in layout.pages.enumerated() {
-            table.append(pages[index], pageIndex: index, page: page, boundaries: boundaries) { cells in
-                cells[Column.performedAt.rawValue].wholeMatch(of: /\d{2}\.\d{2}\.\d{4}.*/) != nil
-            }
-        }
+        let missing = Self.readPages(pages, layout: layout, boundaries: boundaries, into: &table)
 
         var rows: [ParsedRow] = []
         var warnings = table.warnings
@@ -139,6 +136,11 @@ public struct BelarusbankParser: StatementParser {
                 mcc: Int(cell(.mcc))
             ))
             rows[rows.count - 1].pageDetail = cell(.place)
+            let previous = missing[index]
+            rows[rows.count - 1].printedPlace = ParsedRow.PrintedPlace(
+                name: cell(.name), detail: cell(.place),
+                previous: previous?.printed == cell(.place) ? previous?.full : nil
+            )
             rows[rows.count - 1].unassignedPageTail = table.unassignedTails[index]
             // При пустом «Месте» продолжение с прошлого листа шло сразу после названия.
             if cell(.place).isEmpty, !cell(.name).isEmpty {

@@ -1,0 +1,267 @@
+import Domain
+import Foundation
+
+/// При потере верхней строки «Места» старое описание могло быть и короче
+/// (правая операция), и длиннее (левая). Альтернатива даёт только отсрочку.
+/// Номера прямых совпадений и новых покупок общие для всех разбиений текста.
+enum PageDescriptionReview {
+    /// Отпечаток не включает эти два реквизита. Учитываем их при распределении
+    /// номеров, не меняя ни формулу, ни уже записанные ключи.
+    private struct Details: Hashable {
+        let mcc: Int?
+        let original: Money?
+
+        func compatible(with other: Self) -> Bool {
+            if let a = mcc, let b = other.mcc, a != b { return false }
+            if let a = original, let b = other.original, a != b { return false }
+            return true
+        }
+    }
+
+    private struct Purchase: Hashable {
+        let base: String
+        let details: Details
+    }
+
+    private struct Group {
+        var indices: [Int] = []
+        var alternatives: Set<String> = []
+    }
+
+    /// Границы слов из другой ячейки или из истории допустимы только
+    /// при совпадении всего «Места» без пробелов. Храним позиции, чтобы при
+    /// склейке слов в новом PDF не пробовать произвольные части названия.
+    private struct Printings {
+        var cuts: [String: Set<Int>] = [:]
+        var withoutTail: [String: Set<String>] = [:]
+
+        mutating func add(_ detail: String) {
+            let words = detail.lowercased().split(whereSeparator: \.isWhitespace)
+            let label = words.joined()
+            var length = 0
+            // После верхней строки должны оставаться как минимум два слова
+            // для двух нижних. Слева могло повториться то же начало.
+            for cut in words.indices.dropFirst().dropLast() {
+                length += words[cut - 1].count
+                cuts[label, default: []].insert(length)
+                if words.count >= 2 * cut + 2, words.prefix(cut).elementsEqual(words.suffix(cut)) {
+                    // Старое «LUNA … LUNA» подтверждает границу после LUNA
+                    // и для полного места, даже если в новом PDF пропал пробел.
+                    let full = words.dropLast(cut).joined()
+                    withoutTail[label, default: []].insert(full)
+                    cuts[full, default: []].insert(length)
+                }
+            }
+        }
+
+        func alternatives(_ place: ParsedRow.PrintedPlace) -> Set<String> {
+            let label = compact(place.detail)
+            var variants = withoutTail[label] ?? []
+            for cut in cuts[label] ?? [] {
+                variants.insert(String(label.dropFirst(cut)))
+                variants.insert(label + label.prefix(cut))
+            }
+            if let previous = place.previous {
+                let full = compact(previous)
+                if full.hasSuffix(label), cuts[full]?.contains(full.count - label.count) == true {
+                    variants.insert(full)
+                }
+            }
+            // Сокращения не затрагивают наименование операции.
+            return Set(variants.map { place.name + " " + $0 })
+        }
+    }
+
+    private static func compact(_ value: String) -> String {
+        value.lowercased().filter { !$0.isWhitespace }
+    }
+
+    /// Ключи индексируем по исходному тексту самой операции. После отката
+    /// номер 0 может исчезнуть, хотя 1 или более поздние номера ещё заняты.
+    /// Для прямого дубля проверяем также сам отпечаток. Не подтверждённая
+    /// номером запись годится лишь для предупреждения.
+    private struct History {
+        var keys: [String: Set<String>] = [:]
+        var verified: [String: [String]] = [:]
+        var details: [String: Details] = [:]
+        var printings = Printings()
+        private let hasUnindexedKeys: Bool
+
+        init(
+            _ history: [FinanceTransaction], accountID: Account.ID, existing: Set<String>,
+            rows: [ParsedRow], checkCancellation: (() throws -> Void)?
+        ) rethrows {
+            let names = Dictionary(grouping: rows, by: { Int64($0.bookedAt.timeIntervalSince1970) })
+                .mapValues { Set($0.compactMap(\.printedPlace?.name)) }
+            var places = Set(rows.compactMap(\.printedPlace?.detail))
+            var unknown = existing
+            for item in history {
+                try checkCancellation?()
+                guard item.accountID == accountID, item.source == .imported, !item.isPending,
+                      let key = item.fingerprint, key.hasPrefix("h:"), unknown.remove(key) != nil,
+                      let types = names[Int64(item.bookedAt.timeIntervalSince1970)] else { continue }
+                details[key] = Details(mcc: item.mcc, original: item.originalAmount)
+                let row = ParsedRow(bookedAt: item.bookedAt, amount: item.amount, description: item.merchantRaw)
+                let base = ImportDeduplicator.fingerprint(for: row, accountID: accountID, occurrence: 0)
+                keys[base, default: []].insert(key)
+                // Прежняя разбивка даёт только позиции пробелов, даже при
+                // пропуске номера. Для самой покупки требуется отдельный ключ
+                // с датой и суммой, для дубля ещё и проверка номера ниже.
+                for name in types {
+                    let prefix = name.isEmpty ? "" : name + " "
+                    if item.merchantRaw.hasPrefix(prefix) {
+                        places.insert(String(item.merchantRaw.dropFirst(prefix.count)))
+                    }
+                }
+            }
+            hasUnindexedKeys = unknown.contains { $0.hasPrefix("h:") }
+            for place in places {
+                try checkCancellation?()
+                printings.add(place)
+            }
+        }
+
+        mutating func verify(
+            _ samples: [String: ParsedRow], counts: [String: Int], accountID: Account.ID,
+            existing: Set<String>, checkCancellation: (() throws -> Void)?
+        ) rethrows {
+            // При наличии одних отпечатков проверяем и следующий номер после
+            // пропуска. По записям в истории видны также произвольные разрывы.
+            for (base, row) in samples {
+                try checkCancellation?()
+                // При полной истории для альтернатив достаточно индекса. Номер
+                // проверяем только для прямого совпадения с записью в истории.
+                if !hasUnindexedKeys, counts[base] == nil || (keys[base] == nil && !existing.contains(base)) { continue }
+                let known = keys[base]?.count ?? 0
+                let limit = max(known, counts[base] ?? 1)
+                var number = 0
+                var key = base
+                while true {
+                    if existing.contains(key) {
+                        verified[base, default: []].append(key)
+                        keys[base, default: []].insert(key)
+                        if !hasUnindexedKeys, verified[base]?.count == known { break }
+                    } else if number >= limit {
+                        break
+                    }
+                    try checkCancellation?()
+                    number += 1
+                    key = ImportDeduplicator.fingerprint(for: row, accountID: accountID, occurrence: number)
+                }
+            }
+        }
+    }
+
+    static func deferred(
+        _ rows: [ParsedRow], accountID: Account.ID, initial: [String], matched: inout [String],
+        existing: Set<String>, history: [FinanceTransaction]?, checkCancellation: (() throws -> Void)?
+    ) rethrows -> Set<Int> {
+        guard let history, !existing.isEmpty, rows.contains(where: { $0.printedPlace != nil }) else { return [] }
+        var recorded = try History(
+            history, accountID: accountID, existing: existing, rows: rows, checkCancellation: checkCancellation
+        )
+        var groups: [Purchase: Group] = [:]
+        var byName: [String: [Int]] = [:]
+        var samples: [String: ParsedRow] = [:]
+        var reserved = Set<String>()
+        for (index, row) in rows.enumerated() {
+            try checkCancellation?()
+            // Уже подтверждённые пары старого стыка сохраняют оба номера.
+            guard let place = row.printedPlace, row.bankReference == nil,
+                  !row.isPending, initial[index] == matched[index] else {
+                reserved.insert(matched[index])
+                continue
+            }
+            let base = ImportDeduplicator.fingerprint(for: row, accountID: accountID, occurrence: 0)
+            let purchase = Purchase(base: base, details: Details(mcc: row.mcc, original: row.originalAmount))
+            samples[base] = row
+            byName[base, default: []].append(index)
+            groups[purchase, default: Group()].indices.append(index)
+            for variant in recorded.printings.alternatives(place) {
+                try checkCancellation?()
+                var old = row
+                old.description = variant
+                let other = ImportDeduplicator.fingerprint(for: old, accountID: accountID, occurrence: 0)
+                guard other != base else { continue }
+                samples[other] = old
+                groups[purchase, default: Group()].alternatives.insert(other)
+            }
+        }
+        try recorded.verify(
+            samples, counts: byName.mapValues(\.count), accountID: accountID,
+            existing: existing, checkCancellation: checkCancellation
+        )
+
+        // Сначала распределяем точные реквизиты. Пропущенный MCC не должен
+        // забрать у другой покупки её единственный подтверждённый номер.
+        var direct = Set<Int>()
+        var candidates: [String: Set<Purchase>] = [:]
+        for (purchase, group) in groups {
+            try checkCancellation?()
+            let exact = (recorded.verified[purchase.base] ?? []).filter {
+                !reserved.contains($0) && recorded.details[$0] == purchase.details
+            }
+            for (index, key) in zip(group.indices, exact) {
+                matched[index] = key
+                direct.insert(index)
+                reserved.insert(key)
+            }
+            guard exact.count < group.indices.count else { continue }
+            for base in group.alternatives.union([purchase.base]) {
+                for key in recorded.keys[base] ?? [] {
+                    try checkCancellation?()
+                    if recorded.details[key].map(purchase.details.compatible) != false {
+                        candidates[key, default: []].insert(purchase)
+                    }
+                }
+            }
+        }
+
+        // При неполных реквизитах прямой номер можно занять, только если
+        // за него не спорят разные покупки. Порядок PDF такой спор не решает.
+        for (purchase, group) in groups {
+            try checkCancellation?()
+            let compatible = (recorded.verified[purchase.base] ?? []).filter {
+                !reserved.contains($0) && candidates[$0] == [purchase]
+            }
+            let remaining = group.indices.filter { !direct.contains($0) }
+            for (index, key) in zip(remaining, compatible) {
+                matched[index] = key
+                direct.insert(index)
+                reserved.insert(key)
+            }
+        }
+
+        // Каждая свободная запись покрывает один экземпляр одинаковой покупки.
+        // Когда одно сокращение подходит разным местам, предупреждаем о каждом
+        // возможном повторе. Нельзя выбрать магазин по порядку строк в файле.
+        var disputed: [Purchase: Int] = [:]
+        for (key, options) in candidates where !reserved.contains(key) {
+            try checkCancellation?()
+            for purchase in options { disputed[purchase, default: 0] += 1 }
+        }
+        var deferred = Set<Int>()
+        for (purchase, count) in disputed {
+            let remaining = groups[purchase]?.indices.filter { !direct.contains($0) } ?? []
+            deferred.formUnion(remaining.prefix(count))
+        }
+
+        // Только теперь выдаём номера в порядке PDF. Отсрочки не расходуют
+        // номер даже при другой вёрстке, MCC или валютной сумме у соседа.
+        for (base, indices) in byName {
+            var number = 0
+            for index in indices where !direct.contains(index) && !deferred.contains(index) {
+                var key: String
+                repeat {
+                    try checkCancellation?()
+                    key = number == 0 ? base : ImportDeduplicator.fingerprint(
+                        for: rows[index], accountID: accountID, occurrence: number
+                    )
+                    number += 1
+                } while existing.contains(key) || reserved.contains(key)
+                matched[index] = key
+            }
+        }
+        return deferred
+    }
+}

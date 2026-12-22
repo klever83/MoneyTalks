@@ -89,7 +89,11 @@ public struct ParsedRow: Hashable, Sendable {
     /// Сумма в валюте счёта со знаком: расход отрицательный.
     public var amount: Money
     public var originalAmount: Money?
-    public var description: String
+    /// Вариант сверки относится только к исходному описанию из PDF.
+    /// При замене текста прежние границы печатных строк больше не действуют.
+    public var description: String {
+        didSet { if description != oldValue { printedPlace = nil } }
+    }
     public var mcc: Int?
     /// Идентификатор операции в банке, если выписка его содержит.
     public var bankReference: String?
@@ -101,6 +105,22 @@ public struct ParsedRow: Hashable, Sendable {
     /// При смене вёрстки проверяем прежний стык по обеим сохранённым операциям.
     /// nil у форматов без такого переноса. На сам отпечаток поле не влияет.
     package var pageDetail: String?
+    /// Только Беларусбанк отмечает «Место» для сверки прежней печати.
+    /// Сохраняем границу с наименованием операции. Если на листе видны
+    /// только две нижние строки, предыдущая ячейка даёт вариант для проверки.
+    package struct PrintedPlace: Hashable, Sendable {
+        let name: String
+        let detail: String
+        let previous: String?
+
+        package init(name: String, detail: String, previous: String?) {
+            self.name = name
+            self.detail = detail
+            self.previous = previous
+        }
+    }
+
+    package var printedPlace: PrintedPlace?
     /// Возможное продолжение на следующем листе. Оно не входит в описание
     /// и отпечаток. Совпадение с его участием может лишь отложить запись.
     package var unassignedPageTail: String?
