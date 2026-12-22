@@ -1,6 +1,7 @@
 import DesignSystem
 import Domain
 import Foundation
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -23,6 +24,10 @@ final class BackupModel {
     private(set) var exportDocument: BackupDocument?
     // Система закрывает окно до вызова обработчика. Сохраняем документ до завершения экспорта.
     var isExporting = false
+    /// Сеансы приложения и базы в момент нажатия «Сохранить», до создания задачи.
+    private var exportSession: (app: Int, database: DatabaseSession)?
+    /// Повторный экспорт в том же сеансе использует существующую подписку.
+    @ObservationIgnored private weak var observedDatabase: DatabaseSession?
     private weak var dismissedDocument: BackupDocument?
     private var pickerResult: URL?
     var pendingRestore: URL?
@@ -67,58 +72,112 @@ final class BackupModel {
         retry()
     }
 
-    func prepareExport() async {
-        guard canStart, case let .settings(service) = mode else { return }
+    /// Уход в фон отзывает подтверждение даже при быстрой разблокировке.
+    /// При восстановлении или смене базы старый снимок тоже нельзя предлагать к записи.
+    private var canFinishExport: Bool {
+        guard let exportSession else { return false }
+        return !lock.isLocked && lock.session == exportSession.app
+            && session === exportSession.database && exportSession.database.canWrite
+    }
+
+    /// Номер сеанса и допуск базы меняются только на MainActor. Наблюдение
+    /// срабатывает до присвоения, поэтому отзываем документ синхронно,
+    /// не перечитывая прежние значения и не дожидаясь перерисовки SwiftUI.
+    private func observeRevocation(in database: DatabaseSession) {
+        guard observedDatabase !== database else { return }
+        observedDatabase = database
+        withObservationTracking {
+            _ = lock.session
+            _ = database.canWrite
+        } onChange: { [weak self, weak database] in
+            MainActor.assumeIsolated {
+                guard let self, let database, self.observedDatabase === database else { return }
+                self.observedDatabase = nil
+                self.finishExport(nil)
+            }
+        }
+    }
+
+    /// Обработчик «Сохранить» фиксирует сеансы и занимает экран синхронно.
+    /// Возвращает задачу подготовки или nil, если подтверждение уже недопустимо.
+    @discardableResult
+    func confirmExport() -> Task<Void, Never>? {
+        guard !Task.isCancelled, canStart, case let .settings(service) = mode else { return nil }
+        let database = service.session
         dismissedDocument = nil
+        message = nil
+        exportSession = (lock.session, database)
+        observeRevocation(in: database)
         isWorking = true
-        defer { isWorking = false }
+        return Task { await prepareExport(using: service) }
+    }
+
+    /// Отзыв до старта задачи исключает даже создание файла. Если запись уже идёт,
+    /// документ остаётся локальным до ответа службы и удаляется при выходе без показа.
+    private func prepareExport(using service: any BackupService) async {
+        defer {
+            isWorking = false
+            if exportDocument == nil { exportSession = nil }
+        }
+        guard !Task.isCancelled, canFinishExport else { return }
         do {
             let document = try BackupDocument()
             try await service.exportBackup(to: document.url)
-            guard !lock.isLocked else { return }
+            guard !Task.isCancelled, canFinishExport else { return }
             exportDocument = document
             isExporting = true
         } catch {
-            message = String(localized: "Не удалось сохранить копию. Проверьте свободное место и повторите попытку.")
+            finishExport(Task.isCancelled ? nil : .failure(error))
         }
     }
 
     /// В iOS закрытие sheet и ответ UIDocumentPicker приходят в любом порядке.
     /// При закрытии свайпом ответа может вообще не быть. Файл очищаем сразу,
-    /// а поздний успех принимаем только от этого же диалога до новой операции.
+    /// а поздний успех принимаем только от этого диалога в том же сеансе до новой операции.
     func dismissPicker() {
         guard !isExporting, let document = exportDocument else { return }
-        let result = pickerResult
-        finishExport(result.map { .success($0) })
-        if result == nil { dismissedDocument = document }
-    }
-
-    func finishPicker(_ document: BackupDocument, destination: URL?) {
-        guard !lock.isLocked else { return }
-        if document === exportDocument {
-            pickerResult = destination
-            isExporting = false
-        } else if document === dismissedDocument, canStart {
-            dismissedDocument = nil
-            reportExport(destination.map { .success($0) })
+        if let pickerResult {
+            finishExport(.success(pickerResult))
+        } else {
+            dismissedDocument = document
+            releaseDocument()
         }
     }
 
-    func finishExport(_ result: Result<URL, any Error>?) {
-        dismissedDocument = nil
-        pickerResult = nil
-        guard let document = exportDocument else { return }
-        document.remove()
-        exportDocument = nil
-        isExporting = false
-        reportExport(result)
+    /// Запоздалый ответ не закрывает новый диалог. При смене сеанса убираем
+    /// только собственный снимок, даже если SwiftUI ещё не обработал блокировку.
+    func finishPicker(_ document: BackupDocument, destination: URL?) {
+        if document === exportDocument {
+            guard canFinishExport else {
+                finishExport(nil)
+                return
+            }
+            pickerResult = destination
+            isExporting = false
+        } else if document === dismissedDocument, canStart {
+            finishExport(destination.map { .success($0) })
+        }
     }
 
-    private func reportExport(_ result: Result<URL, any Error>?) {
+    /// Файл больше не нужен системе, даже если результат выбора ещё не получен.
+    private func releaseDocument() {
+        pickerResult = nil
+        exportDocument?.remove()
+        exportDocument = nil
+        isExporting = false
+    }
+
+    /// При отзыве закрываем диалог и удаляем готовый файл сразу, даже если
+    /// делегат ещё держит документ. Отмена не требует чтения состояния сеансов.
+    func finishExport(_ result: Result<URL, any Error>?) {
+        dismissedDocument = nil
+        releaseDocument()
+        defer { exportSession = nil }
+        guard let result, canFinishExport else { return }
         switch result {
         case .success:
             message = String(localized: "Резервная копия сохранена.")
-        case let .failure(error) where (error as? CocoaError)?.code != .userCancelled:
+        case let .failure(error) where !(error is CancellationError) && (error as? CocoaError)?.code != .userCancelled:
             message = String(localized: "Не удалось сохранить копию. Проверьте свободное место и повторите попытку.")
         default:
             break
@@ -238,7 +297,7 @@ public struct BackupSection: View {
         }
         .disabled(!model.canStart)
         .confirmationDialog("Сохранить копию без пароля?", isPresented: $confirmsExport, titleVisibility: .visible) {
-            Button("Сохранить") { Task { await model.prepareExport() } }
+            Button("Сохранить") { model.confirmExport() }
             Button("Отмена", role: .cancel) {}
         } message: {
             Text("Файл SQLite содержит финансовую историю без пароля. Любой, у кого есть файл, сможет её прочитать. Настройки приложения на этом устройстве, включая блокировку, в копию не входят.")
@@ -267,12 +326,13 @@ public struct BackupSection: View {
         ) {
             Button("OK", role: .cancel) {}
         }
+        .onChange(of: model.lock.session) { _, _ in
+            confirmsExport = false
+        }
         .onChange(of: model.lock.isLocked) { _, locked in
             if locked {
-                confirmsExport = false
                 isImporting = false
                 model.pendingRestore = nil
-                model.finishExport(nil)
             }
         }
     }
