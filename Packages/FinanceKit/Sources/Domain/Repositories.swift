@@ -269,6 +269,9 @@ public struct TransferLink: Hashable, Sendable {
 package enum ImportTransferCheck: Sendable {
     case commit
     case replan(reserved: Set<FinanceTransaction.ID>)
+    /// Возврат ранее скрытых пар. Сначала повторяем их подбор на исходном
+    /// составе строк выписки, чтобы отделить правки превью от изменений истории.
+    case resume(pairIDs: Set<UUID>)
 }
 
 /// Поиск переводов принадлежит модулю импорта. Хранилище повторяет его выборку
@@ -285,6 +288,8 @@ package protocol ImportTransferSnapshot: Sendable {
     /// Новую ручную категорию, включая «Без категории», учитываем и после расчёта.
     /// При пересчёте сверяем также данные снятых связей для повторного показа.
     /// При записи изменённая сохранённая сторона снова может оказаться конкурентом.
+    /// При возврате скрытых пар используем строки из их исходного снимка.
+    /// Текущий состав выписки участвует уже в следующем подборе.
     func validateHistory(
         _ recent: [FinanceTransaction], newTransactions: [FinanceTransaction], check: ImportTransferCheck
     ) throws

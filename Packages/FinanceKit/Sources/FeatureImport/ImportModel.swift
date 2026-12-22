@@ -95,7 +95,7 @@ final class ImportModel {
     private var bank: BankInfo?
     /// Сохраняем обе стороны явного решения. Повторное включение допустимо лишь
     /// для той же пары. После её публикации дальнейший подбор проверяет снимок.
-    private var linkDecisions: [UUID: ImportLink] = [:]
+    private var transferSelection = PreviewTransferSelection()
     private var categoryEdits: [FinanceTransaction.ID: PreviewCategoryEdit] = [:]
     private var batchID = UUID()
     /// Переключение связи в превью не должно подтверждать появление второго счёта.
@@ -623,11 +623,11 @@ final class ImportModel {
         let edit = PreviewCategoryEdit(categoryID: categoryID, kind: plan.newTransactions[index].kind,
                                        originalHold: plan.replacedHoldByTransactionID[id], accountID: plan.account.id)
         guard edit.apply(to: &plan.newTransactions[index], categories: categories) else { return }
-        if let link = linkDecisions.values.first(where: {
+        if let link = transferSelection.links.values.first(where: {
             ($0.outgoing.id == id && $0.outgoing.importBatchID == batchID)
                 || ($0.incoming.id == id && $0.incoming.importBatchID == batchID)
         }) {
-            linkDecisions[link.id]?.isExcluded = true
+            transferSelection.links[link.id]?.isExcluded = true
         }
         categoryEdits[id] = edit
         self.plan = plan
@@ -635,6 +635,7 @@ final class ImportModel {
 
     /// Решение относится к обеим сторонам показанной пары. При повторном включении
     /// проверяем, что поиск подтвердил именно её, без замены встречной операции.
+    /// При неоднозначности из-за правок в превью сохраняем отказ и остальные решения.
     /// Следующий переключатель отменяет пересчёт, сохраняя выбор остальных связей.
     /// Отложенная команда из закрытого превью не относится к новому файлу или счёту.
     func setIncluded(_ included: Bool, link: ImportLink) async {
@@ -643,7 +644,7 @@ final class ImportModel {
               link.outgoing.importBatchID == batchID || link.incoming.importBatchID == batchID,
               var current = plan.links.first(where: { $0.id == link.id }) else { return }
         current.isExcluded = !included
-        linkDecisions[current.id] = current
+        transferSelection.links[current.id] = current
         await replan()
     }
 
@@ -745,7 +746,7 @@ final class ImportModel {
         plan = nil
         proposedAccount = nil
         bankOptions = []
-        linkDecisions = [:]
+        transferSelection = PreviewTransferSelection()
         categoryEdits = [:]
         target = .new
         accountSelection = nil
@@ -906,17 +907,9 @@ final class ImportModel {
             account = existing
             isNew = false
         }
-        // При зачёте повтора сохраняем и ещё не переключённую пару. Иначе при
-        // исчезновении одной стороны поиск мог бы сразу использовать вторую.
-        if !postingSelection.isEmpty, let plan, plan.account.id == account.id {
-            for link in plan.links where linkDecisions[link.id] == nil
-                && (postingSelection[link.outgoing.id] != nil || postingSelection[link.incoming.id] != nil) {
-                linkDecisions[link.id] = link
-            }
-        }
         let build = { @Sendable [
             transactionRepository, accountRepository, categorizer, categoryRepository,
-            linkDecisions, postingSelection, acceptedOverlap, batchID, categoryEdits, previous = plan,
+            transferSelection, postingSelection, acceptedOverlap, batchID, categoryEdits, previous = plan,
             previousFileBatches = fileSnapshot.activeBatches
         ] in
             let fingerprints = isNew ? ImportFingerprints()
@@ -957,7 +950,7 @@ final class ImportModel {
             let skipped = Set(postingSelection.keys)
             let decisions = try PreviewTransferDecisions(
                 accountID: account.id, batchID: batchID, previous: previous, recent: recent,
-                decisions: linkDecisions, categoryEdits: categoryEdits, categories: categories, skipped: skipped
+                selection: transferSelection, categoryEdits: categoryEdits, categories: categories, skipped: skipped
             )
             var plan = try ImportPlanner.plan(
                 statement: statement,
@@ -983,7 +976,7 @@ final class ImportModel {
                 checkCancellation: Task.checkCancellation
             )
             try Task.checkCancellation()
-            let updatedLinks = try decisions.validatedLinks(for: plan)
+            let updatedSelection = try decisions.validatedSelection(for: plan)
             // Категории по правилам. Переводы не категоризуются; снятая в превью связь
             // снова делает операции расходом и доходом, и они получают категорию при пересчёте.
             plan.newTransactions = try await categorizer.categorize(plan.newTransactions)
@@ -1015,16 +1008,16 @@ final class ImportModel {
                       Set(plan.excludedPostings.map(\.id)) == Set(postingSelection.keys)
                 else { throw ImportCommitError.stalePreview }
             }
-            return (plan, categories, updatedLinks)
+            return (plan, categories, updatedSelection)
         }
         do {
-            guard let (plan, categories, updatedLinks) = try await perform(build, keepPreviewOnCancel: keepPreviewOnCancel)
+            guard let (plan, categories, updatedSelection) = try await perform(build, keepPreviewOnCancel: keepPreviewOnCancel)
             else { return }
             // За время расчёта могли измениться сам счёт и состав пересекающихся партий.
             guard isNew ? matchingAccountIDs == initialAccountIDs : accounts.contains(account),
                   postingSelection.isEmpty || postingMatches != nil else { throw ImportCommitError.stalePreview }
             let before = self.plan
-            linkDecisions = updatedLinks
+            transferSelection = updatedSelection
             self.categories = categories
             self.plan = plan
             checkOpeningBalanceOverlap()
@@ -1039,6 +1032,17 @@ final class ImportModel {
             if let reason = pendingReview {
                 pendingReview = nil
                 errorMessage = Self.message(for: reason, during: .commit)
+            }
+        } catch let unavailable as PreviewTransferDecisions.UnavailableLink {
+            // Отменяем только запрос на возврат этой пары. За время расчёта
+            // пользователь мог переключить и другие связи, их тоже учитываем.
+            transferSelection.links[unavailable.id]?.isExcluded = true
+            let batch = batchID
+            await replan(keepPreviewOnCancel: keepPreviewOnCancel)
+            if batchID == batch, phase == .preview, plan?.links.contains(where: {
+                $0.id == unavailable.id && $0.isExcluded
+            }) == true {
+                errorMessage = Self.message(for: unavailable, during: .preview)
             }
         } catch ImportCommitError.stalePreview {
             invalidatePreview()
@@ -1131,6 +1135,8 @@ final class ImportModel {
             return String(localized: "Сумма или остаток по счёту выходит за допустимые пределы. Изменения не сохранены.", bundle: bundle)
         case ImportCommitError.transactionChanged, ImportCommitError.stalePreview:
             return String(localized: "Операции изменились, пока шёл импорт. Выберите файл ещё раз.", bundle: bundle)
+        case is PreviewTransferDecisions.UnavailableLink:
+            return String(localized: "Эту пару нельзя восстановить. Проверьте отметки повторов и категории.", bundle: bundle)
         case ImportCommitError.transferReviewRequired:
             return String(localized: "Выбор категории изменил пары переводов. Проверьте их и повторите импорт.", bundle: bundle)
         case ImportCommitError.categoryDeleted:
