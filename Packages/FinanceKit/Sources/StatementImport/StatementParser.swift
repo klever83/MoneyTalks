@@ -89,7 +89,11 @@ public struct ParsedRow: Hashable, Sendable {
     /// Сумма в валюте счёта со знаком: расход отрицательный.
     public var amount: Money
     public var originalAmount: Money?
-    public var description: String
+    /// Вариант сверки относится только к исходному описанию из PDF.
+    /// При замене текста прежние границы печатных строк больше не действуют.
+    public var description: String {
+        didSet { if description != oldValue { pageDescriptionForReview = nil } }
+    }
     public var mcc: Int?
     /// Идентификатор операции в банке, если выписка его содержит.
     public var bankReference: String?
@@ -101,6 +105,9 @@ public struct ParsedRow: Hashable, Sendable {
     /// При смене вёрстки проверяем прежний стык по обеим сохранённым операциям.
     /// nil у форматов без такого переноса. На сам отпечаток поле не влияет.
     package var pageDetail: String?
+    /// Вариант для сверки при потере первой строки «Места» в одном из PDF.
+    /// Только повод отложить запись, без подтверждения дубля или замены холда.
+    package var pageDescriptionForReview: String?
     /// Префикс старого описания, если колонка пуста или её значение скрыто при показе.
     /// Пустая строка означает, что при переносе оставалась только сама деталь.
     package var pageDetailPrefix: String?

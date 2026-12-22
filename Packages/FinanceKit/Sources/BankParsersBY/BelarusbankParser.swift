@@ -14,7 +14,7 @@ public struct BelarusbankParser: StatementParser {
     public let bank = BankParsersBY.belarusbank
     public let formats: Set<StatementFormat> = [.pdf]
 
-    private enum Column: Int, CaseIterable {
+    enum Column: Int, CaseIterable {
         case card, performedAt, postedAt, name, place, currency, direction, amount, accountAmount, balance, mcc
     }
 
@@ -91,11 +91,7 @@ public struct BelarusbankParser: StatementParser {
             descriptionColumn: Column.place.rawValue, centerColumn: Column.direction.rawValue,
             amountColumns: [Column.amount.rawValue, Column.accountAmount.rawValue]
         )
-        for (index, page) in layout.pages.enumerated() {
-            table.append(pages[index], pageIndex: index, page: page, boundaries: boundaries) { cells in
-                cells[Column.performedAt.rawValue].wholeMatch(of: /\d{2}\.\d{2}\.\d{4}.*/) != nil
-            }
-        }
+        let alternatives = Self.readPages(pages, layout: layout, boundaries: boundaries, into: &table)
 
         var rows: [ParsedRow] = []
         var warnings = table.warnings
@@ -139,6 +135,10 @@ public struct BelarusbankParser: StatementParser {
                 mcc: Int(cell(.mcc))
             ))
             rows[rows.count - 1].pageDetail = cell(.place)
+            if let variant = alternatives[index], variant.printed == cell(.place) {
+                rows[rows.count - 1].pageDescriptionForReview = [cell(.name), variant.other]
+                    .filter { !$0.isEmpty }.joined(separator: " ")
+            }
             // При пустом «Месте» продолжение с прошлого листа шло сразу после названия.
             if cell(.place).isEmpty, !cell(.name).isEmpty {
                 rows[rows.count - 1].pageDetailPrefix = cell(.name)

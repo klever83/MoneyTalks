@@ -52,10 +52,16 @@ struct PagedStatementTable {
         return true
     }
 
+    /// Решение парсера конкретного формата для текста над первой датой.
+    /// Без дополнительных признаков применяется обычная проверка расположения ячеек.
+    enum LeadingText { case automatic, firstRow, unassigned }
+
+    /// Возвращаем и строки отдельных ячеек до склейки, пока различимы границы строк PDF.
+    @discardableResult
     mutating func append(
         _ lines: [TextLine], pageIndex: Int, page: TextPage, boundaries: [CGFloat],
-        previousIncludedPrefix: Bool = true, isAnchor: ([String]) -> Bool
-    ) {
+        previousIncludedPrefix: Bool = true, leadingText: LeadingText = .automatic, isAnchor: ([String]) -> Bool
+    ) -> [TableExtractor.Row] {
         func cells(_ index: Int) -> [String] {
             TableExtractor.cells(of: lines[index], boundaries: boundaries)
         }
@@ -66,16 +72,23 @@ struct PagedStatementTable {
                 skipNextInTable: first < lines.endIndex
             )
         }
-        let start = firstRowStart(in: lines, pageIndex: pageIndex, first: first, cells: cells, isAnchor: isAnchor)
+        let start = switch leadingText {
+        case .automatic: firstRowStart(in: lines, pageIndex: pageIndex, first: first, cells: cells, isAnchor: isAnchor)
+        case .firstRow: lines.startIndex
+        case .unassigned: first
+        }
         let body = joiningCents(Array(lines[start...]), boundaries: boundaries, isAnchor: isAnchor)
-        let local = TableExtractor.rows(body, boundaries: boundaries, isAnchor: isAnchor)
-        appendPage(local, prefix: Array(lines[..<start]), body: lines[start...],
-                   pageIndex: pageIndex, page: page, boundaries: boundaries, previousIncludedPrefix: previousIncludedPrefix)
+        let local = TableExtractor.rows(in: [body], boundaries: boundaries, isAnchor: isAnchor)
+        appendPage(local.map(\.cells), prefix: Array(lines[..<start]), body: lines[start...],
+                   pageIndex: pageIndex, page: page, boundaries: boundaries,
+                   previousIncludedPrefix: previousIncludedPrefix, allowContinuation: leadingText != .unassigned)
+        return local
     }
 
     mutating func appendPage(
         _ local: [[String]], prefix: [TextLine], body: ArraySlice<TextLine>,
-        pageIndex: Int, page: TextPage, boundaries: [CGFloat], previousIncludedPrefix: Bool
+        pageIndex: Int, page: TextPage, boundaries: [CGFloat], previousIncludedPrefix: Bool,
+        allowContinuation: Bool = true
     ) {
         if let line = prefix.first {
             let column = descriptionColumn
@@ -105,7 +118,7 @@ struct PagedStatementTable {
             // Перенос должен отдельно стоять у верхнего поля сразу после заполненного листа.
             // Смешанные колонки и фрагменты вплотную к новой строке оставляем на проверку.
             var attached = false
-            if prefix.count == 1, let previous = pageEndingAtBottom, previous.index == pageIndex - 1,
+            if allowContinuation, prefix.count == 1, let previous = pageEndingAtBottom, previous.index == pageIndex - 1,
                page.uncertainWords == 0, PrintedNumber.consecutive(previous.number, PrintedNumber(page)),
                frame.minY < page.size.height * 0.2, onlyDescription(fragment),
                let last = rows.indices.last, !rows[last][column].isEmpty, rows[last][column] != "-",
@@ -150,7 +163,7 @@ struct PagedStatementTable {
 
     /// Соседние листы PDF могут быть несоседними в выписке. Если нумерация есть
     /// только с одной стороны разрыва, принадлежность фрагмента тоже не подтверждена.
-    private struct PrintedNumber {
+    struct PrintedNumber {
         let current: Int
         let total: Int?
 
