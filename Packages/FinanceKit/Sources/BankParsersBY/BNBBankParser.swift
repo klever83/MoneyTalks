@@ -133,12 +133,14 @@ public struct BNBBankParser: StatementParser {
             let isPending = cells[0].hasPrefix("В обработке")
             if isPending { pendingDates.append(bookedAt) }
 
+            // У покупок оставляем название магазина, у остальных операций важен и тип.
+            func prefix(_ type: String) -> String {
+                type == "Безналичная оплата" ? "" : type
+            }
             func description(of values: [String]) -> String {
-                let type = values[2]
-                let details = values[3] == "-" ? "" : values[3]
-                // У покупок оставляем название магазина, у остальных операций важен и тип.
-                if type == "Безналичная оплата" && !details.isEmpty { return details }
-                return [type, details].filter { !$0.isEmpty }.joined(separator: " ")
+                let details = values[3]
+                guard !details.isEmpty, details != "-" else { return values[2] }
+                return [prefix(values[2]), details].filter { !$0.isEmpty }.joined(separator: " ")
             }
             let original = try StatementAmount.money(cells[4], wrapped: true, originalFor: accountCurrency)
             rows.append(ParsedRow(
@@ -149,7 +151,11 @@ public struct BNBBankParser: StatementParser {
                 mcc: Int(cells[8]),
                 isPending: isPending
             ))
-            rows[rows.count - 1].pageDetail = cells[3] == "-" ? nil : cells[3]
+            rows[rows.count - 1].pageDetail = cells[3]
+            if cells[3] == "-" {
+                // Сам прочерк скрыт, но с хвостом предыдущей покупки он входил в старую деталь.
+                rows[rows.count - 1].pageDetailPrefix = prefix(cells[2])
+            }
             if let previous = table.previousCells[index], let last = rows.indices.last {
                 rows[last].previousPageBreaks = previous.boundaries
                 rows[last].previousPageDescription = description(of: previous.values)
