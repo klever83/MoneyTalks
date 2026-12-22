@@ -64,6 +64,7 @@ extension QuickReviewTests {
         "Retail BLR MINSK REFUND: PAYMENT BY BANK CARD", "Retail BLR MINSK Возврат покупки Оплата банковской картой",
         "Retail KAZ ALMATY REFUND BANK CARD PAYMENT", "Retail GEO TBILISI REFUND BANK CARD PAYMENT",
         "Возврат покупки Retail KAZ ALMATY BANK CARD PAYMENT", "Retail POL,WARSZAWA Возврат товара Оплата картой",
+        "Retail GEO TBILISI REFUND BANK CARDPAYMENT", "Возврат покупки Оплатакартой KAZ ALMATY",
     ])
     func refundAfterPlace(prefix: String) throws {
         for (one, two) in [(card, otherBank), (otherBank, card)] {
@@ -91,6 +92,7 @@ extension QuickReviewTests {
         "Безналичная оплата банковской картой LUNA", "Retail BLR MINSK BANK CARD PAYMENT LUNA",
         "Retail KAZ ALMATY BANK CARD PAYMENT LUNA", "Retail GEO TBILISI BANK CARD PAYMENT LUNA",
         "Retail GBR Hornchurch PAYMENT BY BANK CARD LUNA", "Retail POL,WARSZAWA Bank-card payment: LUNA",
+        "BANK CARDPAYMENT LUNA", "Оплатакартой KAZ ALMATY LUNA", "Retail GEO TBILISI CARDPAYMENT LUNA",
     ])
     func cardPaymentPrefix(raw: String) throws {
         for (first, second) in [(card, otherBank), (otherBank, card)] {
@@ -114,6 +116,66 @@ extension QuickReviewTests {
             #expect(old.matches(shop) && !old.matches(bank))
             #expect(RuleCategorizer(rules: [old]).suggest(for: shop)?.ruleID == old.id)
         }
+    }
+
+    @Test("Ключ строится по имени за заголовком при любом разбиении слов", arguments: [
+        "Оплатакартой KAZ ALMATY", "BANK CARDPAYMENT", "BANKCARD PAYMENT",
+        "Retail GEO TBILISI CARDPAYMENT", "Оп лата кар той POL WARSZAWA", "PaymentByBankCard",
+    ])
+    func joinedHeaderMerchants(_ prefix: String) throws {
+        for (one, two) in [(card, otherBank), (otherBank, card)] {
+            let shop = transaction(prefix + " LUNA", account: one)
+            let other = transaction(prefix + " NOVA", account: two)
+            let bank = transaction(prefix + " LUNA BANK", account: two)
+            let rule = try #require(AlwaysRule.make(for: shop, categoryID: groceries, existing: []))
+            let service = try #require(AlwaysRule.make(for: bank, categoryID: taxi, existing: []))
+            #expect(AlwaysRule.merchantKey(for: shop) == "luna")
+            #expect(AlwaysRule.merchantKey(for: other) == "nova")
+            #expect(AlwaysRule.merchantKey(for: bank) == "luna bank")
+            #expect(!rule.matches(other) && !rule.matches(bank) && !service.matches(shop))
+            let result = RuleCategorizer(rules: [rule, service]).apply(to: [shop, other, bank])
+            #expect(result.map(\.categoryID) == [groceries, nil, taxi])
+            #expect(UncategorizedReview.groups([shop, other, bank]).count == 3)
+        }
+    }
+
+    @Test("Без границы между заголовком и именем спорный ключ не даёт общего правила", arguments: [
+        ("BANK CARDPAYMENTLUNA", "BANK CARDPAYMENTLUNA BANK"),
+        ("BANK CARDPAYMENT1 LUNA", "BANK CARDPAYMENT1 LUNA BANK"),
+        ("BANKCARDPAYMENT1 KAZ ALMATY LUNA", "BANKCARDPAYMENT1 KAZ ALMATY NOVA"),
+        ("Оплатакартой123 GEO TBILISI NOVA", "Оплатакартой123 GEO TBILISI LUNA"),
+    ])
+    func joinedHeaderCollision(left: String, right: String) {
+        let first = transaction(left)
+        let second = transaction(right, account: otherBank)
+        let key = AlwaysRule.merchantKey(for: first)
+        #expect(key == nil || key != AlwaysRule.merchantKey(for: second))
+        if let rule = AlwaysRule.make(for: first, categoryID: groceries, existing: []) {
+            #expect(!rule.matches(second))
+            #expect(RuleCategorizer(rules: [rule]).suggest(for: second) == nil)
+        }
+    }
+
+    @Test("Часть самостоятельного слова и заголовок внутри имени не отрезаются",
+          arguments: ["CARDPAYMENTS LUNA", "CARDPAYMENTS PAYBYCARD.BY", "LUNA BANKCARDPAYMENT NOVA"])
+    func paymentInsideName(_ raw: String) {
+        let item = transaction(raw)
+        let key = AlwaysRule.merchantKey(for: item)
+        #expect(key == MerchantNormalizer.key(raw))
+    }
+
+    @Test("Слабое правило продавца требует выбора независимо от заголовка", arguments: [
+        "CAFE", "CARD PAYMENT CAFE", "CARDPAYMENT CAFE", "Оплатакартой KAZ ALMATY CAFE",
+    ])
+    func weakRuleAfterHeader(_ raw: String) throws {
+        let item = transaction(raw)
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        let old = CategoryRule(conditions: [.merchantKey("cafe")], categoryID: gifts, origin: .user)
+        let engine = RuleCategorizer(rules: [old] + BuiltInRules.all)
+        #expect(engine.suggest(for: item) == nil)
+        #expect(!old.matches(item) && AlwaysRule.merchantKey(for: item) == nil)
+        let group = try #require(UncategorizedReview.groups([item], rules: [old]).first)
+        #expect(group.conflict?.reason == .weakKey && !group.canCreateRule)
     }
 
     @Test("Значимый BANK в имени сохраняется независимо от положения и языка", arguments: [
@@ -218,6 +280,8 @@ extension QuickReviewTests {
         "BANK CARD PAYMENT Комиссия: MOBILE BANK", "Оплата картой Fee: INTERNET BANK",
         "Retail KAZ ALMATY Commission: SMS BANK", "Комиссия: BANK CARD PAYMENT KAZ ALMATY INTERNET 123",
         "Оплата комиссии: KAZ ALMATY INTERNET 123", "Оплата комиссии за — GEO TBILISI SMS 123",
+        "BANKCARDPAYMENT Commission: SMS 123", "BANK CARDPAYMENT Fee: INTERNET 123 BLR MINSK",
+        "Оплатакартой KAZ ALMATY Комиссия: SMS 123", "Retail GEO TBILISI CARDPAYMENT Commission: SMS 123",
     ])
     func feeBeforeBank(raw: String) throws {
         let fee = transaction(raw, mcc: 5812)

@@ -413,6 +413,8 @@ struct StatementWrapTests {
         ("MINSK", "Комиссия: MOBILE BANK", nil),
         ("MINSK", "Оплата комиссии за KAZ ALMATY INTERNET 123", nil),
         ("Commission: BANK CARD PAYMENT", "KAZ ALMATY INTE RNET 123", nil),
+        ("BANKCARDPAYMENT Commission:", "SMS 123", nil),
+        ("MINSK", "Оплатакартой KAZ ALMATY Комиссия: SMS 123", nil),
         ("MINSK", "MOB ILE BANK", "MINSK MOBILE BANK"),
         ("MINSK", "Оплатакартой INTERNET 123", "MINSK Оплата картой INTERNET 123"),
         ("MINSK", "MOBI  LE BANK", nil),
@@ -710,7 +712,25 @@ struct StatementWrapTests {
         #expect(ambiguous.transactionsToSave.isEmpty)
         #expect(ambiguous.replacedHolds.isEmpty && ambiguous.cancelledHolds.isEmpty)
         #expect(ambiguous.statement.warnings.contains { $0.message.contains("Отложены") })
-        active.removeLast()
+        // Даже при единственном совместимом кандидате сосед со слабым
+        // совпадением не даёт разрешения перенести заметку или категорию.
+        let original = active[0]
+        active[0].note = "Личная заметка"
+        active[0].categoryID = FinanceCategory.systemID(for: "gifts")
+        active[0].categoryLocked = true
+        active[1].merchantRaw = another.merchantRaw.replacingOccurrences(of: " ", with: "")
+        for partial in [false, true] {
+            var uncertain = incoming
+            if partial { uncertain.warnings.append(ParseWarning(line: 9, reason: .unreadableAmount)) }
+            for _ in 0..<2 {
+                let mixed = plan(uncertain)
+                #expect(mixed.transactionsToSave.isEmpty)
+                #expect(mixed.supersededHolds.isEmpty && mixed.links.isEmpty)
+                #expect(mixed.statement.warnings.contains { $0.message.contains("Отложены") })
+                active.reverse()
+            }
+        }
+        active = [original]
         existing.remove(try #require(another.fingerprint))
         if delayed {
             let row = incoming.rows[2]
