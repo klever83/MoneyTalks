@@ -2,14 +2,12 @@ import Foundation
 import StatementImport
 
 extension BelarusbankParser {
-    /// Запоминаем границу именно напечатанной строки, которая может состоять
-    /// из нескольких слов. После склейки ячеек отличить её от пробела уже нельзя.
     /// Если на следующем листе вообще нет верхнего текста, две нижние строки
     /// на уровне суммы и под временем дают повод только проверить полную версию.
     static func readPages(
         _ pages: [[TextLine]], layout: TextLayout, boundaries: [CGFloat], into table: inout PagedStatementTable
-    ) -> [Int: (printed: String, other: String)] {
-        var variants: [Int: (printed: String, other: String)] = [:]
+    ) -> [Int: (printed: String, full: String)] {
+        var missing: [Int: (printed: String, full: String)] = [:]
         var previous: TableExtractor.Row?
         for (index, page) in layout.pages.enumerated() {
             let lines = pages[index]
@@ -21,24 +19,19 @@ extension BelarusbankParser {
                 lines, pageIndex: index, page: page, boundaries: boundaries,
                 leadingText: leading, isAnchor: isAnchor
             )
-            for (offset, row) in printed.enumerated() {
-                let place = row.columns[Column.place.rawValue]
-                if place.count == 3 {
-                    variants[start + offset] = (place.joined(separator: " "), place.dropFirst().joined(separator: " "))
-                } else if offset == 0, let previous = previous?.columns[Column.place.rawValue],
-                          previous.count == 3, place.elementsEqual(previous.dropFirst()),
-                          lines.count >= 4, isAnchor(TableExtractor.cells(of: lines[0], boundaries: boundaries)) {
-                    let center = TableExtractor.cells(of: lines[1], boundaries: boundaries)
-                    let lower = TableExtractor.cells(of: lines[3], boundaries: boundaries)
-                    if !center[Column.direction.rawValue].isEmpty,
-                       center[Column.place.rawValue] == place[0], lower[Column.place.rawValue] == place[1] {
-                        variants[start] = (place.joined(separator: " "), previous.joined(separator: " "))
-                    }
+            if let place = printed.first?.columns[Column.place.rawValue], place.count == 2,
+               let previous = previous?.columns[Column.place.rawValue], lines.count >= 4,
+               isAnchor(TableExtractor.cells(of: lines[0], boundaries: boundaries)) {
+                let center = TableExtractor.cells(of: lines[1], boundaries: boundaries)
+                let lower = TableExtractor.cells(of: lines[3], boundaries: boundaries)
+                if !center[Column.direction.rawValue].isEmpty,
+                   center[Column.place.rawValue] == place[0], lower[Column.place.rawValue] == place[1] {
+                    missing[start] = (place.joined(separator: " "), previous.joined(separator: " "))
                 }
             }
             previous = printed.last
         }
-        return variants
+        return missing
     }
 
     private static func isAnchor(_ cells: [String]) -> Bool {
@@ -63,9 +56,11 @@ extension BelarusbankParser {
         typealias Number = PagedStatementTable.PrintedNumber
         guard let last = prior.last, before.uncertainWords == 0, page.uncertainWords == 0,
               Number.consecutive(Number(before), Number(page)) else { return .unassigned }
-        // Если у даты уже напечатана своя строка «Места», отдельно стоящий
-        // текст над ней по-прежнему проверяем как продолжение прошлого листа.
-        guard last.frame.maxY >= before.size.height * 0.85, date[Column.place.rawValue].isEmpty,
+        // Отдельно стоящий фрагмент должен пройти обычную проверку продолжения
+        // прошлого листа даже перед однострочным «Местом» на уровне суммы.
+        let upper = lines[0].frame
+        guard lines[1].frame.minY - upper.maxY < upper.height,
+              last.frame.maxY >= before.size.height * 0.85, date[Column.place.rawValue].isEmpty,
               previous?.columns[Column.place.rawValue].count == 3 else { return .automatic }
 
         guard lines[0].frame.minY < page.size.height * 0.2,
