@@ -3,8 +3,8 @@ import DesignSystem
 import Domain
 import SwiftUI
 
-/// Состав вопроса и порядок показа не зависят от отметок. При каждом нажатии
-/// на строку не нужно заново группировать и сортировать всю историю.
+/// Сессия передаёт неизменённые платежи исходного вопроса. Отметки в форме
+/// не меняют состав группы и не требуют новой сортировки всей истории.
 struct QuickReviewChannelCard: View {
     let model: TransactionsViewModel
     let session: QuickReviewSession
@@ -13,18 +13,11 @@ struct QuickReviewChannelCard: View {
     @State private var order: QuickReview.ChannelGroup.PaymentOrder = .newest
 
     var body: some View {
-        if let available = channel.unchanged(in: session.review.channels) {
-            ChannelPaymentForm(
-                model: model, session: session, channel: available, questionID: questionID,
-                initialCount: channel.transactions.count, accountTitles: ChannelAccountTitles(model.accounts),
-                list: available.paymentList(in: order), order: $order
-            )
-        } else {
-            Text("Операции изменились. Откройте список заново.")
-            Button("Пропустить") {
-                if session.current?.id == questionID { session.skip() }
-            }
-        }
+        ChannelPaymentForm(
+            model: model, session: session, channel: channel, questionID: questionID,
+            initialCount: session.initialChannelCount(for: questionID) ?? channel.transactions.count,
+            accountTitles: ChannelAccountTitles(model.accounts), list: channel.paymentList(in: order), order: $order
+        )
     }
 }
 

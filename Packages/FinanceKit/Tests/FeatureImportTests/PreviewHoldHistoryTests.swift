@@ -7,6 +7,44 @@ import StatementImport
 import Testing
 
 extension ImportModelTests {
+    @Test("Пересчёт связи с кошельком сохраняет проверку видимости ручного выбора до уведомления",
+          arguments: [false, true])
+    func hiddenEditAfterWallet(reconnect: Bool) async throws {
+        let amount = Money(minorUnits: -700, currency: .byn)
+        let purchase = ParsedRow(bookedAt: Self.day, amount: amount, description: "LUNA")
+        let cash = ParsedRow(bookedAt: Self.day, amount: amount, description: "ATM BLR")
+        let model = makeModel(FakeParser(rows: [purchase, cash]))
+        await model.open(try file())
+        let plan = try #require(model.plan)
+        let link = try #require(plan.links.first)
+        let item = try #require(plan.newTransactions.first { $0.merchantRaw == "LUNA" })
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        var hidden = try #require(model.categories.all.first { $0.id == cafes })
+        model.setCategory(cafes, for: item.id)
+        try #require(model.plan?.snapshot.previewSelections[item.id] == cafes)
+        await model.setIncluded(false, link: link)
+        if reconnect { await model.setIncluded(true, link: link) }
+        let rebuilt = try #require(model.plan)
+        let edited = try #require(rebuilt.newTransactions.first { $0.id == item.id })
+        try #require(edited.categoryLocked && edited.categoryID == cafes)
+        #expect(rebuilt.snapshot.previewSelections == [item.id: cafes])
+
+        hidden.isHidden = true
+        try await GRDBCategoryRepository(database: database).save(hidden)
+        await model.confirm()
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.isEmpty)
+        #expect(model.errorMessage == ImportModel.message(for: ImportCommitError.categoriesChanged))
+        try #require(model.phase == .preview)
+        let current = try #require(model.plan?.newTransactions.first { $0.id == item.id })
+        #expect(!current.categoryLocked && current.categoryID != cafes)
+        #expect(model.plan?.snapshot.previewSelections.isEmpty == true)
+        await model.confirm()
+        #expect(model.phase == .done(imported: 2))
+        let confirmed = try await transactions.transactions(TransactionQuery())
+        #expect(confirmed.allSatisfy { $0.categoryID != cafes })
+    }
+
     @Test("Скрытие категории в открытом превью даёт один итог до и после уведомления",
           arguments: [false, true], [false, true])
     func hiddenPreviewEdit(notified: Bool, parent: Bool) async throws {

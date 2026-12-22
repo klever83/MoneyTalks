@@ -166,37 +166,81 @@ public enum TransferMatcher {
 
         // Конкурент должен иметь общую сторону и другой встречный счёт.
         // Если счёт один, для этого направления индекс не требуется.
-        let byOutgoing = incoming.contains { $0.accountID != incoming[0].accountID }
-            ? Dictionary(grouping: edges.indices, by: { edges[$0].outgoing }) : [:]
-        let byIncoming = outgoing.contains { $0.accountID != outgoing[0].accountID }
-            ? Dictionary(grouping: edges.indices, by: { edges[$0].incoming }) : [:]
+        var deposits = incoming.contains { $0.accountID != incoming[0].accountID }
+            ? Array(repeating: Competition(), count: outgoing.count) : []
+        var debitsByDeposit = outgoing.contains { $0.accountID != outgoing[0].accountID }
+            ? Array(repeating: Competition(), count: incoming.count) : []
+        if !deposits.isEmpty || !debitsByDeposit.isEmpty {
+            for (index, edge) in edges.enumerated() {
+                if index.isMultiple(of: 1024) { try checkCancellation?() }
+                if !deposits.isEmpty { deposits[edge.outgoing].indices.append(index) }
+                if !debitsByDeposit.isEmpty { debitsByDeposit[edge.incoming].indices.append(index) }
+            }
+        }
         var usedOutgoing = Set<Int>()
         var usedIncoming = Set<Int>()
         var result: [Pair] = []
         for (index, edge) in edges.enumerated() {
-            // На трёх счетах проверка конкурентов может занять больше времени, чем построение пар.
             if index.isMultiple(of: 64) { try checkCancellation?() }
             guard !usedOutgoing.contains(edge.outgoing), !usedIncoming.contains(edge.incoming) else { continue }
-            // Та же операция с другой стороны так же близко, но на другом счёте: не угадываем.
-            let otherDeposit = byOutgoing[edge.outgoing]?.contains { index in
-                let other = edges[index]
-                return abs(other.distance - edge.distance) < tieTolerance
-                    && !usedIncoming.contains(other.incoming)
-                    && incoming[other.incoming].accountID != incoming[edge.incoming].accountID
-            } ?? false
-            guard !otherDeposit else { continue }
-            let otherDebit = byIncoming[edge.incoming]?.contains { index in
-                let other = edges[index]
-                return abs(other.distance - edge.distance) < tieTolerance
-                    && !usedOutgoing.contains(other.outgoing)
-                    && outgoing[other.outgoing].accountID != outgoing[edge.outgoing].accountID
-            } ?? false
-            guard !otherDebit else { continue }
+            // Ту же операцию с равным расстоянием до другого счёта не связываем.
+            if !deposits.isEmpty, try deposits[edge.outgoing].hasCompetitor(
+                account: incoming[edge.incoming].accountID, distance: edge.distance,
+                checkCancellation: checkCancellation, option: { index in
+                    let other = edges[index]
+                    return (other.distance, incoming[other.incoming].accountID, usedIncoming.contains(other.incoming))
+                }
+            ) { continue }
+            if !debitsByDeposit.isEmpty, try debitsByDeposit[edge.incoming].hasCompetitor(
+                account: outgoing[edge.outgoing].accountID, distance: edge.distance,
+                checkCancellation: checkCancellation, option: { index in
+                    let other = edges[index]
+                    return (other.distance, outgoing[other.outgoing].accountID, usedOutgoing.contains(other.outgoing))
+                }
+            ) { continue }
             usedOutgoing.insert(edge.outgoing)
             usedIncoming.insert(edge.incoming)
             result.append(Pair(outgoing: outgoing[edge.outgoing].id, incoming: incoming[edge.incoming].id))
         }
         return result
+    }
+
+    /// Встречные операции одной стороны в порядке возрастания расстояния по времени.
+    /// При равных расстояниях сохраняется порядок исходной выписки.
+    struct Competition {
+        var indices: [Int] = []
+        private var first = 0
+        private var other = 0
+
+        /// Вызовы идут в порядке `indices`. Занятая операция не освобождается,
+        /// а левая граница допустимого интервала движется только вперёд.
+        /// Между `first` и `other` остались операции одного счёта или уже занятые.
+        /// Если первый доступный счёт сменился, его индекс достиг `other`.
+        /// Поэтому каждый указатель проходит список не более одного раза.
+        mutating func hasCompetitor(
+            account: Account.ID, distance: TimeInterval, checkCancellation: (() throws -> Void)? = nil,
+            option: (Int) -> (distance: TimeInterval, account: Account.ID, used: Bool)
+        ) rethrows -> Bool {
+            while first < indices.count {
+                let item = option(indices[first])
+                if !item.used && distance - item.distance < tieTolerance {
+                    if item.account != account { return abs(item.distance - distance) < tieTolerance }
+                    break
+                }
+                first += 1
+                if first.isMultiple(of: 256) { try checkCancellation?() }
+            }
+            other = max(other, first + 1)
+            while other < indices.count {
+                let item = option(indices[other])
+                // В следующем вызове правая граница может захватить эту строку.
+                if item.distance - distance >= tieTolerance { return false }
+                if !item.used && item.account != account { return true }
+                other += 1
+                if other.isMultiple(of: 256) { try checkCancellation?() }
+            }
+            return false
+        }
     }
 
     /// Применяем пару целиком. Если после поиска одна сторона исчезла или
