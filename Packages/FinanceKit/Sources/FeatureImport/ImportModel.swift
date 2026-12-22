@@ -93,7 +93,9 @@ final class ImportModel {
     private var document: StatementDocument?
     private var statement: ParsedStatement?
     private var bank: BankInfo?
-    private var excluded: Set<UUID> = []
+    /// Сохраняем обе стороны явного решения. Повторное включение допустимо лишь
+    /// для той же пары, если её снова подтвердит обычный поиск.
+    private var linkDecisions: [UUID: ImportLink] = [:]
     private var categoryEdits: [FinanceTransaction.ID: PreviewCategoryEdit] = [:]
     private var batchID = UUID()
     /// Переключение связи в превью не должно подтверждать появление второго счёта.
@@ -613,14 +615,17 @@ final class ImportModel {
         self.plan = plan
     }
 
+    /// Решение относится к обеим сторонам показанной пары. При повторном включении
+    /// проверяем, что поиск подтвердил именно её, без замены встречной операции.
     /// Следующий переключатель отменяет пересчёт, сохраняя выбор остальных связей.
     /// Отложенная команда из закрытого превью не относится к новому файлу или счёту.
     func setIncluded(_ included: Bool, link: ImportLink) async {
         guard phase == .preview, !Task.isCancelled, let plan,
               target == (plan.isNewAccount ? .new : .existing(plan.account.id)),
               link.outgoing.importBatchID == batchID || link.incoming.importBatchID == batchID,
-              plan.links.contains(where: { $0.id == link.id }) else { return }
-        if included { excluded.remove(link.id) } else { excluded.insert(link.id) }
+              var current = plan.links.first(where: { $0.id == link.id }) else { return }
+        current.isExcluded = !included
+        linkDecisions[current.id] = current
         await replan()
     }
 
@@ -721,7 +726,7 @@ final class ImportModel {
         plan = nil
         proposedAccount = nil
         bankOptions = []
-        excluded = []
+        linkDecisions = [:]
         categoryEdits = [:]
         target = .new
         accountSelection = nil
@@ -843,7 +848,8 @@ final class ImportModel {
     /// Для проверки полного повтора берём все действующие партии из исходного снимка файла.
     /// Снятые холды нужны только для сверки стыков страниц по счёту выписки.
     /// Ручной выбор, включая «Без категории», исключает строку из автоматического
-    /// поиска до распределения пар. Отдельно сохраняем переключатели уже снятых связей.
+    /// поиска до распределения пар. Скрытие категории отменяет только назначение.
+    /// Обе стороны снятых связей остаются занятыми до явного возврата той же пары.
     /// Обновление категорий и переключение связей не должны подменить исходную
     /// сторону уже показанного перевода. Проверяем её на фоновой задаче по той же выборке.
     /// Поиск переводов видит обычную историю. В снимок для записи входят только
@@ -881,7 +887,7 @@ final class ImportModel {
         }
         let build = { @Sendable [
             transactionRepository, accountRepository, categorizer, categoryRepository,
-            excluded, postingSelection, acceptedOverlap, batchID, categoryEdits, previous = plan,
+            linkDecisions, postingSelection, acceptedOverlap, batchID, categoryEdits, previous = plan,
             previousFileBatches = fileSnapshot.activeBatches
         ] in
             let fingerprints = isNew ? ImportFingerprints()
@@ -914,9 +920,12 @@ final class ImportModel {
             }
             let categories = PreviewCategories(try await categoryRepository.categories())
             try Task.checkCancellation()
-            let manualCategories = categoryEdits.filter { _, edit in
-                edit.excludedLinkID == nil && edit.isAvailable(in: categories)
-            }.mapValues(\.categoryID)
+            let decisions = linkDecisions.values.filter { link in
+                (link.outgoing.importBatchID == batchID && link.outgoing.accountID == account.id)
+                    || (link.incoming.importBatchID == batchID && link.incoming.accountID == account.id)
+            }
+            let independent = categoryEdits.filter { $0.value.excludedLinkID == nil }
+            let manualCategories = independent.filter { $0.value.isAvailable(in: categories) }.mapValues(\.categoryID)
             var plan = try ImportPlanner.plan(
                 statement: statement,
                 bank: bank,
@@ -932,12 +941,28 @@ final class ImportModel {
                 previousFileBatches: previousFileBatches,
                 walletName: String(localized: "Наличные"),
                 manualCategories: manualCategories,
-                excludedLinks: excluded,
+                unavailableCategories: Set(independent.keys).subtracting(manualCategories.keys),
+                excludedLinks: decisions.filter(\.isExcluded),
                 excludedPostingIDs: Set(postingSelection.keys),
                 batchID: batchID,
                 checkCancellation: Task.checkCancellation
             )
             try Task.checkCancellation()
+            // При возврате на счёт прежний снимок может относиться к другому счёту.
+            // Проверяем и тогда, что исходная пара осталась той же. Строка, зачтённая
+            // как повтор, временно отсутствует, при её возврате решение снова действует.
+            if !decisions.isEmpty {
+                let links = Dictionary(uniqueKeysWithValues: plan.links.map { ($0.id, $0) })
+                let skipped = Set(plan.excludedPostings.map(\.id))
+                for decision in decisions {
+                    try Task.checkCancellation()
+                    if skipped.contains(decision.incoming.id) || skipped.contains(decision.outgoing.id) { continue }
+                    guard let link = links[decision.id], link.isExcluded == decision.isExcluded,
+                          decision.outgoing.importBatchID == batchID || decision.outgoing == link.outgoing,
+                          decision.incoming.importBatchID == batchID || decision.incoming == link.incoming
+                    else { throw ImportCommitError.stalePreview }
+                }
+            }
             // Категории по правилам. Переводы не категоризуются; снятая в превью связь
             // снова делает операции расходом и доходом, и они получают категорию при пересчёте.
             plan.newTransactions = try await categorizer.categorize(plan.newTransactions)
@@ -965,7 +990,9 @@ final class ImportModel {
                     }
                     if let linkID = edit.excludedLinkID {
                         if let current = plan.newTransactions[index].transferPairID {
-                            guard current == linkID, !excluded.contains(linkID) else { throw ImportCommitError.stalePreview }
+                            guard current == linkID, linkDecisions[linkID]?.isExcluded == false else {
+                                throw ImportCommitError.stalePreview
+                            }
                         } else {
                             edit.apply(to: &plan.newTransactions[index], categories: categories)
                         }
