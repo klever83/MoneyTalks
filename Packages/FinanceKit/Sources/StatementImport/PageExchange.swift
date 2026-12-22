@@ -52,6 +52,45 @@ struct PageExchange {
         var legacy: Bool
         var exact: Bool
         var sameTime: Bool
+        var sameCode: Bool
+    }
+
+    /// Возможный дубль связывает строку выписки и сохранённую операцию,
+    /// но сам по себе не даёт разрешения на перенос решения. Обе стороны
+    /// участвуют в проверке и при восстановлении номеров повторов.
+    private struct Doubts {
+        private var byRow: [Int: Set<String>] = [:]
+        private var differentCodes: [Int: Set<String>] = [:]
+
+        mutating func record(
+            _ key: String, at index: Int, row: ParsedRow, saved: FinanceTransaction, previousOnly: Bool = false
+        ) {
+            if let code = row.mcc, let other = saved.mcc, code != other {
+                // При сверке только по старому отпечатку соседнюю покупку
+                // в валюте счёта отличает MCC. Номер вместо имени и совпавшая
+                // сумма в исходной валюте не позволяют снять риск дубля.
+                if previousOnly, row.originalAmount == nil || saved.originalAmount == nil,
+                   !MerchantNormalizer.key(saved.merchantRaw).isEmpty { return }
+                differentCodes[index, default: []].insert(key)
+            } else {
+                byRow[index, default: []].insert(key)
+            }
+        }
+
+        /// Если есть отдельная совместимая пара с тем же известным MCC,
+        /// другой код относится к соседней покупке. Пропущенный MCC такой
+        /// уверенности не даёт. Остальные причины для сверки сохраняются.
+        func unresolved(among options: [Int: [Option]]) -> [Int: Set<String>] {
+            guard !differentCodes.isEmpty else { return byRow }
+            var result = byRow
+            let agreed = options.mapValues { $0.filter(\.sameCode).map(\.key) }
+            let keys = Set(agreed.values.joined())
+            for (index, conflicts) in differentCodes where agreed[index, default: []].isEmpty {
+                let pending = conflicts.subtracting(keys)
+                if !pending.isEmpty { result[index, default: []].formUnion(pending) }
+            }
+            return result
+        }
     }
 
     /// Для сверки нужны сразу две части одной истории. Живая операция
@@ -178,7 +217,7 @@ struct PageExchange {
         let byAmount = Dictionary(grouping: targets, by: \.amount)
         let boundary = Set(boundaries)
         var options: [Int: [Option]] = [:]
-        var doubtful: [Int: Set<String>] = [:]
+        var doubts = Doubts()
         for (index, row) in rows.enumerated() {
             try checkCancellation?()
             let atBreak = boundary.contains(index)
@@ -227,9 +266,6 @@ struct PageExchange {
                 let direct = relation(fresh)
                 let legacy = !direct.canReplace
                 if legacy {
-                    // Прежняя разбивка — лишь гипотеза. Разные MCC не позволяют
-                    // привязать к ней соседнюю покупку с той же суммой.
-                    if let code = row.mcc, let savedCode = item.mcc, code != savedCode { continue }
                     let prior = atBreak || onlyReview ? relation(old) : direct
                     let sameOriginal = row.originalAmount != nil && item.originalAmount != nil
                     // Без исходной суммы при смене времени старое имя только
@@ -239,7 +275,10 @@ struct PageExchange {
                         // сосед с другой датой не относится к этой строке.
                         let unclaimed = prior.canReplace && saved[alternate(index)] == nil
                         if unclaimed || prior == .review || direct == .review {
-                            doubtful[index, default: []].insert(key)
+                            doubts.record(
+                                key, at: index, row: row, saved: item,
+                                previousOnly: direct == .independent && fingerprint == alternate(index)
+                            )
                         }
                         continue
                     }
@@ -248,13 +287,13 @@ struct PageExchange {
                 let candidate = legacy ? old : fresh
                 options[index, default: []].append(Option(
                     key: key, legacy: legacy, exact: key == candidate.fingerprint,
-                    sameTime: item.bookedAt == candidate.bookedAt
+                    sameTime: item.bookedAt == candidate.bookedAt, sameCode: row.mcc != nil && row.mcc == item.mcc
                 ))
             }
         }
         result.candidates = options.mapValues { $0.map(\.key) }
-        let disputed = Set(doubtful.values.joined())
-        result.assigned = try assign(&options, disputed: disputed, checkCancellation: checkCancellation)
+        let doubtful = doubts.unresolved(among: options)
+        result.assigned = try assign(&options, doubtful: doubtful, checkCancellation: checkCancellation)
         // Только спор о строке на стыке относится к восстановлению описания.
         // Сходство вне стыка по той же сумме проверит сам HoldMatcher.
         var unresolved = Set(boundaries.flatMap { options[$0]?.map(\.key) ?? [] })
@@ -349,7 +388,7 @@ struct PageExchange {
                     && (row.originalAmount == nil || posted.originalAmount == nil || row.originalAmount == posted.originalAmount)
             }) else { continue }
             var options: [Int: [Option]] = [:]
-            var disputed = Set<String>()
+            var doubts = Doubts()
             for index in remaining {
                 try checkCancellation?()
                 let row = previousRows[index]
@@ -363,14 +402,17 @@ struct PageExchange {
                     guard let key = item.fingerprint, key.hasPrefix("ph:"), existing.contains(key),
                           !row.isPending || (row.amount == item.amount && row.bookedAt == item.bookedAt)
                     else { continue }
-                    if let code = row.mcc, let savedCode = item.mcc, code != savedCode { continue }
                     // Номер повтора нельзя восстановить по единственной удобной
                     // строке, если на этот же холд претендует спорное проведение.
                     switch HoldMatcher.relation(hold: item, posted: posted) {
-                    case .review: disputed.insert(key)
+                    case .review:
+                        doubts.record(key, at: index, row: row, saved: item)
                     case .independent: continue
                     case .compatible, .exact:
-                        options[index, default: []].append(Option(key: key, legacy: true, exact: false, sameTime: false))
+                        options[index, default: []].append(Option(
+                            key: key, legacy: true, exact: false, sameTime: false,
+                            sameCode: row.mcc != nil && row.mcc == item.mcc
+                        ))
                     }
                 }
             }
@@ -378,7 +420,8 @@ struct PageExchange {
             // холдов не должна мешать сверке прежних покупок.
             let count = options.count
             guard count > 0, Set(options.values.flatMap { $0.map(\.key) }).count == count else { continue }
-            let pairs = try assign(&options, disputed: disputed, checkCancellation: checkCancellation)
+            let doubtful = doubts.unresolved(among: options)
+            let pairs = try assign(&options, doubtful: doubtful, checkCancellation: checkCancellation)
             guard pairs.count == count else { continue }
             let keys = pairs.mapValues { String($0.key.dropFirst()) }
             for index in indices where rows[index].previousPageDescription != nil {
@@ -395,11 +438,13 @@ struct PageExchange {
     /// сохранить исходное время. Среди нескольких сдвинутых строк ближайшая
     /// не имеет преимущества. Слабый кандидат уступает только прямому отпечатку.
     private static func assign(
-        _ options: inout [Int: [Option]], disputed: Set<String>, checkCancellation: (() throws -> Void)?
+        _ options: inout [Int: [Option]], doubtful: [Int: Set<String>], checkCancellation: (() throws -> Void)?
     ) rethrows -> [Int: Option] {
         var result: [Int: Option] = [:]
+        var pending = doubtful
         while !options.isEmpty {
             try checkCancellation?()
+            let disputed = Set(pending.values.joined())
             let singles = options.compactMapValues { $0.count == 1 ? $0.first : nil }
             // Если один платёж подходит только одному холду, сохраняем его
             // раньше точного совпадения соседа с несколькими альтернативами.
@@ -417,13 +462,22 @@ struct PageExchange {
                 let exact = group.filter { $0.value.exact }
                 let choices = exact.isEmpty ? group : exact
                 let matches = choices.count == 1 ? choices : choices.filter { $0.value.sameTime }
-                guard matches.count == 1, let winner = matches.first,
-                      !disputed.contains(key) || (winner.value.exact && !winner.value.legacy) else { continue }
+                guard matches.count == 1, let winner = matches.first else { continue }
+                // Спор возможен в обе стороны: два проведения одного холда
+                // или два холда одного проведения. Восстановленный отпечаток
+                // не должен становиться собственным доказательством.
+                if pending[winner.key] != nil || disputed.contains(key) {
+                    guard winner.value.exact && !winner.value.legacy else { continue }
+                }
                 result[winner.key] = winner.value
                 options[winner.key] = nil
                 used.insert(key)
             }
             guard !used.isEmpty else { break }
+            pending = pending.filter { result[$0.key] == nil }.compactMapValues { keys in
+                let remaining = keys.subtracting(used)
+                return remaining.isEmpty ? nil : remaining
+            }
             options = options.compactMapValues { choices in
                 let remaining = choices.filter { !used.contains($0.key) }
                 return remaining.isEmpty ? nil : remaining

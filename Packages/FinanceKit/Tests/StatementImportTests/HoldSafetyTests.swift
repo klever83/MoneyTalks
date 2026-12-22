@@ -16,8 +16,24 @@ extension ImportPlannerTests {
         try checkPageHold("LU NA", incomingHold: incomingHold, repriced: false, incomplete: incomplete)
     }
 
+    @Test("Разные MCC при той же исходной сумме требуют сверки прежнего описания",
+          arguments: [false, true], [false, true])
+    func pageHoldConflictingMCC(incomingHold: Bool, incomplete: Bool) throws {
+        for name in ["LU NA", "LUNA"] {
+            try checkPageHold(name, incomingHold: incomingHold, repriced: true, incomplete: incomplete, code: 5411)
+        }
+    }
+
+    @Test("При совпадении только номера и суммы разные MCC не доказывают независимость на стыке",
+          arguments: [false, true], [false, true])
+    func pageHoldWithoutMerchant(incomingHold: Bool, incomplete: Bool) throws {
+        try checkPageHold("123 456", incomingHold: incomingHold, repriced: false, incomplete: incomplete,
+                          code: 5411, split: ("123", "456"))
+    }
+
     private func checkPageHold(
-        _ name: String, incomingHold: Bool, repriced: Bool, incomplete: Bool = false
+        _ name: String, incomingHold: Bool, repriced: Bool, incomplete: Bool = false, code: Int? = nil,
+        split: (String, String) = ("LU", "NA")
     ) throws {
         let card = Account(name: "Карта", kind: .card, currency: .byn)
         let eur = Money(minorUnits: -1000, currency: .eur)
@@ -28,13 +44,14 @@ extension ImportPlannerTests {
         var existing = saved.holdCandidate(accountID: card.id, fingerprint: key)
         existing.note = "Сохранённая строка"
 
-        var neighbor = row(-300, "NOVA LU")
+        var neighbor = row(-300, "NOVA " + split.0)
         neighbor.previousPageDescription = "NOVA"
         neighbor.previousPageBreaks = [2]
-        var candidate = row(repriced ? -3498 : -3510, "NA", hours: incomingHold ? -12 : 12)
+        var candidate = row(repriced ? -3498 : -3510, split.1, hours: incomingHold ? -12 : 12)
         candidate.originalAmount = saved.originalAmount
+        candidate.mcc = code
         candidate.isPending = incomingHold
-        candidate.previousPageDescription = "LU NA"
+        candidate.previousPageDescription = split.0 + " " + split.1
         candidate.previousPageBreaks = [2]
         func plan(_ rows: [ParsedRow]) -> ImportPlan {
             let warnings: [ParseWarning] = incomplete ? [.init(line: 9, reason: .unreadableAmount)] : []
