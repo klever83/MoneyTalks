@@ -10,13 +10,15 @@ import Observation
 final class QuickReviewSession {
     /// В плане нет сохранённых конфликтов и подсказок. Два вопроса одного
     /// продавца различаются счётом и MCC, а при смене причины ищем те же строки.
+    /// Для канала сохраняем сами платежи. После правки суммы ID остаётся прежним,
+    /// но ответ на вопрос с исходной суммой уже нельзя применить к этому платежу.
     enum Slot: Identifiable {
         case merchant(id: String, key: String, rows: Set<FinanceTransaction.ID>)
-        case channel(id: String, key: String, rows: Set<FinanceTransaction.ID>)
+        case channel(id: String, original: QuickReview.ChannelGroup)
 
         var id: String {
             switch self {
-            case .merchant(let id, _, _), .channel(let id, _, _): id
+            case .merchant(let id, _, _), .channel(let id, _): id
             }
         }
 
@@ -26,7 +28,7 @@ final class QuickReviewSession {
                 guard let key = group.merchantKey else { return nil }
                 self = .merchant(id: question.id, key: key, rows: Set(group.transactions.map(\.id)))
             case .channel(let channel):
-                self = .channel(id: question.id, key: channel.id, rows: Set(channel.transactions.map(\.id)))
+                self = .channel(id: question.id, original: channel)
             }
         }
     }
@@ -57,13 +59,20 @@ final class QuickReviewSession {
                 }) {
                     return (position, .merchant(group))
                 }
-            case .channel(_, let key, let rows):
-                if let channel = review.channels.first(where: { $0.id == key })?.selecting(rows) {
+            case .channel(_, let original):
+                if let channel = original.unchanged(in: review.channels) {
                     return (position, .channel(channel))
                 }
             }
         }
         return nil
+    }
+
+    /// По исходному числу платежей карточка сообщает об изменениях и оставляет
+    /// доступным групповой выбор, даже если в вопросе остался один платёж.
+    func initialChannelCount(for questionID: String) -> Int? {
+        guard case .channel(_, let original) = questions.first(where: { $0.id == questionID }) else { return nil }
+        return original.transactions.count
     }
 
     var current: QuickReview.Question? { active?.question }

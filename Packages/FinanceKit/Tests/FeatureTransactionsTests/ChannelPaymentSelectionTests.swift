@@ -90,6 +90,38 @@ extension TransactionsViewModelTests {
         #expect(try await rules.rules().isEmpty)
     }
 
+    @Test("Открытый вопрос канала исключает изменённый платёж и пересчитывает сумму")
+    func channelSessionSnapshot() async throws {
+        let suite = "ChannelPayments-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let review = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
+        let card = try await cardAccount()
+        let first = imported("MOBILE BANK", account: card)
+        let second = imported("MOBILE BANK", account: card)
+        try await transactions.save([first, second])
+        let session = try #require(await review.startSession())
+        let question = try #require(session.current)
+        var edited = try await stored(second)
+        edited.amount.minorUnits = -2_000
+        try await transactions.save([edited])
+        review.receive(try await transactions.transactions(TransactionQuery()))
+        guard case .channel(let group) = session.current else {
+            Issue.record("Неизменённый платёж должен остаться в вопросе")
+            return
+        }
+        #expect(session.initialChannelCount(for: question.id) == 2)
+        #expect(group.transactions.map(\.id) == [first.id])
+        #expect(group.totals == [first.amount])
+        #expect(group.paymentList(in: .frequent).groups.isEmpty)
+        await session.answerChannel(question.id, answers: [first.id: .expense(gifts)])
+        #expect(session.current == nil)
+        let remaining = try #require(review.channels.first)
+        #expect(remaining.transactions.map(\.id) == [second.id])
+        #expect(remaining.totals == [edited.amount])
+        #expect(try await stored(second).categoryID == nil)
+    }
+
     @Test("Изменение суммы в открытой анкете отменяет весь устаревший ответ до и после уведомления",
           arguments: [false, true])
     func channelPaymentChanged(notified: Bool) async throws {

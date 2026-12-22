@@ -64,6 +64,7 @@ public enum ImportDeduplicator {
         var duplicates: [ParsedRow] = []
         var fingerprints: Set<String> = []
         fileprivate var uncertain: Set<Int> = []
+        fileprivate var fixedDescriptions: Set<Int> = []
         var deferredCount = 0
         var previousStatus: [String: (fingerprint: String, description: String, exactOnly: Bool)] = [:]
 
@@ -93,7 +94,8 @@ public enum ImportDeduplicator {
         )
         if !result.uncertain.isEmpty {
             for group in try repeatGroups(
-                containing: result.uncertain, in: rows, accountID: accountID, checkCancellation: checkCancellation
+                containing: result.uncertain, in: rows, accountID: accountID,
+                fixedDescriptions: result.fixedDescriptions, checkCancellation: checkCancellation
             ) {
                 result.uncertain.formUnion(group)
             }
@@ -121,9 +123,10 @@ public enum ImportDeduplicator {
 
     /// После восстановления соседней строки у одинаковых покупок может
     /// сдвинуться номер повтора. Откладываем всю связанную группу, учитывая
-    /// оба описания. Каждый ключ и каждую строку обходим не более одного раза.
+    /// оба описания. Если прежнее имя уже занято прямой парой, оно не
+    /// участвует в перенумерации. У такой строки проверяем только текущее имя.
     private static func repeatGroups(
-        containing seeds: Set<Int>, in rows: [ParsedRow], accountID: Account.ID,
+        containing seeds: Set<Int>, in rows: [ParsedRow], accountID: Account.ID, fixedDescriptions: Set<Int> = [],
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [[Int]] {
         guard !seeds.isEmpty else { return [] }
@@ -131,7 +134,7 @@ public enum ImportDeduplicator {
         let keys = try rows.enumerated().map { index, row in
             try checkCancellation?()
             let current = fingerprint(for: row, accountID: accountID, occurrence: 0)
-            let previous = row.previousPageDescription == nil
+            let previous = row.previousPageDescription == nil || fixedDescriptions.contains(index)
                 ? current : fingerprint(for: previousRow(row), accountID: accountID, occurrence: 0)
             groups[current, default: []].append(index)
             if previous != current { groups[previous, default: []].append(index) }
@@ -254,6 +257,7 @@ public enum ImportDeduplicator {
         )
         // Даже подтверждённое соседство не разрешает перенос по слабой паре
         // или каналу. Прямой дубль по-прежнему имеет приоритет над отсрочкой.
+        result.fixedDescriptions = exchange.fixedDescriptions
         defer { result.uncertain.formUnion(exchange.unverifiedHolds) }
         // Номер ожидающей операции мог поменяться ещё до текущей
         // выписки. Для проверки стыка нужен номер из исходной истории.
