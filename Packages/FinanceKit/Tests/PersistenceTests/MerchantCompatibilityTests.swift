@@ -202,6 +202,49 @@ extension CategoryEvidenceTests {
         #expect(try await rules.rules() == [old])
     }
 
+    @Test("Старое правило возврата не переносится, если прежний ключ остался именем другого продавца",
+          arguments: [false, true], [false, true])
+    func reverseLegacyRefundCollision(reverse: Bool, withCatalog: Bool) async throws {
+        let db = try AppDatabase.inMemory()
+        let other = Account(name: "Другой банк", kind: .card, currency: .byn, bankID: "test.b")
+        let rules = GRDBCategoryRuleRepository(database: db)
+        let transactions = GRDBTransactionRepository(database: db)
+        let salary = FinanceCategory.systemID(for: "salary")
+        let key = "покупки luna"
+        let old = CategoryRule(conditions: [.merchantKey(key)], categoryID: gifts, origin: .user)
+        var saved = refund("ПОКУПКИ LUNA: возврат", category: salary)
+        saved.accountID = reverse ? other.id : card.id
+        var target = refund("Возврат покупки LUNA")
+        target.accountID = reverse ? card.id : other.id
+        try #require(AlwaysRule.merchantKey(for: saved) == key && AlwaysRule.merchantKey(for: target) == "luna")
+        try #require(old.matches(target) && saved.mcc == nil && target.mcc == nil)
+        try await GRDBImportRepository(database: db).commitImport(accounts: [card, other], transactions: [saved], links: [])
+        try await rules.save(old)
+
+        let history = try await rules.merchantHistory(for: [key])
+        #expect(history.hasCollision(saved: key, current: "luna", side: .expense))
+        #expect(history.categories(for: key, side: .expense).isEmpty)
+        #expect(history.categories(for: key, side: .income) == [salary])
+        let engine = RuleBasedTransactionCategorizer(
+            repository: rules, categories: withCatalog ? GRDBCategoryRepository(database: db) : nil, builtIn: []
+        )
+        #expect(try await engine.categorize([target]) == [target])
+        let kinds = try await rules.categoryKinds()
+        let rows = reverse ? [target, saved] : [saved, target]
+        #expect(try await engine.categorizeHistory(rows) == rows)
+        let index = QuickReview.SuggestionIndex(rows, categoryKinds: kinds)
+        let group = try #require(UncategorizedReview.groups(rows, rules: [old], index: index).first)
+        #expect(group.conflict?.reason == .keyVersion && group.conflict?.categories == [gifts])
+        #expect(AlwaysRule.affected(by: old, in: rows, categoryKinds: kinds).isEmpty)
+
+        try await transactions.save([target])
+        #expect(try await CategoryBackfill.run(transactions: transactions, categorizer: engine) == 0)
+        // Без второго продавца переход между формами имени снова однозначен.
+        try await transactions.delete(saved.id)
+        #expect(try await engine.categorize([target]).first?.categoryEvidence?.ruleID == old.id)
+        #expect(try await rules.rules() == [old])
+    }
+
     @Test("После восстановления прежний общий ключ магазина и банка требует нового подтверждения", arguments: [
         ("OZON BANK", "OZON", false, false), ("WILDBERRIES BANK", "WILDBERRIES", true, false),
         ("REFUND LUNA BANK", "REFUND LUNA", false, false),

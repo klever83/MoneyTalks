@@ -230,7 +230,18 @@ public struct MerchantHistory: Equatable, Sendable {
         var categories = Set<FinanceCategory.ID>()
         var codes = Set<Int>()
         var confirmedCodes = Set<Int>()
+        var seenAsCurrent = false
         var replacements = Set<String>()
+
+        /// Одна форма могла встретиться и как самостоятельное имя, и как
+        /// прежнее имя другого продавца. Оба факта сохраняем независимо от категории.
+        mutating func recordKey(_ current: String, for form: String) {
+            if form == current {
+                seenAsCurrent = true
+            } else {
+                replacements.insert(current)
+            }
+        }
     }
 
     private var choices: [String: [FinanceCategory.Kind: Observations]] = [:]
@@ -279,22 +290,20 @@ public struct MerchantHistory: Equatable, Sendable {
         }
     }
 
-    /// Старый ключ может указывать на другого продавца как на стороне ручного
-    /// выбора, так и на стороне возврата. На обеих сохраняем только предупреждение
-    /// о смене ключа. Саму категорию учитываем один раз по текущему имени.
+    /// На стороне выбора и на стороне банковской пометки проверяем оба вида
+    /// совпадения ключей. Саму категорию сохраняем только на стороне выбора,
+    /// а MCC ограничивает перенос на стороне совместимости.
     private mutating func observe(
         _ item: FinanceTransaction, category id: FinanceCategory.ID, key: RuleMerchantKey,
         side: FinanceCategory.Kind, matching requested: Set<String>?
     ) {
         let restrictionSide = Self.compatibilitySide(of: item, categorySide: side)
         for form in key.lookupKeys where requested?.contains(form) != false {
-            if form != key.current {
-                choices[form, default: [:]][side, default: Observations()].replacements.insert(key.current)
-                if restrictionSide != side {
-                    choices[form, default: [:]][restrictionSide, default: Observations()].replacements.insert(key.current)
-                }
-                continue
+            choices[form, default: [:]][side, default: Observations()].recordKey(key.current, for: form)
+            if restrictionSide != side {
+                choices[form, default: [:]][restrictionSide, default: Observations()].recordKey(key.current, for: form)
             }
+            guard form == key.current else { continue }
             choices[form, default: [:]][side, default: Observations()].categories.insert(id)
             if let mcc = item.historyMCC {
                 choices[form, default: [:]][restrictionSide, default: Observations()].codes.insert(mcc)
@@ -305,11 +314,13 @@ public struct MerchantHistory: Equatable, Sendable {
         }
     }
 
-    /// Переход «refund luna» → «luna» безопасен, пока он ведёт к тому же продавцу.
+    /// Старый ключ «покупки luna» может остаться самостоятельным именем
+    /// или перейти в «luna». При разных продавцах требуется новый ответ,
+    /// даже если на проверяемой стороне нет категории или MCC.
     package func hasCollision(saved: String, current: String, side: FinanceCategory.Kind) -> Bool {
         for form in [saved, current] {
             guard let observed = choices[form]?[side] else { continue }
-            if form != current && !observed.categories.isEmpty { return true }
+            if form != current && observed.seenAsCurrent { return true }
             if observed.replacements.contains(where: { $0 != current }) { return true }
         }
         return false
