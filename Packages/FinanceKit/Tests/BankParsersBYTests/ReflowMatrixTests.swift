@@ -306,3 +306,304 @@ extension StatementWrapTests {
         #expect(balance(after: plan, history: first.newTransactions) == 11_232)
     }
 }
+
+/// Сравнение с сохранённой партией и повторная загрузка после записи результата.
+extension StatementWrapTests {
+    /// Для сверки стыков нужна история вместе с архивными холдами и удалёнными вручную строками.
+    /// Остаток и начало истории по-прежнему определяют только действующие операции.
+    private func storedReplay(
+        _ file: ParsedStatement, in db: AppDatabase, bank: BankInfo = BankParsersBY.bnb
+    ) async throws -> (plan: ImportPlan, history: [FinanceTransaction]) {
+        var accounts = GRDBAccountRepository(database: db).observeAccounts().makeAsyncIterator()
+        let account = try #require(try await accounts.next()?.first)
+        let transactions = GRDBTransactionRepository(database: db)
+        var query = TransactionQuery(accountID: account.id)
+        query.includeSupersededHolds = file.needsHoldHistory
+        query.includeDeletedForPageComparison = file.rows.contains { $0.pageDetail != nil }
+        let history = try await transactions.transactions(query)
+        let plan = ImportPlanner.plan(
+            statement: file, bank: bank, account: account, isNewAccount: false,
+            existingFingerprints: try await transactions.fingerprints(accountID: account.id),
+            existingAccounts: [account], earliestTransactionDate: try await transactions.earliestBookedAt(accountID: account.id),
+            recentTransactions: [], accountTransactions: history, walletName: "Наличные"
+        )
+        return (plan, history)
+    }
+
+    /// Прямые совпадения обязательны. Для спорного остатка группы проверяем число отложенных строк.
+    private func checkOldRows(_ plan: ImportPlan, total: Int, direct: Int) {
+        #expect((direct...total).contains(plan.duplicates))
+        let count = total - plan.duplicates
+        if count > 0 {
+            #expect(plan.statement.warnings.contains {
+                !$0.isInformational && ($0.reason == .deferredTransactions(count: count)
+                    || $0.reason == .deferredHolds(count: count))
+            })
+        }
+    }
+
+    @Test("Второй экземпляр старой пары остаётся учтённым, когда первый занят прямым совпадением",
+          arguments: [false, true])
+    func previousLayoutSecondOccurrence(reverse: Bool) throws {
+        let bank = BankParsersBY.alfabank
+        var old = try parse(fixture(.alfabank, .comma), bank: .alfabank)
+        let date = try #require(old.rows.first?.bookedAt)
+        let pair = [purchase("CAFE", -500, at: date), purchase("CENTRAL MARKET", -700, at: date)]
+        old.rows = pair + pair
+        old.openingBalance = Money(minorUnits: 10_000, currency: .byn)
+        old.closingBalance = Money(minorUnits: 7_600, currency: .byn)
+        let first = try firstImport(old, bank: bank)
+        let saved = first.newTransactions
+        let secondKeys = pair.map { ImportDeduplicator.fingerprint(for: $0, accountID: first.account.id, occurrence: 1) }
+        try #require(saved.suffix(2).compactMap(\.fingerprint) == secondKeys)
+        try #require(Set(saved.compactMap(\.fingerprint)).count == 4)
+
+        var current = old
+        current.rows = [purchase("CAFE CENTRAL", -500, at: date), purchase("MARKET", -700, at: date)] + pair
+        if reverse { current.rows.reverse() }
+        let plan = replay(current, on: first.account, history: saved, bank: bank)
+        #expect(plan.newTransactions.map(\.merchantRaw) == [])
+        checkOldRows(plan, total: 4, direct: 2)
+        #expect(balance(after: plan, history: saved) == 7_600)
+    }
+
+    @Test("Три покупки с разными MCC сохраняют названия и кратность при повторной загрузке",
+          arguments: [false, true])
+    func previousLayoutTripleMCC(reverse: Bool) async throws {
+        var old = try parse(fixture(.bnb, .comma), bank: .bnb)
+        let date = try #require(old.rows.first?.bookedAt)
+        old.rows = [purchase("CAFE", -500, at: date, mcc: 5411), purchase("CENTRAL MARKET", -700, at: date, mcc: 5411)]
+        old.closingBalance = Money(minorUnits: 8_800, currency: .byn)
+        let db = try AppDatabase.inMemory()
+        try await saveImport(firstImport(old), in: db)
+        var current = old
+        current.rows = [
+            purchase("CAFE CENTRAL", -500, at: date, mcc: 5411), purchase("MARKET", -700, at: date, mcc: 5411),
+            purchase("CAFE", -500, at: date, mcc: 5912), purchase("CENTRAL MARKET", -700, at: date, mcc: 5912),
+        ] + old.rows + old.rows
+        if reverse { current.rows.reverse() }
+        current.closingBalance = Money(minorUnits: 5_200, currency: .byn)
+
+        let (plan, history) = try await storedReplay(current, in: db)
+        #expect(plan.duplicates == 2 && plan.newTransactions.count == 6)
+        #expect(plan.statement.warnings.isEmpty)
+        #expect(balance(after: plan, history: history) == 5_200)
+        if plan.hasChanges { try await saveImport(plan, in: db) }
+
+        let (again, saved) = try await storedReplay(current, in: db)
+        let added = saved.filter { $0.importBatchID == plan.batchID && $0.deletedAt == nil }
+        #expect(added.count == 6)
+        #expect(added.filter { $0.mcc == 5411 }.map(\.merchantRaw).sorted() == [
+            "CAFE", "CAFE CENTRAL", "CENTRAL MARKET", "MARKET",
+        ])
+        #expect(added.filter { $0.mcc == 5912 }.map(\.merchantRaw).sorted() == ["CAFE", "CENTRAL MARKET"])
+        #expect(again.newTransactions.map(\.merchantRaw) == [])
+        #expect(again.duplicates == 8 && !again.hasChanges)
+        #expect(balance(after: again, history: saved) == 5_200)
+    }
+
+    /// Сначала сохраняем настоящее проведение и проверяем связь архивного холда с новой партией.
+    private func postSouth(
+        _ old: ParsedStatement, with file: ParsedStatement
+    ) async throws -> (db: AppDatabase, posting: FinanceTransaction) {
+        let db = try AppDatabase.inMemory()
+        let first = try firstImport(old)
+        let hold = try #require(first.newTransactions.first { $0.isPending })
+        try await saveImport(first, in: db)
+        let (plan, _) = try await storedReplay(file, in: db)
+        try #require(plan.replacedHolds.map(\.id) == [hold.id])
+        try #require(plan.duplicates == 2 && plan.newTransactions.count == 1)
+        try await saveImport(plan, in: db)
+
+        let (control, saved) = try await storedReplay(file, in: db)
+        let posted = try #require(saved.first { $0.importBatchID == plan.batchID })
+        try #require(!posted.isPending && posted.deletedAt == nil && posted.merchantRaw == file.rows[2].description)
+        try #require(posted.amount == file.rows[2].amount && posted.originalAmount == file.rows[2].originalAmount)
+        try #require(saved.contains { $0.id == hold.id && $0.deletedAt != nil && $0.supersededByBatchID == plan.batchID })
+        #expect(control.duplicates == 3 && !control.hasChanges)
+        return (db, posted)
+    }
+
+    private func foreignSouth() throws -> (old: ParsedStatement, current: ParsedStatement) {
+        var old = try oldBNBLayout()
+        var current = try parse(fixture(.bnb, .comma), bank: .bnb)
+        old.rows[2].isPending = true
+        old.rows[2].amount = Money(minorUnits: -3_510, currency: .byn)
+        old.rows[2].originalAmount = Money(minorUnits: -1_000, currency: .eur)
+        old.closingBalance = Money(minorUnits: 7_723, currency: .byn)
+        current.rows[2].amount = Money(minorUnits: -3_498, currency: .byn)
+        current.rows[2].originalAmount = old.rows[2].originalAmount
+        current.closingBalance = Money(minorUnits: 7_735, currency: .byn)
+        return (old, current)
+    }
+
+    @Test("После проведения валютного холда пропуск суммы в евро не возвращает соседнее зачисление")
+    func previousLayoutPostedWithoutOriginal() async throws {
+        let (old, posted) = try foreignSouth()
+        let (db, payment) = try await postSouth(old, with: posted)
+        var current = posted
+        current.rows[2].originalAmount = nil
+        let (plan, history) = try await storedReplay(current, in: db)
+        try #require(history.contains { $0.id == payment.id && $0.deletedAt == nil })
+        #expect(plan.newTransactions.map(\.merchantRaw) == [] && !plan.hasChanges)
+        checkOldRows(plan, total: 3, direct: 2)
+        #expect(balance(after: plan, history: history) == 7_735)
+    }
+
+    @Test("Ручное удаление проведения сохраняет защиту от повторного зачисления на старом стыке")
+    func previousLayoutDeletedPosting() async throws {
+        var old = try oldBNBLayout()
+        old.rows[2].isPending = true
+        let current = try parse(fixture(.bnb, .comma), bank: .bnb)
+        let (db, payment) = try await postSouth(old, with: current)
+        let transactions = GRDBTransactionRepository(database: db)
+        try await transactions.delete(payment.id)
+        let (plan, history) = try await storedReplay(current, in: db)
+        try #require(history.contains { $0.id == payment.id && $0.deletedAt != nil && $0.supersededByBatchID == nil })
+        let key = try #require(payment.fingerprint)
+        try #require(try await transactions.fingerprints(accountID: payment.accountID).contains(key))
+        #expect(plan.newTransactions.map(\.merchantRaw) == [] && !plan.hasChanges)
+        checkOldRows(plan, total: 3, direct: 2)
+        #expect(balance(after: plan, history: history) == 11_233)
+    }
+
+    @Test("Долларовый холд остаётся на месте при проведении еврового с таким же временем и суммой в BYN")
+    func previousLayoutDifferentHoldCurrencies() async throws {
+        var (old, current) = try foreignSouth()
+        var dollar = current.rows[2]
+        dollar.amount = old.rows[2].amount
+        dollar.originalAmount = Money(minorUnits: -1_100, currency: .usd)
+        dollar.isPending = true
+        old.rows.append(dollar)
+        old.closingBalance = Money(minorUnits: 4_213, currency: .byn)
+        current.rows[2].bookedAt.addTimeInterval(60)
+        current.rows.append(dollar)
+        current.closingBalance = Money(minorUnits: 4_225, currency: .byn)
+        let db = try AppDatabase.inMemory()
+        try await saveImport(firstImport(old), in: db)
+        let (plan, history) = try await storedReplay(current, in: db)
+        let usd = try #require(history.first { $0.originalAmount == dollar.originalAmount && $0.isPending })
+        let eur = try #require(history.first { $0.originalAmount == old.rows[2].originalAmount && $0.isPending })
+        let deferred = plan.newTransactions.isEmpty
+        let expectedBalance: Int64 = deferred ? 4_213 : 4_225
+        #expect(balance(after: plan, history: history) == expectedBalance)
+        if deferred {
+            #expect(plan.duplicates < 4)
+            checkOldRows(plan, total: 4, direct: 2)
+            #expect(plan.supersededHolds.isEmpty)
+        } else {
+            #expect(plan.duplicates == 3)
+            #expect(plan.replacedHolds.map(\.id) == [eur.id] && plan.cancelledHolds.isEmpty)
+            #expect(plan.newTransactions.map(\.amount) == [current.rows[2].amount])
+            #expect(plan.newTransactions.map(\.originalAmount) == [eur.originalAmount])
+            #expect(plan.newTransactions.map(\.bookedAt) == [current.rows[2].bookedAt])
+            try await saveImport(plan, in: db)
+        }
+
+        let (again, saved) = try await storedReplay(current, in: db)
+        let active = saved.filter { $0.isPending && $0.deletedAt == nil }
+        let expectedHolds: Set<FinanceTransaction.ID> = deferred ? [usd.id, eur.id] : [usd.id]
+        #expect(Set(active.map(\.id)) == expectedHolds)
+        #expect(again.newTransactions.map(\.merchantRaw) == [])
+        #expect(again.supersededHolds.isEmpty)
+        checkOldRows(again, total: 4, direct: deferred ? 2 : 3)
+        #expect(balance(after: again, history: saved) == expectedBalance)
+    }
+
+    @Test("Вставка между двумя старыми переносами сохраняет только новую покупку LUNA",
+          arguments: [false, true], [1, 2])
+    func previousLayoutBreaksWithPurchase(reverse: Bool, position: Int) async throws {
+        var current = try parse(fixture(.bnb, .comma), bank: .bnb)
+        var old = current
+        old.rows[0].description = "NORTH"
+        old.rows[1].description = "PART-NORTH EAST"
+        old.rows[2].description = "PART-EAST SOUTH PART-SOUTH"
+        let db = try AppDatabase.inMemory()
+        try await saveImport(firstImport(old), in: db)
+        let luna = purchase("LUNA", -100, at: current.rows[2].bookedAt.addingTimeInterval(-30))
+        current.rows.insert(luna, at: position)
+        current.closingBalance = Money(minorUnits: 11_132, currency: .byn)
+        if reverse { current.rows.reverse() }
+
+        let (plan, history) = try await storedReplay(current, in: db)
+        #expect(plan.newTransactions.map(\.merchantRaw) == ["LUNA"])
+        checkOldRows(plan, total: 3, direct: 0)
+        #expect(balance(after: plan, history: history) == 11_132)
+        if plan.hasChanges { try await saveImport(plan, in: db) }
+
+        let (again, saved) = try await storedReplay(current, in: db)
+        let purchases = saved.filter { $0.merchantRaw == "LUNA" && $0.deletedAt == nil }
+        #expect(purchases.map(\.amount) == [luna.amount])
+        #expect(purchases.map(\.bookedAt) == [luna.bookedAt])
+        #expect(purchases.first?.importBatchID == plan.batchID)
+        #expect(again.newTransactions.map(\.merchantRaw) == [])
+        checkOldRows(again, total: 4, direct: 1)
+        #expect(balance(after: again, history: saved) == 11_132)
+    }
+
+    @MainActor
+    @Test("Беларусбанк разрешает исправить остаток при полном повторе, в том числе после удаления строки другой партии",
+          arguments: [false, true])
+    func previousLayoutOpeningAfterDeletion(withDeletion: Bool) async throws {
+        let pdf = fixture(.belarusbank, .comma)
+        let file = try parse(pdf, bank: .belarusbank)
+        let bank = BankParsersBY.belarusbank
+        var old = file
+        old.openingBalance = nil
+        old.closingBalance = nil
+        let first = try firstImport(old, bank: bank)
+        let db = try AppDatabase.inMemory()
+        try await saveImport(first, in: db)
+
+        let transactions = GRDBTransactionRepository(database: db)
+        let accounts = GRDBAccountRepository(database: db)
+        let model = ImportModel(
+            registry: ParserRegistry(parsers: [BelarusbankParser()]), accounts: accounts, transactions: transactions,
+            imports: GRDBImportRepository(database: db), categories: GRDBCategoryRepository(database: db),
+            categorizer: RuleBasedTransactionCategorizer(repository: GRDBCategoryRuleRepository(database: db))
+        )
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).pdf")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try pdf.data().write(to: url)
+        func preview() async throws -> ImportPlan {
+            await model.open(url)
+            await model.setTarget(.existing(first.account.id))
+            let plan = try #require(model.plan)
+            try #require(plan.account.id == first.account.id && plan.duplicates == 3 && plan.newTransactions.isEmpty)
+            return plan
+        }
+
+        if withDeletion {
+            // Пока лишняя строка активна, исправление запрещено.
+            let before = try await preview()
+            try #require(before.onlyOpeningBalance && before.proposedOpeningBalance == file.openingBalance)
+            var other = old
+            other.rows = [purchase("LUNA", -100, at: file.rows[1].bookedAt.addingTimeInterval(60))]
+            let (extra, _) = try await storedReplay(other, in: db, bank: bank)
+            try #require(extra.batchID != first.batchID && extra.newTransactions.count == 1)
+            try await saveImport(extra, in: db)
+            let active = try await preview()
+            #expect(!active.onlyOpeningBalance && active.proposedOpeningBalance == nil)
+
+            try await transactions.delete(extra.newTransactions[0].id)
+        }
+        let query = TransactionQuery(accountID: first.account.id)
+        let live = try await transactions.transactions(query)
+        try #require(Set(live.map(\.id)) == Set(first.newTransactions.map(\.id)))
+        let plan = try await preview()
+        #expect(!model.canConfirm && !plan.hasChanges)
+        #expect(balance(after: plan, history: live) == 1_232)
+        #expect(plan.proposedOpeningBalance?.minorUnits == 10_000 && plan.onlyOpeningBalance)
+        model.setOpeningBalanceFromStatement(true)
+        let selected = try #require(model.plan)
+        #expect(balance(after: selected, history: live) == 11_232)
+        try #require(model.canConfirm && selected.transactionsToSave.isEmpty)
+        await model.confirm()
+        #expect(model.phase == .done(imported: 0))
+        var balances = accounts.observeBalances().makeAsyncIterator()
+        #expect(try await balances.next()?[first.account.id]?.minorUnits == 11_232)
+        #expect(try await transactions.transactions(query) == live)
+        let again = try await preview()
+        #expect(!again.hasChanges && !again.onlyOpeningBalance)
+    }
+}

@@ -219,8 +219,20 @@ public enum ImportDeduplicator {
                     return (row.mcc == nil || code == nil || row.mcc == code) && row.amount == item.amount &&
                         (row.originalAmount == nil || item.originalAmount == nil || row.originalAmount == item.originalAmount)
                 }
-                if matches.count > 1 { matches = matches.filter { rows[$0].mcc == code } }
-                guard matches.count == 1, let winner = matches.first else { continue }
+                // Две одинаковые подходящие покупки не дают права отдать номер
+                // третьей с иным MCC. Из равнозначных выбираем первую прямую
+                // строку, оставляя следующие номера восстановленным описаниям.
+                if matches.count > 1 {
+                    let exact = matches.filter { rows[$0].mcc == code }
+                    if !exact.isEmpty { matches = exact }
+                    let original = matches.filter { rows[$0].originalAmount == item.originalAmount }
+                    if !original.isEmpty { matches = original }
+                    let direct = matches.filter { rows[$0].previousPageDescription == nil }
+                    if !direct.isEmpty { matches = direct }
+                }
+                guard let winner = matches.min(), matches.allSatisfy({
+                    rows[$0].mcc == rows[winner].mcc && rows[$0].originalAmount == rows[winner].originalAmount
+                }) else { continue }
                 result[winner] = keys[slot]
                 remaining.remove(winner)
                 available.remove(slot)

@@ -488,8 +488,11 @@ public enum ImportPlanner {
         for transaction in transactions where transaction.accountID == account.id {
             try checkCancellation?()
             if !bank.usesPostingDatesForBalance, !period.contains(transaction.bookedAt) { continue }
-            if transaction.deletedAt != nil, transaction.isPending, transaction.supersededByBatchID != nil { continue }
-            guard transaction.deletedAt == nil, !transaction.isPending, transaction.source == .imported,
+            // Для сверки переноса в выборку входят и удалённые записи других
+            // партий. Остаток сверяем только с действующей историей счёта.
+            // Отсутствие нужной строки выявят количество и проверка ключей ниже.
+            if transaction.deletedAt != nil { continue }
+            guard !transaction.isPending, transaction.source == .imported,
                   let fingerprint = transaction.fingerprint, saved.updateValue(transaction, forKey: fingerprint) == nil
             else { return nil }
         }
