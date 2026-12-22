@@ -151,6 +151,86 @@
         }
       }
     },
+    "Сначала частые суммы": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Most frequent amounts first"
+          }
+        }
+      }
+    },
+    "На каждом счёте все суммы разные.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No amounts repeat on the same account."
+          }
+        }
+      }
+    },
+    "У платежей на одну сумму могут быть разные получатели. Проверь счёт и даты перед выбором.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Payments of the same amount can go to different recipients. Check the account and dates before selecting."
+          }
+        }
+      }
+    },
+    "Часть платежей изменилась. Открой разбор заново, чтобы увидеть обновлённый список.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some payments have changed. Reopen the review to see the updated list."
+          }
+        }
+      }
+    },
+    "Остальные платежи": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Other payments"
+          }
+        }
+      }
+    },
+    "Платежей по %@ · %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Payments of %@ each · %lld"
+          }
+        }
+      }
+    },
+    "Снять отметки в группе": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deselect group"
+          }
+        }
+      }
+    },
+    "Отметить группу": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select group"
+          }
+        }
+      }
+    },
     "Сначала крупные": {
       "localizations": {
         "en": {
@@ -1268,6 +1348,26 @@
           "stringUnit": {
             "state": "translated",
             "value": "Categories in the preview have changed. Review the transactions and confirm the import again."
+          }
+        }
+      }
+    },
+    "Эту пару нельзя восстановить. Проверьте отметки повторов и категории.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This transfer pair can’t be restored. Check the duplicate selections and categories."
+          }
+        }
+      }
+    },
+    "Выбор категории изменил пары переводов. Проверьте их и повторите импорт.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your category choice changed the transfer matches. Review them and try importing again."
           }
         }
       }

@@ -51,6 +51,53 @@ extension ImportPlannerTests {
         }
     }
 
+    @Test("Спор двух проведений защищает свой холд, а пропуски в истории защищают и независимые",
+          arguments: [false, true], [false, true])
+    func expiryWithDispute(incomplete: Bool, pageDeferred: Bool) {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let period = DateInterval(start: start, duration: 40 * 86_400)
+        func hold(_ name: String) -> FinanceTransaction {
+            var pending = row(-3510, name)
+            pending.isPending = true
+            let key = ImportDeduplicator.fingerprint(for: pending, accountID: card.id, occurrence: 0)
+            return pending.holdCandidate(accountID: card.id, fingerprint: key)
+        }
+        let independent = hold("NOVA")
+        var saved = [hold("LUNA"), independent]
+        var rows = [row(-3510, "LUNA", hours: 12), row(-3510, "LUNA", hours: 24)]
+        if pageDeferred {
+            saved.append(hold("ORI ON"))
+            var neighbor = row(-300, "VEGA ORI")
+            neighbor.previousPageDescription = "VEGA"
+            neighbor.previousPageBreaks = [2]
+            var candidate = row(-3510, "ON", hours: 12)
+            candidate.previousPageDescription = "ORI ON"
+            candidate.previousPageBreaks = [2]
+            rows += [neighbor, candidate]
+        }
+        let notices: [ParseWarning] = incomplete ? [.init(line: 9, reason: .unreadableAmount)] : []
+        let input = ParsedStatement(accountHint: AccountHint(currency: .byn), period: period,
+                                    rows: rows, warnings: notices)
+        let plan = ImportPlanner.plan(
+            statement: input, bank: bank, account: card, isNewAccount: false,
+            existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: [card],
+            earliestTransactionDate: start, recentTransactions: saved, accountTransactions: saved, walletName: "Наличные"
+        )
+        let expected = incomplete || pageDeferred ? [] : [independent.id]
+        #expect(plan.cancelledHolds.map(\.id) == expected)
+        #expect(plan.replacedHolds.isEmpty)
+        let names = pageDeferred ? ["VEGA ORI"] : []
+        #expect(plan.newTransactions.map(\.merchantRaw) == names)
+        let reason = plan.statement.warnings.last?.reason
+        if pageDeferred {
+            #expect(reason == .deferredTransactions(count: 3))
+        } else if incomplete {
+            #expect(reason == .deferredHolds(count: 2))
+        } else {
+            #expect(reason == .ambiguousHolds(count: 2))
+        }
+    }
+
     @Test("Предупреждение объясняет риск двойного списания без совета повторить ту же выписку")
     func holdWarning() {
         let reasons: [ParseWarning.Reason] = [.ambiguousHolds(count: 2), .deferredTransactions(count: 2)]

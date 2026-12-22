@@ -70,26 +70,34 @@ struct PageExchange {
                 // в валюте счёта отличает MCC. Номер вместо имени и совпавшая
                 // сумма в исходной валюте не позволяют снять риск дубля.
                 if previousOnly, row.originalAmount == nil || saved.originalAmount == nil,
-                   !MerchantNormalizer.key(saved.merchantRaw).isEmpty { return }
+                   RuleMerchantDescription(saved).hasHoldName { return }
                 differentCodes[index, default: []].insert(key)
             } else {
                 byRow[index, default: []].insert(key)
             }
         }
 
-        /// Если есть отдельная совместимая пара с тем же известным MCC,
-        /// другой код относится к соседней покупке. Пропущенный MCC такой
-        /// уверенности не даёт. Остальные причины для сверки сохраняются.
-        func unresolved(among options: [Int: [Option]]) -> [Int: Set<String>] {
-            guard !differentCodes.isEmpty else { return byRow }
-            var result = byRow
-            let agreed = options.mapValues { $0.filter(\.sameCode).map(\.key) }
-            let keys = Set(agreed.values.joined())
-            for (index, conflicts) in differentCodes where agreed[index, default: []].isEmpty {
-                let pending = conflicts.subtracting(keys)
-                if !pending.isEmpty { result[index, default: []].formUnion(pending) }
+        /// Совпадение MCC снимает только спор о коде и только у выбранной
+        /// пары. Список возможных пар ещё не говорит, кому достанется холд.
+        func permits(_ option: Option, at index: Int, disputed: Set<String>, conflicting: Set<String>) -> Bool {
+            if option.exact && !option.legacy { return true }
+            guard byRow[index] == nil, !disputed.contains(option.key) else { return false }
+            return option.sameCode || (differentCodes[index] == nil && !conflicting.contains(option.key))
+        }
+
+        var disputed: Set<String> { Set(byRow.values.joined()) }
+        var conflicting: Set<String> { Set(differentCodes.values.joined()) }
+        var unresolved: [Int: Set<String>] { byRow.merging(differentCodes) { $0.union($1) } }
+
+        mutating func remove(rows: Set<Int>, keys: Set<String>) {
+            func remaining(_ edges: [Int: Set<String>]) -> [Int: Set<String>] {
+                edges.filter { !rows.contains($0.key) }.compactMapValues { values in
+                    let rest = values.subtracting(keys)
+                    return rest.isEmpty ? nil : rest
+                }
             }
-            return result
+            byRow = remaining(byRow)
+            differentCodes = remaining(differentCodes)
         }
     }
 
@@ -112,6 +120,29 @@ struct PageExchange {
             }
             saved = active
         }
+
+        /// Отпечаток проведения не включает MCC и сумму в валюте покупки.
+        /// Если банк указал их в обеих выписках, проверяем и эти реквизиты.
+        func posted(_ row: ParsedRow, at key: String) -> FinanceTransaction? {
+            guard !row.isPending, let item = saved[key], !item.isPending,
+                  row.mcc == nil || item.mcc == nil || row.mcc == item.mcc,
+                  row.originalAmount == nil || item.originalAmount == nil || row.originalAmount == item.originalAmount
+            else { return nil }
+            return item
+        }
+
+        /// При частичном проведении сосед уже может быть записан. Простой
+        /// дубль не доказывает, что в исходной серии было два холда. Ищем
+        /// единственный подходящий холд из партии, которая его заменила.
+        func previousHold(for key: String) -> FinanceTransaction? {
+            guard let item = saved[key], !item.isPending,
+                  let batch = item.importBatchID, let prior = archived[batch] else { return nil }
+            let matches = prior.filter {
+                $0.bookedAt == item.bookedAt && $0.amount == item.amount
+                    && HoldMatcher.matches(hold: $0, posted: item)
+            }
+            return matches.count == 1 ? matches.first : nil
+        }
     }
 
     /// На стыке сверяем канал в обеих версиях PDF и в самой истории.
@@ -123,13 +154,16 @@ struct PageExchange {
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> Self {
         var result = Self()
+        let keys = Set(current)
+        let shown = Set(previous).union(keys)
         let saved = history.saved
         result.repeatKeys = try repeatedHolds(
             rows: rows, previousRows: previousRows, previous: previous, current: current,
-            saved: saved, existing: existing, accountID: accountID, checkCancellation: checkCancellation
+            shown: shown, history: history, existing: existing, accountID: accountID,
+            checkCancellation: checkCancellation
         )
         for (index, group) in result.repeatKeys where !rows[index].isPending {
-            if let key = group[index] {
+            if let key = group[index], key != current[index] {
                 result.previous[index] = key
             } else {
                 // Уже проведённая покупка не может занять оставшийся холд,
@@ -141,8 +175,6 @@ struct PageExchange {
         // загрузке старого отпечатка на эту дату нет. Сохранившийся в базе
         // холд подтверждает стык только вместе с проведением из той же партии.
         let archived = history.archived
-        let keys = Set(current)
-        let shown = Set(previous).union(keys)
         let recorded = Dictionary(grouping: saved.values.filter {
             $0.originalAmount != nil && $0.fingerprint.map(keys.contains) == true
         }, by: \.amount)
@@ -169,10 +201,8 @@ struct PageExchange {
             let key = previous[index]
             let opposite = alternate(index)
             let row = rows[index]
-            if !row.isPending, var posted = saved[current[index]], !posted.isPending,
-               let batch = posted.importBatchID, let prior = archived[batch],
-               row.mcc == nil || posted.mcc == nil || row.mcc == posted.mcc,
-               row.originalAmount == nil || posted.originalAmount == nil || row.originalAmount == posted.originalAmount {
+            if var posted = history.posted(row, at: current[index]),
+               let batch = posted.importBatchID, let prior = archived[batch] {
                 posted.merchantRaw = previousRows[index].description
                 posted.bookedAt = previousRows[index].bookedAt
                 posted.fingerprint = key
@@ -267,13 +297,12 @@ struct PageExchange {
                 let legacy = !direct.canReplace
                 if legacy {
                     let prior = atBreak || onlyReview ? relation(old) : direct
-                    let sameOriginal = row.originalAmount != nil && item.originalAmount != nil
-                    // Без исходной суммы при смене времени старое имя только
-                    // предупреждает о дубле, даже если само имя совпало дословно.
-                    guard atBreak, prior.canReplace, sameOriginal || item.bookedAt == old.bookedAt else {
-                        // Если у прежнего описания уже есть свой номер повтора,
-                        // сосед с другой датой не относится к этой строке.
-                        let unclaimed = prior.canReplace && saved[alternate(index)] == nil
+                    guard atBreak, prior.canReplace, canRestore(previousRows[index], from: item) else {
+                        // Прежний номер может уже принадлежать проведению
+                        // из старого PDF. Соседа с тем же именем и другой датой
+                        // тогда сверит HoldMatcher по его собственному описанию.
+                        let alreadyPosted = onlyReview && history.posted(row, at: previous[index]) != nil
+                        let unclaimed = prior.canReplace && saved[alternate(index)] == nil && !alreadyPosted
                         if unclaimed || prior == .review || direct == .review {
                             doubts.record(
                                 key, at: index, row: row, saved: item,
@@ -283,7 +312,10 @@ struct PageExchange {
                         continue
                     }
                 }
-                guard !onlyReview else { continue }
+                // Без валютной суммы не восстанавливаем пару по сдвигу
+                // времени. Прямой отпечаток с совместимыми реквизитами
+                // участвует в общем распределении и снимает спор этой строки.
+                guard !onlyReview || direct == .exact else { continue }
                 let candidate = legacy ? old : fresh
                 options[index, default: []].append(Option(
                     key: key, legacy: legacy, exact: key == candidate.fingerprint,
@@ -292,8 +324,8 @@ struct PageExchange {
             }
         }
         result.candidates = options.mapValues { $0.map(\.key) }
-        let doubtful = doubts.unresolved(among: options)
-        result.assigned = try assign(&options, doubtful: doubtful, checkCancellation: checkCancellation)
+        result.assigned = try assign(&options, doubts: &doubts, checkCancellation: checkCancellation)
+        let doubtful = doubts.unresolved
         // Только спор о строке на стыке относится к восстановлению описания.
         // Сходство вне стыка по той же сумме проверит сам HoldMatcher.
         var unresolved = Set(boundaries.flatMap { options[$0]?.map(\.key) ?? [] })
@@ -309,6 +341,9 @@ struct PageExchange {
         }
         for (index, keys) in doubtful where result.assigned[index] == nil && !keys.isDisjoint(with: unresolved) {
             result.unverifiedHolds.insert(index)
+        }
+        for index in reviewOnly where result.assigned[index] != nil {
+            result.current.insert(index)
         }
         for index in boundaries {
             if let choice = result.assigned[index] {
@@ -328,12 +363,19 @@ struct PageExchange {
         return result
     }
 
+    /// Достаточно ли одной совместимой пары для восстановления старого
+    /// описания. При сдвиге времени без общей исходной суммы нужны
+    /// независимые признаки перенумерации в группе повторов.
+    private static func canRestore(_ row: ParsedRow, from item: FinanceTransaction) -> Bool {
+        row.bookedAt == item.bookedAt || (row.originalAmount != nil && row.originalAmount == item.originalAmount)
+    }
+
     /// После частичного проведения банк нумерует оставшиеся холды с нуля.
     /// Сопоставляем их одновременно с проведениями по доступным MCC
     /// и исходным суммам. Если нет единственного распределения, оставляем обычную сверку.
     private static func repeatedHolds(
         rows: [ParsedRow], previousRows: [ParsedRow], previous: [String], current: [String],
-        saved: [String: FinanceTransaction], existing: Set<String>, accountID: Account.ID,
+        shown: Set<String>, history: History, existing: Set<String>, accountID: Account.ID,
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [Int: [Int: String]] {
         // Банк может сдвинуть время проведения. Проверяем его в окне
@@ -369,6 +411,7 @@ struct PageExchange {
             if component.count > 1 { repeated.append(component) }
         }
         guard !repeated.isEmpty else { return [:] }
+        let saved = history.saved
         let holds = Dictionary(grouping: saved.values.filter { $0.isPending }) { merchant($0.merchantRaw) }
         let currentKeys = Set(current)
         var result: [Int: [Int: String]] = [:]
@@ -382,24 +425,48 @@ struct PageExchange {
                 return saved[current[index]] == nil
             }
             guard !remaining.isEmpty, indices.allSatisfy({ index in
-                guard !rows[index].isPending, let posted = saved[current[index]] else { return true }
-                let row = rows[index]
-                return !posted.isPending && (row.mcc == nil || posted.mcc == nil || row.mcc == posted.mcc)
-                    && (row.originalAmount == nil || posted.originalAmount == nil || row.originalAmount == posted.originalAmount)
+                rows[index].isPending || saved[current[index]] == nil
+                    || history.posted(rows[index], at: current[index]) != nil
             }) else { continue }
             var options: [Int: [Option]] = [:]
             var doubts = Doubts()
             for index in remaining {
                 try checkCancellation?()
                 let row = previousRows[index]
-                // Для группы повторов нет исходного отпечатка. Старое имя
-                // проверит matches, а текущее могло открыть канал после разрыва.
+                // У изменённого описания может быть своя пара или спорный
+                // кандидат. Учитываем их до восстановления номеров, как и для
+                // одиночной строки на стыке. У соседа без переноса мог измениться
+                // только номер повтора, его сверяем по всей прежней группе.
+                let currentName = merchant(rows[index].description)
+                let oldName = merchant(row.description)
+                if !row.isPending, rows[index].previousPageDescription != nil {
+                    let fresh = rows[index].holdCandidate(accountID: accountID, fingerprint: current[index])
+                    for item in holds[currentName] ?? [] {
+                        try checkCancellation?()
+                        guard let key = item.fingerprint, existing.contains(key), !shown.contains(key),
+                              currentName != oldName || key == "p" + current[index] else { continue }
+                        let relation = HoldMatcher.relation(hold: item, posted: fresh)
+                        switch relation {
+                        case .independent: continue
+                        case .review:
+                            doubts.record(key, at: index, row: row, saved: item)
+                        case .compatible, .exact:
+                            options[index, default: []].append(Option(
+                                key: key, legacy: false, exact: relation == .exact,
+                                sameTime: item.bookedAt == fresh.bookedAt,
+                                sameCode: row.mcc != nil && row.mcc == item.mcc
+                            ))
+                        }
+                    }
+                }
+                // Для старого описания нет подтверждённого отпечатка.
                 if rows[index].description != row.description,
                    HoldMatcher.isChannel(rows[index].holdCandidate(accountID: accountID)) { continue }
                 let posted = row.holdCandidate(accountID: accountID)
-                for item in holds[merchant(row.description)] ?? [] {
+                for item in holds[oldName] ?? [] {
                     try checkCancellation?()
                     guard let key = item.fingerprint, key.hasPrefix("ph:"), existing.contains(key),
+                          currentName != oldName || options[index]?.first?.key != key,
                           !row.isPending || (row.amount == item.amount && row.bookedAt == item.bookedAt)
                     else { continue }
                     // Номер повтора нельзя восстановить по единственной удобной
@@ -420,9 +487,39 @@ struct PageExchange {
             // холдов не должна мешать сверке прежних покупок.
             let count = options.count
             guard count > 0, Set(options.values.flatMap { $0.map(\.key) }).count == count else { continue }
-            let doubtful = doubts.unresolved(among: options)
-            let pairs = try assign(&options, doubtful: doubtful, checkCancellation: checkCancellation)
-            guard pairs.count == count else { continue }
+            let pairs = try assign(&options, doubts: &doubts, checkCancellation: checkCancellation)
+            // Неточное совпадение с нынешним именем проверит обычная
+            // сверка. Не превращаем его в точный номер старой группы.
+            guard pairs.count == count, pairs.values.allSatisfy({ $0.legacy || $0.exact }) else { continue }
+            // Имя объединяет возможные повторы для поиска, но само по себе
+            // не доказывает перенумерацию. При сдвиге без исходной суммы
+            // восстанавливаем номер лишь у двух различимых по MCC холдов
+            // одной суммы и с общим временем до или после проведения. Банк
+            // может опустить MCC у одной строки, но не у обеих.
+            let supported = try pairs.allSatisfy { index, pair in
+                try checkCancellation?()
+                guard pair.legacy, rows[index].previousPageDescription != nil else { return true }
+                let row = previousRows[index]
+                guard let hold = saved[pair.key] else { return false }
+                if canRestore(row, from: hold) { return true }
+                guard let code = hold.mcc else { return false }
+                return try indices.contains { peer in
+                    try checkCancellation?()
+                    let otherRow = previousRows[peer]
+                    guard peer != index, otherRow.amount == row.amount,
+                          otherRow.bookedAt == hold.bookedAt || otherRow.bookedAt == row.bookedAt,
+                          merchant(otherRow.description) == merchant(row.description)
+                            || merchant(rows[peer].description) == merchant(rows[index].description)
+                    else { return false }
+                    let matched = pairs[peer].flatMap { saved[$0.key] }
+                    guard let other = matched ?? history.previousHold(for: current[peer]),
+                          other.amount == row.amount, other.bookedAt == otherRow.bookedAt,
+                          let otherCode = other.mcc, code != otherCode,
+                          otherRow.mcc == nil || otherRow.mcc == otherCode else { return false }
+                    return pair.sameCode || otherRow.mcc == otherCode
+                }
+            }
+            guard supported else { continue }
             let keys = pairs.mapValues { String($0.key.dropFirst()) }
             for index in indices where rows[index].previousPageDescription != nil {
                 if keys[index] != nil || (!rows[index].isPending && saved[current[index]] != nil) {
@@ -438,21 +535,27 @@ struct PageExchange {
     /// сохранить исходное время. Среди нескольких сдвинутых строк ближайшая
     /// не имеет преимущества. Слабый кандидат уступает только прямому отпечатку.
     private static func assign(
-        _ options: inout [Int: [Option]], doubtful: [Int: Set<String>], checkCancellation: (() throws -> Void)?
+        _ options: inout [Int: [Option]], doubts: inout Doubts, checkCancellation: (() throws -> Void)?
     ) rethrows -> [Int: Option] {
         var result: [Int: Option] = [:]
-        var pending = doubtful
         while !options.isEmpty {
             try checkCancellation?()
-            let disputed = Set(pending.values.joined())
+            let disputed = doubts.disputed
+            let conflicting = doubts.conflicting
             let singles = options.compactMapValues { $0.count == 1 ? $0.first : nil }
             // Если один платёж подходит только одному холду, сохраняем его
             // раньше точного совпадения соседа с несколькими альтернативами.
             // Когда альтернативы есть у обоих, точный отпечаток разрешает выбор.
-            let reserved = Set(singles.values.map(\.key))
+            // Не занимаем номер единственным вариантом, пока другой MCC
+            // или слабое совпадение запрещают саму пару. Иначе эта заявка
+            // заблокирует прямой отпечаток и отложит даже независимого соседа.
+            let reserved = Set(singles.compactMap { index, option in
+                doubts.permits(option, at: index, disputed: disputed, conflicting: conflicting) ? option.key : nil
+            })
             var proposals = singles
             for (index, choices) in options where choices.count > 1 {
-                if let exact = choices.first(where: \.exact), !reserved.contains(exact.key) {
+                let exact = choices.first { $0.exact && !$0.legacy } ?? choices.first(where: \.exact)
+                if let exact, !reserved.contains(exact.key) {
                     proposals[index] = exact
                 }
             }
@@ -466,18 +569,14 @@ struct PageExchange {
                 // Спор возможен в обе стороны: два проведения одного холда
                 // или два холда одного проведения. Восстановленный отпечаток
                 // не должен становиться собственным доказательством.
-                if pending[winner.key] != nil || disputed.contains(key) {
-                    guard winner.value.exact && !winner.value.legacy else { continue }
-                }
+                guard doubts.permits(winner.value, at: winner.key, disputed: disputed, conflicting: conflicting)
+                else { continue }
                 result[winner.key] = winner.value
                 options[winner.key] = nil
                 used.insert(key)
             }
             guard !used.isEmpty else { break }
-            pending = pending.filter { result[$0.key] == nil }.compactMapValues { keys in
-                let remaining = keys.subtracting(used)
-                return remaining.isEmpty ? nil : remaining
-            }
+            doubts.remove(rows: Set(result.keys), keys: used)
             options = options.compactMapValues { choices in
                 let remaining = choices.filter { !used.contains($0.key) }
                 return remaining.isEmpty ? nil : remaining

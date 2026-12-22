@@ -30,11 +30,9 @@ public struct ImportPlan: Sendable {
     public var newWallets: [Account]
     /// Уже сохранённые операции других выписок, ставшие стороной перевода (уже с отметкой).
     public var updatedTransactions: [FinanceTransaction]
-    /// Те же операции как точечные обновления для базы.
+    /// Точечные обновления для базы. При записи их состав сверяется со снимком превью.
     public var transferLinks: [TransferLink] {
-        updatedTransactions.compactMap { transaction in
-            transaction.transferPairID.map { TransferLink(transactionID: transaction.id, pairID: $0) }
-        }
+        updatedTransactions.compactMap(TransferLink.init)
     }
     /// Строки, которые уже импортированы раньше (и холды, уже сохранённые проведёнными).
     public var duplicates: Int
@@ -172,7 +170,9 @@ public enum ImportPlanner {
     ///
     /// Отпечаток определяет идентичность строки при повторном импорте. Ключ продавца
     /// для этого не подходит — за один день возможны несколько одинаковых покупок.
-    /// При пересчёте превью передайте тот же `batchID` и снятые пользователем связи.
+    /// При пересчёте превью передайте тот же `batchID` и исходные снятые связи.
+    /// Обе стороны снятого перевода заняты до явного возврата этой пары. В превью
+    /// связь остаётся доступна для переключения, в запись её стороны не передаются как перевод.
     ///
     /// - Parameters:
     ///   - existingFingerprints: все собственные отпечатки счёта, включая удалённые пользователем строки.
@@ -184,7 +184,8 @@ public enum ImportPlanner {
     ///     для остальных банков используйте `earliestBookedAt`. Окно поиска пар его не ограничивает.
     ///   - deletedAccountIDs: удалённые счета: их идентификаторы новым кошелькам не достаются.
     ///   - recentTransactions: сохранённые операции всех счетов за период выписки с запасом
-    ///     в окно поиска переводов: с ними ищутся пары для новых строк.
+    ///     в два окна поиска переводов с каждой стороны. Первое охватывает встречные
+    ///     операции, второе — их конкурентов. Снимок сохраняет кандидатов до разметки.
     ///   - accountTransactions: действующие операции счёта за период с запасом `HoldMatcher.window`.
     ///     Для сверки переноса между страницами выборка может также содержать снятые импортом
     ///     холды. При полном повторе состав выписки подтверждают только действующие операции.
@@ -196,7 +197,16 @@ public enum ImportPlanner {
     ///     Для счёта без банка и для пересекающихся форматов все операции должны
     ///     принадлежать одной исходной партии этого банка. Подсказка этого не доказывает.
     ///   - walletName: имя для нового кошелька наличных (локализованное).
-    ///   - excludedLinks: связи, которые пользователь снял в превью.
+    ///   - manualCategories: проверенные ручные решения по ID новых строк до подбора пар.
+    ///     Отсутствие ключа разрешает автоматику, значение `nil` закрепляет «Без категории».
+    ///   - unavailableCategories: строки, чьи ручные категории стали недоступны.
+    ///     Правила могут подсказать новую категорию, но перевод автоматически не назначаем.
+    ///   - deferredCategoryIDs: строки с отложенным ручным выбором. Разрешаем подбор
+    ///     пары. Строки, оставшиеся без пары, получают категорию и выбывают
+    ///     из подбора до фиксации остальных связей и их снимка для записи.
+    ///   - excludedLinks: снятые связи текущего счёта с обеими исходными операциями.
+    ///     Даже когда одну из строк временно зачли как повтор, вторая сторона
+    ///     остаётся исключённой. При возврате строки восстанавливаем переключатель.
     ///   - excludedPostingIDs: только подтверждённые повторы на существующем счёте.
     ///     Снимок пар проверяется отдельно при записи. Холды и их проведения недоступны для выбора.
     ///   - checkCancellation: проверка отмены для фонового превью. При ошибке план не выдаётся.
@@ -215,7 +225,10 @@ public enum ImportPlanner {
         postingPeriodRows: [FinanceTransaction] = [],
         previousFileBatches: [ImportBatch] = [],
         walletName: String,
-        excludedLinks: Set<UUID> = [],
+        manualCategories: [FinanceTransaction.ID: FinanceCategory.ID?] = [:],
+        unavailableCategories: Set<FinanceTransaction.ID> = [],
+        deferredCategoryIDs: Set<FinanceTransaction.ID> = [],
+        excludedLinks: [ImportLink] = [],
         excludedPostingIDs: Set<FinanceTransaction.ID> = [],
         batchID: UUID = UUID(),
         now: Date = .now,
@@ -292,7 +305,7 @@ public enum ImportPlanner {
             existing: accountHistory,
             statementFingerprints: split.fingerprints,
             period: statement.period,
-            incomplete: incomplete || split.deferredCount > 0,
+            incomplete: incomplete, hasDeferredRows: split.deferredCount > 0,
             exactOnly: exactOnly, checkCancellation: checkCancellation
         )
         try checkCancellation?()
@@ -361,6 +374,17 @@ public enum ImportPlanner {
             updatesOpeningBalance = false
         }
 
+        // Ручная категория должна вывести строку из поиска до распределения встречных
+        // операций. Снятие отметки уже после поиска лишило бы соседнюю строку её пары.
+        if !manualCategories.isEmpty {
+            for index in imported.indices {
+                try checkCancellation?()
+                guard let categoryID = manualCategories[imported[index].id], imported[index].kind != .transfer else { continue }
+                imported[index].categoryID = categoryID
+                imported[index].categoryLocked = true
+            }
+        }
+
         // Снятие наличных: один кошелёк на валюту на весь импорт.
         var wallets: [Currency: Account] = [:]
         let cash = CashWithdrawals.pair(imported, wallet: { currency in
@@ -371,6 +395,7 @@ public enum ImportPlanner {
             wallets[currency] = wallet
             return wallet.id
         }, now: now)
+        let excludedIDs = Set(excludedLinks.map(\.id))
         var links: [ImportLink] = []
         var newTransactions = cash.transactions
         var walletTransactions: [FinanceTransaction] = []
@@ -380,7 +405,7 @@ public enum ImportPlanner {
                   let index = newTransactions.firstIndex(where: { $0.transferPairID == pairID })
             else { continue }
             let source = newTransactions[index]
-            let excluded = excludedLinks.contains(pairID)
+            let excluded = excludedIDs.contains(pairID)
             links.append(ImportLink(
                 id: pairID,
                 kind: .cash,
@@ -404,42 +429,88 @@ public enum ImportPlanner {
         let importedIDs = Set(newTransactions.map(\.id))
         let saved = recentTransactions.filter { !importedIDs.contains($0.id) }
         let pool = newTransactions + saved
-        // Пары только с участием новых строк: старые операции между собой этот импорт не трогает.
-        let pairs = try TransferMatcher.pairs(in: pool, checkCancellation: checkCancellation)
-            .filter { importedIDs.contains($0.outgoing) || importedIDs.contains($0.incoming) }
-        try checkCancellation?()
         let byID = Dictionary(pool.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        for pair in pairs {
+        // Если новая строка временно пропущена или её уже заняла другая партия,
+        // нельзя восстановить переключатель из истории по одному совпадению ID.
+        let excludedSides = excludedLinks.flatMap { [$0.outgoing, $0.incoming] }
+        let missing = Set(excludedSides.lazy.filter { $0.importBatchID == batchID }.map(\.id)).subtracting(importedIDs)
+        for link in excludedLinks where link.kind == .transfer {
+            guard !missing.contains(link.outgoing.id), !missing.contains(link.incoming.id),
+                  let outgoing = byID[link.outgoing.id], let incoming = byID[link.incoming.id] else { continue }
+            links.append(ImportLink(id: link.id, kind: .transfer, outgoing: outgoing, incoming: incoming, isExcluded: true))
+        }
+        // Состав исключений определяют решения, даже если зачёт повтора временно
+        // скрыл переключатель. Новые строки при пересчёте получают новые метки
+        // времени, поэтому их ищем по ID. Сохранённые стороны сверяем целиком.
+        let unlinked = Set(excludedSides.map(\.id)).union(unavailableCategories).intersection(importedIDs)
+        let excludedSaved = Set(excludedSides.filter { !importedIDs.contains($0.id) && byID[$0.id] == $0 })
+        var transferCandidates = try TransferMatcher.candidates(
+            in: pool, excluding: excludedSaved.union(unlinked.union(missing).compactMap { byID[$0] }),
+            checkCancellation: checkCancellation
+        )
+        let deferred = deferredCategoryIDs.intersection(importedIDs)
+        var accepted: [TransferMatcher.Pair]
+        while true {
+            // Старые операции конкурируют с новыми, но между собой их не связываем.
+            accepted = try TransferMatcher.pairs(among: transferCandidates, checkCancellation: checkCancellation)
+                .filter { importedIDs.contains($0.outgoing) || importedIDs.contains($0.incoming) }
+            guard !deferred.isEmpty else { break }
+            // Свободной строке вернётся ручная категория. До показа соседних пар
+            // исключаем такие строки так же, как при записи. Каждый следующий
+            // проход убирает хотя бы одного кандидата и не возвращает выбывших.
+            let paired = Set(accepted.flatMap { [$0.outgoing, $0.incoming] })
+            let count = transferCandidates.count
+            transferCandidates.removeAll { deferred.contains($0.id) && !paired.contains($0.id) }
+            if transferCandidates.count == count { break }
+        }
+        try checkCancellation?()
+        for pair in accepted {
             guard let outgoing = byID[pair.outgoing], let incoming = byID[pair.incoming] else { continue }
             links.append(ImportLink(
                 id: pair.id, kind: .transfer, outgoing: outgoing, incoming: incoming,
-                isExcluded: excludedLinks.contains(pair.id)
+                isExcluded: false
             ))
         }
-        let applied = TransferMatcher.apply(pairs.filter { !excludedLinks.contains($0.id) }, to: pool, now: now)
+        let applied = TransferMatcher.apply(accepted, to: pool, now: now)
         // Перевод на свой счёт, вторая сторона которого в импорт не попала: тоже не расход.
-        // Стороны связи, снятой пользователем в превью, остаются как есть.
-        let unlinked = Set(links.filter(\.isExcluded).flatMap { [$0.outgoing.id, $0.incoming.id] })
+        // У снятой или распавшейся пары ручная категория имеет приоритет
+        // перед автоматической отметкой перевода без встречной операции.
         newTransactions = applied.prefix(newTransactions.count).map { transaction in
-            unlinked.contains(transaction.id) ? transaction : OwnTransfers.marked(transaction)
+            if unlinked.contains(transaction.id) || deferredCategoryIDs.contains(transaction.id) { return transaction }
+            return OwnTransfers.marked(transaction)
         }
         let updatedTransactions = zip(saved, applied.dropFirst(newTransactions.count))
             .filter { original, updated in original.transferPairID != updated.transferPairID }
             .map(\.1)
 
+        var snapshot = ImportSnapshot(
+            account: existingAccount, fingerprints: existingFingerprints, earliest: earliestTransactionDate,
+            relatedAccounts: Set(existingAccounts.filter {
+                usedWallets.contains($0.id) || (isNewAccount && $0.bankID == account.bankID && $0.currency == account.currency)
+            }),
+            supersededHolds: Array(holds.replaced.values) + holds.cancelled,
+            confirmedPostings: confirmedPostings, usedPostingIDs: usedPostingIDs,
+            openingBalanceRows: openingBalanceRows, usesPostingDatesForBalance: bank.usesPostingDatesForBalance
+        )
+        if !accepted.isEmpty || !excludedSaved.isEmpty, let first = statement.rows.min(by: { $0.bookedAt < $1.bookedAt }),
+           let last = statement.rows.max(by: { $0.bookedAt < $1.bookedAt }) {
+            let pairIDs = Set(accepted.map(\.id))
+            snapshot.transfers = TransferMatcher.Snapshot(
+                interval: TransferMatcher.searchInterval(first: first.bookedAt, last: last.bookedAt),
+                imported: transferCandidates.filter { importedIDs.contains($0.id) },
+                saved: transferCandidates.filter { !importedIDs.contains($0.id) },
+                excludedSaved: excludedSaved,
+                pairs: Set(accepted),
+                inserted: Set(newTransactions.filter { $0.transferPairID.map(pairIDs.contains) == true }),
+                links: Set(updatedTransactions.compactMap(TransferLink.init))
+            )
+        }
+
         return ImportPlan(
             statement: statement,
             bank: bank,
             account: account,
-            snapshot: ImportSnapshot(
-                account: existingAccount, fingerprints: existingFingerprints, earliest: earliestTransactionDate,
-                relatedAccounts: Set(existingAccounts.filter {
-                    usedWallets.contains($0.id) || (isNewAccount && $0.bankID == account.bankID && $0.currency == account.currency)
-                }),
-                supersededHolds: Array(holds.replaced.values) + holds.cancelled,
-                confirmedPostings: confirmedPostings, usedPostingIDs: usedPostingIDs,
-                openingBalanceRows: openingBalanceRows, usesPostingDatesForBalance: bank.usesPostingDatesForBalance
-            ),
+            snapshot: snapshot,
             isNewAccount: isNewAccount,
             batchID: batchID,
             newTransactions: newTransactions,

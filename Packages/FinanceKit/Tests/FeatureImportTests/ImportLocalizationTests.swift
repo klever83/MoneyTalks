@@ -381,6 +381,8 @@ extension ImportModelTests {
             (MoneyError.outOfRange, "допустимые пределы", "out of range"),
             (ImportCommitError.categoryDeleted, "категорий удалили", "category was deleted"),
             (ImportCommitError.categoriesChanged, "превью изменились", "preview have changed"),
+            (PreviewTransferDecisions.UnavailableLink(id: UUID()), "отметки повторов", "duplicate selections"),
+            (ImportCommitError.transferReviewRequired, "пары переводов", "transfer matches"),
             (ImportCommitError.stalePreview, "Операции изменились", "Transactions changed"),
             (ImportCommitError.transactionChanged, "Операции изменились", "Transactions changed"),
         ]
