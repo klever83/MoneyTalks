@@ -111,7 +111,7 @@ struct TransferMatcherTests {
     }
 
     @Test("На разных счетах учитываем конкурента с обеих сторон строго ближе минуты",
-          arguments: [false, true], [59, 60])
+          arguments: [false, true], [59, 60, 61])
     func ambiguityBoundary(extraDebit: Bool, seconds: Int) {
         let debit = transaction(card, -500)
         let deposit = transaction(deposit, 500)
