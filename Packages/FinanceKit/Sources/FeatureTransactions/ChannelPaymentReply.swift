@@ -42,3 +42,19 @@ struct ChannelPaymentReply {
         await session.answerChannel(questionID, answers: answers)
     }
 }
+
+/// Получателей ответа фиксируем при открытии списка категорий. Изменение
+/// посторонней строки не прерывает выбор, изменение любой целевой отменяет его целиком.
+enum ChannelAnswerTarget: Hashable, Identifiable {
+    case row(FinanceTransaction.ID)
+    case selection(Set<FinanceTransaction.ID>)
+
+    var id: Self { self }
+
+    func isAffected(by changed: Set<FinanceTransaction.ID>) -> Bool {
+        switch self {
+        case .row(let id): changed.contains(id)
+        case .selection(let ids): !ids.isDisjoint(with: changed)
+        }
+    }
+}

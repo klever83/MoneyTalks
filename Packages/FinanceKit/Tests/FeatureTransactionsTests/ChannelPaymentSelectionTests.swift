@@ -166,4 +166,121 @@ extension TransactionsViewModelTests {
         #expect(partial > empty && partial > full)
         #expect(try height(800, [first.id]) < partial)
     }
+
+    @Test("При совпадении дат и сумм одноимённые карты различимы по сокращённым маскам")
+    func channelPaymentAccountMasks() throws {
+        let first = Account(name: "Карта", kind: .card, currency: .byn, maskedNumber: "0042")
+        let second = Account(name: first.name, kind: .card, currency: .byn, maskedNumber: "•• 5678")
+        let unique = Account(name: "Резерв", kind: .card, currency: .byn, maskedNumber: "9999")
+        let titles = ChannelAccountTitles([second, unique, first])
+        #expect(titles[first.id] == "Карта •• 0042")
+        #expect(titles[second.id] == "Карта •• 5678")
+        #expect(titles[unique.id] == unique.name)
+
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let payments = [first, second, first, second].map { card in
+            var item = imported("MOBILE BANK", account: card, minor: -700)
+            item.bookedAt = date
+            return item
+        }
+        let channel = try #require(QuickReview.channelGroups(payments).first)
+        let list = channel.paymentList(in: .frequent)
+        try #require(list.groups.count == 2)
+        for (start, group) in list.groups {
+            let item = try #require(list.transactions.first { $0.id == start })
+            let labels = list.transactions.filter { group.ids.contains($0.id) }.compactMap { titles[$0.accountID] }
+            let title = try #require(titles[item.accountID])
+            #expect(labels == [title, title])
+        }
+    }
+
+    @Test("Совпадающие маски получают стабильные номера, полные реквизиты и ID остаются скрыты")
+    func channelPaymentAccountNumbers() throws {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let first = Account(name: "Карта", kind: .card, currency: .byn, maskedNumber: "0042", createdAt: date)
+        let second = Account(name: first.name, kind: .card, currency: .byn, maskedNumber: "•• 0042", createdAt: date)
+        let later = Account(name: first.name, kind: .card, currency: .byn, maskedNumber: "0042",
+                            createdAt: date.addingTimeInterval(1))
+        let invalid = Account(name: first.name, kind: .card, currency: .byn, maskedNumber: "0000111122223333")
+        let missing = Account(name: first.name, kind: .card, currency: .byn)
+        let cards = [first, second, later, invalid, missing]
+        let titles = ChannelAccountTitles(cards)
+        let reversed = ChannelAccountTitles(cards.reversed())
+        let labels = try cards.map { card in
+            let title = try #require(titles[card.id])
+            #expect(title == reversed[card.id])
+            #expect(!title.contains(card.id.description))
+            #expect(!title.contains("3333"))
+            return title
+        }
+        #expect(Set(labels).count == cards.count)
+        let ordered = [first, second].sorted { $0.id.rawValue < $1.id.rawValue } + [later]
+        for (index, card) in ordered.enumerated() {
+            let title = try #require(titles[card.id])
+            #expect(title.hasSuffix("\(index + 1) · Карта •• 0042"))
+        }
+        let manual = Account(name: labels[0], kind: .current, currency: .byn)
+        let colliding = ChannelAccountTitles(cards + [manual])
+        #expect(colliding[manual.id] == manual.name)
+        #expect(Set((cards + [manual]).compactMap { colliding[$0.id] }).count == cards.count + 1)
+    }
+
+    @Test("Выбор категории переживает изменение соседа, но отменяется при изменении выбранной строки")
+    func channelPaymentCategoryTarget() throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let a = imported("MOBILE BANK", account: card)
+        var b = imported("MOBILE BANK", account: card)
+        let c = imported("MOBILE BANK", account: card)
+        let review = UncategorizedViewModel(transactions: transactions, rules: rules)
+        review.receive([a, b, c])
+        let original = try #require(review.channels.first)
+        let row = ChannelAnswerTarget.row(a.id)
+        let group = ChannelAnswerTarget.selection([a.id, c.id])
+
+        b.amount.minorUnits -= 1
+        review.receive([a, b, c])
+        let available = try #require(original.unchanged(in: review.channels))
+        let changed = Set(original.transactions.map(\.id)).subtracting(available.transactions.map(\.id))
+        #expect(changed == [b.id])
+        #expect(!row.isAffected(by: changed))
+        #expect(!group.isAffected(by: changed))
+        #expect(ChannelAnswerTarget.row(b.id).isAffected(by: changed))
+        #expect(ChannelAnswerTarget.selection([a.id, b.id]).isAffected(by: changed))
+        #expect(group.isAffected(by: [c.id]))
+        #expect(!row.isAffected(by: [c.id]))
+        #expect(row.isAffected(by: [a.id]))
+    }
+
+    @Test("Короткая сводка занимает только высоту текста, длинной остаётся не более 40% панели")
+    func channelPaymentSummaryLayout() throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let rows = Currency.supported.map { currency in
+            var item = imported("MOBILE BANK", account: card, minor: -Int64.max)
+            item.amount.currency = currency
+            return item
+        }
+        let short = try #require(QuickReview.channelGroups([rows[0]]).first)
+        let long = try #require(QuickReview.channelGroups(rows).first)
+        func measure(_ marked: QuickReview.ChannelGroup?, _ available: CGFloat, width: CGFloat,
+                     type: DynamicTypeSize = .large) throws -> CGFloat {
+            let summary = ChannelPaymentSummary(marked: marked, count: rows.count, availableHeight: available)
+                .environment(\.dynamicTypeSize, type)
+            let renderer = ImageRenderer(content: summary)
+            // Реальный стек предлагает сводке свободную высоту. С неопределённой
+            // высотой тест не заметит растяжение одной строки до предела.
+            renderer.proposedSize = ProposedViewSize(width: width, height: available)
+            var height: CGFloat?
+            renderer.render { size, _ in height = size.height }
+            return try #require(height)
+        }
+        for marked in [nil, short] {
+            let compact = try measure(marked, 500, width: 350)
+            #expect(compact > 0 && compact < 100)
+            #expect(try measure(marked, 800, width: 350) == compact)
+        }
+        let full = try measure(long, 1_000, width: 160, type: .accessibility5)
+        let limited = try measure(long, 150, width: 160, type: .accessibility5)
+        #expect(full > limited)
+        #expect(limited == 60)
+    }
 }

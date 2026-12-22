@@ -16,7 +16,8 @@ struct QuickReviewChannelCard: View {
         if let available = channel.unchanged(in: session.review.channels) {
             ChannelPaymentForm(
                 model: model, session: session, channel: available, questionID: questionID,
-                initialCount: channel.transactions.count, list: available.paymentList(in: order), order: $order
+                initialCount: channel.transactions.count, accountTitles: ChannelAccountTitles(model.accounts),
+                list: available.paymentList(in: order), order: $order
             )
         } else {
             Text("Операции изменились. Откройте список заново.")
@@ -38,6 +39,7 @@ private struct ChannelPaymentForm: View {
     let channel: QuickReview.ChannelGroup
     let questionID: String
     let initialCount: Int
+    let accountTitles: ChannelAccountTitles
     let list: QuickReview.ChannelGroup.PaymentList
     @Binding var order: QuickReview.ChannelGroup.PaymentOrder
 
@@ -45,9 +47,7 @@ private struct ChannelPaymentForm: View {
     @State private var mixed = false
     @State private var selected: Set<FinanceTransaction.ID> = []
     @State private var answers: Answers = [:]
-    @State private var pickingCategory = false
-    @State private var categoryRow: FinanceTransaction.ID?
-    @State private var picked: FinanceCategory.ID?
+    @State private var categoryTarget: ChannelAnswerTarget?
     @State private var confirmation: ChannelPaymentReply?
 
     private var categories: [(category: FinanceCategory, depth: Int)] {
@@ -61,12 +61,9 @@ private struct ChannelPaymentForm: View {
                 VStack(spacing: 12) {
                     ScrollView { rows }
                     Divider()
-                    // Даже при крупном шрифте оставляем место для платежей и кнопок ответа.
-                    ViewThatFits(in: .vertical) {
-                        summary(marked).fixedSize(horizontal: false, vertical: true)
-                        ScrollView { summary(marked) }
-                    }
-                    .frame(maxHeight: space.size.height * 0.4)
+                    ChannelPaymentSummary(
+                        marked: marked, count: channel.transactions.count, availableHeight: space.size.height
+                    )
                 }
             }
             if mixed {
@@ -96,17 +93,13 @@ private struct ChannelPaymentForm: View {
             if let confirmation, !changed.isDisjoint(with: confirmation.answers.keys) {
                 self.confirmation = nil
             }
-            if pickingCategory {
-                picked = nil
-                pickingCategory = false
-            }
+            if categoryTarget?.isAffected(by: changed) == true { categoryTarget = nil }
         }
-        .sheet(isPresented: $pickingCategory, onDismiss: {
-            guard let categoryID = picked else { return }
-            picked = nil
-            choose(.expense(categoryID), row: categoryRow)
-        }) {
-            CategoryListSheet(categories: categories) { picked = $0 }
+        .sheet(item: $categoryTarget) { target in
+            CategoryListSheet(categories: categories) { category in
+                guard categoryTarget == target else { return }
+                choose(.expense(category), for: target)
+            }
         }
         .confirmationDialog(
             "Подтвердить переводы на свои счета?",
@@ -122,7 +115,7 @@ private struct ChannelPaymentForm: View {
     }
 
     private var rows: some View {
-        LazyVStack(alignment: .leading, spacing: 12) {
+        LazyVStack(alignment: .leading, spacing: 8) {
             ReviewHeader(title: channel.title, count: channel.transactions.count, totals: channel.currencyTotals)
             Text("Отметь нужные платежи. Ответы не повлияют на следующие выписки. Деньги другим людям считаем расходом.")
                 .font(.subheadline)
@@ -133,11 +126,11 @@ private struct ChannelPaymentForm: View {
             }
             if initialCount > 1 { controls }
             ForEach(list.transactions) { item in
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
                     Divider()
                     if let group = list.groups[item.id] {
                         ChannelPaymentGroupHeader(
-                            group: group, amount: item.amount, account: model.account(for: item)?.name,
+                            group: group, amount: item.amount, account: accountTitles[item.accountID],
                             selection: mixed ? nil : $selected
                         )
                     } else if list.firstSingle == item.id {
@@ -162,16 +155,21 @@ private struct ChannelPaymentForm: View {
         } else {
             mode.pickerStyle(.segmented)
         }
-        ViewThatFits(in: .horizontal) {
-            HStack {
+        Group {
+            if !mixed, order != .frequent {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 0) {
+                        sortPicker.fixedSize()
+                        Spacer(minLength: 20)
+                        selectionButton.fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        sortPicker
+                        selectionButton
+                    }
+                }
+            } else {
                 sortPicker
-                Spacer()
-                selectionButton
-            }
-            .fixedSize(horizontal: true, vertical: false)
-            VStack(alignment: .leading, spacing: 10) {
-                sortPicker
-                selectionButton
             }
         }
         .font(.subheadline)
@@ -209,12 +207,10 @@ private struct ChannelPaymentForm: View {
 
     @ViewBuilder
     private var selectionButton: some View {
-        if !mixed, order != .frequent {
-            if selected.count == channel.transactions.count {
-                Button("Снять отметки") { selected.removeAll() }
-            } else {
-                Button("Отметить все") { selected = Set(channel.transactions.map(\.id)) }
-            }
+        if selected.count == channel.transactions.count {
+            Button("Снять отметки") { selected.removeAll() }
+        } else {
+            Button("Отметить все") { selected = Set(channel.transactions.map(\.id)) }
         }
     }
 
@@ -233,6 +229,7 @@ private struct ChannelPaymentForm: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(minHeight: 44)
             }
+            .accessibilityValue(Text(verbatim: accountTitles[item.accountID] ?? ""))
         } else {
             Toggle(isOn: Binding(
                 get: { selected.contains(item.id) },
@@ -248,7 +245,7 @@ private struct ChannelPaymentForm: View {
             Text(item.amount.reviewAmount).font(.headline.monospacedDigit())
             Text(item.bookedAt, format: .dateTime.day().month().year().hour().minute())
             if item.isPending { Text("В обработке").foregroundStyle(.orange) }
-            if let account = model.account(for: item) { Text(account.name) }
+            if let title = accountTitles[item.accountID] { Text(verbatim: title) }
             Text(item.merchantRaw)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -257,32 +254,16 @@ private struct ChannelPaymentForm: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func summary(_ marked: QuickReview.ChannelGroup?) -> some View {
-        VStack(spacing: 6) {
-            if let marked {
-                Text("Выбрано \(marked.transactions.count) из \(channel.transactions.count)")
-                    .font(.subheadline.bold())
-                Text(marked.currencyTotals.map(\.reviewAmount).joined(separator: " · "))
-                    .font(.subheadline.monospacedDigit())
-            } else {
-                Text("Отметь платежи для разбора.")
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
     @ViewBuilder
     private func actions(for row: FinanceTransaction.ID?) -> some View {
-        Button("На свои счета") { choose(.ownTransfer, row: row) }
+        let target = row.map(ChannelAnswerTarget.row) ?? .selection(selected)
+        Button("На свои счета") { choose(.ownTransfer, for: target) }
         let people = FinanceCategory.systemID(for: "transfers_people")
         if categories.contains(where: { $0.category.id == people }) {
-            Button("Другим людям") { choose(.expense(people), row: row) }
+            Button("Другим людям") { choose(.expense(people), for: target) }
         }
-        Button("Оплата") {
-            categoryRow = row
-            pickingCategory = true
-        }
-        .disabled(categories.isEmpty)
+        Button("Оплата") { categoryTarget = target }
+            .disabled(categories.isEmpty)
     }
 
     private func answerTitle(_ id: FinanceTransaction.ID) -> String {
@@ -295,11 +276,12 @@ private struct ChannelPaymentForm: View {
     }
 
     /// В режиме одного ответа берём только явный выбор пользователя, даже если на экране одна строка.
-    private func choose(_ answer: Answer, row: FinanceTransaction.ID?) {
-        if let row {
-            answers[row] = answer
-        } else {
-            submit(Dictionary(uniqueKeysWithValues: selected.map { ($0, answer) }))
+    private func choose(_ answer: Answer, for target: ChannelAnswerTarget) {
+        switch target {
+        case .row(let id):
+            answers[id] = answer
+        case .selection(let ids):
+            submit(Dictionary(uniqueKeysWithValues: ids.map { ($0, answer) }))
         }
     }
 
@@ -314,6 +296,38 @@ private struct ChannelPaymentForm: View {
 
     private func save(_ reply: ChannelPaymentReply) {
         Task { await reply.save(in: session, questionID: questionID) }
+    }
+}
+
+/// Сначала ограничиваем высоту длинного итога, затем запрашиваем его естественную
+/// высоту. Так короткая строка не растягивается до предела при первом показе.
+struct ChannelPaymentSummary: View {
+    let marked: QuickReview.ChannelGroup?
+    let count: Int
+    let availableHeight: CGFloat
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            content.fixedSize(horizontal: false, vertical: true)
+            ScrollView { content }
+                .scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(maxHeight: availableHeight * 0.4)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var content: some View {
+        VStack(spacing: 6) {
+            if let marked {
+                Text("Выбрано \(marked.transactions.count) из \(count)")
+                    .font(.subheadline.bold())
+                Text(marked.currencyTotals.map(\.reviewAmount).joined(separator: " · "))
+                    .font(.subheadline.monospacedDigit())
+            } else {
+                Text("Отметь платежи для разбора.")
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }
 
