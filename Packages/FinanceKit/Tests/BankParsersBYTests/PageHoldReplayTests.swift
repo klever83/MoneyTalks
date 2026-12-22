@@ -131,6 +131,47 @@ extension StatementWrapTests {
         #expect(!repeated.hasChanges && repeated.statement.warnings == file.warnings)
     }
 
+    @Test("Неизвестный MCC второго холда не подтверждает перенос решения на другого продавца",
+          arguments: [false, true], [false, true])
+    func pageMerchantWithoutSecondCode(reverse: Bool, unknownFirst: Bool) async throws {
+        var file = try bankAndShop(incomingHold: false)
+        let history = try History(file)
+        var credit = file.rows[1]
+        credit.description = "EAST"
+        var bank = file.rows[3]
+        bank.isPending = true
+        var other = bank
+        other.mcc = nil
+        file.rows[2].mcc = 5999
+        file.rows[3].mcc = nil
+        let holds = unknownFirst ? [other, bank] : [bank, other]
+        let previous = ParsedStatement(accountHint: file.accountHint, rows: [file.rows[0], credit] + holds)
+        var old = try await history.plan(previous)
+        let i = try #require(old.newTransactions.firstIndex { $0.mcc == 5999 && $0.isPending })
+        let group = try #require(UncategorizedReview.groups([old.newTransactions[i]]).first)
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        let answer = UncategorizedReview.assign(group, to: gifts, always: true, rules: [])
+        old.newTransactions[i] = try #require(answer.updated.first)
+        old.newTransactions[i].note = "Только банку"
+        try #require(old.newTransactions[i].categoryEvidence?.userConfirmed == true)
+        try await history.commit(old)
+
+        if reverse { file.rows.reverse() }
+        let plan = try await history.plan(file)
+        let direct = try #require(plan.newTransactions.first { $0.merchantRaw == bank.description })
+        #expect(plan.newTransactions.count == 1)
+        #expect(plan.replacedHolds.map(\.id) == [old.newTransactions[2].id])
+        #expect(direct.note == old.newTransactions[2].note)
+        #expect(direct.categoryEvidence == old.newTransactions[2].categoryEvidence)
+        #expect(plan.statement.warnings.last?.reason == .deferredTransactions(count: 1))
+        try await history.commit(plan)
+        let repeated = try await history.plan(file)
+        #expect(repeated.duplicates == 3 && !repeated.hasChanges)
+        let saved = try await GRDBTransactionRepository(database: history.database).transactions(TransactionQuery())
+        let confirmed = saved.filter { $0.categoryEvidence?.userConfirmed == true }
+        #expect(confirmed.count == 1 && confirmed.first?.merchantRaw == bank.description)
+    }
+
     @Test("Серия прямых пар сохраняет свои заметки, лишняя покупка и чужой MCC не меняют соответствие",
           arguments: [false, true], [false, true])
     func pageMerchantSeries(incomingHold: Bool, reverse: Bool) async throws {

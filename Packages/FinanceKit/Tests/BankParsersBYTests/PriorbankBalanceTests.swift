@@ -68,12 +68,6 @@ final class PriorbankBalanceTests {
         return pdf
     }
 
-    private func wait(for condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
-        try #require(condition())
-    }
-
     /// Для каждого открытия заново читаем файл и базу. После получения снимка
     /// останавливаем наблюдение, чтобы проверять также защиту внутри транзакции.
     /// При `history == nil` тест сам запускает наблюдение после выбора получателя.
@@ -88,7 +82,13 @@ final class PriorbankBalanceTests {
         defer { task?.cancel() }
         await model.open(url)
         try #require(model.phase == .preview)
-        if let history { try await wait { history == 0 ? model.canConfirm : model.batches.count == history } }
+        if let history {
+            if history == 0 {
+                try await waitForPreview("возможность первого импорта") { model.canConfirm }
+            } else {
+                try await waitForPreview("партии импорта в количестве \(history)") { model.batches.count == history }
+            }
+        }
         return model
     }
 
@@ -118,7 +118,7 @@ final class PriorbankBalanceTests {
         try #require(model.postingQuery != nil)
         let watch = Task { await model.observePostingMatches() }
         defer { watch.cancel() }
-        try await wait { model.postingMatches != nil }
+        try await waitForPreview("сверку платежей выбранного счёта") { model.postingMatches != nil }
         let review = try #require(model.postingMatches)
         try #require(review.groups.count == 1 && review.groups[0].isSinglePair)
         await model.setAllSinglePostings(true, reviewID: review.id)
@@ -477,7 +477,7 @@ final class PriorbankBalanceTests {
             try #require(!model.canConfirm)
             let observer = Task { await model.observeBatches() }
             defer { observer.cancel() }
-            try await wait { model.batches.count == 1 }
+            try await waitForPreview("первую партию при поздней подписке") { model.batches.count == 1 }
         }
         let plan = try #require(model.plan)
         #expect(plan.snapshot.earliest == next)

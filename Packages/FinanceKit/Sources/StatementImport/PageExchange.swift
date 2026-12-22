@@ -655,6 +655,18 @@ struct PageExchange {
             // проведения. Для спорного имени принимаем прежний номер, только
             // если MCC подтверждает его однозначно с обеих сторон. Ни одно
             // соответствие не вступает в силу без проверки остальных пар.
+            if !contested.isDisjoint(with: options.keys) {
+                // На повторе одна из прямых пар уже в архиве. Пропущенный
+                // код не позволяет отличить два холда и перенести выбор
+                // или заметку на другое имя. Когда переносить нечего,
+                // сохраняем обычную сверку полного набора по суммам и MCC.
+                let pending = Set(options.values.joined().map(\.key)).compactMap { saved[$0] }
+                let settled = indices.compactMap { history.previousHold(for: current[$0]) }
+                let peers = pending + settled
+                if peers.contains(where: { $0.mcc == nil }), peers.contains(where: {
+                    $0.hasUserCategoryDecision || !$0.note.isEmpty || $0.kind == .transfer || $0.transferDeclined
+                }) { continue }
+            }
             if count > 1, !contested.isDisjoint(with: options.keys) {
                 let coded = options.mapValues { $0.filter(\.sameCode) }
                 let owners = Dictionary(grouping: coded.values.joined(), by: \.key)
