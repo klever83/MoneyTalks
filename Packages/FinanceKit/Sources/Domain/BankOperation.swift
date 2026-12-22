@@ -34,25 +34,56 @@ package extension FinanceTransaction {
 
 /// Общие признаки для импорта и применения правил к ранее загруженным операциям.
 package enum BankOperation {
-    /// В отдельной строке комиссии различаем метку для категории и описание
-    /// самого платежа для сверки холдов. Перед меткой допустимы только служебные
-    /// слова и место операции. У английской метки обязательно двоеточие.
-    static func separateFee(in raw: String) -> (marker: String, payment: String)? {
-        let pattern = /(?i)\b(комиссия(?:\s*:|\s+за\b)|оплата\s+комиссии\b(?:\s+за\b)?|(?:fee|commission)\s*:)/
-        guard let match = raw.firstMatch(of: pattern) else { return nil }
-        let prefix = String(raw[..<match.range.lowerBound])
-        if !prefix.isEmpty {
-            guard !prefix.contains(/(?i)\bno\s*$/), MerchantNormalizer.isPaymentContext(prefix) else { return nil }
+    /// Находит самый длинный полный маркер в начале фрагмента, сохраняя
+    /// границу в исходном тексте. Пробелы разрешены и между буквами,
+    /// но часть слова вроде COMMISSIONER не считается комиссией.
+    static func marker(in raw: Substring, among names: Set<String>) -> (name: String, rest: Substring)? {
+        var rest = raw
+        var token = ""
+        var result: (String, Substring)?
+        while !rest.isEmpty {
+            let word = rest.prefix { $0.isLetter || $0.isNumber }
+            guard !word.isEmpty else { break }
+            token += word.lowercased()
+            rest = rest[word.endIndex...]
+            if names.contains(token) { result = (token, rest) }
+            guard rest.first?.isWhitespace == true, names.contains(where: { $0.hasPrefix(token) && $0 != token })
+            else { break }
+            rest = rest.drop(while: \.isWhitespace)
         }
-        let label = match.1.uppercased()
-        let marker: String
-        if label.hasPrefix("ОПЛАТА") { marker = "ОПЛАТА КОМИССИИ" }
-        else if label.hasPrefix("КОМИССИЯ") { marker = "КОМИССИЯ" }
-        else { marker = label.hasPrefix("FEE") ? "FEE:" : "COMMISSION:" }
-        // Разделитель после «Оплата комиссии» не должен заслонить начальный код страны.
-        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ":–—-"))
-        let payment = raw[match.range.upperBound...].trimmingCharacters(in: separators)
-        return (marker, payment)
+        return result
+    }
+
+    private static let feeMarkers: Set<String> = [
+        "fee", "commission", "комиссия", "комиссияза", "оплатакомиссии", "оплатакомиссииза",
+    ]
+
+    /// Строку комиссии проверяем целиком и после заголовка, даже если
+    /// последняя буква заголовка и первая буква комиссии попали в одно слово.
+    static func separateFee(in raw: String, header: CardPaymentHeader?) -> (marker: String, payment: String)? {
+        explicitFee(in: raw) ?? header.flatMap { explicitFee(in: $0.recipient) }
+    }
+
+    /// Английская метка и одиночное «Комиссия» требуют двоеточия.
+    /// Перед меткой допустимы только служебные слова и место операции.
+    private static func explicitFee(in raw: String) -> (marker: String, payment: String)? {
+        for word in raw.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+            guard let match = marker(in: raw[word.startIndex...], among: feeMarkers) else { continue }
+            let prefix = String(raw[..<word.startIndex])
+            guard !prefix.contains(/(?i)\bno\s*$/), MerchantNormalizer.isPaymentContext(prefix) else { return nil }
+            let rest = match.rest.drop(while: \.isWhitespace)
+            let label: String
+            switch match.name {
+            case "fee", "commission", "комиссия":
+                guard rest.first == ":" else { return nil }
+                label = match.name.uppercased() + (match.name == "комиссия" ? "" : ":")
+            case "комиссияза": label = "КОМИССИЯ"
+            default: label = "ОПЛАТА КОМИССИИ"
+            }
+            let payment = rest.drop { $0.isWhitespace || ":–—-".contains($0) }
+            return (label, String(payment))
+        }
+        return nil
     }
 
     /// MCC выдачи наличных: в отделении банка и в банкомате.
@@ -65,8 +96,15 @@ package enum BankOperation {
     package static func isFee(_ text: String) -> Bool {
         let lowered = text.lowercased()
         if lowered.contains("комисс") || lowered.contains(/\bплата\s+за\b/) { return true }
-        guard lowered.contains("fee") || lowered.contains("commission") else { return false }
-        let remaining = lowered.replacing(/\bno\s+(?:fee|commission)\b/, with: "")
+        let english = lowered.contains("fee") || lowered.contains("commission")
+        guard english || text.contains(":") || lowered.contains("к") else { return false }
+        let header = CardPaymentHeader(text)
+        if separateFee(in: text, header: header) != nil { return true }
+        guard english else { return false }
+        // В «PAYMENTNO FEE» граница отрицания видна только после разбора
+        // заголовка. Отдельная метка позднее в строке остаётся значимой.
+        let recipient = header?.recipient.lowercased() ?? lowered
+        let remaining = recipient.replacing(/\bn\s*o\s*(?:fee|commission)\b/, with: "")
         return remaining.contains(/\bfee\b|\bcommission\s*:/)
     }
 

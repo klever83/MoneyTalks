@@ -31,6 +31,83 @@ extension ImportPlannerTests {
                           code: 5411, split: ("123", "456"))
     }
 
+    @Test("Точный повтор снимает спор о разных MCC только для своего холда",
+          arguments: [false, true], [2, 3])
+    func pageHoldExactPeers(incomingHold: Bool, count: Int) {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let euro = Money(minorUnits: -1000, currency: .eur)
+        let direction: Double = incomingHold ? -1 : 1
+        var neighbor = row(-300, "NOVA LU")
+        neighbor.previousPageDescription = "NOVA"
+        neighbor.previousPageBreaks = [2]
+        var candidate = row(-3498, "NA", hours: direction * 12, mcc: 5411)
+        candidate.originalAmount = euro
+        candidate.previousPageDescription = "LU NA"
+        candidate.previousPageBreaks = [2]
+        candidate.isPending = incomingHold
+
+        var saved: [FinanceTransaction] = []
+        var exact: [ParsedRow] = []
+        for index in 0..<count {
+            let time = index == 0 ? 0 : direction * Double(12 + index)
+            var item = row(-3510, "LU NA", hours: time, mcc: 5812)
+            item.originalAmount = euro
+            item.isPending = !incomingHold
+            let key = ImportDeduplicator.fingerprint(for: item, accountID: card.id, occurrence: 0)
+            saved.append(item.holdCandidate(accountID: card.id, fingerprint: key))
+            item.isPending = incomingHold
+            exact.append(item)
+        }
+        let keys = Set(saved.compactMap(\.fingerprint))
+        for order in [false, true] {
+            for missing in 0...count {
+                let peers = Array(exact.dropFirst(missing))
+                let page = [neighbor, candidate]
+                let rows = order ? peers + page : page + peers
+                func plan(_ history: [FinanceTransaction], rows: [ParsedRow], partial: Bool = false) -> ImportPlan {
+                    let warnings: [ParseWarning] = partial ? [.init(line: 9, reason: .unreadableAmount)] : []
+                    let file = ParsedStatement(accountHint: AccountHint(currency: .byn), rows: rows, warnings: warnings)
+                    return ImportPlanner.plan(
+                        statement: file, bank: bank, account: card, isNewAccount: false,
+                        existingFingerprints: keys, existingAccounts: [card], earliestTransactionDate: start,
+                        recentTransactions: history, accountTransactions: history, walletName: "Наличные"
+                    )
+                }
+                // Уже занятый сосед может быть без MCC или с кодом самой
+                // спорной строки. Наличие его пары не закрывает первый холд.
+                for code: Int? in [5812, nil, 5411, 9999] {
+                    var history = saved
+                    for index in missing..<count { history[index].mcc = code }
+                    var input = rows
+                    for index in input.indices where input[index].description == "LU NA" {
+                        input[index].mcc = code
+                    }
+                    let result = plan(history, rows: input)
+                    let new = result.newTransactions.map(\.merchantRaw)
+                    let scenario = "MCC \(String(describing: code)), без пары \(missing), перестановка \(order)"
+                    #expect(new.contains(neighbor.description), "\(scenario)")
+                    #expect(new.contains(candidate.description) == (missing == 0))
+                    #expect(result.statement.warnings.isEmpty == (missing == 0))
+                    if missing > 0 {
+                        #expect(result.statement.warnings.last?.reason == .deferredTransactions(count: 1))
+                    }
+                    let expected = incomingHold ? [] : Array(saved.dropFirst(missing)).map(\.id)
+                    #expect(Set(result.replacedHolds.map(\.id)) == Set(expected))
+                    #expect(result.cancelledHolds.isEmpty && result.walletTransactions.isEmpty)
+                    #expect(result.duplicates == (incomingHold ? peers.count : 0))
+                }
+                if !incomingHold, missing > 0 {
+                    let partial = plan(saved, rows: rows, partial: true)
+                    #expect(partial.replacedHolds.isEmpty && partial.cancelledHolds.isEmpty)
+                    #expect(partial.newTransactions.map(\.merchantRaw) == [neighbor.description])
+                    #expect(partial.statement.warnings.last?.reason == .deferredTransactions(count: 1 + peers.count))
+                }
+            }
+            saved.reverse()
+            exact.reverse()
+        }
+    }
+
     private func checkPageHold(
         _ name: String, incomingHold: Bool, repriced: Bool, incomplete: Bool = false, code: Int? = nil,
         split: (String, String) = ("LU", "NA")

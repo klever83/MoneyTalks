@@ -8,6 +8,10 @@ public enum TransferWords {
 
     public static func appear(in text: String) -> Bool {
         let text = text.lowercased()
-        return all.contains { text.contains($0) }
+        // FROM завершает служебную фразу. Продолжение слова может быть
+        // названием магазина, как в «CARD PAYMENT FROMAGE LUNA».
+        return all.contains { phrase in
+            phrase == "payment from" ? text.contains(/payment from\b/) : text.contains(phrase)
+        }
     }
 }
