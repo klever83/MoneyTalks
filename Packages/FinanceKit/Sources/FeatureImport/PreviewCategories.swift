@@ -45,17 +45,28 @@ struct PreviewCategories {
 /// Отсутствие правки и явный выбор «Без категории» — разные состояния.
 struct PreviewCategoryEdit {
     let categoryID: FinanceCategory.ID?
+    let kind: FinanceTransaction.Kind
     let originalHold: FinanceTransaction?
+    /// Привязка к счёту сохраняется и при временном исчезновении строки из превью.
+    let accountID: Account.ID
+    /// Назначение при снятой связи возвращается свободной строке после подбора.
+    /// Пропуск повтора не превращает его в новый запрет на автоматическую пару.
+    let isDeferred: Bool
+
+    /// Скрытые и удалённые категории больше нельзя закрепить. Явное снятие категории
+    /// сохраняет силу и при изменении справочника.
+    func isAvailable(in categories: PreviewCategories) -> Bool {
+        guard kind != .transfer else { return false }
+        guard let categoryID else { return true }
+        return categories.options(for: kind).contains { $0.category.id == categoryID }
+    }
 
     /// Одинаковый итоговый выбор даёт один и тот же контекст для соседних
     /// покупок при правке строки и при полном пересчёте превью.
     @discardableResult
     func apply(to plan: inout ImportPlan, at index: Int, categories: PreviewCategories) -> Bool {
         let row = plan.newTransactions[index]
-        guard row.kind != .transfer else { return false }
-        if let categoryID, !categories.options(for: row.kind).contains(where: { $0.category.id == categoryID }) {
-            return false
-        }
+        guard row.kind == kind, isAvailable(in: categories) else { return false }
         plan.newTransactions[index].categoryID = categoryID
         plan.newTransactions[index].categoryLocked = true
         if let originalHold {

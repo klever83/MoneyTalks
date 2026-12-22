@@ -152,7 +152,7 @@ struct ImportPlannerTests {
 
     func plan(
         account: Account, existingAccounts: [Account] = [], saved: [FinanceTransaction] = [],
-        fingerprints: Set<String> = [], excluded: Set<UUID> = []
+        fingerprints: Set<String> = [], excluded: [ImportLink] = []
     ) -> ImportPlan {
         ImportPlanner.plan(
             statement: statement, bank: bank, account: account, isNewAccount: true,
@@ -172,7 +172,7 @@ struct ImportPlannerTests {
         let recalculated = ImportPlanner.plan(
             statement: statement, bank: bank, account: account, isNewAccount: true,
             existingFingerprints: [], existingAccounts: [], earliestTransactionDate: nil,
-            recentTransactions: [], walletName: "Наличные", excludedLinks: [cash.id]
+            recentTransactions: [], walletName: "Наличные", excludedLinks: [cash]
         )
         #expect(recalculated.newTransactions.map(\.postedAt) == [nil, posted, nil, nil])
         #expect(recalculated.newTransactions.map(\.bookedAt) == original.newTransactions.map(\.bookedAt))
@@ -470,13 +470,73 @@ struct ImportPlannerTests {
             amount: Money(minorUnits: 50_000, currency: .byn), merchantRaw: "CH Payment BLR MINSK P2P SDBO", source: .imported
         )
         let first = plan(account: account, saved: [income])
-        let second = plan(account: account, saved: [income], excluded: Set(first.links.map(\.id)))
+        let second = plan(account: account, saved: [income], excluded: first.links)
 
         #expect(second.links.map(\.id) == first.links.map(\.id))
         #expect(second.links.allSatisfy { $0.isExcluded })
         #expect(second.newTransactions.map(\.id) == first.newTransactions.map(\.id))
         #expect(second.newTransactions.allSatisfy { $0.kind == .expense && $0.transferPairID == nil })
         #expect(second.walletTransactions.isEmpty && second.newWallets.isEmpty && second.updatedTransactions.isEmpty)
+    }
+
+    @Test("Зачёт повтора временно скрывает снятую связь и не освобождает вторую сторону",
+          arguments: [false, true], [false, true])
+    func transferExclusionPosting(incoming: Bool, bothNew: Bool) throws {
+        let target = Account(name: "Карта", kind: .card, currency: .byn)
+        let other = Account(name: "Другой банк", kind: .card, currency: .byn)
+        let bank = BankInfo(id: self.bank.id, name: self.bank.name, country: self.bank.country, hasOverlappingFormats: true)
+        let amount: Int64 = incoming ? 10_000 : -10_000
+        var rows = [row(amount, "Перевод 123456"), row(bothNew ? -amount : amount, "Перевод 123456", hours: 0.25)]
+        for index in rows.indices { rows[index].postedAt = rows[index].bookedAt }
+        let partner = FinanceTransaction(
+            accountID: other.id, bookedAt: start.addingTimeInterval(bothNew ? 3_600 : 0),
+            amount: rows[1].amount.negated, merchantRaw: "Перевод P2P", source: .manual
+        )
+        let batch = UUID()
+        func preview(_ excluded: [ImportLink], skipping ids: Set<FinanceTransaction.ID> = []) -> ImportPlan {
+            ImportPlanner.plan(
+                statement: ParsedStatement(accountHint: AccountHint(currency: .byn), rows: rows),
+                bank: bank, account: target, isNewAccount: false, existingFingerprints: [],
+                existingAccounts: [target, other], earliestTransactionDate: nil, recentTransactions: [partner],
+                walletName: "Наличные", excludedLinks: excluded, excludedPostingIDs: ids, batchID: batch
+            )
+        }
+        let initial = preview([])
+        let link = try #require(initial.links.first)
+        let first = try #require(initial.newTransactions.first)
+        try #require(first.transferPairID == link.id)
+        let skipped = preview([link], skipping: [first.id])
+        #expect(skipped.newTransactions.count == 1 && skipped.links.isEmpty)
+        #expect(skipped.transferLinks.isEmpty && skipped.newTransactions.first?.transferPairID == nil)
+        let restored = preview([link])
+        #expect(restored.links.map(\.id) == [link.id] && restored.links.first?.isExcluded == true)
+        #expect(restored.newTransactions.allSatisfy { $0.transferPairID == nil })
+    }
+
+    @Test("План не предлагает замену, если новая сторона снятой пары уже записана другой партией",
+          arguments: [false, true])
+    func transferDecisionBatchRole(incoming: Bool) throws {
+        let target = Account(name: "Карта", kind: .card, currency: .byn)
+        let amount: Int64 = incoming ? 10_000 : -10_000
+        let statement = ParsedStatement(accountHint: AccountHint(currency: .byn), rows: [
+            row(amount, "Перевод 123456"), row(-amount, "Перевод 123456"), row(amount, "Перевод 123456", hours: 1)
+        ])
+        let batch = UUID()
+        func preview(_ excluded: [ImportLink], saved: [FinanceTransaction]) -> ImportPlan {
+            ImportPlanner.plan(
+                statement: statement, bank: bank, account: target, isNewAccount: false,
+                existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: [target],
+                earliestTransactionDate: saved.first?.bookedAt, recentTransactions: saved,
+                walletName: "Наличные", excludedLinks: excluded, batchID: batch
+            )
+        }
+        let initial = preview([], saved: [])
+        let link = try #require(initial.links.first)
+        var occupied = incoming ? link.outgoing : link.incoming
+        occupied.importBatchID = UUID()
+        let rebuilt = preview([link], saved: [occupied])
+        #expect(rebuilt.links.isEmpty && rebuilt.transferLinks.isEmpty)
+        #expect(rebuilt.newTransactions.count == 2 && rebuilt.newTransactions.allSatisfy { $0.transferPairID == nil })
     }
 
     @Test("Свой кошелёк наличных используется, новый не создаётся")

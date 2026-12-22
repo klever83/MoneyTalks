@@ -10,13 +10,14 @@ extension ImportModelTests {
         BankInfo(id: "test.bank", name: "Тестбанк", country: "BY", hasOverlappingFormats: true)
     }
 
-    private func payment(_ title: String, _ amount: Int64 = -500) -> ParsedRow {
+    /// Дата проведения остаётся общей и при изменении времени покупки в тесте.
+    func payment(_ title: String, _ amount: Int64 = -500) -> ParsedRow {
         ParsedRow(bookedAt: Self.day, postedAt: Self.day, amount: Money(minorUnits: amount, currency: .byn),
                   description: title)
     }
 
     /// Уже проведённые платежи с настоящей нумерацией одинаковых отпечатков.
-    private func history(_ rows: [ParsedRow], accountID: Account.ID? = nil) async throws -> ImportBatch {
+    func history(_ rows: [ParsedRow], accountID: Account.ID? = nil) async throws -> ImportBatch {
         let account = Account(name: "Карта", kind: .card, currency: .byn, bankID: prior.id, maskedNumber: "1234",
                               openingBalance: Money(minorUnits: 10_000, currency: .byn))
         let id = accountID ?? account.id
@@ -34,9 +35,18 @@ extension ImportModelTests {
         return batch
     }
 
+    /// При возврате на счёт нужно дождаться новой сверки, прежде чем давать согласие.
+    func loadPostingMatches(in model: ImportModel) async throws {
+        let task = Task { await model.observePostingMatches() }
+        defer { task.cancel() }
+        try await waitUntil { model.postingMatches != nil }
+        task.cancel()
+        await task.value
+    }
+
     /// После получения превью останавливаем потоки. Изменения с этого момента
     /// может заметить только проверка внутри транзакции записи.
-    private func comparison(
+    func comparison(
         _ rows: [ParsedRow], batches: Int = 1, fileName: String = "Вторая.csv", opening: Int64 = 10_000
     ) async throws -> ImportModel {
         let model = makeModel(FakeParser(bank: prior, openingBalance: Money(minorUnits: opening, currency: .byn), rows: rows))
@@ -46,12 +56,7 @@ extension ImportModelTests {
         try await waitUntil { !model.accounts.isEmpty && model.batches.count == batches }
         await model.open(try file(fileName, fileName))
         try #require(model.phase == .preview)
-        if model.postingQuery != nil {
-            let c = Task { await model.observePostingMatches() }
-            try await waitUntil { model.postingMatches != nil }
-            c.cancel()
-            await c.value
-        }
+        if model.postingQuery != nil { try await loadPostingMatches(in: model) }
         a.cancel()
         b.cancel()
         await a.value
@@ -619,7 +624,7 @@ extension ImportModelTests {
         #expect(try await transactions.fingerprints(accountID: source.accountID) == previous)
     }
 
-    @Test("Ошибка перевода после вставки решения откатывает и отпечаток, и партию")
+    @Test("Удаление второй стороны перевода не даёт записать ни отпечаток повтора, ни партию")
     func postingAtomicity() async throws {
         let batch = try await history([payment("Покупка")])
         let other = Account(name: "Другой банк", kind: .card, currency: .byn)
@@ -633,11 +638,11 @@ extension ImportModelTests {
         await model.setAllSinglePostings(true, reviewID: review.id)
         try #require(model.plan?.transferLinks.first?.transactionID == partner.id)
         model.overlapAccepted = true
-        // Партнёр из другого банка не влияет на снимок пересечения.
-        // Ошибка возникнет лишь при обновлении пары, после INSERT отпечатка.
+        // Снимок пересечения не видит другой банк. Партнёра проверяет снимок переводов.
         try await transactions.delete(partner.id)
         await model.confirm()
-        #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.transactionChanged)))
+        #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        #expect(model.plan == nil)
         #expect(try await transactions.transactions(TransactionQuery()).count == 1)
         #expect(try await transactions.fingerprints(accountID: batch.accountID).count == 1)
         let retry = try await comparison(rows)
@@ -683,6 +688,301 @@ extension ImportModelTests {
         try await transactions.save([saved])
         try await waitUntil { model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)) }
         #expect(model.plan == nil && !model.isPlanning)
+    }
+
+    /// Две строки выписки и платёж другого банка равноудалены. Скрытие одной
+    /// строки снимает неоднозначность, её возврат восстанавливает исходный выбор.
+    func ambiguousPostingTransfers(
+        incoming: Bool, fallback: Bool = false
+    ) async throws -> (ImportModel, PostingMatches, FinanceTransaction) {
+        _ = try await history([payment("Покупка", -10_000), payment("Зарплата", 10_000)])
+        let other = Account(name: "Другой банк", kind: .card, currency: .byn)
+        try await accounts.save(other)
+        let partner = FinanceTransaction(
+            accountID: other.id, bookedAt: Self.day, amount: Money(minorUnits: incoming ? -10_000 : 10_000, currency: .byn),
+            merchantRaw: "Перевод P2P", source: .manual
+        )
+        var partners = [partner]
+        if fallback {
+            partners.append(FinanceTransaction(
+                accountID: other.id, bookedAt: Self.day.addingTimeInterval(3_600), amount: partner.amount,
+                merchantRaw: "Перевод P2P", source: .manual
+            ))
+        }
+        try await transactions.save(partners)
+        let model = try await comparison([payment("Перевод 123456", -10_000), payment("Перевод 123456", 10_000)])
+        let review = try #require(model.postingMatches)
+        try #require(review.groups.count == 2 && review.groups.allSatisfy(\.isSinglePair))
+        try #require(model.plan?.transferLinks.map(\.transactionID) == (fallback ? [partners[1].id] : []))
+        let saved = try await transactions.transactions(TransactionQuery(accountID: other.id))
+        return (model, review, try #require(saved.first { $0.id == partner.id }))
+    }
+
+    enum PostingOrder: CaseIterable { case together, debitFirst, creditFirst }
+
+    struct PostingSequence {
+        let skip: PostingOrder
+        let restore: PostingOrder
+        static let all = PostingOrder.allCases.flatMap { skip in
+            PostingOrder.allCases.map { PostingSequence(skip: skip, restore: $0) }
+        }
+    }
+
+    /// Меняем только отметки повторов, проверяя также состав промежуточного плана.
+    func cyclePostings(
+        _ steps: PostingSequence, in model: ImportModel, review: PostingMatches,
+        checkSingle: (FinanceTransaction) throws -> Void
+    ) async throws {
+        func apply(_ order: PostingOrder, skip: Bool) async throws {
+            if order == .together {
+                await model.setAllSinglePostings(skip, reviewID: review.id)
+                return
+            }
+            let debitFirst = order == .debitFirst
+            let first = try #require(review.groups.first { $0.incoming[0].amount.isNegative == debitFirst })
+            let last = try #require(review.groups.first { $0.id != first.id })
+            await model.setPosting(first.incoming[0].id, matching: skip ? first.saved[0].id : nil, reviewID: review.id)
+            let visible = skip ? last.incoming[0] : first.incoming[0]
+            try #require(model.plan?.newTransactions.map(\.id) == [visible.id])
+            try checkSingle(visible)
+            await model.setPosting(last.incoming[0].id, matching: skip ? last.saved[0].id : nil, reviewID: review.id)
+        }
+
+        try await apply(steps.skip, skip: true)
+        try #require(model.plan?.onlyPostingDecisions == true && model.postingSelection.count == 2)
+        try await apply(steps.restore, skip: false)
+        try #require(model.phase == .preview && model.postingSelection.isEmpty)
+    }
+
+    @Test("Сброс отметок возвращает исходную неоднозначность при любом порядке зачёта и возврата строк",
+          arguments: [false, true], PostingSequence.all)
+    func postingTransferReset(incoming: Bool, steps: PostingSequence) async throws {
+        try await checkPostingSequence(steps, incoming: incoming, fallback: false)
+    }
+
+    @Test("При возврате строк временная пара уступает исходной с другим платежом",
+          arguments: [false, true], PostingSequence.all)
+    func postingTransferReplacement(incoming: Bool, steps: PostingSequence) async throws {
+        try await checkPostingSequence(steps, incoming: incoming, fallback: true)
+    }
+
+    private func checkPostingSequence(_ steps: PostingSequence, incoming: Bool, fallback: Bool) async throws {
+        let (model, review, partner) = try await ambiguousPostingTransfers(incoming: incoming, fallback: fallback)
+        let initial = try #require(model.plan)
+        let before = try await transactions.transactions(TransactionQuery())
+
+        try await cyclePostings(steps, in: model, review: review) { visible in
+            let hasPartner = visible.amount == partner.amount.negated
+            #expect(model.plan?.transferLinks.map(\.transactionID) == (hasPartner ? [partner.id] : []))
+        }
+        let plan = try #require(model.plan)
+        #expect(plan.batchID == initial.batchID && plan.newTransactions.map(\.id) == initial.newTransactions.map(\.id))
+        #expect(plan.links.map(\.id) == initial.links.map(\.id) && plan.transferLinks == initial.transferLinks)
+        #expect(plan.newTransactions.map(\.transferPairID) == initial.newTransactions.map(\.transferPairID))
+        #expect(!model.canConfirm && model.overlapBlocksImport)
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+        model.overlapAccepted = true
+        await model.confirm()
+        try #require(model.phase == .done(imported: 2))
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.count == before.count + 2 && saved.first { $0.id == partner.id } == partner)
+        #expect(saved.compactMap(\.transferPairID) == initial.links.flatMap { [$0.id, $0.id] })
+        try await GRDBImportRepository(database: database).rollback(plan.batchID)
+        let remaining = try await transactions.transactions(TransactionQuery())
+        #expect(Set(remaining.map(\.id)) == Set(before.map(\.id)) && remaining.allSatisfy { $0.transferPairID == nil })
+    }
+
+    enum TemporaryTransferChoice: CaseIterable { case declined, reenabled, restoreAfterReset, rejectReplacement }
+
+    @Test("Сброс отметок сохраняет явный отказ и категорию. Успешный возврат снова допускает автоматический подбор",
+          arguments: [false, true], TemporaryTransferChoice.allCases)
+    func postingTransferChoice(incoming: Bool, choice: TemporaryTransferChoice) async throws {
+        let (model, review, partner) = try await ambiguousPostingTransfers(
+            incoming: incoming, fallback: choice == .rejectReplacement
+        )
+        let other = try #require(review.groups.first { $0.incoming[0].amount == partner.amount })
+        let paired = try #require(review.groups.first { $0.id != other.id })
+        await model.setPosting(other.incoming[0].id, matching: other.saved[0].id, reviewID: review.id)
+        let link = try #require(model.plan?.links.first)
+        await model.setIncluded(false, link: link)
+        let category = FinanceCategory.systemID(for: incoming ? "salary" : "gifts")
+        model.setCategory(category, for: paired.incoming[0].id)
+        if choice == .reenabled {
+            await model.setIncluded(true, link: link)
+            try #require(model.plan?.transferLinks.map(\.transactionID) == [partner.id])
+        }
+        await model.setPosting(paired.incoming[0].id, matching: paired.saved[0].id, reviewID: review.id)
+        try #require(model.plan?.onlyPostingDecisions == true)
+        await model.setAllSinglePostings(false, reviewID: review.id)
+        if choice == .restoreAfterReset || choice == .rejectReplacement {
+            // Ровно эту связь вернуть уже нельзя. Соседнюю пользователь не выбирал.
+            let declined = try #require(model.plan?.links.first { $0.isExcluded })
+            await model.setIncluded(true, link: declined)
+            #expect(model.errorMessage == ImportModel.message(for: PreviewTransferDecisions.UnavailableLink(id: link.id)))
+        }
+        try #require(model.phase == .preview && model.postingSelection.isEmpty)
+        let plan = try #require(model.plan)
+        #expect(plan.links.filter(\.isExcluded).map(\.id) == (choice == .reenabled ? [] : [link.id]))
+        #expect(plan.transferLinks.isEmpty && plan.newTransactions.allSatisfy { $0.transferPairID == nil })
+        let edited = try #require(plan.newTransactions.first { $0.id == paired.incoming[0].id })
+        #expect(edited.categoryLocked && edited.categoryID == category)
+        model.overlapAccepted = true
+        await model.confirm()
+        try #require(model.phase == .done(imported: 2))
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.first { $0.id == partner.id } == partner)
+        #expect(saved.first { $0.id == edited.id }?.categoryID == category)
+    }
+
+    enum SuspendedHistory: CaseIterable { case edited, competitor, unrelated, beforeCommit }
+
+    @Test("Скрытие пары не обновляет снимок под изменённую историю и не мешает посторонним операциям",
+          arguments: [false, true], SuspendedHistory.allCases)
+    func postingTransferHistory(incoming: Bool, change: SuspendedHistory) async throws {
+        let amount: Int64 = incoming ? 10_000 : -10_000
+        _ = try await history([payment("Платёж по карте", amount)])
+        let other = Account(name: "Другой банк", kind: .card, currency: .byn)
+        try await accounts.save(other)
+        let partner = FinanceTransaction(
+            accountID: other.id, bookedAt: Self.day.addingTimeInterval(900), amount: Money(minorUnits: -amount, currency: .byn),
+            merchantRaw: "Перевод P2P", source: .manual
+        )
+        try await transactions.save([partner])
+        let model = try await comparison([payment("Перевод P2P", amount)])
+        let review = try #require(model.postingMatches)
+        try #require(model.plan?.transferLinks.map(\.transactionID) == [partner.id])
+        await model.setAllSinglePostings(true, reviewID: review.id)
+        try #require(model.plan?.onlyPostingDecisions == true)
+        if change == .beforeCommit { await model.setAllSinglePostings(false, reviewID: review.id) }
+        if change == .edited {
+            var edited = partner
+            edited.merchantRaw = "Перевод P2P исправлен"
+            try await transactions.save([edited])
+        } else {
+            var extra = FinanceTransaction(accountID: other.id, bookedAt: Self.day, amount: partner.amount,
+                                           merchantRaw: "Перевод P2P", source: .manual)
+            if change == .unrelated { extra.amount.minorUnits += 1 }
+            try await transactions.save([extra])
+        }
+        let before = try await transactions.transactions(TransactionQuery())
+        if change != .beforeCommit { await model.setAllSinglePostings(false, reviewID: review.id) }
+        model.overlapAccepted = true
+        await model.confirm()
+        if change == .unrelated {
+            try #require(model.phase == .done(imported: 1))
+            #expect(model.plan?.transferLinks.map(\.transactionID) == [partner.id])
+        } else {
+            #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+            #expect(try await transactions.transactions(TransactionQuery()) == before)
+        }
+    }
+
+    @Test("При поочерёдном возврате двух пар каждая проверяется на своём шаге", arguments: [false, true])
+    func postingTransferPartialReset(incoming: Bool) async throws {
+        let amount: Int64 = incoming ? 10_000 : -10_000
+        _ = try await history([payment("Покупка", amount), payment("Покупка", amount * 2)])
+        let other = Account(name: "Другой банк", kind: .card, currency: .byn)
+        try await accounts.save(other)
+        let partners = [amount, amount * 2].map {
+            FinanceTransaction(accountID: other.id, bookedAt: Self.day.addingTimeInterval(900),
+                               amount: Money(minorUnits: -$0, currency: .byn), merchantRaw: "Перевод P2P", source: .manual)
+        }
+        try await transactions.save(partners)
+        let model = try await comparison([payment("Перевод P2P", amount), payment("Перевод P2P", amount * 2)])
+        let review = try #require(model.postingMatches)
+        try #require(model.plan?.links.count == 2)
+        await model.setAllSinglePostings(true, reviewID: review.id)
+        try #require(model.plan?.onlyPostingDecisions == true)
+        let rival = FinanceTransaction(accountID: other.id, bookedAt: Self.day, amount: partners[1].amount,
+                                       merchantRaw: "Перевод P2P", source: .manual)
+        try await transactions.save([rival])
+        let before = try await transactions.transactions(TransactionQuery())
+        let first = try #require(review.groups.first { $0.incoming.first?.amount.minorUnits == amount })
+        await model.setPosting(first.incoming[0].id, matching: nil, reviewID: review.id)
+        try #require(model.phase == .preview && model.plan?.transferLinks.map(\.transactionID) == [partners[0].id])
+        await model.setAllSinglePostings(false, reviewID: review.id)
+        #expect(model.phase == .failed(ImportModel.message(for: ImportCommitError.stalePreview)))
+        #expect(!model.canConfirm && model.plan == nil)
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+    }
+
+    enum HiddenPostingChoice: CaseIterable { case assigned, cleared, hidden, withoutToggle }
+
+    @Test("Категория при скрытом переключателе не препятствует явному возврату исходной пары",
+          arguments: [false, true], HiddenPostingChoice.allCases)
+    func transferDecisionHiddenPosting(incoming: Bool, choice: HiddenPostingChoice) async throws {
+        let amount: Int64 = incoming ? 10_000 : -10_000
+        _ = try await history([payment("Платёж по карте", amount)])
+        let model = try await comparison([payment("Перевод 123456", amount), payment("Перевод 123456", -amount)])
+        let review = try #require(model.postingMatches)
+        let link = try #require(model.plan?.links.first)
+        let skipped = incoming ? link.incoming : link.outgoing
+        let edited = incoming ? link.outgoing : link.incoming
+        let original = try #require(review.groups.first?.saved.first)
+        if choice != .withoutToggle { await model.setIncluded(false, link: link) }
+        await model.setPosting(skipped.id, matching: original.id, reviewID: review.id)
+        try #require(model.plan?.links.isEmpty == true && model.plan?.newTransactions.map(\.id) == [edited.id])
+        let key = incoming ? "gifts" : "salary"
+        let category = choice == .cleared ? nil : FinanceCategory.systemID(for: key)
+        model.setCategory(category, for: edited.id)
+        if choice == .hidden {
+            model.overlapAccepted = true
+            try await hideTransferCategory(key, in: model)
+        }
+        await model.setPosting(skipped.id, matching: nil, reviewID: review.id)
+        try #require(model.plan?.links.first?.isExcluded == true)
+        await model.setIncluded(true, link: link)
+        try #require(model.phase == .preview)
+        let active = try #require(model.plan)
+        #expect(active.newTransactions.count == 2)
+        #expect(active.newTransactions.allSatisfy { $0.transferPairID == link.id && !$0.categoryLocked })
+        await model.setIncluded(false, link: link)
+        let restored = try #require(model.plan?.newTransactions.first { $0.id == edited.id })
+        if choice == .hidden {
+            #expect(!restored.categoryLocked && restored.categoryID != category)
+        } else {
+            #expect(restored.categoryLocked && restored.categoryID == category)
+        }
+        model.overlapAccepted = true
+        await model.confirm()
+        try #require(model.phase == .done(imported: 2))
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.count == 3 && saved.allSatisfy { $0.transferPairID == nil })
+        let persisted = try #require(saved.first { $0.id == edited.id })
+        #expect(persisted.categoryLocked == restored.categoryLocked && persisted.categoryID == restored.categoryID)
+    }
+
+    @Test("При зачёте повтора исходная пара не отдаёт платёж соседней строке",
+          arguments: [false, true], [false, true])
+    func transferDecisionSuspendedLink(incoming: Bool, restoreFirst: Bool) async throws {
+        let amount: Int64 = incoming ? 10_000 : -10_000
+        _ = try await history([payment("Платёж по карте", amount)])
+        let other = Account(name: "Другой банк", kind: .card, currency: .byn)
+        try await accounts.save(other)
+        let partner = FinanceTransaction(
+            accountID: other.id, bookedAt: Self.day, amount: Money(minorUnits: -amount, currency: .byn),
+            merchantRaw: "Перевод P2P", source: .manual
+        )
+        try await transactions.save([partner])
+        var later = payment("Перевод P2P", amount)
+        later.bookedAt.addTimeInterval(3_600)
+        let model = try await comparison([payment("Перевод P2P", amount), later])
+        let review = try #require(model.postingMatches)
+        let link = try #require(model.plan?.links.first)
+        let first = incoming ? link.incoming : link.outgoing
+        try #require(first.bookedAt == Self.day)
+        let original = try #require(review.groups.first?.saved.first)
+        if restoreFirst {
+            await model.setIncluded(false, link: link)
+            await model.setIncluded(true, link: link)
+        }
+        await model.setPosting(first.id, matching: original.id, reviewID: review.id)
+        try #require(model.postingSelection[first.id] == original.id)
+        #expect(model.plan?.links.isEmpty == true && model.plan?.transferLinks.isEmpty == true)
+        #expect(model.plan?.newTransactions.first?.transferPairID == nil)
+        await model.setPosting(first.id, matching: nil, reviewID: review.id)
+        try #require(model.phase == .preview && model.plan?.links.first?.id == link.id)
+        #expect(model.plan?.transferLinks.map(\.transactionID) == [partner.id])
     }
 }
 

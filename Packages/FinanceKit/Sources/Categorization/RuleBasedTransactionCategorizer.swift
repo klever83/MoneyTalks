@@ -2,7 +2,8 @@ import Domain
 
 /// Категоризация по правилам пользователя и встроенным правилам.
 /// Правила читаются при каждом вызове: новое правило пользователя сразу действует на следующий импорт.
-/// Если передан репозиторий категорий, правила, ведущие в скрытые или удалённые категории, пропускаются.
+/// При наличии каталога назначаются только видимые категории. Скрытие не
+/// отменяет подтверждение продавца на конкретном счёте, даже после отката выписки.
 public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
     private let repository: any CategoryRuleRepository
     private let categories: (any CategoryRepository)?
@@ -105,9 +106,16 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
         var needsKinds: Bool { visible == nil && rules.contains { $0.merchantKey != nil } }
 
         init(rules: [CategoryRule], catalog: [FinanceCategory]?) {
-            let ids = catalog.map { Set(FinanceCategory.visible($0).map(\.id)) }
-            visible = ids
-            self.rules = rules.filter { $0.origin == .user && ids?.contains($0.categoryID) != false }
+            let active = catalog.map { Set($0.map(\.id)) }
+            let hidden = catalog.map(FinanceCategory.hiddenIDs) ?? []
+            visible = active?.subtracting(hidden)
+            // Преждевременная фильтрация ответа по продавцу оставит чужое
+            // правило единственным кандидатом. Сначала разрешаем конфликт,
+            // затем проверяем видимость победившей категории в apply.
+            self.rules = rules.filter { rule in
+                guard rule.origin == .user, active?.contains(rule.categoryID) != false else { return false }
+                return !hidden.contains(rule.categoryID) || rule.merchantKey != nil
+            }
             if let catalog { readKinds(catalog) }
         }
 
