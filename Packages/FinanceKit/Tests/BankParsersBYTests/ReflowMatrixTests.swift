@@ -961,7 +961,18 @@ extension StatementWrapTests {
     @Test("Перенос перед прочерком БНБ сохраняет тип операции только там, где он входил в старое описание",
           arguments: [false, true], [false, true])
     func previousLayoutDashDetail(reverse: Bool, purchaseType: Bool) throws {
+        try checkBNBDetail(reverse: reverse, purchaseType: purchaseType, blank: false)
+    }
+
+    @Test("Пустая колонка описания БНБ тоже могла принять окончание чужой покупки",
+          arguments: [false, true], [false, true])
+    func previousLayoutBlankDetail(reverse: Bool, purchaseType: Bool) throws {
+        try checkBNBDetail(reverse: reverse, purchaseType: purchaseType, blank: true)
+    }
+
+    private func checkBNBDetail(reverse: Bool, purchaseType: Bool, blank: Bool) throws {
         var pdf = BNBBankParserTests.statement()
+        if blank { pdf.pages[2].removeAll { $0.x == 263 && $0.text == "-" } }
         if purchaseType {
             let item = try #require(pdf.pages[2].firstIndex { $0.text == "Комиссионное" })
             let next = try #require(pdf.pages[2].firstIndex { $0.text == "вознаграждение" })
@@ -984,14 +995,21 @@ extension StatementWrapTests {
         for i in [2, 3] { old.rows[i].description = try #require(old.rows[i].previousPageDescription) }
         let type = "Комиссионное вознаграждение (money-back)"
         try #require(old.rows[2].description == "APTEKA" && current.rows[2].description == "APTEKA TESTFARM")
-        try #require(old.rows[3].description == (purchaseType ? "TESTFARM -" : type + " TESTFARM -"))
+        let fragment = blank ? "TESTFARM" : "TESTFARM -"
+        try #require(old.rows[3].description == (purchaseType ? fragment : type + " " + fragment))
         try #require(current.rows[3].description == (purchaseType ? "Безналичная оплата" : type))
         let first = try firstImport(old)
         if reverse { current.rows.reverse() }
         let plan = replay(current, on: first.account, history: first.newTransactions)
         #expect(plan.newTransactions.map(\.merchantRaw) == [])
-        #expect(plan.duplicates == 5 && !plan.hasChanges)
-        #expect(plan.statement.warnings == current.warnings)
+        if blank && purchaseType {
+            // От собственной детали и типа в старой подписи не осталось ни слова.
+            #expect(!plan.hasChanges)
+            checkOldRows(plan, total: 5, direct: 3)
+        } else {
+            #expect(plan.duplicates == 5 && !plan.hasChanges)
+            #expect(plan.statement.warnings == current.warnings)
+        }
         #expect(balance(after: plan, history: first.newTransactions) == 3_587)
     }
 
@@ -1218,5 +1236,287 @@ extension StatementWrapTests {
         #expect(saved.contains { $0.id == payment.id && $0.deletedAt == nil })
         #expect(again.duplicates == 4 && !again.hasChanges)
         #expect(balance(after: again, history: saved) == 7_235)
+    }
+}
+
+/// Границы, на которых у следующей строки нет места операции или уже есть прямое проведение.
+extension StatementWrapTests {
+    private func salaryFiles(wholePlace: Bool = false) throws -> (old: ParsedStatement, current: ParsedStatement) {
+        var rows = Array(BelarusbankParserTests.rows.prefix(2))
+        if wholePlace { rows[0].place = ["MINSK"] }
+        let current = try BelarusbankParserTests.parse(
+            BelarusbankParserTests.statement(rows: rows, closing: "1 995.01")
+        )
+        var pdf = BelarusbankParserTests.statement(rows: rows, pageBreakAfter: 0, closing: "1 995.01")
+        // Раньше текст перед первой датой попадал в пустую колонку «Место» у зарплаты.
+        pdf.pages[0].removeAll { $0.text == "MINSK" }
+        for i in pdf.pages[0].indices where pdf.pages[0][i].y >= 354 { pdf.pages[0][i].y += 420 }
+        for i in pdf.pages[1].indices where pdf.pages[1][i].y >= 94 { pdf.pages[1][i].y += 30 }
+        pdf.text("MINSK", x: 300, y: 94)
+        var old = try BelarusbankParserTests.parse(pdf)
+        try #require(old.rows.count == 2 && current.rows.count == 2)
+        for i in old.rows.indices { old.rows[i].description = try #require(old.rows[i].previousPageDescription) }
+        let erip = wholePlace ? "Оплата товаров и услуг" : "Оплата товаров и услуг ERIP/ BLR"
+        let salary = "Зачисление зарплаты Тестовая организация"
+        try #require(old.rows.map(\.description) == [erip, salary + " MINSK"])
+        try #require(current.rows.map(\.description) == [erip + " MINSK", salary])
+        try #require(current.rows[1].pageDetail == "" && current.warnings.isEmpty)
+        return (old, current)
+    }
+
+    @Test("Пустое «Место» у зарплаты Беларусбанка принимает старый перенос, новая покупка остаётся",
+          arguments: [false, true], [false, true])
+    func previousLayoutEmptyPlace(reverse: Bool, intervening: Bool) async throws {
+        try await checkSalary(reverse: reverse, intervening: intervening, wholePlace: false)
+    }
+
+    @Test("Перенос всего «Места» при пустой следующей ячейке требует сверки обеих строк",
+          arguments: [false, true], [false, true])
+    func previousLayoutWholePlace(reverse: Bool, intervening: Bool) async throws {
+        try await checkSalary(reverse: reverse, intervening: intervening, wholePlace: true)
+    }
+
+    private func checkSalary(reverse: Bool, intervening: Bool, wholePlace: Bool) async throws {
+        let bank = BankParsersBY.belarusbank
+        let (old, current) = try salaryFiles(wholePlace: wholePlace)
+        var file = current
+        let db = try AppDatabase.inMemory()
+        try await saveImport(firstImport(old, bank: bank), in: db)
+        let expected: Int64 = intervening ? 199_401 : 199_501
+        if intervening {
+            let time = file.rows[0].bookedAt.addingTimeInterval(86_400)
+            file.rows.insert(purchase("Оплата LUNA", -100, at: time, mcc: 5912), at: 1)
+            file.closingBalance = Money(minorUnits: expected, currency: .byn)
+        }
+        if reverse { file.rows.reverse() }
+        let (plan, history) = try await storedReplay(file, in: db, bank: bank)
+        #expect(plan.newTransactions.map(\.merchantRaw) == (intervening ? ["Оплата LUNA"] : []))
+        if wholePlace {
+            #expect(plan.duplicates < 2)
+            checkOldRows(plan, total: 2, direct: 0)
+        } else {
+            #expect(plan.duplicates == 2 && plan.statement.warnings.isEmpty)
+        }
+        #expect(balance(after: plan, history: history) == expected)
+        if plan.hasChanges { try await saveImport(plan, in: db) }
+        let (again, saved) = try await storedReplay(file, in: db, bank: bank)
+        let salaries = saved.filter { $0.amount.minorUnits > 0 }
+        #expect(salaries.map(\.id) == history.filter { $0.amount.minorUnits > 0 }.map(\.id))
+        #expect(!again.hasChanges && again.newTransactions.isEmpty)
+        checkOldRows(again, total: file.rows.count, direct: intervening ? 1 : 0)
+        #expect(balance(after: again, history: saved) == expected)
+    }
+
+    @Test("Прямое совпадение без второго старого названия не скрывает новую строку Беларусбанка",
+          arguments: [false, true], [0, 1])
+    func previousLayoutPlaceDirect(reverse: Bool, direct: Int) throws {
+        let bank = BankParsersBY.belarusbank
+        var (old, file) = try salaryFiles()
+        old.rows[direct] = file.rows[direct]
+        let first = try firstImport(old, bank: bank)
+        let extra = file.rows[1 - direct]
+        if reverse { file.rows.reverse() }
+        let plan = replay(file, on: first.account, history: first.newTransactions, bank: bank)
+        #expect(plan.duplicates == 1 && plan.statement.warnings.isEmpty)
+        #expect(plan.newTransactions.map(\.merchantRaw) == [extra.description])
+        #expect(balance(after: plan, history: first.newTransactions) == 199_501 + extra.amount.minorUnits)
+        let again = replay(file, on: first.account, history: first.newTransactions + plan.newTransactions, bank: bank)
+        #expect(again.duplicates == 2 && !again.hasChanges)
+    }
+
+    /// Старый стык между двумя покупками БНБ. При зеркальном порядке холд стоит слева.
+    private func cafeFiles(
+        holdIndex: Int
+    ) throws -> (old: ParsedStatement, current: ParsedStatement, next: ParsedStatement) {
+        let zone = try #require(TimeZone(identifier: "Europe/Minsk"))
+        let date = DateComponents(timeZone: zone, year: 2026, month: 10, day: 29)
+        let start = try #require(Calendar(identifier: .gregorian).date(from: date))
+        let first = start.addingTimeInterval(holdIndex == 1 ? 12 * 3_600 : 45 * 3_600)
+        let last = start.addingTimeInterval(46 * 3_600)
+        let hint = AccountHint(maskedNumber: "1234", currency: .byn)
+        let current = ParsedStatement(
+            accountHint: hint, period: DateInterval(start: start, duration: 2 * 86_400 - 1),
+            openingBalance: Money(minorUnits: 10_000, currency: .byn),
+            closingBalance: Money(minorUnits: 8_800, currency: .byn),
+            rows: [purchase("CAFE CENTRAL", -500, at: first, mcc: 5411), purchase("MARKET", -700, at: last, mcc: 5411)]
+        )
+        var old = current
+        old.rows = [purchase("CAFE", -500, at: first, mcc: 5411), purchase("CENTRAL MARKET", -700, at: last, mcc: 5411)]
+        old.rows[holdIndex].isPending = true
+        var hold = old.rows[holdIndex]
+        hold.bookedAt = start.addingTimeInterval(57 * 3_600)
+        let next = ParsedStatement(
+            accountHint: hint, period: DateInterval(start: start.addingTimeInterval(2 * 86_400), duration: 86_399),
+            openingBalance: current.closingBalance,
+            closingBalance: Money(minorUnits: 8_800 + hold.amount.minorUnits, currency: .byn),
+            rows: [hold]
+        )
+        return (old, current, next)
+    }
+
+    @Test("Холд следующего дня не оспаривает прямое проведение архивного холда на старом стыке",
+          arguments: [false, true], [0, 1])
+    func previousLayoutPostedOutsideHold(reverse: Bool, holdIndex: Int) async throws {
+        try await checkPostedCafe(reverse: reverse, holdIndex: holdIndex, visible: false)
+    }
+
+    @Test("Отдельный холд с прямым ключом в том же файле не отменяет проверку архивного проведения",
+          arguments: [false, true], [0, 1])
+    func previousLayoutDirectAlongsideHold(reverse: Bool, holdIndex: Int) async throws {
+        try await checkPostedCafe(reverse: reverse, holdIndex: holdIndex, visible: true)
+    }
+
+    private func checkPostedCafe(reverse: Bool, holdIndex: Int, visible: Bool) async throws {
+        let (old, current, next) = try cafeFiles(holdIndex: holdIndex)
+        let db = try AppDatabase.inMemory()
+        let first = try firstImport(old)
+        let archived = first.newTransactions[holdIndex]
+        try await saveImport(first, in: db)
+        let (posting, _) = try await storedReplay(current, in: db)
+        try #require(posting.replacedHolds.map(\.id) == [archived.id] && posting.duplicates == 1)
+        try #require(posting.newTransactions.map(\.merchantRaw) == [current.rows[holdIndex].description])
+        try await saveImport(posting, in: db)
+        let (control, _) = try await storedReplay(current, in: db)
+        try #require(control.duplicates == 2 && !control.hasChanges)
+
+        var file = current
+        var separate = next
+        if visible {
+            // В короткой выписке банк одновременно показал проведение и новый
+            // холд с той же суммой, секундой и описанием. Сохраняем оба ключа.
+            let paid = current.rows[holdIndex]
+            var pending = paid
+            pending.isPending = true
+            separate = ParsedStatement(accountHint: current.accountHint, rows: [paid, pending])
+            file.rows.insert(pending, at: 1)
+            file.closingBalance = next.closingBalance
+        }
+        var (later, _) = try await storedReplay(separate, in: db)
+        try #require(later.newTransactions.count == 1 && later.newTransactions[0].isPending)
+        later.newTransactions[0].note = "Самостоятельная бронь"
+        let live = later.newTransactions[0]
+        try #require(current.period?.contains(live.bookedAt) == visible)
+        try await saveImport(later, in: db)
+
+        if reverse { file.rows.reverse() }
+        let (plan, history) = try await storedReplay(file, in: db)
+        try #require(history.contains {
+            $0.id == archived.id && $0.deletedAt != nil && $0.supersededByBatchID == posting.batchID
+        })
+        try #require(history.contains { $0.id == live.id && $0.deletedAt == nil && $0.note == live.note })
+        #expect(plan.newTransactions.map(\.merchantRaw) == [])
+        #expect(!plan.hasChanges && plan.supersededHolds.isEmpty)
+        #expect(plan.duplicates == file.rows.count && plan.statement.warnings.isEmpty)
+        #expect(balance(after: plan, history: history) == (holdIndex == 1 ? 8_100 : 8_300))
+    }
+
+    @Test("Самостоятельное проведение и активный холд следующего дня не доказывают повтор соседней покупки",
+          arguments: [false, true], [0, 1])
+    func previousLayoutDirectWithoutArchive(reverse: Bool, holdIndex: Int) async throws {
+        try await checkIndependentNeighbor(reverse: reverse, index: holdIndex, pending: false)
+    }
+
+    @Test("При точном повторе самостоятельного холда чужое проведение не скрывает новую покупку",
+          arguments: [false, true], [0, 1])
+    func previousLayoutDirectPending(reverse: Bool, holdIndex: Int) async throws {
+        try await checkIndependentNeighbor(reverse: reverse, index: holdIndex, pending: true)
+    }
+
+    private func checkIndependentNeighbor(reverse: Bool, index: Int, pending: Bool) async throws {
+        let (initial, current, next) = try cafeFiles(holdIndex: index)
+        var old = initial
+        var file = current
+        // Сходство названий случайно. Обе старые строки сохранились,
+        // а операция с прямым ключом пришла отдельно и не снимала холд.
+        old.rows[index] = next.rows[0]
+        old.rows[index].isPending = !pending
+        file.rows[index].isPending = pending
+        old.period = DateInterval(start: try #require(file.period?.start), end: try #require(next.period?.end))
+        let db = try AppDatabase.inMemory()
+        let first = try firstImport(old)
+        try await saveImport(first, in: db)
+        let single = ParsedStatement(accountHint: file.accountHint, rows: [file.rows[index]])
+        let (direct, _) = try await storedReplay(single, in: db)
+        try #require(direct.newTransactions.count == 1 && direct.supersededHolds.isEmpty)
+        try await saveImport(direct, in: db)
+
+        let extra = file.rows[1 - index]
+        if reverse { file.rows.reverse() }
+        let (plan, history) = try await storedReplay(file, in: db)
+        #expect(plan.duplicates == 1 && plan.supersededHolds.isEmpty && plan.statement.warnings.isEmpty)
+        #expect(plan.newTransactions.map(\.merchantRaw) == [extra.description])
+        #expect(plan.newTransactions.map(\.amount) == [extra.amount])
+        #expect(balance(after: plan, history: history) == 7_600)
+        if plan.hasChanges { try await saveImport(plan, in: db) }
+        let (again, saved) = try await storedReplay(file, in: db)
+        let live = pending ? direct.newTransactions[0] : first.newTransactions[index]
+        #expect(saved.filter { $0.isPending && $0.deletedAt == nil }.map(\.id) == [live.id])
+        #expect(!again.hasChanges && again.duplicates == 2)
+    }
+
+    @Test("Из двух одинаковых зачислений с пустым местом только одно входило в старую пару",
+          arguments: [false, true], [false, true])
+    func previousLayoutExtraSalary(reverse: Bool, sameMinute: Bool) async throws {
+        let bank = BankParsersBY.belarusbank
+        let (old, current) = try salaryFiles()
+        let db = try AppDatabase.inMemory()
+        try await saveImport(firstImport(old, bank: bank), in: db)
+        var file = current
+        var extra = file.rows[1]
+        if !sameMinute { extra.bookedAt.addTimeInterval(-60) }
+        file.rows.insert(extra, at: 1)
+        file.closingBalance = Money(minorUnits: 359_002, currency: .byn)
+        if reverse { file.rows.reverse() }
+
+        let (plan, history) = try await storedReplay(file, in: db, bank: bank)
+        #expect(plan.duplicates == 2 && plan.statement.warnings.isEmpty)
+        #expect(plan.newTransactions.map(\.merchantRaw) == [extra.description])
+        #expect(plan.newTransactions.map(\.bookedAt) == [extra.bookedAt])
+        #expect(balance(after: plan, history: history) == 359_002)
+        if plan.hasChanges { try await saveImport(plan, in: db) }
+        let (again, saved) = try await storedReplay(file, in: db, bank: bank)
+        #expect(saved.filter { $0.amount == extra.amount && $0.deletedAt == nil }.count == 2)
+        #expect(!again.hasChanges && again.newTransactions.isEmpty)
+        checkOldRows(again, total: 3, direct: 1)
+        #expect(balance(after: again, history: saved) == 359_002)
+    }
+
+    @Test("При двух холдах из одной архивной партии соседняя покупка не возвращается",
+          arguments: [false, true])
+    func previousLayoutTwoArchivedCandidates(reverse: Bool) async throws {
+        let (initial, current, _) = try cafeFiles(holdIndex: 1)
+        var old = initial
+        var other = old.rows[1]
+        other.bookedAt.addTimeInterval(-3_600)
+        old.rows.append(other)
+        old.closingBalance = Money(minorUnits: 8_100, currency: .byn)
+        let db = try AppDatabase.inMemory()
+        let first = try firstImport(old)
+        try await saveImport(first, in: db)
+
+        var file = current
+        other.isPending = false
+        file.rows.append(other)
+        file.closingBalance = old.closingBalance
+        // Версия до поиска исчезнувших переносов уже умела провести оба
+        // холда по точным ключам, когда граница листов видна в документе.
+        var visible = file
+        for index in visible.rows.indices { visible.rows[index].pageDetail = nil }
+        for index in [0, 1] {
+            visible.rows[index].previousPageDescription = old.rows[index].description
+            visible.rows[index].previousPageBreaks = [1]
+        }
+        let (posting, _) = try await storedReplay(visible, in: db)
+        let holds = Set(first.newTransactions.filter(\.isPending).map(\.id))
+        try #require(Set(posting.replacedHolds.map(\.id)) == holds && posting.duplicates == 1)
+        try await saveImport(posting, in: db)
+
+        if reverse { file.rows.reverse() }
+        let (plan, history) = try await storedReplay(file, in: db)
+        let archived = history.filter { $0.supersededByBatchID == posting.batchID && $0.deletedAt != nil }
+        try #require(Set(archived.map(\.id)) == holds)
+        #expect(plan.newTransactions.map(\.merchantRaw) == [] && !plan.hasChanges)
+        checkOldRows(plan, total: 3, direct: 2)
+        #expect(balance(after: plan, history: history) == 8_100)
     }
 }

@@ -104,6 +104,9 @@ enum ReflowedStatement {
             var cuts: [String.Index] = []
             var head = ""
             let lead = compact(prefix)
+            // В старой строке могло остаться одно название операции.
+            // Перенос всей колонки, как и склейку слов, учитываем только для предупреждения.
+            if !text.isEmpty, !lead.isEmpty, heads.contains(lead) { cuts.append(text.startIndex) }
             for index in text.indices {
                 if text[index] == " " {
                     cuts.append(index)
@@ -315,8 +318,8 @@ enum ReflowedStatement {
             if competing[index] != nil { row.originalAmount = rows[index].originalAmount }
             guard let entries = stored(name, at: index) else { return nil }
             let found = try candidates(
-                entries, row: row, date: date, posted: replacements[index], postings: postings,
-                statuses: statuses, verified: verified,
+                entries, row: row, date: date, direct: directIndices.contains(index),
+                posted: replacements[index], postings: postings, statuses: statuses, verified: verified,
                 checkCancellation: checkCancellation
             )
             guard found.present else { return nil }
@@ -325,9 +328,6 @@ enum ReflowedStatement {
 
         func record(_ lines: [Line]) {
             guard lines.contains(where: { !existing.contains(initial[$0.index]) }) else { return }
-            // Отдельная покупка с собственным прямым отпечатком и другим
-            // MCC не оспаривает проведение подтверждённого холда.
-            if lines.contains(where: { $0.key == nil && directIndices.contains($0.index) }) { return }
             if lines.contains(where: \.reserved) {
                 // На видимом стыке второй проход тоже не должен присвоить
                 // защищённый номер другому платежу.
@@ -392,8 +392,11 @@ enum ReflowedStatement {
                     uncertain.formUnion(parts.map(\.index))
                     continue
                 }
-                let name = detail.prefix + tail + " "
-                if let last = try line(index, name + detail.text, detail.date) {
+                let name = detail.prefix + tail + (detail.text.isEmpty ? "" : " ")
+                if var last = try line(index, name + detail.text, detail.date) {
+                    // Если вся старая подпись состояла из чужого фрагмента,
+                    // разрешена только отсрочка, даже при совпадении сумм.
+                    last.inferred = detail.text.isEmpty && detail.prefix.isEmpty
                     record(parts + [last])
                 }
                 for space in detail.cuts {
@@ -473,13 +476,29 @@ enum ReflowedStatement {
         checkCancellation: (() throws -> Void)?
     ) rethrows -> [String: [(Int, Detail)]] {
         var targets: [Position: [(Int, Detail)]] = [:]
+        var empty: [Position: [(Int, Detail)]] = [:]
+        let hasEmpty = options.contains { $0.contains { $0.text.isEmpty } }
+        var tails = Set<String>()
         for (index, variants) in options.enumerated() {
             try checkCancellation?()
             for option in variants {
+                // Без собственной детали строка может только завершать цепочку.
+                // Ищем её по неизменной части названия перед старым фрагментом.
+                if option.text.isEmpty {
+                    let prefix = compact(option.prefix)
+                    for amount in amounts[index] {
+                        empty[Position(compactName: prefix, amount: amount), default: []].append((index, option))
+                    }
+                    continue
+                }
                 // Промежуточная строка сама может заканчиваться переносом.
                 // Индексируем каждую границу целых слов, включая конец строки.
                 for end in option.cuts + [option.text.endIndex] {
                     try checkCancellation?()
+                    // Не связываем пустые ячейки со всеми старыми платежами
+                    // на ту же сумму. Сначала требуем фрагмент из новой выписки.
+                    if hasEmpty, end != option.text.endIndex { tails.insert(compact(option.tail(end))) }
+                    guard end != option.text.startIndex else { continue }
                     let prefix = compact(String(option.text[..<end]))
                     for amount in amounts[index] {
                         targets[Position(compactName: prefix, amount: amount), default: []].append((index, option))
@@ -489,23 +508,38 @@ enum ReflowedStatement {
         }
         var byTail: [String: [(Int, Detail)]] = [:]
         var indexed = Set<Continuation>()
+        func add(_ index: Int, _ detail: Detail, tail: String) {
+            // Поиск в двух валютах может вывести на одну строку.
+            let target = Continuation(index: index, tail: tail, detail: detail)
+            if indexed.insert(target).inserted {
+                byTail[tail, default: []].append((index, detail))
+            }
+        }
+        func addEmpty(prefix: String, tail: String, amount: AmountKey) throws {
+            let key = Position(compactName: compact(prefix), amount: amount)
+            guard let group = empty[key] else { return }
+            for (index, detail) in group {
+                try checkCancellation?()
+                add(index, detail, tail: tail)
+            }
+        }
         for (point, entries) in saved {
             try checkCancellation?()
+            if tails.contains(point.compactName) {
+                try addEmpty(prefix: "", tail: point.compactName, amount: point.amount)
+            }
             for name in Set(entries.map({ normalized($0.item.merchantRaw) })) {
                 for space in name.indices where name[space] == " " {
-                    let suffix = String(name[name.index(after: space)...])
-                    let key = Position(compactName: compact(suffix), amount: point.amount)
-                    guard let group = targets[key] else { continue }
                     let prefix = name[..<space]
+                    let suffix = compact(String(name[name.index(after: space)...]))
+                    if tails.contains(suffix) {
+                        try addEmpty(prefix: String(prefix), tail: suffix, amount: point.amount)
+                    }
+                    let key = Position(compactName: suffix, amount: point.amount)
+                    guard let group = targets[key] else { continue }
                     for (index, detail) in group where prefix.hasPrefix(detail.prefix) {
                         try checkCancellation?()
-                        let tail = compact(String(prefix.dropFirst(detail.prefix.count)))
-                        // Поиск в двух валютах может вывести на одну строку.
-                        // Регистрируем её один раз до обхода разных путей.
-                        let target = Continuation(index: index, tail: tail, detail: detail)
-                        if indexed.insert(target).inserted {
-                            byTail[tail, default: []].append((index, detail))
-                        }
+                        add(index, detail, tail: compact(String(prefix.dropFirst(detail.prefix.count))))
                     }
                 }
             }
@@ -529,13 +563,13 @@ enum ReflowedStatement {
     private static func details(_ row: ParsedRow, heads: Set<String>) -> [Detail] {
         guard row.bankReference == nil, let detail = row.pageDetail else { return [] }
         let text = normalized(detail)
-        guard !text.isEmpty else { return [] }
         if let printed = row.pageDetailPrefix {
             let prefix = normalized(printed)
-            return [Detail(text: text, date: row.bookedAt, prefix: prefix.isEmpty ? "" : prefix + " ", heads: heads)]
+            // Пустая ячейка или скрытый прочерк могут только принять чужой фрагмент.
+            return [Detail(text: text, date: row.bookedAt, prefix: prefix.isEmpty ? "" : prefix + " ", heads: [])]
         }
         let description = normalized(row.description)
-        guard description.hasSuffix(text) else { return [] }
+        guard !text.isEmpty, description.hasSuffix(text) else { return [] }
         let prefix = String(description.dropLast(text.count))
         var result = [Detail(text: text, date: row.bookedAt, prefix: prefix, heads: heads)]
         if let card = row.pageCard {
@@ -575,8 +609,9 @@ enum ReflowedStatement {
     /// передаём для вычисления ключа, новая остаётся в выписке. Архивный холд
     /// учитывается только в паре с проведением заменившей его партии.
     private static func candidates(
-        _ entries: [Entry], row: ParsedRow, date: Date, posted: UUID?,
-        postings: [Posting: [Date]], statuses: [Status: Set<Money?>], verified: Set<FinanceTransaction.ID>,
+        _ entries: [Entry], row: ParsedRow, date: Date, direct: Bool,
+        posted: UUID?, postings: [Posting: [Date]], statuses: [Status: Set<Money?>],
+        verified: Set<FinanceTransaction.ID>,
         checkCancellation: (() throws -> Void)?
     ) rethrows -> (present: Bool, unique: Entry?) {
         var found: Entry?
@@ -584,6 +619,12 @@ enum ReflowedStatement {
         for entry in entries {
             try checkCancellation?()
             let saved = entry.item
+            // Прямое совпадение уже определяет статус. Подтвердить прежнее
+            // описание при смене статуса может лишь архивный холд, снятый
+            // именно той партией, в которой записано это проведение.
+            let confirmsPosting = saved.isPending && saved.deletedAt != nil
+                && posted != nil && saved.supersededByBatchID == posted
+            if direct, saved.isPending != row.isPending, !confirmsPosting { continue }
             let shifted = saved.bookedAt != date || saved.amount != row.amount
             let payment = shifted ? settlement(saved, row, at: date) : .compatible
             guard let payment else { continue }
@@ -595,7 +636,9 @@ enum ReflowedStatement {
                 if let dates = postings[key], dates.count == 1,
                    HoldMatcher.withinWindow(hold: saved.bookedAt, posted: dates[0]) { continue }
             }
-            if saved.isPending != row.isPending, let originals = statuses[Status(row, as: saved)] {
+            // Показанный в файле холд может быть самостоятельным. Он не
+            // отменяет уже подтверждённую связь архивной записи с проведением.
+            if !confirmsPosting, saved.isPending != row.isPending, let originals = statuses[Status(row, as: saved)] {
                 if originals.contains(saved.originalAmount) { continue }
                 if saved.originalAmount == nil || originals.contains(nil) {
                     // Банк не напечатал исходную сумму. Остатка в BYN недостаточно
@@ -607,20 +650,15 @@ enum ReflowedStatement {
             // Без исходной суммы при смене курса можно только предупредить.
             present = true
             guard payment != .missingOriginal else { continue }
-            if saved.deletedAt != nil {
-                if let replacement = saved.supersededByBatchID {
-                    guard saved.isPending, posted == replacement else { continue }
-                } else {
-                    // Удаление вручную сохраняет исходный отпечаток. Он
-                    // подтверждает повтор, но не разрешает менять статус.
-                    guard saved.isPending == row.isPending else { continue }
-                }
+            if saved.deletedAt != nil, !confirmsPosting {
+                // Удаление вручную сохраняет исходный отпечаток. Он
+                // подтверждает повтор, но не разрешает менять статус.
+                guard saved.supersededByBatchID == nil, saved.isPending == row.isPending else { continue }
             }
             // У архивного холда есть второе подтверждение — прямой отпечаток
             // проведения именно из заменившей его партии. Банк мог допечатать
             // MCC позднее. Два разных известных кода по-прежнему несовместимы.
-            let archived = saved.deletedAt != nil && saved.supersededByBatchID != nil
-            guard saved.mcc == row.mcc || (archived && (saved.mcc == nil || row.mcc == nil)),
+            guard saved.mcc == row.mcc || (confirmsPosting && (saved.mcc == nil || row.mcc == nil)),
                   saved.postedAt == row.postedAt,
                   saved.originalAmount == nil || row.originalAmount == nil || saved.originalAmount == row.originalAmount
             else { continue }
@@ -629,10 +667,14 @@ enum ReflowedStatement {
             // сохраняем один занятый номер только для проверки неоднозначности.
             if let previous = found {
                 if entry.reserved { continue }
+                // Два проверенных ключа оставляют соседа на сверку,
+                // даже когда для текущей строки есть прямой отпечаток.
                 if !previous.reserved { return (true, nil) }
             }
             found = entry
         }
-        return (present, found)
+        // Слабое сходство с другой операцией (например, при разном MCC)
+        // не даёт оснований оспаривать соседа прямого совпадения.
+        return (found != nil || (present && !direct), found)
     }
 }

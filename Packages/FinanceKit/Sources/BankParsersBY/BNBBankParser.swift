@@ -152,8 +152,9 @@ public struct BNBBankParser: StatementParser {
                 isPending: isPending
             ))
             rows[rows.count - 1].pageDetail = cells[3]
-            if cells[3] == "-" {
-                // Сам прочерк скрыт, но с хвостом предыдущей покупки он входил в старую деталь.
+            if cells[3] == "-" || (cells[3].isEmpty && !cells[2].isEmpty) {
+                // В пустой колонке раньше мог остаться только хвост прошлой покупки.
+                // Если банк печатал прочерк, он также входил в старую деталь.
                 rows[rows.count - 1].pageDetailPrefix = prefix(cells[2])
             }
             if let previous = table.previousCells[index], let last = rows.indices.last {
