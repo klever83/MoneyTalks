@@ -18,7 +18,7 @@ extension StatementWrapTests {
         return old
     }
 
-    private func firstImport(_ file: ParsedStatement, bank: BankInfo = BankParsersBY.bnb) throws -> ImportPlan {
+    func firstImport(_ file: ParsedStatement, bank: BankInfo = BankParsersBY.bnb) throws -> ImportPlan {
         let plan = ImportPlanner.plan(
             statement: file, bank: bank, account: ImportPlanner.proposedAccount(for: file, bank: bank),
             isNewAccount: true, existingFingerprints: [], existingAccounts: [],
@@ -28,7 +28,7 @@ extension StatementWrapTests {
         return plan
     }
 
-    private func replay(
+    func replay(
         _ file: ParsedStatement, on account: Account, history: [FinanceTransaction], bank: BankInfo = BankParsersBY.bnb
     ) -> ImportPlan {
         ImportPlanner.plan(
@@ -39,14 +39,14 @@ extension StatementWrapTests {
         )
     }
 
-    private func balance(after plan: ImportPlan, history: [FinanceTransaction]) -> Int64 {
+    func balance(after plan: ImportPlan, history: [FinanceTransaction]) -> Int64 {
         let active = history.filter { $0.deletedAt == nil && !plan.supersededHolds.contains($0.id) }
         return (active + plan.newTransactions).reduce(plan.account.openingBalance.minorUnits) {
             $0 + $1.amount.minorUnits
         }
     }
 
-    private func saveImport(_ plan: ImportPlan, in database: AppDatabase) async throws {
+    func saveImport(_ plan: ImportPlan, in database: AppDatabase) async throws {
         let batch = ImportBatch(
             id: plan.batchID, accountID: plan.account.id, bankName: plan.bank.name, fileName: "Проверка.pdf",
             period: plan.statement.period, transactionCount: plan.newTransactions.count,
@@ -311,7 +311,7 @@ extension StatementWrapTests {
 extension StatementWrapTests {
     /// Для сверки стыков нужна история вместе с архивными холдами и удалёнными вручную строками.
     /// Остаток и начало истории по-прежнему определяют только действующие операции.
-    private func storedReplay(
+    func storedReplay(
         _ file: ParsedStatement, in db: AppDatabase, bank: BankInfo = BankParsersBY.bnb
     ) async throws -> (plan: ImportPlan, history: [FinanceTransaction]) {
         var accounts = GRDBAccountRepository(database: db).observeAccounts().makeAsyncIterator()

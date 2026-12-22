@@ -118,6 +118,8 @@ public struct BNBBankParser: StatementParser {
         var rows: [ParsedRow] = []
         warnings += table.warnings
         var pendingDates: [Date] = []
+        let purchase = "Безналичная оплата"
+        let compactPurchase = purchase.filter { !$0.isWhitespace }
         for (index, cells) in table.rows.enumerated() {
             guard !table.uncertainAmountRows.contains(index) else { continue }
             guard let bookedAt = BYDate.dateTime(cells[1]),
@@ -135,7 +137,7 @@ public struct BNBBankParser: StatementParser {
 
             // У покупок оставляем название магазина, у остальных операций важен и тип.
             func prefix(_ type: String) -> String {
-                type == "Безналичная оплата" ? "" : type
+                type == purchase ? "" : type
             }
             func description(of values: [String]) -> String {
                 let details = values[3]
@@ -152,6 +154,12 @@ public struct BNBBankParser: StatementParser {
                 isPending: isPending
             ))
             rows[rows.count - 1].pageDetail = cells[3]
+            rows[rows.count - 1].unassignedPageTail = table.unassignedTails[index]
+            // Правила отображения и сохранённые ключи остаются прежними.
+            // Разрыв слова мог помешать скрыть тип в другой версии выписки.
+            if cells[2].filter({ !$0.isWhitespace }) == compactPurchase {
+                rows[rows.count - 1].pageOptionalPrefix = purchase
+            }
             if cells[3] == "-" || (cells[3].isEmpty && !cells[2].isEmpty) {
                 // В пустой колонке раньше мог остаться только хвост прошлой покупки.
                 // Если банк печатал прочерк, он также входил в старую деталь.
