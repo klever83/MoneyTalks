@@ -531,7 +531,15 @@ public struct GRDBImportRepository: ImportRepository {
         try await writeImport { db in
             if let snapshot {
                 guard let batch else { throw ImportCommitError.stalePreview }
-                try Self.validate(snapshot, batch: batch, accounts: accounts, transactions: transactions, links: links, in: db)
+                // Сначала проверяем всю историю. Обновить превью из-за одной
+                // ручной правки можно, только если внешние данные всё ещё актуальны.
+                let live = try AccountRecord.filter(deletedAt == nil).fetchAll(db).map(\.domain)
+                try Self.validate(snapshot, batch: batch, accounts: accounts, transactions: transactions, live: live, in: db)
+                if let transfers = snapshot.transfers, !transfers.inserted.isEmpty {
+                    try Self.validateTransfers(transfers, transactions: transactions, links: links, live: live, in: db)
+                } else if !links.isEmpty {
+                    throw ImportCommitError.transactionChanged
+                }
             }
             // Внешний ключ не защищает от мягкого удаления после показа превью.
             if !categoryIDs.isEmpty {
@@ -612,8 +620,39 @@ public struct GRDBImportRepository: ImportRepository {
         }
     }
 
-    /// Постоянный ID новой стороны разрешено занять повторно только после отката
-    /// её партии. При обычном удалении отпечаток продолжает защищать от повторов.
+    /// Любая новая строка, включая снятый перевод и операцию кошелька, должна
+    /// принадлежать этой партии. Проверяем ID вне зависимости от даты и отпечатка
+    /// до первой записи. Только откат партии того же счёта освобождает постоянный ID.
+    /// Строка выписки и сторона кошелька сохраняют свои роли, сам удалённый
+    /// кошелёк при повторном импорте может быть создан с новым ID.
+    private static func validateNewTransactions(
+        _ transactions: [FinanceTransaction], batch: ImportBatch, in db: Database
+    ) throws {
+        let target = batch.accountID.rawValue
+        var onStatementAccount: [UUID: Bool] = [:]
+        for row in transactions {
+            guard row.importBatchID == batch.id,
+                  onStatementAccount.updateValue(row.accountID == batch.accountID, forKey: row.id.rawValue) == nil
+            else { throw ImportCommitError.stalePreview }
+        }
+        // Ограничиваем число параметров SQLite при больших выписках.
+        let limit = 500
+        var rolledBack = Set<UUID>()
+        for start in stride(from: 0, to: transactions.count, by: limit) {
+            let ids = transactions[start..<min(start + limit, transactions.count)].map(\.id.rawValue)
+            for old in try TransactionRecord.filter(keys: ids).fetchAll(db) {
+                guard onStatementAccount[old.id] == (old.accountID == target),
+                      old.deletedAt != nil, old.fingerprint == nil, let batchID = old.importBatchID
+                else { throw ImportCommitError.stalePreview }
+                if rolledBack.insert(batchID).inserted {
+                    guard let prior = try ImportBatchRecord.fetchOne(db, key: batchID),
+                          prior.accountID == target, prior.rolledBackAt != nil
+                    else { throw ImportCommitError.stalePreview }
+                }
+            }
+        }
+    }
+
     /// Конкурентов проверяем в очереди GRDB до любых изменений, в том числе для нового счёта.
     /// Передаём строки после ручных правок, чтобы занятый платёж не отвёл конкурента от пары.
     private static func validateTransfers(
@@ -630,19 +669,13 @@ public struct GRDBImportRepository: ImportRepository {
               sides.count == transfers.inserted.count, Set(sides) == transfers.inserted else {
             throw ImportCommitError.stalePreview
         }
-        for side in transfers.inserted {
-            guard let old = try TransactionRecord.fetchOne(db, key: side.id.rawValue) else { continue }
-            guard old.accountID == side.accountID.rawValue, old.deletedAt != nil, old.fingerprint == nil,
-                  let batchID = old.importBatchID, try ImportBatchRecord.fetchOne(db, key: batchID)?.rolledBackAt != nil
-            else { throw ImportCommitError.stalePreview }
-        }
         let query = TransactionQuery(interval: transfers.interval)
         let recent = try GRDBTransactionRepository.request(for: query).fetchAll(db).map(\.domain)
         let currencies = Dictionary(uniqueKeysWithValues: live.map { ($0.id, $0.currency) })
         for row in recent where linkedIDs.contains(row.id) {
             guard currencies[row.accountID] == row.amount.currency else { throw ImportCommitError.stalePreview }
         }
-        try transfers.validateHistory(recent, newTransactions: transactions, includingExcluded: false)
+        try transfers.validateHistory(recent, newTransactions: transactions, check: .commit)
     }
 
     /// В транзакции до записи счёта сверяем всю историю файла и основания переводов с исходным снимком.
@@ -650,21 +683,16 @@ public struct GRDBImportRepository: ImportRepository {
     /// Мягкое удаление или правка суммы могут не менять отпечатки и первую дату.
     private static func validate(
         _ snapshot: ImportSnapshot, batch: ImportBatch, accounts: [Account],
-        transactions: [FinanceTransaction], links: [TransferLink], in db: Database
+        transactions: [FinanceTransaction], live: [Account], in db: Database
     ) throws {
         let id = batch.accountID.rawValue
-        let live = try AccountRecord.filter(deletedAt == nil).fetchAll(db).map(\.domain)
         let walletIDs = Set(transactions.map(\.accountID)).subtracting([batch.accountID])
         let target = accounts.first { $0.id == batch.accountID }
         let related = live.filter {
             walletIDs.contains($0.id) || (batch.createdAccount && $0.bankID == target?.bankID && $0.currency == target?.currency)
         }
         guard Set(related) == snapshot.relatedAccounts else { throw ImportCommitError.stalePreview }
-        if let transfers = snapshot.transfers, !transfers.inserted.isEmpty {
-            try validateTransfers(transfers, transactions: transactions, links: links, live: live, in: db)
-        } else if !links.isEmpty {
-            throw ImportCommitError.transactionChanged
-        }
+        try validateNewTransactions(transactions, batch: batch, in: db)
         if let selection = snapshot.accountSelection {
             try validateAccountSelection(selection, snapshot: snapshot, batch: batch,
                                          accounts: accounts, transactions: transactions, live: live, in: db)

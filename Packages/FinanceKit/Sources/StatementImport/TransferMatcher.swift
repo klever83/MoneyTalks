@@ -232,37 +232,68 @@ public enum TransferMatcher {
     struct Snapshot: ImportTransferSnapshot {
         let interval: DateInterval
         let imported: [FinanceTransaction]
-        let saved: Set<FinanceTransaction>
+        let saved: [FinanceTransaction]
         let excludedSaved: Set<FinanceTransaction>
         let pairs: Set<Pair>
         let inserted: Set<FinanceTransaction>
         let links: Set<TransferLink>
 
-        /// Время или счёт могут измениться и остаться в пределах правил поиска.
-        /// Для уже выбранной стороны обязательно равенство исходной операции целиком.
-        /// Одиночная ручная правка после расчёта выводит строку из поиска. У снятой
-        /// связи обе стороны уже исключены, независимо от категории. Для повторного
-        /// показа переключателя обязательно проверить и исходную сохранённую сторону.
+        /// При записи подтверждаем все принятые пары. При пересчёте сначала
+        /// проверяем исходные стороны, затем учитываем новые решения пользователя.
+        /// Для снятой пары сверяем данные сторон. При проверке однозначности
+        /// учитываем только оставшиеся предложения.
         func validateHistory(
-            _ recent: [FinanceTransaction], newTransactions: [FinanceTransaction], includingExcluded: Bool
+            _ recent: [FinanceTransaction], newTransactions: [FinanceTransaction], check: ImportTransferCheck
         ) throws {
-            if includingExcluded, !excludedSaved.isEmpty, !excludedSaved.isSubset(of: recent) {
-                throw ImportCommitError.stalePreview
+            let reserved: Set<FinanceTransaction.ID>
+            switch check {
+            case .commit:
+                reserved = []
+            case let .replan(ids):
+                guard excludedSaved.isEmpty || excludedSaved.isSubset(of: recent) else {
+                    throw ImportCommitError.stalePreview
+                }
+                reserved = ids
             }
             guard !pairs.isEmpty else { return }
             let candidates = try TransferMatcher.candidates(
                 in: recent, excluding: excludedSaved, checkCancellation: Task.checkCancellation
             )
             let current = Set(candidates)
-            let locked = Set(newTransactions.lazy.filter(\.categoryLocked).map(\.id))
-            let available = locked.isEmpty ? imported : imported.filter { !locked.contains($0.id) }
-            guard current != saved || available.count != imported.count else { return }
-            let sides = Set(pairs.flatMap { [$0.outgoing, $0.incoming] })
-            guard saved.allSatisfy({ !sides.contains($0.id) || current.contains($0) }) else {
-                throw ImportCommitError.stalePreview
+            let historyChanged = current != Set(saved)
+            if historyChanged {
+                let sides = Set(pairs.flatMap { [$0.outgoing, $0.incoming] })
+                guard saved.allSatisfy({ !sides.contains($0.id) || current.contains($0) }) else {
+                    throw ImportCommitError.stalePreview
+                }
             }
-            let matches = try TransferMatcher.pairs(among: available + candidates, checkCancellation: Task.checkCancellation)
-            guard pairs.isSubset(of: matches) else { throw ImportCommitError.stalePreview }
+            // Следующий план подберёт пары с учётом всех местных правок. При
+            // записи повторного плана нет, поэтому проверяем и поздние назначения.
+            if case .replan = check, !historyChanged { return }
+            let locked = Set(newTransactions.lazy.filter(\.categoryLocked).map(\.id))
+            let available = imported.filter { !locked.contains($0.id) && !reserved.contains($0.id) }
+            guard historyChanged || available.count != imported.count else { return }
+            let required = pairs.filter { !reserved.contains($0.outgoing) && !reserved.contains($0.incoming) }
+            guard !required.isEmpty else { return }
+            let matches = try TransferMatcher.pairs(
+                among: available + candidates.filter { !reserved.contains($0.id) }, checkCancellation: Task.checkCancellation
+            )
+            if required.isSubset(of: matches) { return }
+            guard available.count != imported.count || !reserved.isEmpty else { throw ImportCommitError.stalePreview }
+
+            // При одновременном изменении истории и решений сравниваем результаты
+            // одного выбора на двух снимках. Сохраняем исходный порядок кандидатов.
+            if historyChanged {
+                let baseline = try TransferMatcher.pairs(
+                    among: available + saved.filter { !reserved.contains($0.id) }, checkCancellation: Task.checkCancellation
+                )
+                let newIDs = Set(available.map(\.id))
+                let expected = baseline.filter { newIDs.contains($0.outgoing) || newIDs.contains($0.incoming) }
+                guard Set(expected).isSubset(of: matches) else { throw ImportCommitError.stalePreview }
+            }
+            // История не отменила решение, но ручная категория изменила подбор.
+            // Новый план можно показать сразу, записывать его без согласия нельзя.
+            if case .commit = check { throw ImportCommitError.transferReviewRequired }
         }
     }
 

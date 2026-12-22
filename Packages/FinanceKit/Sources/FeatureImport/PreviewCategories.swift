@@ -37,8 +37,8 @@ struct PreviewCategoryEdit {
     let categoryID: FinanceCategory.ID?
     let kind: FinanceTransaction.Kind
     let originalHold: FinanceTransaction?
-    /// Категорию снятой связи можно временно отложить только при явном возврате той же пары.
-    let excludedLinkID: UUID?
+    /// Привязка к счёту сохраняется и при временном исчезновении строки из превью.
+    let accountID: Account.ID
 
     /// Скрытые и удалённые категории больше нельзя закрепить. Явное снятие категории
     /// сохраняет силу и при изменении справочника.

@@ -247,6 +247,14 @@ public struct TransferLink: Hashable, Sendable {
     }
 }
 
+/// При записи проверяем показанное решение целиком. При пересчёте учитываем,
+/// какие строки пользователь только что вывел из поиска, включая вторую
+/// сторону связи, временно скрытой из-за зачёта повтора.
+package enum ImportTransferCheck: Sendable {
+    case commit
+    case replan(reserved: Set<FinanceTransaction.ID>)
+}
+
 /// Поиск переводов принадлежит модулю импорта. Хранилище повторяет его выборку
 /// в транзакции записи и передаёт её для проверки по тем же правилам.
 package protocol ImportTransferSnapshot: Sendable {
@@ -262,7 +270,7 @@ package protocol ImportTransferSnapshot: Sendable {
     /// При пересчёте сверяем также данные снятых связей для повторного показа.
     /// При записи изменённая сохранённая сторона снова может оказаться конкурентом.
     func validateHistory(
-        _ recent: [FinanceTransaction], newTransactions: [FinanceTransaction], includingExcluded: Bool
+        _ recent: [FinanceTransaction], newTransactions: [FinanceTransaction], check: ImportTransferCheck
     ) throws
 }
 
@@ -338,6 +346,9 @@ public enum ImportCommitError: Error, Equatable, Sendable {
     case transactionChanged
     /// Категория операции удалена после подготовки превью. Перед повтором нужен пересчёт.
     case categoryDeleted
+    /// Ручное назначение изменило подбор пар. Сохраняем правку в обновлённом
+    /// превью и ждём согласия на новый состав переводов.
+    case transferReviewRequired
 }
 
 /// Единица записи и отката импорта — партия. При подтверждении превью
@@ -352,9 +363,13 @@ public protocol ImportRepository: Sendable {
     /// не трогается). При прямой записи без снимка, если операция уже удалена, связана
     /// или пользователь закрепил её категорию, бросает
     /// `ImportCommitError.transactionChanged`, и не сохраняется ничего.
+    /// При записи по снимку проверяет, что ID всех новых строк свободны, а строки
+    /// принадлежат текущей партии. Повторно использовать ID можно после отката.
     /// Для автоматических пар из превью до записи сверяет обе стороны, включая
     /// переданные новые строки и конкурентов в окне поиска. При изменении стороны
     /// или потере однозначности возвращает `ImportCommitError.stalePreview`.
+    /// Если прежнюю пару изменило только ручное решение в этом превью, возвращает
+    /// `ImportCommitError.transferReviewRequired` без записи партии.
     /// Если с момента открытия изменились партии файла или их получатели, возвращает
     /// ImportCommitError.stalePreview до записи, в том числе при ручном выборе другого счёта.
     /// Подсказка создаётся или заменяется только при явном согласии в снимке и вместе с партией.

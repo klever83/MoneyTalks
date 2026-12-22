@@ -449,6 +449,32 @@ struct ImportPlannerTests {
         #expect(restored.newTransactions.allSatisfy { $0.transferPairID == nil })
     }
 
+    @Test("План не предлагает замену, если новая сторона снятой пары уже записана другой партией",
+          arguments: [false, true])
+    func transferDecisionBatchRole(incoming: Bool) throws {
+        let target = Account(name: "Карта", kind: .card, currency: .byn)
+        let amount: Int64 = incoming ? 10_000 : -10_000
+        let statement = ParsedStatement(accountHint: AccountHint(currency: .byn), rows: [
+            row(amount, "Перевод 123456"), row(-amount, "Перевод 123456"), row(amount, "Перевод 123456", hours: 1)
+        ])
+        let batch = UUID()
+        func preview(_ excluded: [ImportLink], saved: [FinanceTransaction]) -> ImportPlan {
+            ImportPlanner.plan(
+                statement: statement, bank: bank, account: target, isNewAccount: false,
+                existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: [target],
+                earliestTransactionDate: saved.first?.bookedAt, recentTransactions: saved,
+                walletName: "Наличные", excludedLinks: excluded, batchID: batch
+            )
+        }
+        let initial = preview([], saved: [])
+        let link = try #require(initial.links.first)
+        var occupied = incoming ? link.outgoing : link.incoming
+        occupied.importBatchID = UUID()
+        let rebuilt = preview([link], saved: [occupied])
+        #expect(rebuilt.links.isEmpty && rebuilt.transferLinks.isEmpty)
+        #expect(rebuilt.newTransactions.count == 2 && rebuilt.newTransactions.allSatisfy { $0.transferPairID == nil })
+    }
+
     @Test("Свой кошелёк наличных используется, новый не создаётся")
     func reusesWallet() {
         let account = ImportPlanner.proposedAccount(for: statement, bank: bank)

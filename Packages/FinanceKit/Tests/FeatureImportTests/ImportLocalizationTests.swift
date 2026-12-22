@@ -378,6 +378,7 @@ extension ImportModelTests {
             (CocoaError(.fileReadCorruptFile), "повреждён", "damaged"),
             (MoneyError.outOfRange, "допустимые пределы", "out of range"),
             (ImportCommitError.categoryDeleted, "категорий удалили", "category was deleted"),
+            (ImportCommitError.transferReviewRequired, "пары переводов", "transfer matches"),
             (ImportCommitError.stalePreview, "Операции изменились", "Transactions changed"),
             (ImportCommitError.transactionChanged, "Операции изменились", "Transactions changed"),
         ]

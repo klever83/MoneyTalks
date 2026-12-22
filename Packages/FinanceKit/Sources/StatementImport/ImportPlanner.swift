@@ -404,20 +404,22 @@ public enum ImportPlanner {
         let saved = recentTransactions.filter { !importedIDs.contains($0.id) }
         let pool = newTransactions + saved
         let byID = Dictionary(pool.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        // Снятый перевод показываем отдельно от новых предложений. Он не должен
-        // получить другого участника, даже если изменился состав свободных строк.
+        // Если новая строка временно пропущена или её уже заняла другая партия,
+        // нельзя восстановить переключатель из истории по одному совпадению ID.
+        let excludedSides = excludedLinks.flatMap { [$0.outgoing, $0.incoming] }
+        let missing = Set(excludedSides.lazy.filter { $0.importBatchID == batchID }.map(\.id)).subtracting(importedIDs)
         for link in excludedLinks where link.kind == .transfer {
-            guard let outgoing = byID[link.outgoing.id], let incoming = byID[link.incoming.id] else { continue }
+            guard !missing.contains(link.outgoing.id), !missing.contains(link.incoming.id),
+                  let outgoing = byID[link.outgoing.id], let incoming = byID[link.incoming.id] else { continue }
             links.append(ImportLink(id: link.id, kind: .transfer, outgoing: outgoing, incoming: incoming, isExcluded: true))
         }
         // Состав исключений определяют решения, даже если зачёт повтора временно
         // скрыл переключатель. Новые строки при пересчёте получают новые метки
         // времени, поэтому их ищем по ID. Сохранённые стороны сверяем целиком.
-        let excludedSides = excludedLinks.flatMap { [$0.outgoing, $0.incoming] }
         let unlinked = Set(excludedSides.map(\.id)).union(unavailableCategories).intersection(importedIDs)
         let excludedSaved = Set(excludedSides.filter { !importedIDs.contains($0.id) && byID[$0.id] == $0 })
         let transferCandidates = try TransferMatcher.candidates(
-            in: pool, excluding: excludedSaved.union(unlinked.compactMap { byID[$0] }),
+            in: pool, excluding: excludedSaved.union(unlinked.union(missing).compactMap { byID[$0] }),
             checkCancellation: checkCancellation
         )
         // Пары только с участием новых строк: старые операции между собой этот импорт не трогает.
@@ -456,7 +458,7 @@ public enum ImportPlanner {
             snapshot.transfers = TransferMatcher.Snapshot(
                 interval: TransferMatcher.searchInterval(first: first.bookedAt, last: last.bookedAt),
                 imported: transferCandidates.filter { importedIDs.contains($0.id) },
-                saved: Set(transferCandidates.filter { !importedIDs.contains($0.id) }),
+                saved: transferCandidates.filter { !importedIDs.contains($0.id) },
                 excludedSaved: excludedSaved,
                 pairs: Set(accepted),
                 inserted: Set(newTransactions.filter { $0.transferPairID.map(pairIDs.contains) == true }),
