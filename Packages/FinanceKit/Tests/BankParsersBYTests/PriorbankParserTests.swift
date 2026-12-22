@@ -241,6 +241,88 @@ struct PriorbankParserTests {
         #expect(warning.localizedMessage().contains("для импорта выбран блок BYN, пропущено 1 в USD"))
     }
 
+    @Test("Сверенные обороты контракта учитывают комиссию, но не блокировки, основной долг и другой счёт")
+    func contractOpeningBalance() throws {
+        var pdf = Self.statement(totals: "2 588.00 3 547.11 1.50 39.39")
+        Self.extraRow(&pdf, y: 101, operation: "Retail BLR MINSK SHOP", amount: "-10.00",
+                      commission: "-1.50", turnover: "-11.50")
+        pdf.text("Валюта счета: USD Начальный баланс: 10.00", x: 56, y: 300)
+        Self.extraRow(&pdf, y: 340, operation: "Retail USA SHOP", amount: "-5.00", currency: "USD", turnover: "-5.00")
+        let statement = try parse(pdf)
+        let reasons = Set(statement.warnings.map(\.reason))
+        try #require(reasons == [
+            .commission(amount: -1.50, description: "Retail BLR MINSK SHOP"), .principalRepayment,
+            .blockedAmounts(count: 1, periodEnd: statement.period?.end),
+            .otherCurrencies(selected: "BYN", skippedCount: 1, skipped: ["USD"])
+        ])
+        let account = Account(name: "Карта", kind: .card, currency: .byn, bankID: BankParsersBY.priorbank.id)
+        let plan = ImportPlanner.plan(
+            statement: statement, bank: BankParsersBY.priorbank, account: account, isNewAccount: false,
+            existingFingerprints: [], existingAccounts: [account], earliestTransactionDate: nil,
+            recentTransactions: [], walletName: "Наличные"
+        )
+        #expect(plan.updatesOpeningBalance && plan.account.openingBalance.minorUnits == 100_000)
+        let balance = plan.newTransactions.reduce(plan.account.openingBalance.minorUnits) { $0 + $1.amount.minorUnits }
+        #expect(balance == 3_939)
+    }
+
+    /// Зачисление 10 BYN за вычетом комиссии и покупка на 20 BYN с возвратом.
+    /// У покупки указана исходная сумма в USD без знака.
+    private static func adjustedContract(totals: String, opening: String = "1 000.00") -> PDFFixture {
+        var pdf = statement(opening: opening, totals: totals)
+        extraRow(&pdf, y: 101, operation: "Перевод", amount: "10.00", commission: "-1.50", turnover: "8.50")
+        extraRow(&pdf, y: 113, operation: "Магазин", amount: "5.00", currency: "USD",
+                 commission: "+0.50", turnover: "-19.50")
+        return pdf
+    }
+
+    @Test("Приход и расход сверяются до комиссии и возврата, в историю попадает оборот со знаком",
+          arguments: ["2 598.00 3 557.11 1.00 39.89", "+ 2 598.00 - 3 557.11 - 1.00 39.89"])
+    func signedContractTotals(_ totals: String) throws {
+        let statement = try parse(Self.adjustedContract(totals: totals))
+        #expect(statement.rows.suffix(2).map(\.amount.minorUnits) == [850, -1_950])
+        #expect(statement.rows.last?.originalAmount == Money(minorUnits: -500, currency: .usd))
+        #expect(Set(statement.warnings.map(\.reason)) == [
+            .commission(amount: -1.50, description: "Перевод"), .commission(amount: 0.50, description: "Магазин"),
+            .principalRepayment, .blockedAmounts(count: 1, periodEnd: statement.period?.end)
+        ])
+    }
+
+    @Test("Расхождение даже одной колонки запрещает предложение при пересечении с прежней партией",
+          arguments: ["credit", "debit", "commission", "both", "noOpening"])
+    func contractTurnoverMismatch(_ variant: String) throws {
+        let credit = variant == "credit" || variant == "both" || variant == "noOpening"
+        let debit = variant == "debit" || variant == "both"
+        let fee = variant == "commission"
+        let totals = [credit ? "2598.01" : "2598.00", debit ? "3557.12" : "3557.11",
+                      fee ? "1.01" : "1.00", "39.89"].joined(separator: " ")
+        let statement = try parse(Self.adjustedContract(
+            totals: totals, opening: variant == "noOpening" ? "" : "1 000.00"
+        ))
+        let mismatch: ParseWarning.Reason = fee ? .commissionMismatch(expected: Decimal(101) / 100, actual: 1) : .creditsMismatch(
+            credited: Decimal(credit ? 259_801 : 259_800) / 100, debited: Decimal(debit ? 355_712 : 355_711) / 100,
+            actualCredit: 2_598, actualDebit: Decimal(355_711) / 100
+        )
+        #expect(statement.warnings.contains(ParseWarning(reason: mismatch)))
+        let account = Account(name: "Карта", kind: .card, currency: .byn, bankID: BankParsersBY.priorbank.id)
+        let plan = ImportPlanner.plan(
+            statement: statement, bank: BankParsersBY.priorbank, account: account, isNewAccount: false,
+            existingFingerprints: [], existingAccounts: [account], earliestTransactionDate: statement.period?.start,
+            recentTransactions: [], walletName: "Наличные"
+        )
+        #expect(plan.proposedOpeningBalance == nil && !plan.updatesOpeningBalance && plan.accountsToSave.isEmpty)
+    }
+
+    @Test("Нечитаемая комиссия не превращается в ноль и не меняет проведённую сумму")
+    func unreadableContractCommission() throws {
+        var pdf = Self.statement(totals: "2 588.00 3 547.11 1.50 39.39")
+        Self.extraRow(&pdf, y: 101, operation: "Магазин", amount: "-10.00", commission: "?", turnover: "-11.50")
+        let statement = try parse(pdf)
+        #expect(statement.rows.last?.amount.minorUnits == -1_150)
+        #expect(statement.warnings.contains { $0.reason == .unreadableAmount && $0.line != nil })
+        #expect(!statement.warnings.contains { if case .creditsMismatch = $0.reason { true } else { false } })
+    }
+
     @Test("Вторая валюта счёта в контракте не смешивается с первой")
     func secondAccountCurrency() throws {
         var pdf = Self.statement()

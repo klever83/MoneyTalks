@@ -33,6 +33,9 @@ public struct PriorbankParser: StatementParser {
 
     /// В контракте берём только одну явно сокращённую карту. Несколько карт, даже с
     /// одинаковым окончанием, не дают оснований запомнить весь файл за одной из них.
+    /// Сверяем зачисления, списания и комиссию по итогам выбранной валюты.
+    /// Даже при верном конечном остатке расхождение делает выписку неполной
+    /// для замены начального остатка. Суммы операций остаются с учётом комиссии.
     public func parse(_ document: StatementDocument) throws(ParseError) -> ParsedStatement {
         guard case let .layout(layout) = document.content else { throw .unsupportedFormat }
         if PriorbankAccountStatement.matches(layout.text) {
@@ -50,7 +53,7 @@ public struct PriorbankParser: StatementParser {
         let cardNumber = Self.cardNumber(in: layout)
         var period: DateInterval?
         var opening: Decimal?
-        var closing: Decimal?
+        var totals: ContractTotals?
         var drafts: [(line: Int, row: Draft)] = []
         var warnings: [ParseWarning] = []
         var blockedCount = 0
@@ -78,11 +81,8 @@ public struct PriorbankParser: StatementParser {
                 let amounts = try StatementAmount.priorColumns(String(text[caption.upperBound...]))
                 if amounts.count == 1 { opening = amounts[0] }
             }
-            if text.hasPrefix("Всего в данной валюте"), !inOtherCurrency, closing == nil, index + 1 < lines.count {
-                // Строка под заголовком итогов: зачислено, списано, комиссия, конечный баланс.
-                let amounts = try StatementAmount.priorColumns(lines[index + 1].text)
-                // Без четвёртой колонки последнее число может оказаться комиссией.
-                if amounts.count == 4 { closing = amounts[3] }
+            if text.hasPrefix("Всего в данной валюте"), !inOtherCurrency, totals == nil, index + 1 < lines.count {
+                totals = try ContractTotals(StatementAmount.priorColumns(lines[index + 1].text))
             }
             if text.hasPrefix("Заблокированные суммы") {
                 inBlockedSection = true
@@ -155,7 +155,10 @@ public struct PriorbankParser: StatementParser {
         if blockedCount > 0 {
             warnings.append(BankParsersBY.pendingWarning(count: blockedCount, periodEnd: period?.end))
         }
-        // Самопроверка: начальный баланс плюс обороты должен дать конечный.
+        if let totals {
+            warnings += totals.checkTurnovers(drafts)
+        }
+        let closing = totals?.closing
         if let opening, let closing {
             let total = rows.reduce(opening) { $0 + $1.amount.decimalValue }
             if total != closing {
@@ -200,6 +203,54 @@ public struct PriorbankParser: StatementParser {
             }) { return nil }
         }
         return String(match.1)
+    }
+
+    /// Итоги всего счёта в одной валюте. Промежуточные итоги по контракту,
+    /// блокировки и движения по другим валютным счетам в сверку не входят.
+    private struct ContractTotals {
+        let credited: Decimal
+        let debited: Decimal
+        let commission: Decimal
+        let closing: Decimal
+
+        /// Без четвёртой колонки последнее число может оказаться комиссией.
+        /// В итогах списания и комиссия могут быть показаны без минуса.
+        init?(_ columns: [Decimal]) {
+            guard columns.count == 4 else { return nil }
+            credited = columns[0]
+            debited = abs(columns[1])
+            commission = abs(columns[2])
+            closing = columns[3]
+        }
+
+        /// В строке «Обороты» комиссия уже удержана, а возврат уже зачислен.
+        /// Сначала вычитаем поправку со знаком, затем разделяем приход и расход.
+        /// В валюте покупки сумма может отличаться и даже не иметь знака.
+        func checkTurnovers(_ drafts: [(line: Int, row: Draft)]) -> [ParseWarning] {
+            var credit: Decimal = 0
+            var debit: Decimal = 0
+            var fees: Decimal = 0
+            for (line, draft) in drafts {
+                guard let adjustment = draft.commission else {
+                    return [ParseWarning(line: line, reason: .unreadableAmount)]
+                }
+                let principal = draft.accountAmount - adjustment
+                credit += max(principal, 0)
+                debit -= min(principal, 0)
+                fees += adjustment
+            }
+            var warnings: [ParseWarning] = []
+            if credit != credited || debit != debited {
+                warnings.append(ParseWarning(reason: .creditsMismatch(
+                    credited: credited, debited: debited, actualCredit: credit, actualDebit: debit
+                )))
+            }
+            // Комиссии и возвраты взаимно уменьшают итог. Модуль берём только после суммирования.
+            if abs(fees) != commission {
+                warnings.append(ParseWarning(reason: .commissionMismatch(expected: commission, actual: abs(fees))))
+            }
+            return warnings
+        }
     }
 
     // MARK: - Строка операции

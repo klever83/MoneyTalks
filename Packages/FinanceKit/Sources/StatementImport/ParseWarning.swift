@@ -53,6 +53,9 @@ public struct ParseWarning: Hashable, Sendable {
         case creditsMismatch(credited: Decimal, debited: Decimal, actualCredit: Decimal, actualDebit: Decimal)
         /// Выписка показывает сначала списания, затем зачисления.
         case debitsMismatch(debited: Decimal, credited: Decimal, actualDebit: Decimal, actualCredit: Decimal)
+        /// Итог общей колонки комиссий и возвратов в выписке и по операциям.
+        /// Оба значения приведены по модулю после взаимозачёта.
+        case commissionMismatch(expected: Decimal, actual: Decimal)
         /// Платёж по основному долгу пропущен.
         case principalRepayment
         /// Количество пропущенных погашений технического овердрафта.
@@ -145,6 +148,8 @@ public struct ParseWarning: Hashable, Sendable {
             "Сумма операций не сходится с оборотами выписки: поступило \(amount(credited)) и списано \(amount(debited)), получилось \(amount(actualCredit)) и \(amount(actualDebit))"
         case let .debitsMismatch(debited, credited, actualDebit, actualCredit):
             "Сумма операций не сходится с оборотами выписки: списано \(amount(debited)) и поступило \(amount(credited)), получилось \(amount(actualDebit)) и \(amount(actualCredit))"
+        case let .commissionMismatch(expected, actual):
+            "Итог по колонке «Комиссия/Money-back» не сходится. В выписке \(amount(expected)), по операциям \(amount(actual))"
         case .principalRepayment:
             "Гашение основного долга не влияет на баланс счёта, пропущено"
         case let .overdraftRepayments(count):
