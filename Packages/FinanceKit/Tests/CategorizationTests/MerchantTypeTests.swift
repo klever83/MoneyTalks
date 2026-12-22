@@ -83,7 +83,10 @@ extension CategoryBackfillTests {
         ("TRANSP PAY BYCARD.BY", "REFUND: TRANSP PAY BYCARD.BY"),
         ("BANKCARDPAYMENT PAYBYCARD.BY", "BANKCARDPAYMENT REFUND: PAYBYCARD.BY"),
         ("BANKCARDPAYMENT KAZ ALMATY PAYBYCARD.BY", "BANKCARDPAYMENT REFUND: KAZ ALMATY PAYBYCARD.BY"),
-        ("GEO TBILISI TRANSP PAY BYCARD.BY USD", "Возврат покупки GEO TBILISI TRANSP PAY BYCARD.BY USD")
+        ("GEO TBILISI TRANSP PAY BYCARD.BY USD", "Возврат покупки GEO TBILISI TRANSP PAY BYCARD.BY USD"),
+        ("USD CARDPAYMENT KAZ ALMATY PAYBYCARD.BY", "USD CARDPAYMENT REFUND: KAZ ALMATY PAYBYCARD.BY"),
+        ("CARDPAYMENTS FRA PARIS PAYBYCARD.BY EUR", "REFUND: CARDPAYMENTS FRA PARIS PAYBYCARD.BY EUR"),
+        ("RUB CARDPAYMENTS RUS MOSCOW PAY BYCARD.BY", "RUB CARDPAYMENTS REFUND: RUS MOSCOW PAY BYCARD.BY")
     ])
     func payByCardBackfill(_ raw: String, _ refundRaw: String) async throws {
         let transport = FinanceCategory.systemID(for: "transport")
@@ -121,7 +124,8 @@ extension CategoryBackfillTests {
         "ОплатаКартой  EUR  GEO TBILISI Pay ByCard.by", "USD BANKCARDPAYMENT PAYBYCARD.BY",
         "RUB ОплатаКартой KAZ ALMATY TRANSP PAY BYCARD.BY", "TRANSP PAY BYCARD.BY NO COMMISSION",
         " KAZ\tALMATY   TRANSP PAY  BYCARD.BY TERMINAL000123 BYN", "TRANSP PAY BY CARD.BY",
-        "KAZ ALMATY PAY BYCARD.BY 15.20USD", "TRANSP PAY BYCARD.B Y", "TRAN SP PAY BYCARD.BY"
+        "KAZ ALMATY PAY BYCARD.BY 15.20USD", "TRANSP PAY BYCARD.B Y", "TRAN SP PAY BYCARD.BY",
+        "CARDPAYMENT EUR FRA PARIS PAYBYCARD.BY", "CARDPAYMENTS EUR FRA PARIS PAYBYCARD.BY"
     ])
     func payByCardWithoutRecipient(_ raw: String) {
         let item = transaction(raw)
@@ -131,7 +135,9 @@ extension CategoryBackfillTests {
 
     @Test("Комиссия за платёж через PAYBYCARD не переносит категорию покупки", arguments: [
         "Комиссия: BANKCARDPAYMENT KAZ ALMATY PAYBYCARD.BY USD",
-        "Retail GEO TBILISI Commission: TRANSP PAY BYCARD.BY", "Оплата картой Fee: PAY BYCARD.BY"
+        "Retail GEO TBILISI Commission: TRANSP PAY BYCARD.BY", "Оплата картой Fee: PAY BYCARD.BY",
+        "CARDPAYMENT FRA\u{202F}PARIS Commission\u{202F}: PAYBYCARD.BY EUR",
+        "Оплата\u{00A0}картой RUS MOSCOW Комиссия: PAY BYCARD.BY RUB"
     ])
     func payByCardFee(_ raw: String) {
         let fee = transaction(raw) { $0.mcc = 7542 }
@@ -139,6 +145,30 @@ extension CategoryBackfillTests {
         let suggestion = RuleCategorizer(rules: BuiltInRules.all).suggest(for: fee)
         #expect(suggestion?.categoryID == FinanceCategory.systemID(for: "fees"))
         #expect(suggestion?.reason == .bankFee)
+    }
+
+    @Test("Ширина пробела не меняет получателя после заголовка", arguments: [" ", "\u{00A0}", "\u{202F}"])
+    func payByCardHeaderSpaces(_ space: String) {
+        for prefix in ["CARD PAYMENT FRA PARIS", "Retail GBR Hornchurch BANK CARD PAYMENT", "Оплата картой RUS MOSCOW"] {
+            let header = prefix.replacingOccurrences(of: " ", with: space) + space
+            let channel = "PAY" + space + "BYCARD.BY"
+            #expect(AlwaysRule.merchantKey(for: transaction(header + channel)) == nil)
+            for name in ["LUNA", "NOVA"] {
+                let shop = transaction(header + name + space + channel)
+                #expect(AlwaysRule.merchantKey(for: shop) == name.lowercased() + " pay bycard")
+            }
+        }
+    }
+
+    @Test("Валюта и город не объединяют разных получателей PAYBYCARD", arguments: [
+        "EUR CARDPAYMENT FRA PARIS", "USD CARDPAYMENTS GBR LONDON", "CARDPAYMENTS KAZ ALMATY"
+    ])
+    func payByCardHeaderCollision(_ header: String) {
+        let first = transaction(header + " LUNA PAYBYCARD.BY")
+        let second = transaction(header + " NOVA PAYBYCARD.BY")
+        if let key = AlwaysRule.merchantKey(for: first) {
+            #expect(key != AlwaysRule.merchantKey(for: second))
+        }
     }
 
     @Test("Разрывы PAYBYCARD в PDF не добавляют получателя")
@@ -166,7 +196,10 @@ extension CategoryBackfillTests {
         "BANKCARDPAYMENT REFUNDSTUDIO PAYBYCARD.BY", "TRANSPARK PAY BYCARD.BY", "USDMARKET PAYBYCARD.BY",
         "ALMATY PAYBYCARD.BY", "USA NAILS", "PAYCARD.BY", "KAZ ALMATY PAYCARD.BY",
         "CARDPAYMENTS PAY BYCARD.BY", "MERCHANT PAYBYCARD.BY", "PAYBYCARDBY", "TRANSPAY BYCARD.BY",
-        "KAZ ALMATY USDSTORE PAY BYCARD.BY", "TRAN SPARK PAY BYCARD.BY"
+        "KAZ ALMATY USDSTORE PAY BYCARD.BY", "TRAN SPARK PAY BYCARD.BY",
+        "CARDPAYMENTS PAYBYCARD.BY USD", "FRA PARIS CARDPAYMENTS PAYBYCARD.BY EUR",
+        "EUR CARDPAYMENTS PAYBYCARD.BY", "USD BANK CARD PAYMENT LUNA PAYBYCARD.BY",
+        "RUB CARDPAYMENT LUNA PAYBYCARD.BY", "CARDPAYMENT FRA PARIS TRANSPORT PAYBYCARD.BY"
     ])
     func payByCardWithRecipient(_ raw: String) throws {
         let category = FinanceCategory.systemID(for: "travel")

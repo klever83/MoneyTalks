@@ -212,14 +212,19 @@ package struct RuleMerchantKey: Equatable, Sendable {
 
     /// Убираем служебные пометки до разбора места, иначе «REFUND» или валюта
     /// перед кодом страны могут вытеснить из ключа всё описание платежа.
-    /// Проверка только запрещает обучение. Ключ продавца и исходную строку не меняем.
-    static func payByCardWithoutRecipient(in raw: String) -> Bool {
-        guard raw.contains("p") || raw.contains("P") else { return false }
-        let payment = FinanceTransaction.withoutRefundMarker(raw)
+    /// Результат годится только для проверки сохранности имени, не для создания ключа.
+    static func withoutPaymentMarkers(_ raw: String) -> String {
+        FinanceTransaction.withoutRefundMarker(raw)
             .replacing(/(?i)\bno\s+(?:fee|commission)\b/, with: " ")
             .replacing(/\b\d*([A-Za-z]{3})\d*\b/.wordBoundaryKind(.simple)) { match in
                 currencyCodes.contains(match.1.uppercased()) ? " " : String(match.0)
             }
+    }
+
+    /// Проверяем обозначение канала целиком, не изменяя ключ продавца.
+    static func payByCardWithoutRecipient(in raw: String) -> Bool {
+        guard raw.contains("p") || raw.contains("P") else { return false }
+        let payment = withoutPaymentMarkers(raw)
         // В «PAY BY C ARD.B Y» первое BY входит в название, второе — в домен.
         // Убираем разрывы до нормализации, которая удаляет отдельное BY.
         let name = MerchantNormalizer.withoutPaymentPlace(payment)
