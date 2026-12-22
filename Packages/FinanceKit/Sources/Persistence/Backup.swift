@@ -3,11 +3,34 @@ import Foundation
 import GRDB
 
 extension AppDatabase {
-    /// Снимок базы в файл через backup API SQLite: согласован, даже если идёт запись.
+    /// Проверка привязок и копирование читают один снимок, даже если параллельно идёт запись.
+    /// При повреждении после запуска исключаем негодные подсказки во временной базе SQLite.
+    /// До повторной проверки не открываем файл назначения и не меняем рабочую базу.
     func exportBackup(to url: URL) throws {
-        let destination = try DatabaseQueue(path: url.path)
-        try writer.backup(to: destination)
-        try destination.close()
+        func export(_ source: Database) throws {
+            let destination = try DatabaseQueue(path: url.path)
+            try destination.writeWithoutTransaction { try source.backup(to: $0) }
+            try destination.close()
+        }
+
+        let snapshot: DatabaseQueue? = try writer.read { db in
+            if try hasValidImportAccountHints(in: db) {
+                try Self.validateAccounts(db, includingBalances: false)
+                try export(db)
+                return nil
+            }
+            // Пустой путь создаёт временную дисковую базу, которую SQLite удалит при закрытии.
+            let temporary = try DatabaseQueue(path: "")
+            try temporary.writeWithoutTransaction { try db.backup(to: $0) }
+            return temporary
+        }
+        guard let snapshot else { return }
+        defer { try? snapshot.close() }
+        try snapshot.write { db in
+            try discardInvalidImportAccountHints(in: db)
+            try Self.validateRecords(db)
+        }
+        try snapshot.read(export)
     }
 
     /// SQLite заменяет данные одной транзакцией. К моменту её начала проверка уже завершена.
@@ -30,6 +53,7 @@ extension AppDatabase {
 
     /// Проверяем только отдельный файл, без соседних журналов исходной базы.
     /// На обоих путях восстановления проверяем остатки всех действующих счетов.
+    /// Повреждённые привязки во входной копии отклоняем до замены, не исправляя их.
     /// Если исправление пар удаляет операции, оно повторно проверяет затронутые
     /// счета в той же транзакции до передачи копии для замены рабочей базы.
     ///
@@ -114,23 +138,27 @@ extension AppDatabase {
         }
     }
 
-    /// Проверяем записи по одной до замены базы. Проверка исходного типа счёта
-    /// не даёт подставить `.current` при чтении неизвестного значения из копии.
-    /// Для действующих счетов сверяем остаток тем же расчётом, что при записи и чтении.
-    private static func validateRecords(_ db: Database) throws {
-        func decode<T: FetchableRecord & TableRecord>(_ type: T.Type) throws {
-            let cursor = try T.fetchCursor(db)
-            while try cursor.next() != nil {}
-        }
-        // Проверяем пределы до первого форматирования сумм. Поддерживаем и
-        // валюты с нулём, тремя и четырьмя знаками в исходной сумме покупки.
+    /// Проверяем тип счёта до подстановки текущего типа из доменной модели.
+    /// При экспорте проверка нужна даже после удаления подсказки при запуске.
+    /// Перед заменой базы дополнительно сверяем остаток каждого действующего счёта.
+    private static func validateAccounts(_ db: Database, includingBalances: Bool) throws {
         let accounts = try AccountRecord.fetchCursor(db)
         while let account = try accounts.next() {
             guard Account.Kind(rawValue: account.kind) != nil, account.hasValidAmounts else {
                 throw BackupError.notBackup
             }
-            if account.deletedAt == nil { _ = try account.currentBalance(in: db) }
+            if includingBalances, account.deletedAt == nil { _ = try account.currentBalance(in: db) }
         }
+    }
+
+    /// Проверяем записи по одной до замены базы. В исходной сумме покупки
+    /// поддерживаем и валюты с нулём, тремя и четырьмя знаками.
+    private static func validateRecords(_ db: Database) throws {
+        func decode<T: FetchableRecord & TableRecord>(_ type: T.Type) throws {
+            let cursor = try T.fetchCursor(db)
+            while try cursor.next() != nil {}
+        }
+        try validateAccounts(db, includingBalances: true)
         try decode(CategoryRecord.self)
         let transactions = try TransactionRecord.fetchCursor(db)
         while let payment = try transactions.next() {
@@ -164,6 +192,7 @@ public struct GRDBBackupService: BackupService {
         self.database = database
     }
 
+    /// Готовит согласованную копию без повреждённых подсказок вне главного актора.
     public func exportBackup(to url: URL) async throws {
         let database = database
         try await Task.detached(priority: .userInitiated) { try database.exportBackup(to: url) }.value

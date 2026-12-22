@@ -97,6 +97,53 @@ extension ImportModelTests {
         #expect(!afterRollback.canConfirm)
     }
 
+    @Test("Смена ответа по холду снимает прежний отказ от пары и возвращает его собственную категорию",
+          arguments: [false, true], [false, true])
+    func manualHoldAfterTransfer(switchAccount: Bool, decline: Bool) async throws {
+        var pending = Self.reviewHold
+        var posted = Self.reviewPosting
+        pending.description = "Перевод P2P"
+        posted.description = "Перевод P2P"
+        pending.mcc = 4829
+        posted.mcc = 4829
+        let hold = try #require(try await reviewHistory([pending]).first)
+        let other = Account(name: "Другой банк", kind: .card, currency: .byn)
+        try await accounts.save(other)
+        let counterpart = FinanceTransaction(accountID: other.id, bookedAt: posted.bookedAt,
+                                             amount: posted.amount.negated, merchantRaw: "Перевод P2P", source: .manual)
+        try await transactions.save([counterpart])
+        let model = try await reviewPreview([posted], account: hold.accountID)
+        let review = try #require(model.plan?.holdReview)
+        let row = try #require(review.rows.first)
+        await model.chooseHold(row.id, decision: .separate, reviewID: review.id)
+        let link = try #require(model.plan?.links.first)
+        try #require(link.incoming.id == counterpart.id && link.outgoing.id == row.id)
+        if decline {
+            await model.setIncluded(false, link: link)
+            model.setCategory(FinanceCategory.systemID(for: "taxi"), for: row.id)
+        }
+        if switchAccount {
+            await model.setTarget(.new)
+            await model.setTarget(.existing(hold.accountID))
+        } else {
+            let current = try #require(model.plan?.holdReview)
+            await model.chooseHold(row.id, decision: nil, reviewID: current.id)
+        }
+        let fresh = try #require(model.plan?.holdReview)
+        try #require(model.phase == .preview && fresh.choices.isEmpty && !model.canConfirm)
+        await model.chooseHold(row.id, decision: .same(hold.id), reviewID: fresh.id)
+        let plan = try #require(model.plan)
+        #expect(plan.links.isEmpty && plan.transferLinks.isEmpty)
+        #expect(plan.newTransactions.first?.categoryID == hold.categoryID)
+        await model.confirm()
+        try #require(model.phase == .done(imported: 1))
+        let live = try await transactions.transactions(TransactionQuery())
+        #expect(live.count == 2 && live.allSatisfy { $0.transferPairID == nil })
+        #expect(live.first { $0.id == row.id }?.note == hold.note)
+        let again = try await reviewPreview([posted], account: hold.accountID)
+        #expect(again.plan?.duplicates == 1 && !again.canConfirm)
+    }
+
     @Test("Общая блокировка не назначается сразу двум одинаковым платежам")
     func manualHoldShared() async throws {
         let hold = try #require(try await reviewHistory([Self.reviewHold]).first)

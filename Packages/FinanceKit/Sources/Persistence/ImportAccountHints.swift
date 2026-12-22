@@ -2,45 +2,73 @@ import Domain
 import Foundation
 import GRDB
 
-/// Проверяет привязки в одном снимке базы после миграции v20, не изменяя данные.
-/// Владельцем может быть только действующая партия подходящего счёта. Маску и формат
-/// сверяем с исходными, если эта же партия создала счёт. Позднее пользователь может
-/// подтвердить другую карту или договор.
-///
-/// Для подсказок Приорбанка проверяем ту же пару кода и точности, что и в `ImportAccountKey`.
-/// У других банков сохраняем прежний допуск в два знака. Без подсказки ограничений
-/// по списку валют нет, даже если у партии сохранён формат исходной маски.
-/// Возвращает `false` при недопустимой или неоднозначной привязке. Ошибки чтения
-/// передаёт вызывающему коду, который определяет, можно ли использовать базу.
-func hasValidImportAccountHints(in db: Database) throws -> Bool {
-    let kinds = Account.Kind.allCases.filter { $0 != .cash }.map(\.rawValue)
+/// Один список допустимых типов для проверки сохранённых связей и записи по новому согласию.
+/// В доменной модели неизвестный тип уже неотличим от текущего счёта.
+private let hintRecipientKinds = Account.Kind.allCases.filter { $0 != .cash }.map(\.rawValue)
+
+/// Маску и формат сверяем только для партии, создавшей счёт. Позднее пользователь
+/// может явно привязать другую карту или договор к этому же счёту.
+/// У Приорбанка проверяем пару кода и точности из разрешённых для ключа валют.
+/// У других банков сохраняем прежний допуск в два знака.
+private let checkedImportAccountHints: SQL = {
     let currencies = Currency.supported.map { currency -> SQL in
         "(\(currency.code), \(currency.minorUnitDigits))"
     }.joined(separator: ", ")
-    let invalid: SQLRequest<Int> = """
-        SELECT 1 FROM importAccountHints h LEFT JOIN importBatches b ON b.id = h.batchID
-        LEFT JOIN accounts a ON a.id = b.accountID
-        WHERE b.rolledBackAt IS NOT NULL OR a.deletedAt IS NOT NULL OR a.kind NOT IN \(kinds)
+    return """
+        SELECT h.*, b.accountID, b.bankName,
+            (b.rolledBackAt IS NOT NULL OR a.deletedAt IS NOT NULL OR a.kind NOT IN \(hintRecipientKinds)
             OR a.bankID IS NOT h.bankID OR a.currencyCode COLLATE NOCASE != h.currencyCode
             OR CASE WHEN h.bankID = 'by.priorbank'
                 THEN (h.currencyCode COLLATE NOCASE, a.currencyDigits) NOT IN (VALUES \(currencies))
                 ELSE a.currencyDigits != 2 END
             OR (b.createdAccount = 1 AND (b.createdAccountSource IS NOT h.source
-                OR a.maskedNumber IS NOT ('•• ' || h.digits)))
-        LIMIT 1
+                OR a.maskedNumber IS NOT ('•• ' || h.digits)))) AS invalid
+        FROM importAccountHints h LEFT JOIN importBatches b ON b.id = h.batchID
+        LEFT JOIN accounts a ON a.id = b.accountID
         """
-    guard try invalid.fetchOne(db) == nil else { return false }
+}()
 
-    // Первичный ключ v20 различает byn и BYN, а при выборе счёта это одна подсказка.
-    return try Int.fetchOne(db, sql: """
-        SELECT 1 FROM importAccountHints
-        GROUP BY bankID, currencyCode COLLATE NOCASE, source, digits
-        HAVING COUNT(*) > 1 LIMIT 1
-        """) == nil
+/// Первичный ключ v20 различает byn и BYN, а при выборе счёта это одна подсказка.
+private let ambiguousHintKeys: SQL = """
+    SELECT bankID, currencyCode COLLATE NOCASE, source, digits FROM importAccountHints
+    GROUP BY bankID, currencyCode COLLATE NOCASE, source, digits HAVING COUNT(*) > 1
+    """
+
+/// После миграции v20 проверяет все привязки в одном снимке без изменения данных.
+/// Возвращает `false` при недопустимой или неоднозначной привязке, передаёт ошибки чтения.
+func hasValidImportAccountHints(in db: Database) throws -> Bool {
+    let invalid: SQLRequest<Int> = "SELECT 1 FROM (\(checkedImportAccountHints)) WHERE invalid LIMIT 1"
+    let ambiguous: SQLRequest<Int> = "SELECT 1 FROM (\(ambiguousHintKeys)) LIMIT 1"
+    return try invalid.fetchOne(db) == nil && ambiguous.fetchOne(db) == nil
+}
+
+/// В транзакции рабочей базы или нового снимка забываем только непригодные привязки.
+/// Сначала исключаем повреждённые строки. Если осталось несколько владельцев одного
+/// ключа, не выбираем за пользователя. Счета и исходные реквизиты партий не меняем.
+/// К предоставленной пользователем копии эту процедуру не применяем.
+func discardInvalidImportAccountHints(in db: Database) throws {
+    try db.execute(literal: """
+        DELETE FROM importAccountHints WHERE batchID IN (
+            SELECT batchID FROM (\(checkedImportAccountHints)) WHERE invalid
+        )
+        """)
+    try db.execute(literal: """
+        DELETE FROM importAccountHints
+        WHERE (bankID, currencyCode COLLATE NOCASE, source, digits) IN (\(ambiguousHintKeys))
+        """)
+}
+
+/// Ключ для чтения и явной замены связи, в том числе при повреждении после запуска.
+private func matchesHint(_ key: ImportAccountKey) -> SQL {
+    """
+    bankID = \(key.bankID) AND currencyCode COLLATE NOCASE = \(key.currency.code)
+        AND source = \(key.source.rawValue) AND digits = \(key.digits)
+    """
 }
 
 extension GRDBImportRepository {
     /// Читаем выбор вместе со всеми подходящими счетами из одной версии базы.
+    /// Повреждённая после запуска подсказка не участвует в выборе. Чтение её не удаляет.
     public func accountSelection(for key: ImportAccountKey) async throws -> ImportAccountSelection {
         try await database.writer.read { db in
             let live = try AccountRecord.filter(Column("deletedAt") == nil).fetchAll(db).map(\.domain)
@@ -49,8 +77,10 @@ extension GRDBImportRepository {
     }
 
     /// При чтении и записи сравниваем код ISO без учёта регистра. Ключ в схеме v20
-    /// различает регистр, поэтому проверяем, что у подсказки ровно один владелец.
-    /// При неоднозначности или несовпадении партии и счёта отклоняем превью.
+    /// различает регистр. До ограничения выборки отбрасываем повреждённые строки,
+    /// чтобы они не скрывали действующую связь и не создавали ложную неоднозначность.
+    /// При неоднозначности или несовпадении названия банка отклоняем превью.
+    /// При записи сверяем тот же набор полей, что и при первом показе.
     static func accountSelection(
         for key: ImportAccountKey, live: [Account], in db: Database
     ) throws -> ImportAccountSelection {
@@ -59,16 +89,16 @@ extension GRDBImportRepository {
             SELECT accountID FROM importBatches WHERE createdAccount = 1 AND createdAccountSource = ?
                 AND rolledBackAt IS NULL AND bankName = ?
             """, arguments: [key.source.rawValue, key.bankName])
-        let rows = try Row.fetchAll(db, sql: """
-            SELECT h.batchID, b.accountID, b.rolledBackAt IS NULL AND b.bankName = ? AS validOwner
-            FROM importAccountHints h JOIN importBatches b ON b.id = h.batchID
-            WHERE h.bankID = ? AND h.currencyCode COLLATE NOCASE = ? AND h.source = ? AND h.digits = ?
-            LIMIT 2
-            """, arguments: [key.bankName, key.bankID, key.currency.code, key.source.rawValue, key.digits])
+        let request: SQLRequest<Row> = """
+            SELECT batchID, accountID, bankName FROM (\(checkedImportAccountHints))
+            WHERE NOT invalid AND \(matchesHint(key)) LIMIT 2
+            """
+        let rows = try request.fetchAll(db)
+        guard rows.count <= 1 else { throw ImportCommitError.stalePreview }
         var hint: ImportAccountSelection.Hint?
         if let row = rows.first {
             let id = Account.ID(row["accountID"])
-            guard rows.count == 1, row["validOwner"], candidates.contains(where: { $0.id == id })
+            guard row["bankName"] == key.bankName, candidates.contains(where: { $0.id == id })
             else { throw ImportCommitError.stalePreview }
             hint = .init(accountID: id, batchID: row["batchID"])
         }
@@ -109,8 +139,11 @@ extension GRDBImportRepository {
 
     /// После проверки снимка и вставки партии регистрируем формат исходной маски.
     /// Без отдельного согласия ни новую маску, ни новую связь со счётом не храним.
+    /// Перед созданием или заменой связи сверяем исходный тип получателя в той же
+    /// транзакции. При недопустимом типе откатываем всю партию и сохраняем прежний выбор.
     /// Для замены используем уникальный идентификатор партии из проверенного снимка.
-    /// Вставка по ключу с другим регистром могла бы оставить в базе две подсказки.
+    /// Перед вставкой освобождаем ключ от повреждённых после запуска строк.
+    /// Иначе вставка могла бы завершиться ошибкой или оставить две подсказки в разных регистрах.
     static func saveAccountSelection(
         _ selection: ImportAccountSelection, remember: Bool, batch: ImportBatch, in db: Database
     ) throws {
@@ -120,12 +153,20 @@ extension GRDBImportRepository {
                            arguments: [key.source.rawValue, batch.id])
         }
         guard remember else { return }
+        let recipient = AccountRecord.filter(key: batch.accountID.rawValue)
+            .filter(hintRecipientKinds.contains(Column("kind")))
+        guard try !recipient.isEmpty(db) else { throw ImportCommitError.stalePreview }
         if let previous = selection.hint {
             try db.execute(sql: "UPDATE importAccountHints SET batchID = ? WHERE batchID = ?",
                            arguments: [batch.id, previous.batchID])
             guard db.changesCount == 1 else { throw ImportCommitError.stalePreview }
             return
         }
+        try db.execute(literal: """
+            DELETE FROM importAccountHints WHERE batchID IN (
+                SELECT batchID FROM (\(checkedImportAccountHints)) WHERE invalid AND \(matchesHint(key))
+            )
+            """)
         try db.execute(sql: """
             INSERT INTO importAccountHints (bankID, currencyCode, source, digits, batchID) VALUES (?, ?, ?, ?, ?)
             """, arguments: [key.bankID, key.currency.code, key.source.rawValue, key.digits, batch.id])
