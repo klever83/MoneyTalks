@@ -226,8 +226,11 @@ public protocol CategoryRuleRepository: Sendable {
     /// распознать возвраты в готовом снимке без повторного чтения операций.
     func categoryKinds() async throws -> [FinanceCategory.ID: FinanceCategory.Kind]
     /// Категории и MCC по текущим ключам, признаки расхождения по прежним.
-    /// При импорте сами операции в аргументы категоризатора не входят.
-    func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory
+    /// Исключаем только холды, которые этот план заменит или отменит.
+    /// Их актуальные решения войдут в историю вместе со строками проведения.
+    func merchantHistory(
+        for keys: Set<String>, excludingHolds: Set<FinanceTransaction.ID>
+    ) async throws -> MerchantHistory
     /// Проверяет доступность категории при записи. Скрытая категория остаётся доступной.
     func save(_ rule: CategoryRule) async throws
     func delete(_ id: CategoryRule.ID) async throws
@@ -237,8 +240,14 @@ public extension CategoryRuleRepository {
     /// Без каталога остаются доступны только признаки самой операции и её выписки.
     func categoryKinds() async throws -> [FinanceCategory.ID: FinanceCategory.Kind] { [:] }
 
+    func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory {
+        try await merchantHistory(for: keys, excludingHolds: [])
+    }
+
     /// Хранилище одних правил без истории операций, например в превью.
-    func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory { MerchantHistory() }
+    func merchantHistory(
+        for keys: Set<String>, excludingHolds: Set<FinanceTransaction.ID>
+    ) async throws -> MerchantHistory { MerchantHistory() }
 }
 
 /// Проставляет категории операциям по правилам.
@@ -295,6 +304,11 @@ public struct ImportSnapshot: Sendable {
     ) throws -> Bool
     package var categoryCheck: CategoryCheck?
 
+    /// Только выборы, применённые в текущем превью. При записи они должны
+    /// оставаться видимыми с учётом родителя. Ранее закреплённая категория
+    /// холда может быть скрытой и по-прежнему принадлежать проведению.
+    package var previewSelections: [FinanceTransaction.ID: FinanceCategory.ID] = [:]
+
     /// Пересчитывает подсказки после правки в превью по тому же снимку правил и истории.
     /// Принимает банковские строки в исходном порядке, без проводок кошелька.
     /// Проверка при записи дополнительно учитывает изменения за пределами превью.
@@ -313,6 +327,7 @@ public struct ImportSnapshot: Sendable {
     public let earliest: Date?
     public let relatedAccounts: Set<Account>
     public let supersededHolds: [FinanceTransaction]
+    package var supersededHoldIDs: Set<FinanceTransaction.ID> { Set(supersededHolds.map(\.id)) }
     /// Исходная история точного файла. Для партии с хешем обязателен даже пустой снимок.
     /// Повторный выбор счёта и пересчёт превью не обновляют его перед записью.
     public var file: ImportFileSnapshot?

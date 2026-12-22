@@ -7,9 +7,21 @@ extension ImportPlannerTests {
     @Test("Сходство с холдом только по старой разбивке страниц не удваивает списание",
           arguments: [false, true], [false, true])
     func weakPageHold(incomingHold: Bool, repriced: Bool) throws {
+        try checkPageHold("LUNA", incomingHold: incomingHold, repriced: repriced)
+    }
+
+    @Test("Старое описание совпало дословно без подтверждения стыка. Сдвиг времени не доказывает отдельную покупку",
+          arguments: [false, true], [false, true])
+    func matchingOldPageName(incomingHold: Bool, incomplete: Bool) throws {
+        try checkPageHold("LU NA", incomingHold: incomingHold, repriced: false, incomplete: incomplete)
+    }
+
+    private func checkPageHold(
+        _ name: String, incomingHold: Bool, repriced: Bool, incomplete: Bool = false
+    ) throws {
         let card = Account(name: "Карта", kind: .card, currency: .byn)
         let eur = Money(minorUnits: -1000, currency: .eur)
-        var saved = row(-3510, "LUNA", mcc: 5812)
+        var saved = row(-3510, name, mcc: 5812)
         saved.isPending = !incomingHold
         saved.originalAmount = repriced ? eur : nil
         let key = ImportDeduplicator.fingerprint(for: saved, accountID: card.id, occurrence: 0)
@@ -25,7 +37,8 @@ extension ImportPlannerTests {
         candidate.previousPageDescription = "LU NA"
         candidate.previousPageBreaks = [2]
         func plan(_ rows: [ParsedRow]) -> ImportPlan {
-            let input = ParsedStatement(accountHint: AccountHint(currency: .byn), rows: rows)
+            let warnings: [ParseWarning] = incomplete ? [.init(line: 9, reason: .unreadableAmount)] : []
+            let input = ParsedStatement(accountHint: AccountHint(currency: .byn), rows: rows, warnings: warnings)
             return ImportPlanner.plan(
                 statement: input, bank: bank, account: card, isNewAccount: false,
                 existingFingerprints: [key], existingAccounts: [card], earliestTransactionDate: start,
@@ -37,6 +50,8 @@ extension ImportPlannerTests {
         #expect(pending.statement.warnings.last?.reason == .deferredTransactions(count: 1))
         #expect(pending.duplicates == 0 && pending.supersededHolds.isEmpty)
 
+        #expect(pending.links.isEmpty && pending.walletTransactions.isEmpty)
+        guard !incomplete else { return }
         // Отдельное точное проведение занимает соответствующий холд.
         // Та же старая разбивка уже не повод пропускать соседнюю покупку.
         var exact = saved
@@ -45,6 +60,35 @@ extension ImportPlannerTests {
         #expect(resolved.statement.warnings.isEmpty)
         #expect(resolved.newTransactions.contains { $0.merchantRaw == candidate.description })
         #expect(resolved.newTransactions.contains { $0.merchantRaw == neighbor.description })
+    }
+
+    @Test("Совпадение суммы с чужим стыком не мешает точному проведению другого холда",
+          arguments: [false, true])
+    func independentReviewOffPage(withBreak: Bool) {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let source = [row(-3510, "LUNA"), row(-500, "ORION")]
+        let holds = source.map { item in
+            var pending = item
+            pending.isPending = true
+            let key = ImportDeduplicator.fingerprint(for: pending, accountID: card.id, occurrence: 0)
+            return pending.holdCandidate(accountID: card.id, fingerprint: key)
+        }
+        var rows = [row(-300, "VEGA SKY"), row(-3510, "LYRA"), row(-3510, "LU NA", hours: 12), source[1]]
+        if withBreak {
+            rows[0].previousPageDescription = "VEGA"
+            rows[1].previousPageDescription = "SKY LYRA"
+            rows[0].previousPageBreaks = [2]
+            rows[1].previousPageBreaks = [2]
+        }
+        let input = ParsedStatement(accountHint: AccountHint(currency: .byn), rows: rows)
+        let plan = ImportPlanner.plan(
+            statement: input, bank: bank, account: card, isNewAccount: false,
+            existingFingerprints: Set(holds.compactMap(\.fingerprint)), existingAccounts: [card],
+            earliestTransactionDate: start, recentTransactions: holds, accountTransactions: holds, walletName: "Наличные"
+        )
+        #expect(plan.newTransactions.map(\.merchantRaw) == ["VEGA SKY", "LYRA", "ORION"])
+        #expect(plan.supersededHolds == [holds[1].id])
+        #expect(plan.statement.warnings.last?.reason == .ambiguousHolds(count: 1))
     }
 
     @Test("Спорное проведение не удваивает списание и не создаёт кошелёк",

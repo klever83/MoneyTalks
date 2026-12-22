@@ -637,7 +637,9 @@ extension CategoryBackfillTests {
         struct Rules: CategoryRuleRepository {
             let rule: CategoryRule
             func rules() async throws -> [CategoryRule] { [rule] }
-            func merchantHistory(for keys: Set<String>) async throws -> MerchantHistory {
+            func merchantHistory(
+                for keys: Set<String>, excludingHolds: Set<FinanceTransaction.ID>
+            ) async throws -> MerchantHistory {
                 Issue.record("Повторное чтение истории из базы")
                 return MerchantHistory()
             }

@@ -37,7 +37,12 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
     public func categorizeForImport(
         _ transactions: [FinanceTransaction], snapshot: inout ImportSnapshot
     ) async throws -> [FinanceTransaction] {
-        let inputs = try await inputs(for: transactions, completeHistory: false)
+        // Даже снятый в превью ответ остаётся у холда в базе до самой записи.
+        // Учитываем только проведение с текущим выбором, иначе старый ответ
+        // продолжит запрещать перенос соседней операции того же продавца.
+        let inputs = try await inputs(
+            for: transactions, completeHistory: false, excludingHolds: snapshot.supersededHoldIDs
+        )
         guard let inputs else { return transactions }
         let result = try inputs.apply(to: transactions, builtIn: builtIn)
 
@@ -123,7 +128,9 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
         return try inputs?.apply(to: transactions, builtIn: builtIn) ?? transactions
     }
 
-    private func inputs(for transactions: [FinanceTransaction], completeHistory: Bool) async throws -> Inputs? {
+    private func inputs(
+        for transactions: [FinanceTransaction], completeHistory: Bool, excludingHolds: Set<FinanceTransaction.ID> = []
+    ) async throws -> Inputs? {
         try Task.checkCancellation()
         guard transactions.contains(where: Self.needsCategory) else { return nil }
         let rules = try await repository.rules()
@@ -133,7 +140,9 @@ public struct RuleBasedTransactionCategorizer: TransactionCategorizer {
         try Task.checkCancellation()
         if !completeHistory {
             inputs.keys = try Self.transferKeys(for: transactions, rules: inputs.rules)
-            if !inputs.keys.isEmpty { inputs.history = try await repository.merchantHistory(for: inputs.keys) }
+            if !inputs.keys.isEmpty {
+                inputs.history = try await repository.merchantHistory(for: inputs.keys, excludingHolds: excludingHolds)
+            }
         }
         return inputs
     }

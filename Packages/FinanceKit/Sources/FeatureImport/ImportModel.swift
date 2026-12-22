@@ -608,7 +608,7 @@ final class ImportModel {
               let index = plan.newTransactions.firstIndex(where: { $0.id == id })
         else { return }
         let edit = PreviewCategoryEdit(categoryID: categoryID, originalHold: plan.replacedHoldByTransactionID[id])
-        guard edit.apply(to: &plan.newTransactions[index], categories: categories) else { return }
+        guard edit.apply(to: &plan, at: index, categories: categories) else { return }
         if let refresh = plan.snapshot.refreshCategories {
             do {
                 plan.newTransactions = try refresh(plan.newTransactions)
@@ -956,7 +956,7 @@ final class ImportModel {
                     guard edit.originalHold == plan.replacedHoldByTransactionID[id] else {
                         throw ImportCommitError.stalePreview
                     }
-                    edit.apply(to: &plan.newTransactions[index], categories: categories)
+                    edit.apply(to: &plan, at: index, categories: categories)
                 }
             }
             // Учитываем правки до подбора правил, в том числе при повторном

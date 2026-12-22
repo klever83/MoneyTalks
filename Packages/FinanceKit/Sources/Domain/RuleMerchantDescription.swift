@@ -82,7 +82,7 @@ package struct RuleMerchantDescription {
         }
         // Даже правильно отделённый заголовок важен для «INTERNET123»:
         // без контекста платежа такое имя может принадлежать магазину.
-        if let channel = Self.channelAfterHeader(feePayment ?? original.merchantRaw) { return channel }
+        if let restriction = Self.restrictionAfterHeader(feePayment ?? original.merchantRaw) { return restriction }
         guard !isSeparateFee, original.allowsMerchantKey, !changed || transaction.allowsMerchantKey else { return .excluded }
 
         var unscoped = RuleMerchantKey.preservingService(cleaned, raw: raw)
@@ -114,11 +114,11 @@ package struct RuleMerchantDescription {
 
     private static let compactHeaders = paymentPrefixes.map { $0.joined() }
 
-    /// Отпечаток не различает пробелы. Уже при первой загрузке распознаём
-    /// слитную запись только целиком: служебное начало, известный заголовок,
-    /// возможное место операции и название канала. Обычные имена продавцов
-    /// таким способом не нормализуем и ключи для них не создаём.
-    private static func channelAfterHeader(_ raw: String) -> Identity? {
+    /// Отпечаток игнорирует пробелы. Проверяем остаток после полного известного
+    /// заголовка уже в первом файле, независимо от присутствия холда в истории.
+    /// Такая проверка только запрещает обучение. Новый ключ магазина по слитному
+    /// заголовку не строим, чтобы случайно не объединить разные названия.
+    private static func restrictionAfterHeader(_ raw: String) -> Identity? {
         let words = raw.split { !$0.isLetter && !$0.isNumber }
         var header = ""
         for start in words.indices {
@@ -131,7 +131,13 @@ package struct RuleMerchantDescription {
                     else { return nil }
                     let remainder = String(header.dropFirst(prefix.count)) + " " + raw[words[end].endIndex...]
                     let name = MerchantNormalizer.withoutPaymentPlace(remainder)
-                    return RuleMerchantKey.wholeChannel(name)
+                    // Перед получателем место убирается по подтверждённому
+                    // заголовку, после номера — по обычным правилам выписки.
+                    let key = MerchantNormalizer.key(name)
+                    if let channel = RuleMerchantKey.wholeChannel(key) { return channel }
+                    // Слитная служебная фраза не должна усиливать пустое
+                    // имя, номер терминала или общее слово вроде SHOP.
+                    return RuleMerchantKey.canLearn(key, raw: name) ? nil : .excluded
                 }
                 if !compactHeaders.contains(where: { $0.hasPrefix(header) }) { break }
             }
