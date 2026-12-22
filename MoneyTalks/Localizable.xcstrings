@@ -2092,6 +2092,16 @@
         }
       }
     },
+    "Итог по колонке «Комиссия/Money-back» не сходится. В выписке %@, по операциям %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The fee and cashback total does not match. The statement shows %@ and the transactions add up to %@."
+          }
+        }
+      }
+    },
     "Гашение основного долга не влияет на баланс счёта, пропущено": {
       "localizations": {
         "en": {

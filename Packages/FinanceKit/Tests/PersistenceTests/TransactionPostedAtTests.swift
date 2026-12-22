@@ -10,6 +10,34 @@ struct TransactionPostedAtTests {
     let card = Account(name: "Карта", kind: .card, currency: .byn)
     let booked = Date(timeIntervalSince1970: 1_790_000_000)
 
+    @Test("Перенос границы допустим только для проведённой строки из партии того же банка и счёта",
+          arguments: ["confirmed", "manual", "pending", "missing", "noSource", "bank", "account", "outside"])
+    func historyBoundary(_ variant: String) async throws {
+        let db = try AppDatabase.inMemory()
+        let transactions = GRDBTransactionRepository(database: db)
+        let other = Account(name: "Другой", kind: .current, currency: .byn)
+        let posted = booked.addingTimeInterval(2 * 86_400)
+        let period = DateInterval(start: posted, duration: 86_399)
+        let batch = ImportBatch(
+            id: UUID(), accountID: variant == "account" ? other.id : card.id,
+            bankName: variant == "bank" ? "Другой банк" : "Банк", fileName: "Тест",
+            period: variant == "outside" ? DateInterval(start: booked, duration: 1) : period, transactionCount: 1
+        )
+        let item = FinanceTransaction(
+            accountID: card.id, bookedAt: booked, postedAt: variant == "missing" ? nil : posted,
+            amount: Money(minorUnits: -500, currency: .byn), merchantRaw: "Тест",
+            source: variant == "manual" ? .manual : .imported,
+            importBatchID: variant == "noSource" ? nil : batch.id, isPending: variant == "pending"
+        )
+        try await GRDBImportRepository(database: db).commitImport(
+            batch: batch, accounts: [card, other], transactions: [item], links: []
+        )
+        let history = try await transactions.postingHistory(accountID: card.id, bankName: "Банк", period: period)
+        #expect(history.earliest == (variant == "confirmed" ? posted : booked))
+        #expect(history.rows.map(\.id) == (variant == "confirmed" ? [item.id] : []))
+        #expect(try await transactions.earliestBookedAt(accountID: card.id) == booked)
+    }
+
     @Test("Копия v16 восстанавливается без подстановки даты операции в дату проведения")
     func legacyBackup() async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")

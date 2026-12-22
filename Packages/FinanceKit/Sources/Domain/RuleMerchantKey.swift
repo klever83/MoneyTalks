@@ -210,7 +210,7 @@ package struct RuleMerchantKey: Equatable, Sendable {
 
     /// Слабые и явно оборванные описания оставляем для разового ручного выбора.
     /// Номера терминалов и юридическая форма сами по себе не усиливают название.
-    private static func canLearn(_ key: String, raw: String) -> Bool {
+    static func canLearn(_ key: String, raw: String) -> Bool {
         guard !key.isEmpty, channel(key, raw: raw) == nil, !raw.contains("…"), !raw.contains("...") else { return false }
         // Признак сервиса различает имена, но сам не добавляет сведений о продавце.
         let tokens = recipient(key).split(separator: " ").filter { !bankWords.contains($0) }
