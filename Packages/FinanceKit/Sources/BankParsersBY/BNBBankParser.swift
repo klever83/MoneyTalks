@@ -62,6 +62,10 @@ public struct BNBBankParser: StatementParser {
         }
         guard let accountCurrency else { throw .missingColumn("Валюта счёта") }
 
+        func isPageNumber(_ line: TextLine) -> Bool {
+            line.text.wholeMatch(of: /\d+\/\d+/) != nil
+        }
+
         var table = PagedStatementTable(descriptionColumn: 3, amountColumns: [4, 5])
         var withoutHeader = Set<Int>()
         var warnings: [ParseWarning] = []
@@ -72,7 +76,7 @@ public struct BNBBankParser: StatementParser {
             // номер отделяет нижний колонтитул, который не должен менять описание.
             let lines = page.lines[(header?.upperBound ?? 0)...]
             let start = header == nil ? lines.firstIndex { Self.looksLikeOperation($0.text) } : lines.startIndex
-            let body = lines[(start ?? lines.endIndex)...].prefix { $0.text.wholeMatch(of: /\d+\/\d+/) == nil }
+            let body = lines[(start ?? lines.endIndex)...].prefix { !isPageNumber($0) }
             if let header {
                 let boundaries = TableExtractor.columnBoundaries(for: Array(page.lines[header]), minGap: 4)
                 guard boundaries.count == Self.columnCount - 1 else { throw .missingTableHeader }
@@ -89,7 +93,21 @@ public struct BNBBankParser: StatementParser {
                         boundaries: $0, skipNextInTable: false
                     )
                 } ?? false
-                guard let start else { continue }
+                guard let start else {
+                    // После последней покупки может остаться только её описание.
+                    // Без шапки опираемся на колонки предыдущей таблицы. Служебные
+                    // строки и обрыв суммы не принимаем за часть названия.
+                    let top = page.size.height * 0.2
+                    let tail = lines.drop { $0.frame.minY < top && isPageNumber($0) }
+                        .prefix { !isPageNumber($0) }
+                    if !interrupted, let boundaries = lastBoundaries, let first = tail.first,
+                       first.frame.minY < top,
+                       tail.allSatisfy({ table.onlyDescription($0, boundaries: boundaries) }) {
+                        table.appendPage([], prefix: Array(tail), body: [], pageIndex: index,
+                                         page: page, boundaries: boundaries, previousIncludedPrefix: false)
+                    }
+                    continue
+                }
                 let above = Self.linesAbove(start, in: lines, boundaries: lastBoundaries)
                 let continuation = try Self.continuation(
                     in: body, above: above, boundaries: lastBoundaries, currency: accountCurrency,
@@ -98,9 +116,8 @@ public struct BNBBankParser: StatementParser {
                 if let boundaries = lastBoundaries, !continuation.incomplete {
                     // Ближние строки со знаками и названием уже вошли в проверенные операции.
                     // Хвост предыдущего описания ищем выше них, до первого разрыва в колонке.
-                    let prefix = lines[..<above.startIndex].reversed().prefix { line in
-                        let cells = TableExtractor.cells(of: line, boundaries: boundaries)
-                        return !cells[3].isEmpty && cells.indices.allSatisfy { $0 == 3 || cells[$0].isEmpty }
+                    let prefix = lines[..<above.startIndex].reversed().prefix {
+                        table.onlyDescription($0, boundaries: boundaries)
                     }
                     let start = table.rows.count
                     withoutHeader.formUnion(start..<(start + continuation.rows.count))
@@ -264,10 +281,7 @@ public struct BNBBankParser: StatementParser {
         }
         let skipFirst = interrupted
             || (hasAmount && (distantSign || !amounts.allSatisfy { ["", "-", "−", "+"].contains($0) }))
-        let onlyPlace = !above.isEmpty && above.allSatisfy { line in
-            let cells = TableExtractor.cells(of: line, boundaries: boundaries)
-            return !cells[3].isEmpty && cells.indices.allSatisfy { $0 == 3 || cells[$0].isEmpty }
-        }
+        let onlyPlace = !above.isEmpty && above.allSatisfy { table.onlyDescription($0, boundaries: boundaries) }
         var body = Array(lines)
         if (hasAmount || onlyPlace) && !skipFirst { body.insert(contentsOf: above, at: 0) }
         func isAnchor(_ cells: [String]) -> Bool {

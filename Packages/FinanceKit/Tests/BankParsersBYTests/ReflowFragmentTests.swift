@@ -12,9 +12,9 @@ extension StatementWrapTests {
 
     /// Первые слова названия аптеки остаются внизу второго листа.
     /// На третьем после продолжения может появиться самостоятельная покупка.
-    private func pharmacy(
+    func pharmacy(
         _ words: [String], onNextPage count: Int, splitType: Bool = false, inserted: Bool = false,
-        purchaseType: Bool = false
+        purchaseType: Bool = false, configure: ((inout PDFFixture) -> Void)? = nil
     ) throws -> ParsedStatement {
         var pdf = BNBBankParserTests.statement(closing: inserted ? "34.87" : "35.87")
         pdf.pages[1].removeAll { $0.text == "APTEKA" || $0.text == "TESTFARM" }
@@ -54,6 +54,7 @@ extension StatementWrapTests {
             pdf.text("BYN", x: 384, y: first + 10)
             pdf.text("5411", x: 513, y: first)
         }
+        configure?(&pdf)
         let file = try BNBBankParserTests.parse(pdf)
         let size = inserted ? 6 : 5
         try #require(file.rows.count == size)
@@ -61,7 +62,7 @@ extension StatementWrapTests {
         return file
     }
 
-    private func legacyPharmacy(_ words: [String], onNextPage count: Int) throws -> ParsedStatement {
+    func legacyPharmacy(_ words: [String], onNextPage count: Int) throws -> ParsedStatement {
         var old = try pharmacy(words, onNextPage: count)
         if count == 0 { return old }
         for i in [2, 3] { old.rows[i].description = try #require(old.rows[i].previousPageDescription) }
@@ -72,7 +73,7 @@ extension StatementWrapTests {
         return old
     }
 
-    private func checkPharmacy(_ old: ParsedStatement, _ file: ParsedStatement, deferred: Int) async throws {
+    func checkPharmacy(_ old: ParsedStatement, _ file: ParsedStatement, deferred: Int) async throws {
         let db = try AppDatabase.inMemory()
         let initial = try firstImport(old)
         try #require(balance(after: initial, history: []) == 3_587)
