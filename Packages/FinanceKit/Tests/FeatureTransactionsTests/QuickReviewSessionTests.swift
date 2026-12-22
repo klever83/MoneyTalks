@@ -96,21 +96,7 @@ extension TransactionsViewModelTests {
         let b = imported("BANK CARD PAYMENT LUNA", account: second, minor: reverse ? -2000 : -1000)
         // Эти покупки ждали разбора до создания правил по другим выпискам.
         try await transactions.save([a, b])
-        for account in [first, second] {
-            try await importForReview([imported("LUNA", account: account)], account: account)
-        }
-        let sources = try await transactions.transactions(TransactionQuery()).filter { $0.importBatchID != nil }
-        try #require(sources.count == 2)
-        for row in sources {
-            let group = try #require(UncategorizedReview.groups([row]).first)
-            let answer = UncategorizedReview.assign(
-                group, to: row.accountID == first.id ? cafes : groceries, always: true, rules: []
-            )
-            try await transactions.saveReview(answer.updated, replacing: [row], rule: answer.rule)
-            if !partial || row.accountID == first.id {
-                try await GRDBImportRepository(database: database).rollback(try #require(row.importBatchID))
-            }
-        }
+        try await saveSeparateChoices(first: first, second: second, partial: partial)
 
         let session = try #require(await review.startSession())
         try #require(session.questions.count == 2)
@@ -136,6 +122,84 @@ extension TransactionsViewModelTests {
         #expect(rows.first { $0.id == laterB.id }?.categoryID == (reverse ? gifts : groceries))
         let skipped = try #require(rows.first { $0.id == (reverse ? a.id : b.id) })
         #expect(skipped.categoryID == nil && !skipped.categoryLocked)
+    }
+
+    private func saveSeparateChoices(first: Account, second: Account, partial: Bool) async throws {
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        for account in [first, second] {
+            try await importForReview([imported("LUNA", account: account)], account: account)
+        }
+        let sources = try await transactions.transactions(TransactionQuery()).filter { $0.importBatchID != nil }
+        try #require(sources.count == 2)
+        for row in sources {
+            let group = try #require(UncategorizedReview.groups([row]).first)
+            let answer = UncategorizedReview.assign(
+                group, to: row.accountID == first.id ? cafes : groceries, always: true, rules: []
+            )
+            try await transactions.saveReview(answer.updated, replacing: [row], rule: answer.rule)
+            if !partial || row.accountID == first.id {
+                try await GRDBImportRepository(database: database).rollback(try #require(row.importBatchID))
+            }
+        }
+    }
+
+    @Test("Скрытие ответа после отката не освобождает его счёт для чужого правила",
+          arguments: [false, true], [false, true])
+    func hiddenChoiceAfterRollback(partial: Bool, hideParent: Bool) async throws {
+        let hidden = try await cardAccount()
+        let visible = try await cardAccount()
+        let third = try await cardAccount()
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        try await saveSeparateChoices(first: hidden, second: visible, partial: partial)
+
+        let catalog = GRDBCategoryRepository(database: database)
+        let engine = RuleBasedTransactionCategorizer(repository: rules, categories: catalog)
+        let categories = try await catalog.categories()
+        if hideParent {
+            var child = try #require(categories.first { $0.id == cafes })
+            child.parentID = gifts
+            try await catalog.save(child)
+        }
+        let target = hideParent ? gifts : cafes
+        var category = try #require(categories.first { $0.id == target })
+        category.isHidden = true
+        try await catalog.save(category)
+        let local = imported("LUNA", account: hidden)
+        let own = imported("BANK CARD PAYMENT LUNA", account: visible)
+        let unconfirmed = imported("LUNA", account: third)
+        let input = [local, own, unconfirmed]
+        let expected: [FinanceCategory.ID?] = [nil, groceries, nil]
+        let result = try await engine.categorize(input)
+        let history = try await transactions.transactions(TransactionQuery())
+        let replay = try await engine.categorizeHistory(input + history)
+        #expect(result.map(\.categoryID) == expected)
+        #expect(replay.prefix(3).map(\.categoryID) == expected)
+        var snapshot = ImportSnapshot(account: hidden, fingerprints: [], earliest: nil,
+                                      relatedAccounts: [], supersededHolds: [])
+        let preview = try await engine.categorizeForImport([local], snapshot: &snapshot)
+        #expect(preview == [local])
+        let check = try #require(snapshot.categoryCheck)
+        let active = try await rules.rules()
+        let current = try await catalog.categories()
+        let known = try await rules.merchantHistory(for: ["luna"])
+        let accepted = try check([local], active, current) { _ in known }
+        #expect(accepted)
+        try await importForReview([local], account: hidden)
+        let saved = try await stored(local)
+        #expect(saved.categoryID == nil)
+        #expect(saved.categoryEvidence == nil)
+        #expect(active.count == 2)
+        let groups = UncategorizedReview.groups(input, rules: active)
+        #expect(groups.count == 3)
+        #expect(groups.allSatisfy { $0.conflict?.reason == .categories })
+
+        category.isHidden = false
+        try await catalog.save(category)
+        let restored = try await engine.categorize(input)
+        #expect(restored.map(\.categoryID) == [cafes, groceries, nil])
+        let updated = try await catalog.categories()
+        let stillValid = try check([local], active, updated) { _ in known }
+        #expect(!stillValid)
     }
 
     @Test("Без подписки новое правило разделяет магазин по счёту и MCC, «Не знаю» пропускает только один вопрос")
