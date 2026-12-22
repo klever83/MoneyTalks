@@ -607,3 +607,351 @@ extension StatementWrapTests {
         #expect(!again.hasChanges && !again.onlyOpeningBalance)
     }
 }
+
+/// Переносы после проведения холдов, изменения реквизитов и ручного удаления.
+extension StatementWrapTests {
+    @Test("Пропуск валютной суммы действующего холда не приводит к повторному списанию",
+          arguments: [false, true], [false, true])
+    func previousLayoutMissingHoldAmount(reverse: Bool, omitBoth: Bool) async throws {
+        var (old, current) = try foreignSouth()
+        var dollar = current.rows[2]
+        dollar.amount = old.rows[2].amount
+        dollar.originalAmount = Money(minorUnits: -1_100, currency: .usd)
+        dollar.isPending = true
+        old.rows.append(dollar)
+        old.closingBalance = Money(minorUnits: 4_213, currency: .byn)
+        current.rows[2].bookedAt.addTimeInterval(60)
+        if omitBoth { current.rows[2].originalAmount = nil }
+        let posting = current.rows[2]
+        current.rows.append(dollar)
+        current.rows[3].originalAmount = nil
+        current.closingBalance = Money(minorUnits: 4_225, currency: .byn)
+        if reverse { current.rows.reverse() }
+
+        let db = try AppDatabase.inMemory()
+        try await saveImport(firstImport(old), in: db)
+        let (plan, history) = try await storedReplay(current, in: db)
+        let usd = try #require(history.first { $0.isPending && $0.originalAmount == dollar.originalAmount })
+        let eur = try #require(history.first { $0.isPending && $0.originalAmount == old.rows[2].originalAmount })
+        if plan.newTransactions.isEmpty {
+            #expect(plan.supersededHolds.isEmpty && plan.duplicates < 4)
+            checkOldRows(plan, total: 4, direct: 2)
+            #expect(balance(after: plan, history: history) == 4_213)
+            return
+        }
+
+        #expect(plan.replacedHolds.map(\.id) == [eur.id] && plan.cancelledHolds.isEmpty)
+        #expect(plan.duplicates == 3 && plan.newHoldCount == 0)
+        #expect(plan.newTransactions.map(\.amount) == [posting.amount])
+        #expect(plan.newTransactions.map(\.bookedAt) == [posting.bookedAt])
+        #expect(plan.newTransactions.map(\.merchantRaw) == [posting.description])
+        #expect(balance(after: plan, history: history) == 4_225)
+        try await saveImport(plan, in: db)
+        let (again, saved) = try await storedReplay(current, in: db)
+        #expect(saved.filter { $0.isPending && $0.deletedAt == nil }.map(\.id) == [usd.id])
+        #expect(again.newTransactions.map(\.merchantRaw) == [] && again.supersededHolds.isEmpty)
+        checkOldRows(again, total: 4, direct: 3)
+        #expect(balance(after: again, history: saved) == 4_225)
+    }
+
+    /// Прежняя средняя строка приняла хвост первой и отдала собственный хвост последней.
+    private func chainHistory(_ current: ParsedStatement) -> ParsedStatement {
+        var old = current
+        old.rows[0].description = "NORTH"
+        old.rows[1].description = "PART-NORTH EAST"
+        old.rows[2].description = "PART-EAST SOUTH PART-SOUTH"
+        return old
+    }
+
+    /// В вариантах со вставками оставляем свободные секунды между соседними операциями.
+    private func postedChain(
+        reverse: Bool, layout: ChainLayout? = nil
+    ) async throws -> (AppDatabase, ParsedStatement) {
+        var current = try parse(fixture(.bnb, .comma), bank: .bnb)
+        for index in current.rows.indices {
+            current.rows[index].amount = Money(minorUnits: -100 * Int64(index + 1), currency: .byn)
+        }
+        current.closingBalance = Money(minorUnits: 9_400, currency: .byn)
+        if layout == .firstGap || layout == .bothGaps || layout == .shiftedPostings {
+            current.rows[0].bookedAt.addTimeInterval(-120)
+        }
+        var old = chainHistory(current)
+        old.rows[0].isPending = true
+        old.rows[1].isPending = true
+        if layout == .shiftedPostings {
+            current.rows[0].bookedAt.addTimeInterval(60)
+            current.rows[1].bookedAt.addTimeInterval(60)
+        }
+        let chronological = current
+        if reverse { current.rows.reverse() }
+        let db = try AppDatabase.inMemory()
+        try await saveImport(firstImport(old), in: db)
+        let (plan, history) = try await storedReplay(current, in: db)
+        let holds = Set(history.filter(\.isPending).map(\.id))
+        try #require(holds.count == 2 && Set(plan.replacedHolds.map(\.id)) == holds)
+        try #require(plan.newTransactions.map(\.amount.minorUnits).sorted() == [-200, -100])
+        try await saveImport(plan, in: db)
+        var query = TransactionQuery(accountID: plan.account.id)
+        query.includeSupersededHolds = true
+        let archived = try await GRDBTransactionRepository(database: db).transactions(query)
+        let replaced = archived.filter { $0.deletedAt != nil && $0.supersededByBatchID == plan.batchID }
+        try #require(Set(replaced.map(\.id)) == holds)
+        return (db, chronological)
+    }
+
+    @Test("После проведения первых двух холдов повтор всей цепочки не добавляет последнюю покупку",
+          arguments: [false, true])
+    func previousLayoutTwoSettledHolds(reverse: Bool) async throws {
+        let (db, posted) = try await postedChain(reverse: reverse)
+        var current = posted
+        if reverse { current.rows.reverse() }
+        let (again, saved) = try await storedReplay(current, in: db)
+        let live = saved.filter { $0.deletedAt == nil }
+        try #require(live.map(\.amount.minorUnits).sorted() == [-300, -200, -100])
+        #expect(again.newTransactions.map(\.merchantRaw) == [])
+        #expect(again.duplicates == 3 && !again.hasChanges && again.statement.warnings.isEmpty)
+        #expect(balance(after: again, history: saved) == 9_400)
+    }
+
+    enum PostingChange: CaseIterable {
+        case space, missingMCC, spaceAndMissingMCC, missingAmountAndMCC
+    }
+
+    @Test("Изменение пробела или пропуск реквизитов проведения не возвращает соседнее зачисление",
+          arguments: [false, true], PostingChange.allCases)
+    func previousLayoutPostingDetails(reverse: Bool, change: PostingChange) async throws {
+        let old: ParsedStatement
+        var current: ParsedStatement
+        if change == .missingAmountAndMCC {
+            (old, current) = try foreignSouth()
+        } else {
+            var held = try oldBNBLayout()
+            held.rows[2].isPending = true
+            old = held
+            current = try parse(fixture(.bnb, .comma), bank: .bnb)
+        }
+        let (db, payment) = try await postSouth(old, with: current)
+        if change == .space || change == .spaceAndMissingMCC {
+            current.rows[2].description = "SOUTH PART- SOUTH"
+            current.rows[2].pageDetail = current.rows[2].description
+        }
+        if change != .space { current.rows[2].mcc = nil }
+        if change == .missingAmountAndMCC { current.rows[2].originalAmount = nil }
+        let key = ImportDeduplicator.fingerprint(for: current.rows[2], accountID: payment.accountID, occurrence: 0)
+        try #require(key == payment.fingerprint)
+        if reverse { current.rows.reverse() }
+
+        let (plan, history) = try await storedReplay(current, in: db)
+        #expect(plan.newTransactions.map(\.merchantRaw) == [])
+        #expect(plan.supersededHolds.isEmpty)
+        checkOldRows(plan, total: 3, direct: change == .space ? 3 : 2)
+        #expect(balance(after: plan, history: history) == (change == .missingAmountAndMCC ? 7_735 : 11_232))
+    }
+
+    @Test("После ручного удаления номер покупки с MCC 5411 не скроет покупку с MCC 5912",
+          arguments: [false, true])
+    func previousLayoutDeletedMCC(reverse: Bool) async throws {
+        let old = try oldBNBLayout()
+        let first = try firstImport(old)
+        let db = try AppDatabase.inMemory()
+        try await saveImport(first, in: db)
+        let south = first.newTransactions[2]
+        try #require(south.mcc == 5411)
+        try await GRDBTransactionRepository(database: db).delete(south.id)
+
+        var current = try parse(fixture(.bnb, .comma), bank: .bnb)
+        var extra = current.rows[2]
+        extra.description = south.merchantRaw
+        extra.pageDetail = extra.description
+        extra.mcc = 5912
+        current.rows.append(extra)
+        current.closingBalance = Money(minorUnits: 11_231, currency: .byn)
+        if reverse { current.rows.reverse() }
+
+        let (plan, history) = try await storedReplay(current, in: db)
+        try #require(history.contains {
+            $0.id == south.id && $0.deletedAt != nil && $0.supersededByBatchID == nil && $0.fingerprint == south.fingerprint
+        })
+        if plan.newTransactions.isEmpty {
+            #expect(plan.duplicates < 4)
+            checkOldRows(plan, total: 4, direct: 1)
+            #expect(balance(after: plan, history: history) == 11_233)
+            return
+        }
+
+        #expect(plan.duplicates == 3)
+        #expect(plan.newTransactions.map(\.mcc) == [5912])
+        #expect(plan.newTransactions.map(\.merchantRaw) == [extra.description])
+        #expect(plan.newTransactions.first?.fingerprint != south.fingerprint)
+        try await saveImport(plan, in: db)
+        let (again, saved) = try await storedReplay(current, in: db)
+        let purchases = saved.filter { $0.deletedAt == nil && $0.bookedAt == extra.bookedAt }
+        #expect(purchases.map(\.mcc) == [5912])
+        #expect(purchases.map(\.amount) == [extra.amount])
+        #expect(saved.contains { $0.id == south.id && $0.deletedAt != nil })
+        #expect(again.newTransactions.map(\.mcc) == [] && !again.hasChanges)
+        checkOldRows(again, total: 4, direct: 2)
+        // Выписка учитывает обе покупки, в приложении первая удалена вручную.
+        #expect(balance(after: again, history: saved) == 11_232)
+    }
+
+    @Test("Две суммы одной валютной покупки подтверждают одно продолжение цепочки",
+          arguments: [false, true], [false, true])
+    func previousLayoutCurrencyContinuation(reverse: Bool, settleNorth: Bool) async throws {
+        var current = try parse(fixture(.bnb, .comma), bank: .bnb)
+        current.rows[2].amount = Money(minorUnits: -700, currency: .byn)
+        current.rows[2].originalAmount = Money(minorUnits: -200, currency: .eur)
+        current.closingBalance = Money(minorUnits: 10_533, currency: .byn)
+        var old = chainHistory(current)
+        if settleNorth {
+            old.rows[0].isPending = true
+            old.rows[0].amount = Money(minorUnits: -3_510, currency: .byn)
+            old.rows[0].originalAmount = Money(minorUnits: -1_000, currency: .eur)
+            old.closingBalance = Money(minorUnits: 7_024, currency: .byn)
+            current.rows[0].amount = Money(minorUnits: -3_498, currency: .byn)
+            current.rows[0].originalAmount = old.rows[0].originalAmount
+            current.closingBalance = Money(minorUnits: 7_036, currency: .byn)
+        }
+        if reverse { current.rows.reverse() }
+        let first = try firstImport(old)
+        let db = try AppDatabase.inMemory()
+        try await saveImport(first, in: db)
+        let (plan, history) = try await storedReplay(current, in: db)
+        #expect(plan.duplicates == (settleNorth ? 2 : 3))
+        #expect(plan.statement.warnings.map(\.reason) == [])
+        #expect(plan.replacedHolds.map(\.id) == first.newTransactions.filter(\.isPending).map(\.id))
+        #expect(plan.cancelledHolds.isEmpty)
+        #expect(plan.newTransactions.map(\.amount.minorUnits) == (settleNorth ? [-3_498] : []))
+        let expected: Int64 = settleNorth ? 7_036 : 10_533
+        #expect(balance(after: plan, history: history) == expected)
+        if plan.hasChanges { try await saveImport(plan, in: db) }
+
+        let (again, saved) = try await storedReplay(current, in: db)
+        #expect(again.duplicates == 3 && !again.hasChanges && again.statement.warnings.isEmpty)
+        #expect(balance(after: again, history: saved) == expected)
+    }
+
+    enum ChainLayout: CaseIterable {
+        case firstBoundary, lastBoundary, bothBoundaries
+        case firstGap, lastGap, bothGaps, shiftedPostings
+    }
+
+    @Test("Повтор проведённой цепочки учитывает обе границы листов и покупки между ними",
+          arguments: [false, true], ChainLayout.allCases)
+    func previousLayoutChainBoundaries(reverse: Bool, layout: ChainLayout) async throws {
+        let (db, posted) = try await postedChain(reverse: reverse, layout: layout)
+        var file = posted
+        let old = chainHistory(posted)
+        var added: [ParsedRow] = []
+        switch layout {
+        case .firstBoundary, .lastBoundary, .bothBoundaries:
+            // Если виден только один стык, второй хвост остаётся на собственной строке.
+            if layout != .lastBoundary {
+                file.rows[0].previousPageDescription = old.rows[0].description
+                file.rows[0].previousPageBreaks = [2]
+                file.rows[1].previousPageDescription = "PART-NORTH EAST PART-EAST"
+                file.rows[1].previousPageBreaks = [2]
+            }
+            if layout != .firstBoundary {
+                file.rows[1].previousPageDescription = layout == .bothBoundaries ? old.rows[1].description : "EAST"
+                file.rows[1].previousPageBreaks.append(3)
+                file.rows[2].previousPageDescription = old.rows[2].description
+                file.rows[2].previousPageBreaks = [3]
+            }
+        case .firstGap, .lastGap, .bothGaps, .shiftedPostings:
+            if layout != .firstGap {
+                let row = purchase("SOL", -150, at: posted.rows[2].bookedAt.addingTimeInterval(-30))
+                file.rows.insert(row, at: 2)
+                added.append(row)
+            }
+            if layout != .lastGap {
+                let row = purchase("LUNA", -100, at: posted.rows[1].bookedAt.addingTimeInterval(-30))
+                file.rows.insert(row, at: 1)
+                added.append(row)
+            }
+        }
+        let expected = added.reduce(Int64(9_400)) { $0 + $1.amount.minorUnits }
+        file.closingBalance = Money(minorUnits: expected, currency: .byn)
+        if reverse { file.rows.reverse() }
+        let (plan, history) = try await storedReplay(file, in: db)
+        #expect(plan.newTransactions.map(\.merchantRaw).sorted() == added.map(\.description).sorted())
+        if layout == .firstBoundary || layout == .lastBoundary {
+            // Один видимый стык не описывает всю прежнюю цепочку. Допустима явная отсрочка SOUTH.
+            checkOldRows(plan, total: 3, direct: 2)
+        } else {
+            #expect(plan.duplicates == 3 && plan.statement.warnings.isEmpty)
+        }
+        #expect(balance(after: plan, history: history) == expected)
+        guard !added.isEmpty else { return }
+        if plan.hasChanges { try await saveImport(plan, in: db) }
+        let (again, saved) = try await storedReplay(file, in: db)
+        for row in added {
+            let matches = saved.filter { $0.deletedAt == nil && $0.bookedAt == row.bookedAt }
+            #expect(matches.map(\.merchantRaw) == [row.description])
+            #expect(matches.map(\.amount) == [row.amount])
+        }
+        #expect(again.duplicates == file.rows.count && !again.hasChanges)
+        #expect(balance(after: again, history: saved) == expected)
+    }
+
+    @Test("Прямое совпадение другой партии не подменяет проведение и не скрывает новую покупку",
+          arguments: [false, true], [false, true])
+    func previousLayoutIndependentMatch(reverse: Bool, changeDetails: Bool) async throws {
+        var old = try oldBNBLayout()
+        old.rows[2].isPending = true
+        var file = try parse(fixture(.bnb, .comma), bank: .bnb)
+        let (db, payment) = try await postSouth(old, with: file)
+
+        // Одноимённая покупка за минуту до проведения уже сохранена отдельно.
+        var other = file.rows[2]
+        other.bookedAt.addTimeInterval(-60)
+        let single = ParsedStatement(accountHint: file.accountHint, rows: [other])
+        let (separate, _) = try await storedReplay(single, in: db)
+        try #require(separate.newTransactions.count == 1 && separate.batchID != payment.importBatchID)
+        try await saveImport(separate, in: db)
+
+        let luna = purchase("LUNA", -100, at: payment.bookedAt.addingTimeInterval(-30))
+        if changeDetails {
+            file.rows[2].description = "SOUTH PART- SOUTH"
+            file.rows[2].pageDetail = file.rows[2].description
+            file.rows[2].mcc = nil
+        }
+        file.rows.insert(contentsOf: [other, luna], at: 2)
+        file.closingBalance = Money(minorUnits: 11_131, currency: .byn)
+        if reverse { file.rows.reverse() }
+        let (plan, history) = try await storedReplay(file, in: db)
+        #expect(plan.newTransactions.map(\.merchantRaw) == ["LUNA"])
+        checkOldRows(plan, total: 4, direct: 3)
+        #expect(balance(after: plan, history: history) == 11_131)
+        if plan.hasChanges { try await saveImport(plan, in: db) }
+        let (again, saved) = try await storedReplay(file, in: db)
+        let live = saved.filter { $0.deletedAt == nil }
+        let south = live.filter { $0.merchantRaw == other.description }
+        let originalIDs: Set<FinanceTransaction.ID> = [payment.id, separate.newTransactions[0].id]
+        #expect(Set(south.map(\.id)) == originalIDs)
+        #expect(live.filter { $0.merchantRaw == "LUNA" }.map(\.amount) == [luna.amount])
+        #expect(again.newTransactions.map(\.merchantRaw) == [] && !again.hasChanges)
+        checkOldRows(again, total: 5, direct: 4)
+        #expect(balance(after: again, history: saved) == 11_131)
+    }
+
+    @Test("В конце цепочки сумма в евро указана только с одной стороны или пропущена с обеих",
+          arguments: [false, true], [CurrencyOmission.old, .current, .both])
+    func previousLayoutSingleCurrencyKey(reverse: Bool, omission: CurrencyOmission) throws {
+        var current = try parse(fixture(.bnb, .comma), bank: .bnb)
+        current.rows[2].amount = Money(minorUnits: -700, currency: .byn)
+        current.closingBalance = Money(minorUnits: 10_533, currency: .byn)
+        var old = chainHistory(current)
+        let foreign = Money(minorUnits: -200, currency: .eur)
+        if omission == .old { current.rows[2].originalAmount = foreign }
+        if omission == .current { old.rows[2].originalAmount = foreign }
+        let first = try firstImport(old)
+        if reverse { current.rows.reverse() }
+        let plan = replay(current, on: first.account, history: first.newTransactions)
+        #expect(plan.duplicates == 3 && !plan.hasChanges)
+        #expect(plan.statement.warnings.map(\.reason) == [])
+        #expect(balance(after: plan, history: first.newTransactions) == 10_533)
+    }
+
+    enum CurrencyOmission { case old, current, both }
+}

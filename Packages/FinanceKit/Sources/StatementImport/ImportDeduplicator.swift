@@ -179,7 +179,7 @@ public enum ImportDeduplicator {
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [String] {
         let live = history.saved
-        guard !live.isEmpty else { return keys }
+        guard !live.isEmpty || !history.deleted.isEmpty else { return keys }
         let groups = try Dictionary(grouping: rows.indices) { index in
             try checkCancellation?()
             return fingerprint(for: rows[index], accountID: accountID, occurrence: 0)
@@ -192,12 +192,12 @@ public enum ImportDeduplicator {
             var remaining = Set(indices)
             for slot in indices {
                 try checkCancellation?()
-                guard let item = live[keys[slot]] else { continue }
+                guard let item = live[keys[slot]] ?? history.deleted[keys[slot]] else { continue }
                 // MCC в проведении может появиться позже. Если холд и
                 // его замена в этой партии однозначны, для сверки можно
                 // взять код холда. Само проведение и его MCC не меняются.
                 var code = item.mcc
-                if code == nil, !item.isPending, let batch = item.importBatchID,
+                if code == nil, item.deletedAt == nil, !item.isPending, let batch = item.importBatchID,
                    let holds = history.archived[batch],
                    indices.filter({ live[keys[$0]]?.importBatchID == batch }).count == 1 {
                     // В одной партии могут быть и другие проведения.
