@@ -187,14 +187,53 @@ public struct GRDBTransactionRepository: TransactionRepository {
         }
     }
 
+    /// Первая покупка без привязки к банковскому периоду.
     public func earliestBookedAt(accountID: Account.ID) async throws -> Date? {
         try await database.writer.read { db in
-            try Date.fetchOne(
-                db,
-                sql: "SELECT MIN(bookedAt) FROM transactions WHERE accountID = ? AND deletedAt IS NULL",
-                arguments: [accountID.rawValue]
-            )
+            try Self.balanceHistory(accountID: accountID, postingBank: nil, period: nil, in: db).earliest
         }
+    }
+
+    /// Минимум по всему счёту и, при повторе файла, состав периода из одного снимка базы.
+    public func postingHistory(
+        accountID: Account.ID, bankName: String, period: DateInterval?
+    ) async throws -> (earliest: Date?, rows: [FinanceTransaction]) {
+        try await database.writer.read { db in
+            try Self.balanceHistory(accountID: accountID, postingBank: bankName, period: period, in: db)
+        }
+    }
+
+    /// В превью и при записи выбираем дату каждой строки до поиска минимума.
+    /// Первую покупку могли провести позже второй. Учитываем и другие партии
+    /// за пределами выписки, даже если покупка не попадает в окно поиска холдов.
+    /// Неизвестный источник, холд или проведение вне периода исходной партии
+    /// не дают права отодвинуть начало истории с даты операции.
+    fileprivate static func balanceHistory(
+        accountID: Account.ID, postingBank: String?, period: DateInterval?, in db: Database
+    ) throws -> (earliest: Date?, rows: [FinanceTransaction]) {
+        let history: String
+        let arguments: StatementArguments
+        if let postingBank {
+            history = """
+                SELECT t.*, CASE WHEN t.source = ? AND t.isPending = 0
+                    AND b.bankName = ? AND b.accountID = t.accountID AND b.rolledBackAt IS NULL
+                    AND b.transactionCount > 0 AND t.postedAt BETWEEN b.periodStart AND b.periodEnd
+                    THEN t.postedAt ELSE t.bookedAt END AS balanceDate
+                FROM transactions t LEFT JOIN importBatches b ON b.id = t.importBatchID
+                WHERE t.accountID = ? AND t.deletedAt IS NULL
+                """
+            arguments = [FinanceTransaction.Source.imported.rawValue, postingBank, accountID.rawValue]
+        } else {
+            history = "SELECT *, bookedAt AS balanceDate FROM transactions WHERE accountID = ? AND deletedAt IS NULL"
+            arguments = [accountID.rawValue]
+        }
+        let earliest = try Date.fetchOne(db, sql: "SELECT MIN(balanceDate) FROM (\(history))", arguments: arguments)
+        guard let period else { return (earliest, []) }
+        let rows = try TransactionRecord.fetchAll(
+            db, sql: "SELECT * FROM (\(history)) WHERE balanceDate BETWEEN ? AND ?",
+            arguments: arguments + [period.start, period.end]
+        )
+        return (earliest, rows.map(\.domain))
     }
 
     public func save(_ transactions: [FinanceTransaction]) async throws {
@@ -722,13 +761,13 @@ public struct GRDBImportRepository: ImportRepository {
     }
 
     /// В транзакции до записи счёта сверяем всю историю файла с исходным снимком.
-    /// Для исправления остатка дополнительно проверяем обе границы периода включительно.
+    /// Повторяем правило выбора даты из превью на всей истории. При отдельном
+    /// исправлении остатка дополнительно проверяем обе границы периода включительно.
     /// Мягкое удаление или правка суммы могут не менять отпечатки и первую дату.
     private static func validate(
         _ snapshot: ImportSnapshot, batch: ImportBatch, accounts: [Account],
         transactions: [FinanceTransaction], in db: Database
     ) throws {
-        let id = batch.accountID.rawValue
         let live = try AccountRecord.filter(deletedAt == nil).fetchAll(db).map(\.domain)
         let walletIDs = Set(transactions.map(\.accountID)).subtracting([batch.accountID])
         let target = accounts.first { $0.id == batch.accountID }
@@ -777,13 +816,15 @@ public struct GRDBImportRepository: ImportRepository {
         }
         guard let original = snapshot.account,
               live.first(where: { $0.id == batch.accountID }) == original else { throw ImportCommitError.stalePreview }
+        let history = try GRDBTransactionRepository.balanceHistory(
+            accountID: batch.accountID, postingBank: snapshot.usesPostingDatesForBalance ? batch.bankName : nil,
+            period: snapshot.openingBalanceRows == nil ? nil : batch.period, in: db
+        )
+        guard history.earliest == snapshot.earliest else { throw ImportCommitError.stalePreview }
         if let rows = snapshot.openingBalanceRows {
-            guard batch.isOpeningBalanceCorrection, let period = batch.period, !rows.isEmpty,
-                  transactions.isEmpty, batch.duplicateCount == rows.count else { throw ImportCommitError.stalePreview }
-            let current = try TransactionRecord.filter(Column("accountID") == id && deletedAt == nil)
-                .filter(Column("bookedAt") >= period.start && Column("bookedAt") <= period.end)
-                .fetchAll(db).map(\.domain)
-            guard Set(current) == rows else { throw ImportCommitError.stalePreview }
+            guard batch.isOpeningBalanceCorrection, batch.period != nil, !rows.isEmpty,
+                  transactions.isEmpty, batch.duplicateCount == rows.count,
+                  Set(history.rows) == rows else { throw ImportCommitError.stalePreview }
             // Для пересекающихся форматов acceptedOverlap задан даже при пустом списке.
             // Снимок файла уже сверен в этой транзакции, включая скрытые изменения истории.
             if original.bankID == nil || snapshot.acceptedOverlap != nil {
@@ -798,11 +839,7 @@ public struct GRDBImportRepository: ImportRepository {
             }
         }
         let fingerprints = try GRDBTransactionRepository.importFingerprints(accountID: batch.accountID, in: db)
-        let earliest = try Date.fetchOne(
-            db, sql: "SELECT MIN(bookedAt) FROM transactions WHERE accountID = ? AND deletedAt IS NULL", arguments: [id]
-        )
-        guard fingerprints.exact == snapshot.fingerprints, fingerprints.confirmed == snapshot.confirmedPostings,
-              earliest == snapshot.earliest else {
+        guard fingerprints.exact == snapshot.fingerprints, fingerprints.confirmed == snapshot.confirmedPostings else {
             throw ImportCommitError.stalePreview
         }
     }

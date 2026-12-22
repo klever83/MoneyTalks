@@ -173,8 +173,16 @@ public protocol TransactionRepository: Sendable {
     func fingerprints(accountID: Account.ID) async throws -> Set<String>
     /// Разделяет отпечатки операций и решения о повторах для планирования импорта.
     func importFingerprints(accountID: Account.ID) async throws -> ImportFingerprints
-    /// Дата самой ранней неудалённой операции счёта, `nil`, если операций нет.
+    /// Самая ранняя дата операции без учёта проведения. Удалённые строки исключены.
     func earliestBookedAt(accountID: Account.ID) async throws -> Date?
+    /// Начало всей действующей истории счёта для банка, который считает обороты по проведению.
+    /// Учитываем только подтверждённое проведение из партии этого банка и счёта.
+    /// Для ручных операций, холдов и строк неизвестного происхождения берём дату операции.
+    /// При полном повторе `period` дополнительно запрашивает все строки закрытого периода
+    /// по тому же правилу. Сам минимум периодом не ограничивается.
+    func postingHistory(
+        accountID: Account.ID, bankName: String, period: DateInterval?
+    ) async throws -> (earliest: Date?, rows: [FinanceTransaction])
     /// Ставит категории только тем операциям, которые всё ещё её ждут: без категории, не закреплённым,
     /// не переводам и не удалённым. Передайте считанный снимок, дополненный
     /// только категорией и основанием. В транзакции записи пропускаем изменённые
@@ -188,6 +196,14 @@ public protocol TransactionRepository: Sendable {
 }
 
 public extension TransactionRepository {
+    /// Без сведений об исходных партиях нельзя сдвигать начало истории по дате
+    /// проведения или подтверждать полный повтор для отдельной замены остатка.
+    func postingHistory(
+        accountID: Account.ID, bankName: String, period: DateInterval?
+    ) async throws -> (earliest: Date?, rows: [FinanceTransaction]) {
+        (try await earliestBookedAt(accountID: accountID), [])
+    }
+
     /// У хранилищ без истории сверок все сохранённые отпечатки принадлежат операциям.
     func importFingerprints(accountID: Account.ID) async throws -> ImportFingerprints {
         ImportFingerprints(exact: try await fingerprints(accountID: accountID))
@@ -323,8 +339,10 @@ public struct ImportSnapshot: Sendable {
     package let confirmedPostings: [String: ImportFingerprints.Confirmation]
     /// Исходные операции, уже зачтённые по подтверждённому отпечатку в этой загрузке.
     package let usedPostingIDs: Set<FinanceTransaction.ID>
-    /// Первая дата среди действующих операций. Удалённые строки не ограничивают период.
+    /// Начало действующей истории по правилу банка. Удалённые строки не ограничивают период.
     public let earliest: Date?
+    /// При записи повторяем то же правило для минимума и состава периода полного повтора.
+    package let usesPostingDatesForBalance: Bool
     public let relatedAccounts: Set<Account>
     public let supersededHolds: [FinanceTransaction]
     package var supersededHoldIDs: Set<FinanceTransaction.ID> { Set(supersededHolds.map(\.id)) }
@@ -348,18 +366,21 @@ public struct ImportSnapshot: Sendable {
 
     /// Для полного повтора передайте проверенные операции периода в `openingBalanceRows`.
     /// У обычного импорта и решений по пересечению этот снимок отсутствует.
+    /// При `usesPostingDatesForBalance` обе выборки берите из `postingHistory` одного банка.
     public init(
         account: Account?, fingerprints: Set<String>, earliest: Date?,
         relatedAccounts: Set<Account>, supersededHolds: [FinanceTransaction],
         confirmedPostings: [String: ImportFingerprints.Confirmation] = [:],
         usedPostingIDs: Set<FinanceTransaction.ID> = [],
-        openingBalanceRows: Set<FinanceTransaction>? = nil
+        openingBalanceRows: Set<FinanceTransaction>? = nil,
+        usesPostingDatesForBalance: Bool = false
     ) {
         self.account = account
         self.fingerprints = fingerprints
         self.confirmedPostings = confirmedPostings
         self.usedPostingIDs = usedPostingIDs
         self.earliest = earliest
+        self.usesPostingDatesForBalance = usesPostingDatesForBalance
         self.relatedAccounts = relatedAccounts
         self.supersededHolds = supersededHolds
         self.openingBalanceRows = openingBalanceRows
@@ -400,7 +421,8 @@ public protocol ImportRepository: Sendable {
     /// `ImportCommitError.stalePreview` до записи, в том числе при ручном выборе другого счёта.
     /// Подсказка создаётся или заменяется только при явном согласии в снимке и вместе с партией.
     /// При замене сверяет владельца показанной подсказки, даже если изменился только регистр кода валюты.
-    /// При отдельном исправлении остатка сверяет весь период с `openingBalanceRows`.
+    /// Повторно проверяет начало истории по тому же правилу дат, что и в превью.
+    /// При отдельном исправлении остатка по этому правилу сверяет весь период с `openingBalanceRows`.
     /// Для счёта без банка и пересекающихся форматов повторно проверяет
     /// единственную исходную партию файла с операциями.
     /// Изменение даже одной операции отменяет запись вместе с партией.
