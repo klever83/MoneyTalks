@@ -3,30 +3,52 @@ import DesignSystem
 import Domain
 import SwiftUI
 
+/// Состав вопроса и порядок показа не зависят от отметок. При каждом нажатии
+/// на строку не нужно заново группировать и сортировать всю историю.
+struct QuickReviewChannelCard: View {
+    let model: TransactionsViewModel
+    let session: QuickReviewSession
+    let channel: QuickReview.ChannelGroup
+    let questionID: String
+    @State private var order: QuickReview.ChannelGroup.PaymentOrder = .newest
+
+    var body: some View {
+        if let available = channel.unchanged(in: session.review.channels) {
+            ChannelPaymentForm(
+                model: model, session: session, channel: available, questionID: questionID,
+                initialCount: channel.transactions.count, list: available.paymentList(in: order), order: $order
+            )
+        } else {
+            Text("Операции изменились. Откройте список заново.")
+            Button("Пропустить") {
+                if session.current?.id == questionID { session.skip() }
+            }
+        }
+    }
+}
+
 /// Ни одна строка не выбрана заранее. В режиме «Разные» у каждого платежа свой
 /// черновик ответа, а у всей карточки одна кнопка сохранения.
-struct QuickReviewChannelCard: View {
+private struct ChannelPaymentForm: View {
     private typealias Answer = QuickReview.ChannelAnswer
-    private typealias Answers = [FinanceTransaction.ID: Answer]
+    private typealias Answers = ChannelPaymentReply.Answers
 
     let model: TransactionsViewModel
     let session: QuickReviewSession
     let channel: QuickReview.ChannelGroup
     let questionID: String
+    let initialCount: Int
+    let list: QuickReview.ChannelGroup.PaymentList
+    @Binding var order: QuickReview.ChannelGroup.PaymentOrder
 
+    @Environment(\.dynamicTypeSize) private var size
     @State private var mixed = false
-    @State private var order: QuickReview.ChannelGroup.PaymentOrder = .newest
     @State private var selected: Set<FinanceTransaction.ID> = []
     @State private var answers: Answers = [:]
     @State private var pickingCategory = false
     @State private var categoryRow: FinanceTransaction.ID?
     @State private var picked: FinanceCategory.ID?
-    @State private var confirmation: Confirmation?
-
-    private struct Confirmation {
-        let own: QuickReview.ChannelGroup
-        let answers: Answers
-    }
+    @State private var confirmation: ChannelPaymentReply?
 
     private var categories: [(category: FinanceCategory, depth: Int)] {
         model.pickerCategories(isExpense: true)
@@ -35,69 +57,17 @@ struct QuickReviewChannelCard: View {
     var body: some View {
         let marked = channel.selecting(mixed ? Set(answers.keys) : selected)
         VStack(spacing: 12) {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    ReviewHeader(title: channel.title, count: channel.transactions.count, totals: channel.currencyTotals)
-                    Text("Отметь нужные платежи. Ответы не повлияют на следующие выписки. Деньги другим людям считаем расходом.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    if channel.transactions.count > 1 {
-                        Picker("Как разобрать платежи", selection: $mixed) {
-                            Text("Один ответ").tag(false)
-                            Text("Разные").tag(true)
-                        }
-                        .pickerStyle(.segmented)
-                        ViewThatFits(in: .horizontal) {
-                            HStack {
-                                sortPicker
-                                Spacer()
-                                selectionButton
-                            }
-                            .fixedSize(horizontal: true, vertical: false)
-                            VStack(alignment: .leading, spacing: 10) {
-                                sortPicker
-                                selectionButton
-                            }
-                        }
-                        .font(.subheadline)
-                        if order == .largest, channel.currencyTotals.count > 1 {
-                            Text("Платежи сгруппированы по валюте. В каждой валюте сначала крупные суммы.")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
+            GeometryReader { space in
+                VStack(spacing: 12) {
+                    ScrollView { rows }
+                    Divider()
+                    // Даже при крупном шрифте оставляем место для платежей и кнопок ответа.
+                    ViewThatFits(in: .vertical) {
+                        summary(marked).fixedSize(horizontal: false, vertical: true)
+                        ScrollView { summary(marked) }
                     }
-                    ForEach(channel.payments(in: order)) { item in
-                        Divider()
-                        if mixed {
-                            paymentRow(item)
-                            Menu {
-                                actions(for: item.id)
-                                if answers[item.id] != nil {
-                                    Button("Снять отметку") { answers[item.id] = nil }
-                                }
-                            } label: {
-                                Label(answerTitle(item.id), systemImage: answers[item.id] == nil ? "circle" : "checkmark.circle.fill")
-                            }
-                        } else {
-                            Toggle(isOn: Binding(
-                                get: { selected.contains(item.id) },
-                                set: { on in
-                                    if on { selected.insert(item.id) } else { selected.remove(item.id) }
-                                }
-                            )) { paymentRow(item) }
-                        }
-                    }
+                    .frame(maxHeight: space.size.height * 0.4)
                 }
-            }
-            Divider()
-            if let marked {
-                Text("Выбрано \(marked.transactions.count) из \(channel.transactions.count)")
-                    .font(.subheadline.bold())
-                Text(marked.currencyTotals.map(\.reviewAmount).joined(separator: " · "))
-                    .font(.subheadline.monospacedDigit())
-            } else {
-                Text("Отметь платежи для разбора.")
-                    .foregroundStyle(.secondary)
             }
             if mixed {
                 Button("Сохранить") { submit(answers) }
@@ -105,7 +75,7 @@ struct QuickReviewChannelCard: View {
                     .disabled(marked == nil)
             } else {
                 ViewThatFits(in: .horizontal) {
-                    HStack { actions(for: nil) }
+                    HStack { actions(for: nil) }.fixedSize()
                     Menu("Выбрать ответ") { actions(for: nil) }
                 }
                 .font(.subheadline)
@@ -114,6 +84,22 @@ struct QuickReviewChannelCard: View {
             }
             Button("Пропустить") { session.skip() }
                 .foregroundStyle(.secondary)
+        }
+        .onChange(of: channel.transactions) { previous, current in
+            // Состав канала мог сократиться, пока открыто подтверждение.
+            // Не отправляем старую сумму и сохраняем выбор по неизменным строкам.
+            let live = Set(current)
+            let changed = Set(previous.filter { !live.contains($0) }.map(\.id))
+            guard !changed.isEmpty else { return }
+            selected.subtract(changed)
+            answers = answers.filter { !changed.contains($0.key) }
+            if let confirmation, !changed.isDisjoint(with: confirmation.answers.keys) {
+                self.confirmation = nil
+            }
+            if pickingCategory {
+                picked = nil
+                pickingCategory = false
+            }
         }
         .sheet(isPresented: $pickingCategory, onDismiss: {
             guard let categoryID = picked else { return }
@@ -128,29 +114,132 @@ struct QuickReviewChannelCard: View {
             titleVisibility: .visible,
             presenting: confirmation
         ) { choice in
-            Button("Сохранить") { save(choice.answers) }
+            Button("Сохранить") { save(choice) }
             Button("Отмена", role: .cancel) {}
         } message: { choice in
-            Text(session.review.transfersSummary(choice.own))
+            if let own = choice.own { Text(session.review.transfersSummary(own)) }
         }
     }
 
-    private var sortPicker: some View {
-        Picker("Порядок платежей", selection: $order) {
-            Text("Сначала новые").tag(QuickReview.ChannelGroup.PaymentOrder.newest)
-            Text("Сначала крупные").tag(QuickReview.ChannelGroup.PaymentOrder.largest)
+    private var rows: some View {
+        LazyVStack(alignment: .leading, spacing: 12) {
+            ReviewHeader(title: channel.title, count: channel.transactions.count, totals: channel.currencyTotals)
+            Text("Отметь нужные платежи. Ответы не повлияют на следующие выписки. Деньги другим людям считаем расходом.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            if channel.transactions.count != initialCount {
+                Text("Часть платежей изменилась. Открой разбор заново, чтобы увидеть обновлённый список.")
+                    .font(.subheadline)
+            }
+            if initialCount > 1 { controls }
+            ForEach(list.transactions) { item in
+                VStack(alignment: .leading, spacing: 12) {
+                    Divider()
+                    if let group = list.groups[item.id] {
+                        ChannelPaymentGroupHeader(
+                            group: group, amount: item.amount, account: model.account(for: item)?.name,
+                            selection: mixed ? nil : $selected
+                        )
+                    } else if list.firstSingle == item.id {
+                        Text("Остальные платежи")
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                    }
+                    payment(item)
+                }
+            }
         }
-        .pickerStyle(.menu)
+    }
+
+    @ViewBuilder
+    private var controls: some View {
+        let mode = Picker("Как разобрать платежи", selection: $mixed) {
+            Text("Один ответ").tag(false)
+            Text("Разные").tag(true)
+        }
+        if size.isAccessibilitySize {
+            mode.pickerStyle(.menu)
+        } else {
+            mode.pickerStyle(.segmented)
+        }
+        ViewThatFits(in: .horizontal) {
+            HStack {
+                sortPicker
+                Spacer()
+                selectionButton
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            VStack(alignment: .leading, spacing: 10) {
+                sortPicker
+                selectionButton
+            }
+        }
+        .font(.subheadline)
+        Group {
+            if order == .largest, channel.currencyTotals.count > 1 {
+                Text("Платежи сгруппированы по валюте. В каждой валюте сначала крупные суммы.")
+            } else if order == .frequent {
+                if list.groups.isEmpty {
+                    Text("На каждом счёте все суммы разные.")
+                } else {
+                    Text("У платежей на одну сумму могут быть разные получатели. Проверь счёт и даты перед выбором.")
+                }
+            }
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+    }
+
+    private var sortPicker: some View {
+        Menu {
+            Picker("Порядок платежей", selection: $order) {
+                ForEach(QuickReview.ChannelGroup.PaymentOrder.allCases, id: \.self) { option in
+                    option.title.tag(option)
+                }
+            }
+        } label: {
+            Label { order.title } icon: { Image(systemName: "arrow.up.arrow.down") }
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: 44)
+        }
+        .accessibilityLabel("Порядок платежей")
+        .accessibilityValue(order.title)
     }
 
     @ViewBuilder
     private var selectionButton: some View {
-        if !mixed {
+        if !mixed, order != .frequent {
             if selected.count == channel.transactions.count {
                 Button("Снять отметки") { selected.removeAll() }
             } else {
                 Button("Отметить все") { selected = Set(channel.transactions.map(\.id)) }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func payment(_ item: FinanceTransaction) -> some View {
+        if mixed {
+            paymentRow(item)
+            Menu {
+                actions(for: item.id)
+                if answers[item.id] != nil {
+                    Button("Снять отметку") { answers[item.id] = nil }
+                }
+            } label: {
+                Label(answerTitle(item.id), systemImage: answers[item.id] == nil ? "circle" : "checkmark.circle.fill")
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 44)
+            }
+        } else {
+            Toggle(isOn: Binding(
+                get: { selected.contains(item.id) },
+                set: { on in
+                    if on { selected.insert(item.id) } else { selected.remove(item.id) }
+                }
+            )) { paymentRow(item) }
         }
     }
 
@@ -165,6 +254,21 @@ struct QuickReviewChannelCard: View {
                 .foregroundStyle(.secondary)
         }
         .font(.subheadline)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func summary(_ marked: QuickReview.ChannelGroup?) -> some View {
+        VStack(spacing: 6) {
+            if let marked {
+                Text("Выбрано \(marked.transactions.count) из \(channel.transactions.count)")
+                    .font(.subheadline.bold())
+                Text(marked.currencyTotals.map(\.reviewAmount).joined(separator: " · "))
+                    .font(.subheadline.monospacedDigit())
+            } else {
+                Text("Отметь платежи для разбора.")
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     @ViewBuilder
@@ -199,17 +303,81 @@ struct QuickReviewChannelCard: View {
         }
     }
 
-    /// На подтверждение выносим только суммы своих переводов. В запись пойдёт весь отмеченный набор.
     private func submit(_ choices: Answers) {
-        let ids = Set(choices.compactMap { $0.value == .ownTransfer ? $0.key : nil })
-        if let own = channel.selecting(ids) {
-            confirmation = Confirmation(own: own, answers: choices)
+        guard let reply = ChannelPaymentReply(choices, in: channel) else { return }
+        if reply.own != nil {
+            confirmation = reply
         } else {
-            save(choices)
+            save(reply)
         }
     }
 
-    private func save(_ choices: Answers) {
-        Task { await session.answerChannel(questionID, answers: choices) }
+    private func save(_ reply: ChannelPaymentReply) {
+        Task { await reply.save(in: session, questionID: questionID) }
+    }
+}
+
+/// Для индивидуальных ответов не передаём выбор группы. Счёт, даты и число
+/// платежей остаются доступны в обоих режимах, в том числе через VoiceOver.
+struct ChannelPaymentGroupHeader: View {
+    let group: QuickReview.ChannelGroup.EqualPayments
+    let amount: Money
+    let account: String?
+    let selection: Binding<Set<FinanceTransaction.ID>>?
+
+    var body: some View {
+        let title = Text("Платежей по \(amount.reviewAmount) · \(group.ids.count)")
+        let dates = group.dates.lowerBound..<group.dates.upperBound
+        return VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 3) {
+                title.font(.headline)
+                if let account { Text(account) }
+                Text(dates, format: .interval.day().month(.abbreviated).year())
+            }
+            .font(.subheadline)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            if let selection {
+                let selected = selection.wrappedValue
+                let count = group.ids.count { selected.contains($0) }
+                let progress = Text("Выбрано \(count) из \(group.ids.count)")
+                let context = Text(verbatim: [account, amount.reviewAmount].compactMap { $0 }.joined(separator: " · "))
+                let value = Text("\(context) · \(progress)")
+                if count > 0 && count < group.ids.count {
+                    progress.font(.subheadline)
+                }
+                if count < group.ids.count {
+                    Button {
+                        group.setSelected(true, in: &selection.wrappedValue)
+                    } label: {
+                        Label("Отметить группу", systemImage: "checkmark.circle")
+                            .frame(minHeight: 44)
+                    }
+                    .accessibilityValue(value)
+                }
+                if count > 0 {
+                    Button {
+                        group.setSelected(false, in: &selection.wrappedValue)
+                    } label: {
+                        Label("Снять отметки в группе", systemImage: "minus.circle")
+                            .frame(minHeight: 44)
+                    }
+                    .accessibilityValue(value)
+                }
+            }
+        }
+        .buttonStyle(.bordered)
+        .multilineTextAlignment(.leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private extension QuickReview.ChannelGroup.PaymentOrder {
+    var title: Text {
+        switch self {
+        case .newest: Text("Сначала новые")
+        case .largest: Text("Сначала крупные")
+        case .frequent: Text("Сначала частые суммы")
+        }
     }
 }
