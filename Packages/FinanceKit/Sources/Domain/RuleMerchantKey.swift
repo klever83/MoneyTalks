@@ -256,8 +256,12 @@ package struct RuleMerchantKey: Equatable, Sendable {
             // Одного PAY недостаточно. Длинное имя вроде TERMINALSTORE
             // не является ни номером терминала, ни обозначением места.
             guard channel.count >= 4, !word.hasPrefix("terminal"), !word.hasPrefix("терминал"),
-                  word.wholeMatch(of: /\p{L}+(?:[-’']\p{L}+)*/) != nil else { return nil }
-            let rest = words(withoutPaymentMarkers(String(raw[part.endIndex...])))
+                  let city = part.prefixMatch(of: /\p{L}+(?:[-’']\p{L}+)*/) else { return nil }
+            // «ALMATY,KAZ» и «ALMATY, KAZ» обозначают одно место. Проверяем
+            // остаток с конца города, чтобы не потерять имя в «LUNA,PINSK».
+            let suffix = part[city.range.upperBound...]
+            if let separator = suffix.first, !",，.;/|(".contains(separator) { return nil }
+            let rest = words(withoutPaymentMarkers(String(raw[city.range.upperBound...])))
             guard rest.allSatisfy({
                 ["by", "belarus", "terminal", "терминал"].contains($0)
                     || MerchantNormalizer.withoutPaymentPlace(String($0)).isEmpty
