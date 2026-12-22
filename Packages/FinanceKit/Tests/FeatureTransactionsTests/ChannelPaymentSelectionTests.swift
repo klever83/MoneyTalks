@@ -220,9 +220,11 @@ extension TransactionsViewModelTests {
             #expect(title.hasSuffix("\(index + 1) · Карта •• 0042"))
         }
         let manual = Account(name: labels[0], kind: .current, currency: .byn)
-        let colliding = ChannelAccountTitles(cards + [manual])
+        let allCards = cards + [manual]
+        let colliding = ChannelAccountTitles(allCards)
         #expect(colliding[manual.id] == manual.name)
-        #expect(Set((cards + [manual]).compactMap { colliding[$0.id] }).count == cards.count + 1)
+        let distinctTitles = Set(allCards.compactMap { colliding[$0.id] })
+        #expect(distinctTitles.count == allCards.count)
     }
 
     @Test("Выбор категории переживает изменение соседа, но отменяется при изменении выбранной строки")
