@@ -47,6 +47,9 @@ xcodebuild build -project MoneyTalks.xcodeproj -scheme MoneyTalks \
   -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
 ```
 
+По запросу запустите [проверку импорта и анкеты на чистом симуляторе](docs/SMOKE.md)
+командой `python3 Scripts/run_ui_smoke.py`. Используется вымышленный PDF.
+
 ## Соглашения
 
 - Суммы только через `Money` (Int64 в минимальных единицах), никаких `Double`.

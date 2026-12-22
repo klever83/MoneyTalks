@@ -26,11 +26,11 @@ public struct ExchangeRateLoader: Sendable {
         }
     }
 
-    /// Загружает курсы и сохраняет те, что удалось получить.
+    /// Загружает по одному курсу на код и день. Для BYN при любой точности курс всегда равен 1.
     /// - Returns: сколько курсов сохранено.
     @discardableResult
     public func load(_ keys: Set<ExchangeRateKey>) async -> Int {
-        let pending = keys.filter { $0.currency != .byn }.sorted()
+        let pending = keys.filter { $0.currency.code != Currency.byn.code }.sorted()
         guard !pending.isEmpty else { return 0 }
         var loaded: [ExchangeRateKey: Decimal] = [:]
         let fetch = self.fetch

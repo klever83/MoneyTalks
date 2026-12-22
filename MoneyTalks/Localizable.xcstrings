@@ -4718,6 +4718,66 @@
         }
       }
     },
+    "Итоги за месяц недоступны. Сумма выходит за допустимый диапазон.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Monthly totals are unavailable. An amount is outside the supported range."
+          }
+        }
+      }
+    },
+    "Диаграмма недоступна. Сумма расходов по категориям выходит за допустимый диапазон.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The chart is unavailable. Total spending across categories is outside the supported range."
+          }
+        }
+      }
+    },
+    "График недоступен. Сумма за один из прошлых месяцев выходит за допустимый диапазон.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The chart is unavailable. An amount for a previous month is outside the supported range."
+          }
+        }
+      }
+    },
+    "При пересчёте некоторые суммы округлились до нуля. Чтобы увидеть исходные суммы, отключите пересчёт в настройках.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some amounts rounded to zero during conversion. Turn off conversion in Settings to see the original amounts."
+          }
+        }
+      }
+    },
+    "Итоги за месяц неполные. Суммы в %@ выходят за допустимый диапазон.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Monthly totals are incomplete. Amounts in %@ are outside the supported range."
+          }
+        }
+      }
+    },
+    "Итоги за прошлые месяцы неполные. Суммы в %@ выходят за допустимый диапазон.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Totals for earlier months are incomplete. Amounts in %@ are outside the supported range."
+          }
+        }
+      }
+    },
     "Итоги за месяц неполные. Без курсов %@ часть операций не учтена.": {
       "localizations": {
         "en": {
@@ -4738,12 +4798,12 @@
         }
       }
     },
-    "≈ Для части операций использован ближайший известный курс НБ РБ.": {
+    "≈ Итоги рассчитаны по неполным данным о курсах. Для части операций взят ближайший курс НБ РБ.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "≈ Some transactions use the nearest available exchange rate from the National Bank of Belarus."
+            "value": "≈ Totals use incomplete exchange rate data. Some transactions use the nearest available rate from the National Bank of Belarus."
           }
         }
       }
