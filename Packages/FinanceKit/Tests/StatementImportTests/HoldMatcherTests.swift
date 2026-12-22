@@ -255,6 +255,8 @@ struct HoldMatcherTests {
             "Retail GEO TBILISI CARDPAYMENT SMS 123", "PaymentByBankCard MOBILE 123",
             "Комиссия: Оплатакартой INTERNET 123", "ОплатаКартойINTERNET123",
             "BANKCARDPAYMENTMOBILEBANK", "Оп лата кар тойИНТЕРНЕТ 123",
+            "Оплатакартой INTERNET 123 BLR MINSK", "BANKCARDPAYMENTMOBILE456 KAZ ALMATY",
+            "Комиссия: Оплатакартой INTERNET 123 GEO TBILISI",
         ]
         for description in channels {
             let item = transaction(-700, description)
@@ -262,7 +264,8 @@ struct HoldMatcherTests {
             #expect(RuleMerchantKey(item) == nil)
         }
         for merchant in ["A1 INTERNET", "INTERNET123", "CARDPAYMENT LUNA", "Магазин Оплатакартой INTERNET",
-                         "Оплатакартой A1 INTERNET", "CARDPAYMENTS INTERNET", "NOVA BANK"] {
+                         "Оплатакартой A1 INTERNET", "CARDPAYMENTS INTERNET", "NOVA BANK",
+                         "Оплатакартой A1 INTERNET 123 BLR MINSK", "BANKCARDPAYMENT LUNA KAZ ALMATY"] {
             let item = transaction(-700, merchant)
             #expect(!HoldMatcher.isChannel(item), "\(merchant)")
         }

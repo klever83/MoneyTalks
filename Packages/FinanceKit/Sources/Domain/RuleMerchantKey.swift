@@ -230,7 +230,7 @@ package struct RuleMerchantKey: Equatable, Sendable {
     /// Номера терминалов и юридическая форма сами по себе не усиливают название.
     /// `PAYBYCARD` и его сокращения обозначают канал. Без имени получателя
     /// только полное сочетание `TRANSPORT PAYBYCARD` указывает на проезд.
-    private static func canLearn(_ key: String, raw: String) -> Bool {
+    static func canLearn(_ key: String, raw: String) -> Bool {
         guard !key.isEmpty, channel(key, raw: raw) == nil, !raw.contains("…"), !raw.contains("...") else { return false }
         if payByCardWithoutRecipient(key) { return false }
         // Признак сервиса различает имена, но сам не добавляет сведений о продавце.

@@ -82,8 +82,9 @@ public final class AppLock {
     /// Приложение было в фоне: при возвращении Face ID запрашивается сам.
     private var returnsFromBackground = false
     private var phase: ScenePhase = .inactive
-    /// Ответ на запрос, начатый до сворачивания, уже не подтверждает текущий сеанс.
-    private var session = 0
+    /// Каждый уход в фон завершает сеанс, даже если блокировка выключена.
+    /// Переход в неактивное состояние сохраняет подтверждения и начатые операции.
+    private(set) var session = 0
 
     private let authenticator: any DeviceAuthenticator
     private let defaults: UserDefaults

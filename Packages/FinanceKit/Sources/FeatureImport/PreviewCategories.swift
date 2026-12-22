@@ -1,5 +1,6 @@
 import Domain
 import Foundation
+import StatementImport
 
 /// Список для меню строится один раз на превью. Имя уже назначенной категории
 /// (например, у проведённого холда) показываем, даже если её скрыли.
@@ -47,13 +48,15 @@ struct PreviewCategoryEdit {
     let originalHold: FinanceTransaction?
 
     @discardableResult
-    func apply(to transaction: inout FinanceTransaction, categories: PreviewCategories) -> Bool {
-        guard transaction.kind != .transfer else { return false }
-        if let categoryID, !categories.options(for: transaction.kind).contains(where: { $0.category.id == categoryID }) {
+    func apply(to plan: inout ImportPlan, at index: Int, categories: PreviewCategories) -> Bool {
+        let row = plan.newTransactions[index]
+        guard row.kind != .transfer else { return false }
+        if let categoryID, !categories.options(for: row.kind).contains(where: { $0.category.id == categoryID }) {
             return false
         }
-        transaction.categoryID = categoryID
-        transaction.categoryLocked = true
+        plan.newTransactions[index].categoryID = categoryID
+        plan.newTransactions[index].categoryLocked = true
+        plan.snapshot.previewSelections[row.id] = categoryID
         return true
     }
 }
