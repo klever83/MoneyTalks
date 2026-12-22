@@ -33,14 +33,13 @@ package struct HoldReview: Sendable {
 
     package func canUse(hold: FinanceTransaction.ID, for posting: FinanceTransaction.ID) -> Bool {
         guard owner[hold] == nil || owner[hold] == posting else { return false }
-        return rows.first { $0.id == posting }?.candidates.contains { $0.id == hold } == true
+        return candidates[posting]?.contains(hold) == true
     }
 
-    /// Для пересчёта важны состав связей и исходные версии холдов. Время
-    /// создания ещё не сохранённой строки меняется при каждом расчёте плана.
-    package var candidates: [FinanceTransaction.ID: Set<FinanceTransaction>] {
-        Dictionary(uniqueKeysWithValues: rows.map { ($0.id, Set($0.candidates)) })
-    }
+    /// Состав связей сравниваем по идентификаторам. Версии самих холдов
+    /// сверяются с единым снимком в HoldWindow. Открытие очередной карточки
+    /// не должно заново перебирать каждый список возможных платежей.
+    package let candidates: [FinanceTransaction.ID: Set<FinanceTransaction.ID>]
 
     /// Исходные операции для экрана берём из выписки. Для технической проверки
     /// разрыва страницы у той же строки может быть восстановленное описание.
@@ -80,6 +79,10 @@ package struct HoldReview: Sendable {
         for (id, hold) in replacements { resolution.replaced[id] = hold }
         resolution.deferred.subtract(applied.keys)
         rows = entries
+        candidates = try Dictionary(uniqueKeysWithValues: entries.map { row in
+            try checkCancellation?()
+            return (row.id, Set(row.candidates.map(\.id)))
+        })
         choices = applied
         owner = owners
         needsMoreChoices = entries.contains { row in

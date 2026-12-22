@@ -200,4 +200,94 @@ extension ImportModelTests {
         #expect(model.plan?.statement.warnings.contains { $0.reason == .deferredHolds(count: 1) } == true)
         #expect(!model.canConfirm)
     }
+
+    @Test("Скрытая категория сохраняется только с исходным платежом", arguments: [false, true])
+    func manualHoldHidden(same: Bool) async throws {
+        let hold = try #require(try await reviewHistory([Self.reviewHold]).first)
+        let catalog = GRDBCategoryRepository(database: database)
+        let categories = try await catalog.categories()
+        var hidden = try #require(categories.first { $0.id == hold.categoryID })
+        hidden.isHidden = true
+        try await catalog.save(hidden)
+        let model = try await reviewPreview([Self.reviewPosting], account: hold.accountID)
+        let review = try #require(model.plan?.holdReview)
+        let id = try #require(review.rows.first?.id)
+        let choice: HoldDecision = same ? .same(hold.id) : .separate
+        await model.chooseHold(id, decision: choice, reviewID: review.id)
+        let chosen = try #require(model.plan?.newTransactions.first)
+        #expect(chosen.categoryID == (same ? hold.categoryID : nil))
+        var taxi = try #require(categories.first { $0.systemKey == "taxi" })
+        model.setCategory(taxi.id, for: id)
+        #expect(model.plan?.newTransactions.first?.categoryID == taxi.id)
+        // Изменение между выбором и подтверждением требует нового согласия.
+        taxi.isHidden = true
+        try await catalog.save(taxi)
+        await model.confirm()
+        #expect(try await transactions.transactions(TransactionQuery()) == [hold])
+        try #require(model.phase == .preview && model.plan?.holdReview?.choices == [id: choice])
+        let updated = try #require(model.plan?.newTransactions.first)
+        #expect(updated.categoryID == chosen.categoryID && updated.categoryLocked == chosen.categoryLocked)
+        #expect(updated.note == chosen.note)
+        await model.confirm()
+        try #require(model.phase == .done(imported: 1))
+        let posted = try #require(try await transactions.transactions(TransactionQuery()).first { !$0.isPending })
+        #expect(posted.categoryID == chosen.categoryID && posted.note == chosen.note)
+    }
+
+    @Test("Отложенный платёж можно сверить после сохранения других строк этой же выписки",
+          arguments: [false, true])
+    func manualHoldLater(reverse: Bool) async throws {
+        let hold = try #require(try await reviewHistory([Self.reviewHold]).first)
+        var rows = [Self.reviewPosting, Self.rows[0]]
+        if reverse { rows.reverse() }
+        let model = try await reviewPreview(rows, account: hold.accountID)
+        let deferred = try #require(model.plan?.holdReview?.rows.first)
+        #expect(deferred.position == (reverse ? 2 : 1))
+        #expect(model.plan?.newTransactions.map(\.merchantRaw) == [Self.rows[0].description])
+        await model.confirm()
+        try #require(model.phase == .done(imported: 1))
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.contains(hold) && saved.count == 2)
+        let next = try await reviewPreview(rows, account: hold.accountID)
+        let review = try #require(next.plan?.holdReview)
+        let target = try #require(review.rows.first)
+        #expect(target.position == deferred.position && next.plan?.duplicates == 1)
+        #expect(review.choices.isEmpty && !next.canConfirm)
+        await next.chooseHold(target.id, decision: .same(hold.id), reviewID: review.id)
+        await next.confirm()
+        try #require(next.phase == .done(imported: 1))
+        let posted = try await transactions.transactions(TransactionQuery())
+        #expect(posted.count == 2 && posted.allSatisfy { !$0.isPending })
+        #expect(posted.first { $0.id == target.id }?.note == hold.note)
+        let repeatModel = try await reviewPreview(rows, account: hold.accountID)
+        #expect(!repeatModel.canConfirm && repeatModel.plan?.duplicates == 2)
+    }
+
+    @Test("Пропуск одного из одинаковых списаний не назначает ему ответ соседа",
+          arguments: [0, 1], [false, true])
+    func manualHoldOnlyOneSeparate(index: Int, sameName: Bool) async throws {
+        let hold = try #require(try await reviewHistory([Self.reviewHold]).first)
+        var posted = Self.reviewPosting
+        if sameName { posted.description = Self.reviewHold.description }
+        let rows = [posted, posted]
+        let model = try await reviewPreview(rows, account: hold.accountID)
+        let review = try #require(model.plan?.holdReview)
+        try #require(review.rows.count == 2)
+        await model.chooseHold(review.rows[index].id, decision: .separate, reviewID: review.id)
+        #expect(model.canConfirm && model.plan?.newTransactions.count == 1)
+        await model.confirm()
+        try #require(model.phase == .done(imported: 1))
+        let next = try await reviewPreview(rows, account: hold.accountID)
+        let second = try #require(next.plan?.holdReview)
+        let remaining = try #require(second.rows.first)
+        #expect(remaining.position == (index == 0 ? 2 : 1))
+        #expect(second.rows.count == 1 && second.choices.isEmpty && !next.canConfirm)
+        await next.chooseHold(remaining.id, decision: .same(hold.id), reviewID: second.id)
+        await next.confirm()
+        try #require(next.phase == .done(imported: 1))
+        let saved = try await transactions.transactions(TransactionQuery())
+        #expect(saved.count == 2 && saved.allSatisfy { !$0.isPending })
+        #expect(saved.first { $0.id == remaining.id }?.note == hold.note)
+        #expect(saved.filter { $0.note.isEmpty }.count == 1)
+    }
 }

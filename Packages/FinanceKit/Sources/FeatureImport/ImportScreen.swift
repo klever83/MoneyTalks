@@ -189,7 +189,8 @@ public struct ImportScreen: View {
 
     /// Даже без новых строк могут остаться изменения остатка, отмены холдов или решения по повторам.
     private var canFinishWithoutImport: Bool {
-        model.target != .choose && !model.isPlanning && model.plan?.hasChanges == false
+        model.target != .choose && !model.isPlanning && model.plan?.holdReview != nil
+            && model.plan?.hasChanges == false
     }
 
     @ToolbarContentBuilder

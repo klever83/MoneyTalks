@@ -656,7 +656,7 @@ public struct GRDBImportRepository: ImportRepository {
                 try Self.validate(snapshot, batch: batch, accounts: accounts, transactions: transactions, in: db)
                 if let window = snapshot.holdWindow {
                     guard window.ready, !batch.createdAccount,
-                          Set(supersededHolds) == Set(snapshot.supersededHolds.map(\.id)),
+                          supersededHolds.count == snapshot.supersededHoldIDs.count,
                           supersededHolds.count == snapshot.supersededHolds.count else {
                         throw ImportCommitError.stalePreview
                     }

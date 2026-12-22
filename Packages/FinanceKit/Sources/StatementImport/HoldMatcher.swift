@@ -184,17 +184,42 @@ public enum HoldMatcher {
         let holds = existing.filter { $0.isPending && $0.deletedAt == nil && !inStatement($0) }
         let posted = new.filter { !$0.isPending }
         var unresolved = Set<FinanceTransaction.ID>()
+        func deferPair(_ hold: FinanceTransaction, _ posting: FinanceTransaction) {
+            unresolved.insert(hold.id)
+            resolution.deferred.insert(posting.id)
+            if !incomplete, hold.source == .imported, hold.transferPairID == nil {
+                resolution.review[posting.id, default: []].append(hold)
+            }
+        }
         let selected = try pairs(
             holds, posted, exactOnly: exactOnly, incomplete: incomplete,
-            onReview: { hold, posting in
-                unresolved.insert(hold.id)
-                resolution.deferred.insert(posting.id)
-                if !incomplete, hold.source == .imported, hold.transferPairID == nil {
-                    resolution.review[posting.id, default: []].append(hold)
-                }
-            }, checkCancellation: checkCancellation
+            onReview: deferPair, checkCancellation: checkCancellation
         )
-        for (hold, transaction) in selected { resolution.replaced[transaction.id] = hold }
+
+        // Строка, которую на первом проходе записали как отдельный платёж,
+        // во второй раз уже отсечена как дубль. Она остаётся в документе
+        // и не позволяет превратить другую отложенную строку в бесспорную.
+        let repeated = holds.isEmpty ? [] : existing.filter {
+            !$0.isPending && $0.deletedAt == nil && $0.source == .imported && inStatement($0)
+        }
+        func hasCompetitor(_ hold: FinanceTransaction, forPosting: Bool = false) throws -> Bool {
+            try repeated.contains { posting in
+                try checkCancellation?()
+                // Два уже различимых платежа могут совпасть по времени и
+                // сумме. Подтверждённая покупка с иным кодом не отнимает
+                // проведение у холда со своим MCC на старом стыке страниц.
+                if forPosting, let a = hold.mcc, let b = posting.mcc, a != b { return false }
+                return relation(hold: hold, posted: posting) != .independent
+            }
+        }
+        for (hold, transaction) in selected {
+            if relation(hold: hold, posted: transaction, exactOnly: exactOnly) != .exact,
+               try hasCompetitor(hold, forPosting: true) {
+                deferPair(hold, transaction)
+            } else {
+                resolution.replaced[transaction.id] = hold
+            }
+        }
 
         let replacedIDs = Set(resolution.replaced.values.map(\.id))
         if !incomplete, let period {
@@ -203,20 +228,9 @@ public enum HoldMatcher {
                     && period.contains(hold.bookedAt)
                     && period.end.timeIntervalSince(hold.bookedAt) >= expiry
             }
-            if !expired.isEmpty {
-                // На повторе ранее выбранная отдельная операция уже отсеяна
-                // как дубль. Её присутствие в самом документе по-прежнему
-                // мешает считать похожий холд отменённым по давности.
-                let repeated = existing.filter {
-                    !$0.isPending && $0.deletedAt == nil && $0.source == .imported && inStatement($0)
-                }
-                resolution.cancelled = try expired.filter { hold in
-                    try checkCancellation?()
-                    return try !repeated.contains { posting in
-                        try checkCancellation?()
-                        return relation(hold: hold, posted: posting) != .independent
-                    }
-                }
+            resolution.cancelled = try expired.filter { hold in
+                try checkCancellation?()
+                return try !hasCompetitor(hold)
             }
         }
 
