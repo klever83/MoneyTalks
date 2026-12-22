@@ -844,3 +844,306 @@ extension ImportModelTests {
         #expect(!repeated.canConfirm)
     }
 }
+
+/// Полная выписка БНБ с датами по Минску. Задаём результат разбора таблицы,
+/// включая обе версии текста на стыке и отсутствие MCC у отдельной покупки.
+private enum BNBReview {
+    static func october(_ day: Int, hour: Int = 10) -> Date {
+        DateComponents(calendar: Calendar(identifier: .gregorian), timeZone: ExchangeRateKey.minsk,
+                       year: 2026, month: 10, day: day, hour: hour).date!
+    }
+
+    // С 01.10.2026 00:00:00 по 14.11.2026 23:59:59 включительно.
+    static let period = DateInterval(start: october(1, hour: 0), duration: 45 * 86_400 - 1)
+    static let eur = Money(minorUnits: -1_000, currency: .eur)
+    static let usd = Money(minorUnits: -1_145, currency: .usd)
+
+    static func hold(_ name: String = "LUNA", day: Int = 2, amount: Int64 = -3_510, mcc: Int = 5812) -> ParsedRow {
+        ParsedRow(bookedAt: october(day), amount: Money(minorUnits: amount, currency: .byn),
+                  originalAmount: eur, description: name, mcc: mcc, isPending: true)
+    }
+
+    static func posting(_ name: String, mcc: Int? = 5812, original: Money = eur) -> ParsedRow {
+        ParsedRow(bookedAt: october(4), amount: Money(minorUnits: -3_498, currency: .byn),
+                  originalAmount: original, description: name, mcc: mcc)
+    }
+
+    static let credit = ParsedRow(bookedAt: october(1), amount: Money(minorUnits: 300, currency: .byn),
+                                  description: "NOVA STAR")
+
+    static func atBoundary(_ first: ParsedRow, _ second: ParsedRow) -> [ParsedRow] {
+        var credit = Self.credit
+        credit.previousPageBreaks = [2]
+        credit.previousPageDescription = "NOVA"
+        var first = first
+        first.previousPageBreaks = [2]
+        first.previousPageDescription = "STAR " + first.description
+        return [credit, first, second]
+    }
+}
+
+extension ImportModelTests {
+    private func bnbPreview(
+        _ rows: [ParsedRow], fileName: String = "Проведения", initial: Bool = false
+    ) async throws -> ImportModel {
+        let bank = BankInfo(id: "by.bnb", name: "БНБ-Банк", country: "BY")
+        let total = rows.reduce(Int64(10_000)) { $0 + $1.amount.minorUnits }
+        let parser = FakeParser(
+            id: "by.bnb.pdf", bank: bank, openingBalance: Money(minorUnits: 10_000, currency: .byn),
+            closingBalance: Money(minorUnits: total, currency: .byn), rows: rows, period: BNBReview.period
+        )
+        let model = makeModel(parser, categorizer: RuleBasedTransactionCategorizer(
+            repository: GRDBCategoryRuleRepository(database: database), builtIn: []
+        ))
+        let observing = Task { await model.observeAccounts() }
+        defer { observing.cancel() }
+        if !initial { try await waitUntil { model.accounts.count == 1 } }
+        // Имя входит и в содержимое, поэтому другая выгрузка меняет хеш.
+        await model.open(try file(fileName + ".csv", fileName))
+        try #require(model.phase == .preview)
+        if !initial {
+            let account = try #require(model.accounts.first)
+            try #require(model.target == .existing(account.id))
+        }
+        return model
+    }
+
+    /// Разные закреплённые категории и заметки позволяют обнаружить подмену,
+    /// даже если две покупки совпали по времени, сумме и итоговому остатку.
+    private func bnbHolds(_ rows: [ParsedRow]) async throws -> [FinanceTransaction] {
+        let initial = try await bnbPreview(rows, fileName: "В обработке", initial: true)
+        await initial.confirm()
+        try #require(initial.phase == .done(imported: rows.count))
+        var holds = try await transactions.transactions(TransactionQuery()).filter { $0.merchantRaw != "METRO" }
+        for index in holds.indices {
+            let luna = holds[index].merchantRaw == "LUNA"
+            holds[index].note = luna ? "Бронь LUNA" : "Бронь STAR"
+            holds[index].categoryID = FinanceCategory.systemID(for: luna ? "gifts" : "travel")
+            holds[index].categoryLocked = true
+        }
+        try await transactions.save(holds)
+        return try await transactions.transactions(TransactionQuery()).filter { $0.merchantRaw != "METRO" }
+            .sorted { $0.bookedAt < $1.bookedAt }
+    }
+
+    private func bnbBalance(_ id: Account.ID) async throws -> Int64 {
+        var balances = accounts.observeBalances().makeAsyncIterator()
+        let current = try await balances.next()
+        let balance = try #require(current?[id])
+        try #require(balance.currency == .byn)
+        return balance.minorUnits
+    }
+
+    @Test("БНБ 1. Отдельная STAR LUNA не подтверждает прежнее описание LUNA и не снимает оба холда",
+          arguments: [false, true], [false, true])
+    func manualHoldBNB1PartialChoice(newFile: Bool, cancelTrip: Bool) async throws {
+        var pending = [BNBReview.hold(), BNBReview.hold("STAR LUNA", day: 3, amount: -3_520, mcc: 5411)]
+        if cancelTrip {
+            pending.append(ParsedRow(bookedAt: BNBReview.october(2, hour: 11),
+                                     amount: Money(minorUnits: -90, currency: .byn),
+                                     description: "METRO", mcc: 4111, isPending: true))
+        }
+        let holds = try await bnbHolds(pending)
+        try #require(holds.count == 2)
+        let rows = BNBReview.atBoundary(BNBReview.posting("LUNA", mcc: 5411), BNBReview.posting("STAR LUNA"))
+        let first = try await bnbPreview(rows)
+        let review = try #require(first.plan?.holdReview)
+        try #require(review.rows.map(\.position) == [2, 3])
+        let deferred = review.rows[0]
+        let separate = review.rows[1]
+        await first.chooseHold(separate.id, decision: .separate, reviewID: review.id)
+        try #require(first.plan?.newTransactions.map(\.merchantRaw) == ["NOVA STAR", "STAR LUNA"])
+        try #require(first.plan?.cancelledHolds.map(\.merchantRaw) == (cancelTrip ? ["METRO"] : []))
+        await first.confirm()
+        try #require(first.phase == .done(imported: 2))
+        let before = try await transactions.transactions(TransactionQuery())
+        let saved = try #require(before.first { $0.id == separate.id })
+        try #require(saved.mcc == 5812 && saved.note.isEmpty && saved.categoryID == nil && !saved.categoryLocked)
+        try #require(before.count == 4 && Set(holds).isSubset(of: Set(before)))
+        let account = holds[0].accountID
+        let balance = try await bnbBalance(account)
+        try #require(balance == -228)
+
+        let next = try await bnbPreview(rows, fileName: newFile ? "Другая выгрузка" : "Проведения")
+        try #require((next.alreadyImported == nil) == newFile)
+        let plan = try #require(next.plan)
+        #expect(plan.duplicates == 2)
+        #expect(plan.holdReview?.rows.map(\.position) == [2])
+        #expect(plan.holdReview?.rows.first?.candidates.map(\.id) == deferred.candidates.map(\.id))
+        #expect(plan.newTransactions.map(\.note) == [])
+        #expect(plan.replacedHolds.map(\.merchantRaw) == [])
+        #expect(plan.cancelledHolds.map(\.merchantRaw) == [])
+        #expect(next.canConfirm == false)
+        await next.confirm()
+        let after = try await transactions.transactions(TransactionQuery())
+        let result = try await bnbBalance(account)
+        #expect(result == -228)
+        #expect(Set(after) == Set(before))
+    }
+
+    @Test("БНБ 2. Покупка без MCC уже проведена, для второго ответа остаётся строка 3 с MCC 5812")
+    func manualHoldBNB2MissingMCC() async throws {
+        let holds = try await bnbHolds([
+            BNBReview.hold(mcc: 5411), BNBReview.hold("STAR LU NA", day: 3, amount: -3_520, mcc: 5812)
+        ])
+        try #require(holds.count == 2)
+        let rows = BNBReview.atBoundary(BNBReview.posting("LU NA", mcc: nil), BNBReview.posting("LU NA"))
+        let first = try await bnbPreview(rows)
+        let review = try #require(first.plan?.holdReview)
+        let chosen = try #require(review.rows.first { $0.position == 2 })
+        try #require(chosen.posted.mcc == nil && review.canUse(hold: holds[1].id, for: chosen.id))
+        await first.chooseHold(chosen.id, decision: .same(holds[1].id), reviewID: review.id)
+        try #require(first.plan?.supersededHolds == [holds[1].id])
+        await first.confirm()
+        try #require(first.phase == .done(imported: 2))
+        let before = try await transactions.transactions(TransactionQuery())
+        let saved = try #require(before.first { $0.id == chosen.id })
+        try #require(saved.mcc == nil && saved.categoryID == holds[1].categoryID && saved.categoryLocked)
+        try #require(saved.note == holds[1].note && before.contains(holds[0]))
+        let balance = try await bnbBalance(saved.accountID)
+        try #require(balance == 3_292)
+
+        let next = try await bnbPreview(rows)
+        try #require(next.plan?.duplicates == 2)
+        let current = try #require(next.plan?.holdReview)
+        try #require(current.rows.count == 1)
+        let remaining = current.rows[0]
+        #expect(remaining.position == 3)
+        #expect(remaining.posted.mcc == 5812)
+        #expect(remaining.posted.merchantRaw == "LU NA" && remaining.candidates == [holds[0]])
+        await next.chooseHold(remaining.id, decision: .same(holds[0].id), reviewID: current.id)
+        await next.confirm()
+        try #require(next.phase == .done(imported: 1))
+        let live = try await transactions.transactions(TransactionQuery())
+        let second = try #require(live.first { $0.id == remaining.id })
+        #expect(live.count == 3 && live.contains(saved) && !live.contains { $0.isPending })
+        #expect(second.merchantRaw == "LU NA" && second.mcc == 5812)
+        #expect(second.note == holds[0].note && second.categoryID == holds[0].categoryID && second.categoryLocked)
+        let result = try await bnbBalance(saved.accountID)
+        #expect(result == 3_304)
+        let final = try await bnbPreview(rows)
+        #expect(final.plan?.duplicates == 3 && final.plan?.holdReview == nil && !final.canConfirm)
+    }
+
+    @Test("БНБ 3. После правки или удаления USD обратный порядок оставляет на сверке только EUR",
+          arguments: ["сумма", "дата", "удаление"])
+    func manualHoldBNB3EditedUSD(change: String) async throws {
+        let hold = try #require(try await bnbHolds([BNBReview.hold()]).first)
+        let eur = BNBReview.posting("LU NA")
+        let usd = BNBReview.posting("LUNA", original: BNBReview.usd)
+        let first = try await bnbPreview(BNBReview.atBoundary(eur, usd))
+        let review = try #require(first.plan?.holdReview)
+        try #require(review.rows.map(\.position) == [2] && review.rows.first?.posted.originalAmount == eur.originalAmount)
+        try #require(first.plan?.newTransactions.map(\.merchantRaw) == ["NOVA STAR", "LUNA"])
+        await first.confirm()
+        try #require(first.phase == .done(imported: 2))
+        let live = try await transactions.transactions(TransactionQuery())
+        var saved = try #require(live.first { $0.originalAmount == usd.originalAmount })
+        try #require(saved.note.isEmpty && saved.categoryID == nil && !saved.categoryLocked)
+        let expected: Int64
+        switch change {
+        case "сумма":
+            saved.amount = Money(minorUnits: -3_499, currency: .byn)
+            try await transactions.save([saved])
+            expected = 3_291
+        case "дата":
+            saved.bookedAt.addTimeInterval(60 * 86_400)
+            try await transactions.save([saved])
+            expected = 3_292
+        default:
+            try await transactions.delete(saved.id)
+            expected = 6_790
+        }
+        let before = try await transactions.transactions(TransactionQuery())
+        let balance = try await bnbBalance(hold.accountID)
+        try #require(balance == expected && before.contains(hold))
+        let key = try #require(saved.fingerprint)
+        let fingerprints = try await transactions.fingerprints(accountID: hold.accountID)
+        try #require(fingerprints.contains(key))
+
+        // В новой выгрузке обе покупки на одном листе, USD теперь идёт первой.
+        let next = try await bnbPreview([BNBReview.credit, usd, eur], fileName: "Одним листом")
+        let plan = try #require(next.plan)
+        #expect(plan.duplicates == 2)
+        #expect(plan.holdReview?.rows.map(\.position) == [3])
+        #expect(plan.holdReview?.rows.first?.posted.originalAmount == BNBReview.eur)
+        #expect(plan.holdReview?.rows.first?.posted.merchantRaw == "LU NA")
+        #expect(plan.holdReview?.rows.first?.candidates.map(\.id) == [hold.id])
+        #expect(plan.newTransactions.map(\.originalAmount) == [])
+        #expect(plan.supersededHolds.isEmpty && !next.canConfirm)
+        await next.confirm()
+        let after = try await transactions.transactions(TransactionQuery())
+        let result = try await bnbBalance(hold.accountID)
+        #expect(result == expected)
+        #expect(Set(after) == Set(before))
+    }
+
+    @Test("БНБ 4. Изменение суммы или кода не переносит ответ с LU NA 5812 на LUNA 5411",
+          arguments: [false, true])
+    func manualHoldBNB4ConcurrentEdit(changeCode: Bool) async throws {
+        let hold = try #require(try await bnbHolds([BNBReview.hold()]).first)
+        let disputed = BNBReview.posting("LU NA")
+        let independent = BNBReview.posting("LUNA", mcc: 5411)
+        let first = try await bnbPreview([disputed, independent])
+        let review = try #require(first.plan?.holdReview)
+        try #require(review.rows.map(\.position) == [1, 2])
+        let separate = review.rows[1]
+        try #require(separate.posted.mcc == 5411)
+        await first.chooseHold(separate.id, decision: .separate, reviewID: review.id)
+        await first.confirm()
+        try #require(first.phase == .done(imported: 1))
+
+        let next = try await bnbPreview([independent, disputed], fileName: "Обратный порядок")
+        let shown = try #require(next.plan?.holdReview)
+        try #require(shown.rows.map(\.position) == [2])
+        let row = shown.rows[0]
+        try #require(row.posted.merchantRaw == "LU NA" && row.posted.mcc == 5812 && row.candidates == [hold])
+        let live = try await transactions.transactions(TransactionQuery())
+        var saved = try #require(live.first { $0.id == separate.id })
+        try #require(saved.mcc == 5411 && saved.note.isEmpty && saved.categoryID == nil && !saved.categoryLocked)
+        if changeCode {
+            // Отпечаток и кандидаты останутся теми же, а номер строки
+            // изменится. Ответ нельзя перенести с одной строки на другую.
+            saved.mcc = 5812
+        } else {
+            saved.amount = Money(minorUnits: -3_499, currency: .byn)
+        }
+        try await transactions.save([saved])
+        let before = try await transactions.transactions(TransactionQuery())
+        let balance = try await bnbBalance(hold.accountID)
+        try #require(balance == (changeCode ? 2_992 : 2_991) && before.contains(hold))
+
+        await next.chooseHold(row.id, decision: .same(hold.id), reviewID: shown.id)
+        // Если пересчёт изменил строку, ответ должен быть отклонён. Если
+        // строка сохранилась, разрешён перенос только на показанную LU NA.
+        let ready = next.canConfirm
+        if changeCode { #expect(!ready) }
+        if ready {
+            let plan = try #require(next.plan)
+            #expect(plan.holdReview?.rows.map(\.position) == [2])
+            #expect(plan.newTransactions.map(\.merchantRaw) == ["LU NA"])
+            #expect(plan.newTransactions.compactMap(\.mcc) == [5812])
+            #expect(plan.supersededHolds == [hold.id])
+        } else {
+            let stale = ImportModel.Phase.failed(ImportModel.message(for: ImportCommitError.stalePreview))
+            #expect(next.phase == stale || (next.phase == .preview && next.plan?.holdReview?.choices.isEmpty == true))
+        }
+        await next.confirm()
+        let after = try await transactions.transactions(TransactionQuery())
+        let result = try await bnbBalance(hold.accountID)
+        if ready {
+            try #require(next.phase == .done(imported: 1))
+            let replaced = try #require(after.first { $0.id != saved.id })
+            #expect(after.count == 2 && !replaced.isPending)
+            #expect(replaced.merchantRaw == "LU NA" && replaced.mcc == 5812)
+            #expect(replaced.amount == disputed.amount && replaced.originalAmount == BNBReview.eur)
+            #expect(replaced.note == hold.note && replaced.categoryID == hold.categoryID && replaced.categoryLocked)
+            #expect(after.filter { $0.mcc == 5411 }.map(\.id) == [saved.id])
+            #expect(after.contains { $0.id == saved.id && $0.amount == saved.amount && $0.categoryID == nil && $0.note.isEmpty })
+            #expect(result == 3_003)
+        } else {
+            #expect(Set(after) == Set(before))
+            #expect(result == balance)
+        }
+    }
+}

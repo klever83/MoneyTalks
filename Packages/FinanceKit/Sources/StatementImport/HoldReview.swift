@@ -41,6 +41,12 @@ package struct HoldReview: Sendable {
     /// не должно заново перебирать каждый список возможных платежей.
     package let candidates: [FinanceTransaction.ID: Set<FinanceTransaction.ID>]
 
+    /// Отпечаток может остаться тем же при перестановке одинаковых покупок.
+    /// При пересчёте сверяем и номер строки в открытом документе.
+    package var positions: [FinanceTransaction.ID: Int] {
+        Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0.position) })
+    }
+
     /// Исходные операции для экрана берём из выписки. Для технической проверки
     /// разрыва страницы у той же строки может быть восстановленное описание.
     init?(

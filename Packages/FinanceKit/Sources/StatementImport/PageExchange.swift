@@ -112,6 +112,9 @@ struct PageExchange {
     struct History {
         private(set) var saved: [String: FinanceTransaction]
         var archived: [UUID: [FinanceTransaction]] = [:]
+        /// Отпечаток вручную удалённой покупки нужен при распределении номеров
+        /// повторов. Он не подтверждает наличие действующей операции или холда.
+        var deleted: [String: FinanceTransaction] = [:]
 
         init(_ items: [FinanceTransaction], accountID: Account.ID, existing: Set<String>) {
             var active: [String: FinanceTransaction] = [:]
@@ -121,6 +124,8 @@ struct PageExchange {
                     active[key] = item
                 } else if item.isPending, let batch = item.supersededByBatchID, existing.contains(key) {
                     archived[batch, default: []].append(item)
+                } else if item.supersededByBatchID == nil, existing.contains(key) {
+                    deleted[key] = item
                 }
             }
             saved = active

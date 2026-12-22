@@ -424,6 +424,11 @@ public struct GRDBTransactionRepository: TransactionRepository {
         if query.includeSupersededHolds {
             visible = visible || (Column("supersededByBatchID") != nil && Column("isPending") == true)
         }
+        if let keys = query.repeatedPostings {
+            guard query.accountID != nil else { return TransactionRecord.none() }
+            visible = keys.contains(Column("fingerprint")) && Column("isPending") == false
+                && Column("source") == FinanceTransaction.Source.imported.rawValue
+        }
         var request = TransactionRecord.filter(visible)
         if let accountID = query.accountID {
             request = request.filter(Column("accountID") == accountID.rawValue)

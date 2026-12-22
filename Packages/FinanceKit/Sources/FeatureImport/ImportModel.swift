@@ -1028,6 +1028,18 @@ final class ImportModel {
                     var query = TransactionQuery(interval: DateInterval(start: start, end: end), accountID: account.id)
                     query.includeSupersededHolds = statement.rows.contains { $0.previousPageDescription != nil }
                     accountTransactions = try await transactionRepository.transactions(query)
+                    let missing = try ImportDeduplicator.missingRepeatKeys(
+                        for: statement.rows, accountID: account.id, existing: fingerprints.exact,
+                        history: accountTransactions, checkCancellation: Task.checkCancellation
+                    )
+                    // Короткие запросы не зависят от лимита параметров SQLite.
+                    let keys = Array(missing)
+                    for start in stride(from: 0, to: keys.count, by: 400) {
+                        try Task.checkCancellation()
+                        var lookup = TransactionQuery(accountID: account.id)
+                        lookup.repeatedPostings = Set(keys[start...].prefix(400))
+                        accountTransactions += try await transactionRepository.transactions(lookup)
+                    }
                 }
             }
             let categories = PreviewCategories(try await categoryRepository.categories())
@@ -1075,6 +1087,7 @@ final class ImportModel {
                    || Set(previous.cancelledHolds) != Set(plan.cancelledHolds)
                    || previous.automaticReplacements != plan.automaticReplacements
                    || previous.holdReview?.candidates != plan.holdReview?.candidates
+                   || previous.holdReview?.positions != plan.holdReview?.positions
                    || previous.snapshot.holdWindow?.pending != plan.snapshot.holdWindow?.pending
                    || previous.snapshot.holdBatches != plan.snapshot.holdBatches {
                 throw ImportCommitError.stalePreview

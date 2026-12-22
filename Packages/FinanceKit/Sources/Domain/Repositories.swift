@@ -15,6 +15,10 @@ public struct TransactionQuery: Hashable, Sendable {
     /// импортом холды с deletedAt. Обычная история по-прежнему их не видит.
     package var includeSupersededHolds = false
 
+    /// Узкая выборка для нумерации повторных оплат. Только для указанного
+    /// счёта и указанных отпечатков, включая удалённые пользователем покупки.
+    package var repeatedPostings: Set<String>?
+
     /// Подтверждение в другом файле не исключает платёж из сверки.
     /// Занятые в текущей выписке платежи определяет план по её отпечаткам.
     package static func postings(in batchIDs: Set<UUID>) -> Self {

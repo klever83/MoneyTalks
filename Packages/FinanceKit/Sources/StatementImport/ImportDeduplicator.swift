@@ -75,6 +75,39 @@ public enum ImportDeduplicator {
         return (result.new, result.duplicates)
     }
 
+    /// Дата и сумма в истории доступны для правки, исходный отпечаток
+    /// остаётся прежним. Среди одновременных платежей могут быть уже удалённые
+    /// или перенесённые за окно поиска. Нужны только занятые номера этих серий.
+    package static func missingRepeatKeys(
+        for rows: [ParsedRow], accountID: Account.ID, existing: Set<String>,
+        history: [FinanceTransaction], checkCancellation: (() throws -> Void)? = nil
+    ) rethrows -> Set<String> {
+        guard !existing.isEmpty, history.contains(where: { $0.isPending && $0.deletedAt == nil })
+        else { return [] }
+        var seen = Set<Int64>()
+        var concurrent = Set<Int64>()
+        for row in rows where !row.isPending {
+            try checkCancellation?()
+            let time = Int64(row.bookedAt.timeIntervalSince1970)
+            if !seen.insert(time).inserted { concurrent.insert(time) }
+        }
+        guard !concurrent.isEmpty else { return [] }
+        var counts: [String: Int] = [:]
+        var keys = Set<String>()
+        for row in rows where !row.isPending && concurrent.contains(Int64(row.bookedAt.timeIntervalSince1970)) {
+            try checkCancellation?()
+            let base = fingerprint(for: row, accountID: accountID, occurrence: 0)
+            let slot = counts[base, default: 0]
+            counts[base] = slot + 1
+            guard slot > 0 else { continue }
+            keys.insert(base)
+            keys.insert(fingerprint(for: row, accountID: accountID, occurrence: slot))
+        }
+        keys.formIntersection(existing)
+        if !keys.isEmpty { keys.subtract(history.compactMap(\.fingerprint)) }
+        return keys
+    }
+
     struct Match {
         var new: [(row: ParsedRow, fingerprint: String)] = []
         /// Номера в исходной таблице нужны при ручной сверке одинаковых списаний.
@@ -237,7 +270,23 @@ public enum ImportDeduplicator {
             try checkCancellation?()
             return indices.contains { HoldMatcher.matches(hold: hold, posted: original($0)) }
         }
-        guard candidates.count == 1, let inferred = candidates.first?.mcc else { return nil }
+        guard candidates.count == 1, let prior = candidates.first, let inferred = prior.mcc else { return nil }
+        // Точное проведение без кода сохраняет свой номер даже после ручной
+        // замены. Код из архива может уточнить его только при совпадении двух
+        // прежних операций по времени, сумме и именам на старой границе.
+        let literal = indices.filter {
+            rows[$0].mcc == nil && rows[$0].originalAmount == item.originalAmount
+                && rows[$0].description == item.merchantRaw
+        }
+        if !literal.isEmpty {
+            guard prior.bookedAt == item.bookedAt, prior.amount == item.amount,
+                  try pending.contains(where: { hold in
+                      try checkCancellation?()
+                      guard hold.bookedAt == prior.bookedAt, hold.amount == prior.amount,
+                            let code = hold.mcc, code != inferred else { return false }
+                      return literal.contains { HoldMatcher.matches(hold: hold, posted: original($0)) }
+                  }) else { return nil }
+        }
         // Нельзя отдать номер строке с таким кодом, когда этот же MCC
         // подходит ещё не проведённой покупке.
         let shared = try pending.contains { hold in
@@ -268,19 +317,23 @@ public enum ImportDeduplicator {
         }
         var result = keys
         for indices in groups.values where indices.count > 1 {
-            guard indices.contains(where: { live[keys[$0]] != nil }) else { continue }
+            guard indices.contains(where: { live[keys[$0]] != nil || history.deleted[keys[$0]] != nil })
+            else { continue }
             var available = Set(indices)
             var remaining = Set(indices)
             for slot in indices {
                 try checkCancellation?()
-                guard let item = live[keys[slot]] else { continue }
+                guard let item = live[keys[slot]] ?? history.deleted[keys[slot]] else { continue }
                 let code = try comparisonCode(
                     for: item, rows: rows, indices: indices, keys: keys, history: history,
                     pending: pending, checkCancellation: checkCancellation
                 )
                 var matches = remaining.filter { index in
                     let row = rows[index]
-                    return (row.mcc == nil || code == nil || row.mcc == code) && row.amount == item.amount &&
+                    // Сумма уже учтена в отпечатке. При ручной правке она
+                    // меняется только в истории. Номера банка суммы не содержат.
+                    let sameAmount = (row.bankReference?.isEmpty ?? true) || row.amount == item.amount
+                    return sameAmount && (row.mcc == nil || code == nil || row.mcc == code) &&
                         (row.originalAmount == nil || item.originalAmount == nil || row.originalAmount == item.originalAmount)
                 }
                 // Написание из проведения различает строки даже тогда, когда
@@ -455,6 +508,7 @@ public enum ImportDeduplicator {
             let opposite = rows[peer].isPending ? String(old.dropFirst()) : "p" + old
             return history.saved[opposite].map { compatible(rows[peer], $0) } == true
         }
+        let activeHolds = history.saved.values.filter(\.isPending)
         for indices in boundaries.values where indices.count >= 2 {
             try checkCancellation?()
             if !ambiguousExchange.isDisjoint(with: indices) {
@@ -489,7 +543,15 @@ public enum ImportDeduplicator {
                 guard !incomplete, let neighbor = history.saved[current[index]], compatible(rows[index], neighbor) else {
                     return false
                 }
-                return indices.contains { $0 != index && priorIsRecorded(at: $0, includingSameStatus: false) }
+                // Уже записанный сосед подтверждает пропущенный перенос.
+                // Но после частичного ответа его появление не должно
+                // вытеснить спор о холде с текущим именем покупки.
+                return indices.contains { peer in
+                    guard peer != index, priorIsRecorded(at: peer, includingSameStatus: false) else { return false }
+                    if priorKeys.contains(current[index]) || rows[peer].isPending { return true }
+                    let posted = rows[peer].holdCandidate(accountID: accountID, fingerprint: current[peer])
+                    return !activeHolds.contains { HoldMatcher.sameDetails(hold: $0, posted: posted) }
+                }
             }) else { continue }
             for index in indices {
                 let key = previous[index]
