@@ -31,12 +31,13 @@ extension ImportModelTests {
     }
 
     /// Проверяем итог экрана аналитики из сохранённых строк, включая исключение переводов.
+    /// Для синтетической истории в BYN обязательно наличие рассчитанного итога.
     private func transferExpenses() async throws -> Int64 {
         let period = DateInterval(start: Self.day, duration: 86_400)
         let analytics = GRDBAnalyticsRepository(database: database)
         var summaries = analytics.observeSummaries([period], convertingTo: nil).makeAsyncIterator()
         let summary = try #require(try await summaries.next()?.first)
-        return summary.incomeExpense(in: .byn).expense.minorUnits
+        return try #require(summary.incomeExpense(in: .byn)).expense.minorUnits
     }
 
     @Test("Зачисление изменили на расход без категории. После нового превью учитываем оба списания ровно один раз")

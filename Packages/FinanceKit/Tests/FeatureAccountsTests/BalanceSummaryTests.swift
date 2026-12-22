@@ -20,6 +20,37 @@ struct BalanceSummaryTests {
         #expect(empty.overall == nil && empty.requiredRates.isEmpty)
     }
 
+    @Test("Разные точности одного кода складываются без курса до единственного округления",
+          arguments: [Currency.byn, Currency.usd])
+    @MainActor
+    func nativeCodePrecision(currency: Currency) {
+        let mills = Currency(code: currency.code, minorUnitDigits: 3)
+        let totals = AccountsViewModel.totals([
+            Money(minorUnits: 1, currency: currency), Money(minorUnits: -5, currency: mills),
+        ])
+        for base in [currency, mills] {
+            let summary = BalanceSummary(totals: totals, mode: .converted(to: base), day: day, rates: [:])
+            #expect(summary.requiredRates.isEmpty && summary.missingRates.isEmpty)
+            #expect(summary.overall == Money(minorUnits: base == currency ? 1 : 5, currency: base))
+        }
+    }
+
+    @Test("У BYN с тремя знаками курс единица, без действительного курса USD общий остаток недоступен")
+    func bynPrecisionRate() {
+        let mills = Currency(code: "BYN", minorUnitDigits: 3)
+        let amounts = [Money(3, currency: mills), Money(1, currency: .usd)]
+        for base in [mills, .usd] {
+            for rates in [[:], [usd: Decimal.zero]] {
+                let partial = BalanceSummary(totals: amounts, mode: .converted(to: base), day: day, rates: rates)
+                #expect(partial.overall == nil && partial.totals == amounts)
+                #expect(partial.requiredRates == [usd] && partial.missingRates == [usd])
+            }
+            let valid = BalanceSummary(totals: amounts, mode: .converted(to: base), day: day, rates: [usd: 3])
+            #expect(valid.requiredRates == [usd] && valid.missingRates.isEmpty)
+            #expect(valid.overall == Money(base == mills ? 6 : 2, currency: base))
+        }
+    }
+
     @Test("Счёт в основной валюте и нулевые остатки обходятся без курсов")
     func nativeAndZero() {
         let debt = Money(minorUnits: -125, currency: .usd)

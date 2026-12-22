@@ -26,7 +26,7 @@ struct TransferMatcherTests {
     }
 
     @Test("Списание и зачисление на ту же сумму на разных счетах — перевод, в расходы не попадает")
-    func pairsAcrossAccounts() {
+    func pairsAcrossAccounts() throws {
         let out = transaction(card, -10_000)
         let into = transaction(deposit, 10_000, hours: 30)
         let coffee = transaction(card, -500, "Кофе", hours: 1)
@@ -36,8 +36,9 @@ struct TransferMatcherTests {
         let marked = TransferMatcher.apply(pairs, to: [out, coffee, into])
         #expect(marked.map(\.kind) == [.transfer, .expense, .transfer])
         #expect(marked[0].transferPairID != nil && marked[0].transferPairID == marked[2].transferPairID)
-        #expect(Totals.byCurrency(marked)[.byn]?.expense.minorUnits == 500)
-        #expect(Totals.byCurrency(marked)[.byn]?.income.minorUnits == 0)
+        let totals = try #require(try Totals.byCurrency(marked)[.byn])
+        #expect(totals.expense.minorUnits == 500)
+        #expect(totals.income.minorUnits == 0)
     }
 
     @Test("Вне окна в три дня пары нет")

@@ -25,7 +25,7 @@ extension ImportModelTests {
         let analytics = GRDBAnalyticsRepository(database: database)
         var summaries = analytics.observeSummaries([period], convertingTo: nil).makeAsyncIterator()
         let summary = try #require(try await summaries.next()?.first)
-        let totals = summary.incomeExpense(in: .byn)
+        let totals = try #require(summary.incomeExpense(in: .byn))
         #expect(totals.expense.minorUnits == minorUnits && totals.income.minorUnits == minorUnits)
     }
 

@@ -13,23 +13,21 @@ struct BalanceSummary {
     /// Пока хотя бы одного курса нет, показываются только исходные суммы.
     private(set) var missingRates: Set<ExchangeRateKey> = []
 
-    /// Принимает один итог на валюту. Нулевой остаток не требует курса.
+    /// Для одного кода складываем остатки в основных единицах с учётом
+    /// точности каждого счёта. Свой код, BYN и нулевой остаток не требуют котировки.
     /// Округление до минимальной единицы основной валюты выполняет Money один раз.
     init(totals: [Money], mode: AmountDisplayMode, day: String, rates: [ExchangeRateKey: Decimal]) {
         self.totals = totals
         guard case let .converted(base) = mode, !totals.isEmpty else { return }
-        let native = totals.first { $0.currency == base } ?? .zero(base)
-        let foreign = totals.filter { $0.currency != base && !$0.isZero }
-        guard !foreign.isEmpty else {
-            overall = native
-            return
-        }
+        let native = totals.lazy.filter { $0.currency.code == base.code }
+            .reduce(Decimal.zero) { $0 + $1.decimalValue }
+        let foreign = totals.filter { $0.currency.code != base.code && !$0.isZero }
 
         func rate(for currency: Currency) -> Decimal? {
-            if currency == .byn { return 1 }
+            if currency.code == Currency.byn.code { return 1 }
             let key = ExchangeRateKey(currency: currency, day: day)
             requiredRates.insert(key)
-            guard let rate = rates[key], rate > 0 else {
+            guard let rate = rates[key], rate.isFinite, rate > 0 else {
                 missingRates.insert(key)
                 return nil
             }
@@ -44,8 +42,9 @@ struct BalanceSummary {
                 byn += amount.decimalValue * source
             }
         }
-        guard let target = rate(for: base), missingRates.isEmpty else { return }
-        let value = native.decimalValue + byn / target
+        let target = foreign.isEmpty ? 1 : rate(for: base)
+        guard let target, missingRates.isEmpty else { return }
+        let value = native + byn / target
         // Доля меньше половины минимальной единицы округлится к границе Int64.
         // Ровно половину Money округлит от нуля, поэтому обе границы открыты.
         let halfUnit = Money(minorUnits: 1, currency: base).decimalValue / 2

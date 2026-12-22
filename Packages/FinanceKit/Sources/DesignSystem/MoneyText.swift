@@ -2,9 +2,11 @@ import Domain
 import SwiftUI
 
 extension Money {
-    /// `-12,50 BYN` с учётом локали пользователя.
+    /// Форматирует сумму с точностью её минимальной единицы. Стандартная
+    /// точность кода в локали могла бы превратить 0,001 BYN в видимый ноль.
     public func formatted(locale: Locale = .current) -> String {
-        decimalValue.formatted(.currency(code: currency.code).locale(locale))
+        decimalValue.formatted(.currency(code: currency.code)
+            .precision(.fractionLength(currency.minorUnitDigits)).locale(locale))
     }
 }
 

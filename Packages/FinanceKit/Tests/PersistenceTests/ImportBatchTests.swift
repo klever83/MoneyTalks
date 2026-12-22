@@ -22,6 +22,29 @@ struct ImportBatchTests {
         return nil
     }
 
+    @Test("Откат с остатком в долях копейки сохраняет партию и обе операции")
+    func rollbackFractionalBalance() async throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let batch = ImportBatch(id: UUID(), accountID: card.id, bankName: "Банк", fileName: "Тест", transactionCount: 1)
+        let date = Date(timeIntervalSince1970: 1_000)
+        var payment = FinanceTransaction(
+            accountID: card.id, bookedAt: date, amount: Money(minorUnits: -1, currency: .byn),
+            merchantRaw: "Тест", source: .imported, importBatchID: batch.id
+        )
+        try await imports.commitImport(batch: batch, accounts: [card], transactions: [payment], links: [])
+        // Правка и возврат проведены вместе. После удаления партии осталась бы одна тысячная.
+        payment.amount.currency = Currency(code: "BYN", minorUnitDigits: 3)
+        let refund = FinanceTransaction(
+            accountID: card.id, bookedAt: date, amount: Money(minorUnits: 1, currency: payment.amount.currency),
+            merchantRaw: "Возврат", source: .manual
+        )
+        try await transactions.save([payment, refund])
+        await #expect(throws: MoneyError.outOfRange) { try await imports.rollback(batch.id) }
+        #expect(try await firstValue(imports.observeBatches())?.map(\.id) == [batch.id])
+        #expect(try await transactions.transactions(TransactionQuery()).count == 2)
+        #expect(try await firstValue(accounts.observeBalances())?[card.id] == .zero(.byn))
+    }
+
     @Test("Откат второй выписки возвращает покупке валюты её исходный тип перевода без пары")
     func rollbackCurrencyPurchase() async throws {
         let card = Account(name: "Карта", kind: .card, currency: .byn)

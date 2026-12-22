@@ -9,8 +9,8 @@ struct ImportAccountHintTests {
     private let day = Date(timeIntervalSince1970: 1_790_000_000)
 
     /// Ключ одной синтетической карты. Ведущие нули должны пережить копирование и миграции.
-    private func key() throws -> ImportAccountKey {
-        try #require(ImportAccountKey(bankID: "by.priorbank", bankName: "Приорбанк", currency: .byn,
+    private func key(_ currency: Currency = .byn) throws -> ImportAccountKey {
+        try #require(ImportAccountKey(bankID: "by.priorbank", bankName: "Приорбанк", currency: currency,
                                       source: .card, digits: "0042"))
     }
 
@@ -67,6 +67,60 @@ struct ImportAccountHintTests {
         #expect(rolledBack.hint == nil && rolledBack.originals.isEmpty)
     }
 
+    @Test("Регистр кода в подсказке не мешает её найти и заменить с согласия без второго владельца")
+    func mixedCaseHint() async throws {
+        let database = try AppDatabase.inMemory()
+        let imports = GRDBImportRepository(database: database)
+        let first = try await save(database)
+        try await database.writer.write { db in
+            try db.execute(sql: "UPDATE importAccountHints SET currencyCode = 'bYn'")
+        }
+        let shown = try await imports.accountSelection(for: key())
+        #expect(shown.hint?.batchID == first.id)
+        let wrongBank = try #require(ImportAccountKey(bankID: shown.key.bankID, bankName: "Другой банк",
+                                                     currency: .byn, source: .card, digits: shown.key.digits))
+        await #expect(throws: ImportCommitError.stalePreview) { try await imports.accountSelection(for: wrongBank) }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try database.exportBackup(to: file)
+        try database.restoreBackup(from: file)
+        #expect(try await imports.accountSelection(for: key()) == shown)
+        let second = try await save(database)
+        let count = try await database.writer.read { db in
+            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM importAccountHints")
+        }
+        #expect(count == 1)
+        await #expect(throws: ImportCommitError.stalePreview) { try await imports.forgetAccountHint(shown) }
+        try await imports.rollback(first.id)
+        let current = try await imports.accountSelection(for: key())
+        #expect(current.hint == .init(accountID: second.accountID, batchID: second.id))
+        try await imports.forgetAccountHint(current)
+        #expect(try await imports.accountSelection(for: key()).hint == nil)
+    }
+
+    @Test("Подсказки с одним ключом в разных регистрах не дают выбрать произвольного владельца")
+    func duplicateHintOwners() async throws {
+        let database = try AppDatabase.inMemory()
+        let first = try await save(database)
+        try await save(database)
+        try await database.writer.write { db in
+            try db.execute(sql: """
+                INSERT INTO importAccountHints (bankID, currencyCode, source, digits, batchID)
+                SELECT bankID, 'byn', source, digits, ? FROM importAccountHints
+                """, arguments: [first.id])
+        }
+        let imports = GRDBImportRepository(database: database)
+        await #expect(throws: ImportCommitError.stalePreview) { try await imports.accountSelection(for: key()) }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try database.exportBackup(to: file)
+        let target = try AppDatabase.inMemory()
+        let original = try await save(target)
+        #expect(throws: BackupError.notBackup) { try target.restoreBackup(from: file) }
+        let selection = try await GRDBImportRepository(database: target).accountSelection(for: key())
+        #expect(selection.hint?.batchID == original.id)
+    }
+
     @Test("База отвергает привязку к чужому банку или валюте, включая неверную точность")
     func invalidTarget() async throws {
         let database = try AppDatabase.inMemory()
@@ -109,8 +163,85 @@ struct ImportAccountHintTests {
         }
     }
 
-    @Test("Подмена валюты или исходной маски в подсказке не заменяет рабочую базу",
-          arguments: ["currency", "digits"])
+    /// Запись из v20 создаём напрямую. Изменение кода уже связанного счёта
+    /// запустило бы триггер удаления подсказки и скрыло бы повреждение.
+    private func hintDatabase(
+        currency: Currency, kind: String, remember: Bool = true, otherBank: Bool = false
+    ) async throws -> AppDatabase {
+        let database = try AppDatabase.inMemory()
+        let key = try key()
+        let bankID = otherBank ? "by.other" : key.bankID
+        let bankName = otherBank ? "Другой банк" : key.bankName
+        let account = Account(name: "Карта", kind: .card, currency: currency,
+                              bankID: bankID, maskedNumber: "•• 0042")
+        let batch = ImportBatch(id: UUID(), accountID: account.id, bankName: bankName, fileName: "Тест.pdf",
+                                transactionCount: 0, duplicateCount: 1, createdAccount: true)
+        try await database.writer.write { db in
+            var stored = AccountRecord(account)
+            stored.currencyCode = currency.code.lowercased()
+            stored.kind = kind
+            try stored.insert(db)
+            try ImportBatchRecord(batch).insert(db)
+            try db.execute(sql: "UPDATE importBatches SET createdAccountSource = 'card'")
+            if remember {
+                try db.execute(sql: """
+                    INSERT INTO importAccountHints (bankID, currencyCode, source, digits, batchID)
+                    VALUES (?, ?, 'card', ?, ?)
+                    """, arguments: [bankID, currency.code, key.digits, batch.id])
+            }
+        }
+        return database
+    }
+
+    @Test("Неизвестный код валюты или недопустимый тип получателя не заменяет рабочую базу",
+          arguments: [("by1", "card"), ("chf", "card"), ("byn", "invalid"), ("byn", "cash")])
+    func invalidHintRecipient(code: String, kind: String) async throws {
+        let source = try await hintDatabase(currency: Currency(code: code), kind: kind)
+        let valid = try await source.writer.read { db in try hasValidImportAccountHints(in: db) }
+        #expect(!valid)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try source.exportBackup(to: file)
+        let target = try AppDatabase.inMemory()
+        let original = try await save(target)
+        #expect(throws: BackupError.notBackup) { try target.restoreBackup(from: file) }
+        let batches = try await GRDBImportRepository(database: target).observeBatches().first { _ in true }
+        #expect(batches?.map(\.id) == [original.id])
+    }
+
+    @Test("Все валюты подсказок восстанавливаются независимо от регистра кода", arguments: Currency.supported)
+    func supportedHint(currency: Currency) async throws {
+        let source = try await hintDatabase(currency: currency, kind: Account.Kind.savings.rawValue)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try source.exportBackup(to: file)
+        let target = try AppDatabase.inMemory()
+        try target.restoreBackup(from: file)
+        let selection = try await GRDBImportRepository(database: target).accountSelection(for: key(currency))
+        let account = try #require(selection.candidates.first)
+        #expect(account.currency == currency && account.kind == .savings)
+        #expect(selection.hint?.accountID == account.id)
+    }
+
+    @Test("Список валют Приорбанка не ограничивает счета без подсказки или подсказки другого банка",
+          arguments: [(Currency(code: "CHF"), true), (Currency(code: "CHF"), false),
+                      (Currency(code: "JPY", minorUnitDigits: 0), false),
+                      (Currency(code: "KWD", minorUnitDigits: 3), false),
+                      (Currency(code: "BYN", minorUnitDigits: 4), false)])
+    func outsidePriorHints(currency: Currency, otherBank: Bool) async throws {
+        let source = try await hintDatabase(currency: currency, kind: Account.Kind.current.rawValue,
+                                            remember: otherBank, otherBank: otherBank)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try source.exportBackup(to: file)
+        let target = try AppDatabase.inMemory()
+        try target.restoreBackup(from: file)
+        let accounts = try await GRDBAccountRepository(database: target).observeAccounts().first { _ in true }
+        #expect(accounts?.map(\.currency) == [currency])
+    }
+
+    @Test("Подмена валюты, исходной маски или владельца подсказки не заменяет рабочую базу",
+          arguments: ["currency", "digits", "source", "bank", "rolledBack", "precision"])
     func restore(change: String) async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
         defer { try? FileManager.default.removeItem(at: file) }
@@ -132,10 +263,18 @@ struct ImportAccountHintTests {
             }
         }
         try await queue.write { db in
-            if change == "digits" {
-                try db.execute(sql: "UPDATE importAccountHints SET digits = '7777'")
-            } else {
-                try db.execute(sql: "UPDATE importAccountHints SET currencyCode = 'USD'")
+            switch change {
+            case "digits": try db.execute(sql: "UPDATE importAccountHints SET digits = '7777'")
+            case "source": try db.execute(sql: "UPDATE importAccountHints SET source = 'account'")
+            case "bank": try db.execute(sql: "UPDATE importAccountHints SET bankID = 'by.other'")
+            case "rolledBack": try db.execute(sql: "UPDATE importBatches SET rolledBackAt = importedAt")
+            case "precision":
+                // Смена точности самого счёта снимает связь триггером. Подменяем получателя партии.
+                let other = Account(name: "Другой", kind: .card, currency: Currency(code: "BYN", minorUnitDigits: 3),
+                                    bankID: "by.priorbank", maskedNumber: "•• 0042")
+                try AccountRecord(other).insert(db)
+                try db.execute(sql: "UPDATE importBatches SET accountID = ?", arguments: [other.id.rawValue])
+            default: try db.execute(sql: "UPDATE importAccountHints SET currencyCode = 'USD'")
             }
         }
         try queue.close()
@@ -185,8 +324,9 @@ struct ImportAccountHintTests {
         }
     }
 
-    @Test("Старая копия v19 не превращает исходную маску или партию в согласие")
-    func oldBackup() async throws {
+    @Test("После восстановления v19 и переименования только явный выбор создаёт подсказку для новой копии",
+          arguments: ["BYN", "byn"])
+    func oldBackup(code: String) async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).sqlite")
         defer { try? FileManager.default.removeItem(at: file) }
         let queue = try DatabaseQueue(path: file.path)
@@ -195,7 +335,9 @@ struct ImportAccountHintTests {
         let batch = ImportBatch(id: UUID(), accountID: account.id, bankName: "Приорбанк",
                                 fileName: "Тест.pdf", transactionCount: 0, duplicateCount: 1, createdAccount: true)
         try await queue.write { db in
-            try AccountRecord(account).insert(db)
+            var stored = AccountRecord(account)
+            stored.currencyCode = code
+            try stored.insert(db)
             try ImportBatchRecord(batch).insert(db)
         }
         try queue.close()
@@ -206,5 +348,45 @@ struct ImportAccountHintTests {
         #expect(selection.hint == nil && selection.originals.isEmpty)
         #expect(selection.candidates.map(\.id) == [account.id])
         #expect(selection.candidates.first?.maskedNumber == account.maskedNumber)
+
+        let accounts = GRDBAccountRepository(database: database)
+        let original = try #require(selection.candidates.first)
+        try await accounts.update(AccountEdit(original: original, name: "Зарплатная", kind: original.kind))
+        let imports = GRDBImportRepository(database: database)
+        let preview = try await imports.accountSelection(for: key())
+        let renamed = try #require(preview.candidates.first)
+        #expect(renamed.name == "Зарплатная")
+        var snapshot = ImportSnapshot(account: renamed, fingerprints: [], earliest: nil,
+                                      relatedAccounts: [], supersededHolds: [])
+        snapshot.acceptedOverlap = []
+        snapshot.accountSelection = preview
+        snapshot.rememberAccount = true
+        let owner = ImportBatch(id: UUID(), accountID: renamed.id, bankName: preview.key.bankName,
+                                fileName: "Повтор.pdf", period: DateInterval(start: day, duration: 1), transactionCount: 1)
+        let payment = FinanceTransaction(accountID: renamed.id, bookedAt: day, amount: Money(-1, currency: .byn),
+                                         merchantRaw: "Чай", source: .imported, importBatchID: owner.id)
+        try await imports.commitImport(batch: owner, accounts: [], transactions: [payment],
+                                       links: [], supersededHolds: [], snapshot: snapshot)
+        let (storedCode, hintCode) = try await database.writer.read { db in
+            (try String.fetchOne(db, sql: "SELECT currencyCode FROM accounts"),
+             try String.fetchOne(db, sql: "SELECT currencyCode FROM importAccountHints"))
+        }
+        #expect(storedCode == code && hintCode == "BYN")
+        let remembered = try await imports.accountSelection(for: key())
+        #expect(remembered.hint == .init(accountID: renamed.id, batchID: owner.id))
+        try database.exportBackup(to: file)
+        let restored = try AppDatabase.inMemory()
+        try restored.restoreBackup(from: file)
+        let restoredImports = GRDBImportRepository(database: restored)
+        #expect(try await restoredImports.accountSelection(for: key()) == remembered)
+        let restoredAccounts = GRDBAccountRepository(database: restored)
+        #expect(try await restoredAccounts.observeBalances().first { _ in true }?[renamed.id] == payment.amount)
+        // Полная запись с тем же кодом не должна запустить очистку связи триггером v20.
+        var changed = renamed
+        changed.name = "Моя карта"
+        try await restoredAccounts.save(changed)
+        #expect(try await restoredImports.accountSelection(for: key()).hint == remembered.hint)
+        try await restoredImports.rollback(owner.id)
+        #expect(try await restoredImports.accountSelection(for: key()).hint == nil)
     }
 }
