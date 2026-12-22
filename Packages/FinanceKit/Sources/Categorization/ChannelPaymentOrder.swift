@@ -48,26 +48,26 @@ extension QuickReview.ChannelGroup {
         case .newest:
             PaymentList(transactions: transactions)
         case .largest:
-            PaymentList(transactions: largestFirst())
+            PaymentList(transactions: transactions.sorted(by: Self.largerFirst))
         case .frequent:
             frequentFirst()
         }
     }
 
-    /// У разных валют и точностей свои группы. При равной сумме стабильная
-    /// сортировка сохраняет исходный порядок по дате и идентификатору.
-    private func largestFirst() -> [FinanceTransaction] {
-        transactions.sorted { left, right in
-            let lhs = left.amount
-            let rhs = right.amount
-            if lhs.currency.code != rhs.currency.code {
-                return lhs.currency.code < rhs.currency.code
-            }
-            if lhs.currency.minorUnitDigits != rhs.currency.minorUnitDigits {
-                return lhs.currency.minorUnitDigits < rhs.currency.minorUnitDigits
-            }
-            return lhs.minorUnits.magnitude > rhs.minorUnits.magnitude
+    /// Для равных сумм порядок определяют дата и идентификатор даже
+    /// при выборе из нескольких каналов с разным порядком в исходном списке.
+    static func largerFirst(_ left: FinanceTransaction, _ right: FinanceTransaction) -> Bool {
+        let lhs = left.amount
+        let rhs = right.amount
+        if lhs.currency.code != rhs.currency.code {
+            return lhs.currency.code < rhs.currency.code
         }
+        if lhs.currency.minorUnitDigits != rhs.currency.minorUnitDigits {
+            return lhs.currency.minorUnitDigits < rhs.currency.minorUnitDigits
+        }
+        if lhs != rhs { return lhs.minorUnits.magnitude > rhs.minorUnits.magnitude }
+        if left.bookedAt != right.bookedAt { return left.bookedAt > right.bookedAt }
+        return left.id.description < right.id.description
     }
 
     /// Сравниваем частоту, а при равенстве — позицию первой строки в исходном

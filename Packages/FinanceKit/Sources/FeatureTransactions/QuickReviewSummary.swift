@@ -9,11 +9,15 @@ struct QuickReviewSummary: View {
     let session: QuickReviewSession
 
     var body: some View {
-        let progress = session.review.progress
+        let progress = session.review.progress(in: session.month)
         let baseline = progress.baseline(from: session.start)
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text("Расходы за всё время").font(.title2.bold())
+                Group {
+                    if session.month == nil { Text("Расходы за всё время") }
+                    else { Text("Расходы за месяц") }
+                }
+                .font(.title2.bold())
                 if session.ownTransfers > 0 {
                     Text("Переводы на свои счета · \(session.ownTransfers)")
                 }
