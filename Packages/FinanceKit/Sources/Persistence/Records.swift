@@ -4,6 +4,9 @@ import GRDB
 
 // Записи GRDB живут только внутри Persistence; наружу отдаются доменные структуры.
 
+/// Число десятитысячных в одной минимальной единице для каждой допустимой точности от 0 до 4.
+private let minorUnitScales: [Int128] = [10_000, 1_000, 100, 10, 1]
+
 struct AccountRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
     static let databaseTableName = "accounts"
 
@@ -21,26 +24,35 @@ struct AccountRecord: Codable, FetchableRecord, PersistableRecord, Sendable {
 
     /// Один и тот же диапазон для записи счёта и проверки резервной копии.
     var hasValidAmounts: Bool {
-        (0...4).contains(currencyDigits) && Money.canStore(openingBalanceMinor)
+        minorUnitScales.indices.contains(currencyDigits) && Money.canStore(openingBalanceMinor)
     }
 
-    /// Текущий остаток по всей истории счёта. SQLite переводит переполненное сложение
-    /// в REAL, а SUM может переполниться ещё до компенсирующей операции. Читаем только
-    /// целые суммы и проверяем диапазон один раз после точного сложения в Int128.
+    /// Складываем начальный остаток и активные операции с тем же кодом без учёта регистра.
+    /// В общей точности доли минимальной единицы могут взаимно погаситься. Только итог
+    /// переводим в точность счёта. Неверный масштаб, остаток от деления или выход за
+    /// допустимый диапазон приводят к MoneyError.outOfRange до фиксации записи или восстановления.
     func currentBalance(in db: Database) throws -> Money {
         guard hasValidAmounts else { throw MoneyError.outOfRange }
-        var total = Int128(openingBalanceMinor)
-        let amounts = try DatabaseValue.fetchCursor(db, sql: """
-            SELECT amountMinor FROM transactions
-            WHERE accountID = ? AND deletedAt IS NULL AND currencyCode = ?
+        let accountScale = minorUnitScales[currencyDigits]
+        var total = Int128(openingBalanceMinor) * accountScale
+        let rows = try Row.fetchCursor(db, sql: """
+            SELECT amountMinor, currencyDigits FROM transactions
+            WHERE accountID = ? AND deletedAt IS NULL AND currencyCode COLLATE NOCASE = ?
             """, arguments: [id, currencyCode])
-        while let value = try amounts.next() {
-            guard case let .int64(amount) = value.storage, Money.canStore(amount) else {
-                throw MoneyError.outOfRange
-            }
-            total += Int128(amount)
+        while let row = try rows.next() {
+            let value: DatabaseValue = row[0]
+            let precision: DatabaseValue = row[1]
+            guard case let .int64(amount) = value.storage, Money.canStore(amount),
+                  case let .int64(rawDigits) = precision.storage, let digits = Int(exactly: rawDigits),
+                  minorUnitScales.indices.contains(digits) else { throw MoneyError.outOfRange }
+            let sum = total.addingReportingOverflow(Int128(amount) * minorUnitScales[digits])
+            guard !sum.overflow else { throw MoneyError.outOfRange }
+            total = sum.partialValue
         }
-        guard let units = Int64(exactly: total), Money.canStore(units) else { throw MoneyError.outOfRange }
+        let (balance, remainder) = total.quotientAndRemainder(dividingBy: accountScale)
+        guard remainder == 0, let units = Int64(exactly: balance), Money.canStore(units) else {
+            throw MoneyError.outOfRange
+        }
         return Money(minorUnits: units, currency: Currency(code: currencyCode, minorUnitDigits: currencyDigits))
     }
 
@@ -164,7 +176,7 @@ struct TransactionRecord: Codable, FetchableRecord, PersistableRecord, Sendable 
 
     /// Проверяем обе валюты и суммы до записи или восстановления операции.
     var hasValidAmounts: Bool {
-        (0...4).contains(currencyDigits) && (0...4).contains(originalCurrencyDigits ?? 2)
+        minorUnitScales.indices.contains(currencyDigits) && minorUnitScales.indices.contains(originalCurrencyDigits ?? 2)
             && Money.canStore(amountMinor) && Money.canStore(originalAmountMinor)
     }
 
