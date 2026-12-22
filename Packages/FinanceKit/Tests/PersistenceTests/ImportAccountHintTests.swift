@@ -14,11 +14,15 @@ struct ImportAccountHintTests {
                                       source: .card, digits: "0042"))
     }
 
-    /// Сохраняем новую карту. Ошибка последней записи возникает после вставки партии и подсказки.
+    /// Проверяем отказ до первой записи и откат уже записанных изменений.
+    enum Failure: CaseIterable { case unverifiedLink, missingHold }
+
+    /// Связь без основания отклоняется до вставки партии. Отсутствие холда
+    /// обнаруживается в конце транзакции, после замены подсказки.
     @discardableResult
     private func save(
         _ database: AppDatabase, bankID: String = "by.priorbank", currency: Currency = .byn,
-        failLastWrite: Bool = false
+        failure: Failure? = nil
     ) async throws -> ImportBatch {
         let imports = GRDBImportRepository(database: database)
         let selection = try await imports.accountSelection(for: key())
@@ -33,21 +37,23 @@ struct ImportAccountHintTests {
         snapshot.acceptedOverlap = Set(try await imports.observeBatches().first { _ in true }?.map(\.id) ?? [])
         snapshot.accountSelection = selection
         snapshot.rememberAccount = true
-        let links = failLastWrite ? [TransferLink(transactionID: FinanceTransaction.ID(), pairID: UUID())] : []
+        let links = failure == .unverifiedLink ? [TransferLink(transactionID: FinanceTransaction.ID(), pairID: UUID())] : []
+        let holds = failure == .missingHold ? [FinanceTransaction.ID()] : []
         try await imports.commitImport(batch: batch, accounts: [account], transactions: [row],
-                                       links: links, supersededHolds: [], snapshot: snapshot)
+                                       links: links, supersededHolds: holds, snapshot: snapshot)
         return batch
     }
 
-    @Test("Ошибка перевода отменяет замену подсказки, вставку счёта, платежа и партии")
-    func atomicReplacement() async throws {
+    @Test("Ошибка перевода или снятия холда отменяет замену подсказки, вставку счёта, платежа и партии",
+          arguments: Failure.allCases)
+    func atomicReplacement(failure: Failure) async throws {
         let database = try AppDatabase.inMemory()
         let imports = GRDBImportRepository(database: database)
         let first = try await save(database)
         let before = try await imports.accountSelection(for: key())
         try #require(before.hint?.batchID == first.id)
         await #expect(throws: ImportCommitError.transactionChanged) {
-            try await save(database, failLastWrite: true)
+            try await save(database, failure: failure)
         }
         #expect(try await imports.accountSelection(for: key()) == before)
         #expect(try await GRDBTransactionRepository(database: database).transactions(TransactionQuery()).count == 1)

@@ -1172,6 +1172,26 @@
         }
       }
     },
+    "Эту пару нельзя восстановить. Проверьте отметки повторов и категории.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This transfer pair can’t be restored. Check the duplicate selections and categories."
+          }
+        }
+      }
+    },
+    "Выбор категории изменил пары переводов. Проверьте их и повторите импорт.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your category choice changed the transfer matches. Review them and try importing again."
+          }
+        }
+      }
+    },
     "Одну из категорий удалили. Проверьте операции и повторите импорт.": {
       "localizations": {
         "en": {
