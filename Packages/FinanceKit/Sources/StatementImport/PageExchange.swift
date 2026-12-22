@@ -16,6 +16,9 @@ struct PageExchange {
     /// Каждая строка помнит своих кандидатов. У других холдов с похожими
     /// реквизитами уже могут быть собственные точные проведения.
     private(set) var unverifiedHolds: [Int: Set<FinanceTransaction.ID>] = [:]
+    /// Прежнее имя этих спорных строк занято прямой парой. При отсрочке
+    /// их объединяют с повторами текущего имени, но не с занятой парой.
+    private(set) var fixedDescriptions: Set<Int> = []
 
     /// Номера продолжающих действовать холдов и соответствующих им проведений.
     /// Принимаются только вместе с подтверждённым стыком в той же группе.
@@ -182,6 +185,25 @@ struct PageExchange {
             return item
         }
 
+        /// На повторе сначала сверяем фактическую пару из одной партии.
+        /// Только на самом стыке допустима дополнительная проверка прежнего
+        /// описания. Архив подтверждает дубль, но не участвует в подборе холдов.
+        func confirmsPosting(_ row: ParsedRow, at key: String, previous: (row: ParsedRow, key: String)? = nil) -> Bool {
+            guard var item = posted(row, at: key), let batch = item.importBatchID,
+                  let prior = archived[batch] else { return false }
+            item.mcc = row.mcc ?? item.mcc
+            item.originalAmount = row.originalAmount ?? item.originalAmount
+            let pending = "p" + key
+            if prior.contains(where: { $0.fingerprint == pending && HoldMatcher.relation(hold: $0, posted: item) == .exact }) {
+                return true
+            }
+            guard let previous else { return false }
+            item.merchantRaw = previous.row.description
+            item.bookedAt = previous.row.bookedAt
+            item.fingerprint = previous.key
+            return prior.contains { HoldMatcher.matches(hold: $0, posted: item) }
+        }
+
         /// При частичном проведении сосед уже может быть записан. Простой
         /// дубль не доказывает, что в исходной серии было два холда. Ищем
         /// единственный подходящий холд из партии, которая его заменила.
@@ -193,6 +215,83 @@ struct PageExchange {
                     && HoldMatcher.matches(hold: $0, posted: item)
             }
             return matches.count == 1 ? matches.first : nil
+        }
+    }
+
+    /// В отпечатке различаются номера торговых точек, но не регистр и пробелы.
+    private static func merchant(_ name: String) -> String {
+        name.lowercased().filter { !$0.isWhitespace }
+    }
+
+    /// Прежнее описание могло случайно совпасть с нынешним именем соседа.
+    /// Прямая пара соседа занимает свой номер до восстановления старых имён.
+    /// Сравниваем серии с нулевого номера, чтобы порядок строк не менял итог.
+    /// При наличии отдельного кандидата нужна общая сверка повторов.
+    private mutating func reserveNeighbors(
+        rows: [ParsedRow], previousRows: [ParsedRow], current: [String], shown: Set<String>,
+        accountID: Account.ID, history: History, existing: Set<String>, checkCancellation: (() throws -> Void)?
+    ) rethrows {
+        var overlaps: [Int: String] = [:]
+        for index in rows.indices where rows[index].previousPageDescription != nil && rows[index].bankReference == nil {
+            try checkCancellation?()
+            let base = ImportDeduplicator.fingerprint(for: previousRows[index], accountID: accountID, occurrence: 0)
+            guard shown.contains(base),
+                  base != ImportDeduplicator.fingerprint(for: rows[index], accountID: accountID, occurrence: 0)
+            else { continue }
+            overlaps[index] = base
+        }
+        guard !overlaps.isEmpty else { return }
+        let affected = Set(overlaps.values)
+        var occupied = Set<FinanceTransaction.ID>()
+        var exact: [Int: String] = [:]
+        for (index, row) in rows.enumerated() where row.bankReference == nil {
+            try checkCancellation?()
+            let key = current[index]
+            let opposite = row.isPending ? String(key.dropFirst()) : "p" + key
+            guard !shown.contains(opposite), existing.contains(opposite) else { continue }
+            let base = ImportDeduplicator.fingerprint(for: row, accountID: accountID, occurrence: 0)
+            guard affected.contains(base) || overlaps[index] != nil else { continue }
+            if existing.contains(key) {
+                guard history.confirmsPosting(row, at: key) else { continue }
+            } else {
+                guard let item = history.saved[opposite], item.isPending != row.isPending else { continue }
+                let candidate = row.holdCandidate(accountID: accountID, fingerprint: key)
+                let relation = HoldMatcher.relation(
+                    hold: row.isPending ? candidate : item, posted: row.isPending ? item : candidate
+                )
+                guard relation == .exact else { continue }
+                occupied.insert(item.id)
+            }
+            exact[index] = base
+        }
+        let series = Set(exact.values)
+        guard !series.isDisjoint(with: affected) else { return }
+        var remaining: [String: [FinanceTransaction]] = [:]
+        for item in history.saved.values where !occupied.contains(item.id) {
+            try checkCancellation?()
+            remaining[Self.merchant(item.merchantRaw), default: []].append(item)
+        }
+        for (index, base) in overlaps where series.contains(base) {
+            // Если у обеих строк есть свои точные пары, третий похожий
+            // платёж не может ни занять их, ни отправить на сверку.
+            if exact[index] != nil {
+                self.current.insert(index)
+                continue
+            }
+            let old = previousRows[index]
+            let candidate = old.holdCandidate(accountID: accountID, fingerprint: base)
+            let hasAlternative = try (remaining[Self.merchant(old.description)] ?? []).contains { item in
+                try checkCancellation?()
+                guard item.isPending != old.isPending else { return false }
+                return HoldMatcher.relation(
+                    hold: old.isPending ? candidate : item, posted: old.isPending ? item : candidate
+                ) != .independent
+            }
+            if hasAlternative {
+                fixedDescriptions.insert(index)
+            } else {
+                self.current.insert(index)
+            }
         }
     }
 
@@ -208,11 +307,20 @@ struct PageExchange {
         let keys = Set(current)
         let shown = Set(previous).union(keys)
         let saved = history.saved
+        try result.reserveNeighbors(
+            rows: rows, previousRows: previousRows, current: current, shown: keys,
+            accountID: accountID, history: history, existing: existing, checkCancellation: checkCancellation
+        )
         result.repeatKeys = try repeatedHolds(
             rows: rows, previousRows: previousRows, previous: previous, current: current,
+            protected: result.current, contested: result.fixedDescriptions,
             shown: shown, history: history, existing: existing, accountID: accountID,
             checkCancellation: checkCancellation
         )
+        // Если целая серия не подтвердила перенумерацию, не отдаём
+        // спорной строке занятый номер и не откладываем его настоящего владельца.
+        result.fixedDescriptions.subtract(result.repeatKeys.keys)
+        result.current.formUnion(result.fixedDescriptions)
         for (index, group) in result.repeatKeys where !rows[index].isPending {
             if let key = group[index], key != current[index] {
                 result.previous[index] = key
@@ -225,7 +333,6 @@ struct PageExchange {
         // Банк вправе перенести проведение на другое время. При следующей
         // загрузке старого отпечатка на эту дату нет. Сохранившийся в базе
         // холд подтверждает стык только вместе с проведением из той же партии.
-        let archived = history.archived
         let recorded = Dictionary(grouping: saved.values.filter {
             $0.originalAmount != nil && $0.fingerprint.map(keys.contains) == true
         }, by: \.amount)
@@ -248,19 +355,14 @@ struct PageExchange {
         }
         var reviewOnly = Set<Int>()
         let boundaries = rows.indices.filter { index in
-            guard rows[index].previousPageDescription != nil, result.repeatKeys[index] == nil else { return false }
+            guard rows[index].previousPageDescription != nil, !result.current.contains(index),
+                  result.repeatKeys[index] == nil else { return false }
             let key = previous[index]
             let opposite = alternate(index)
             let row = rows[index]
-            if var posted = history.posted(row, at: current[index]),
-               let batch = posted.importBatchID, let prior = archived[batch] {
-                posted.merchantRaw = previousRows[index].description
-                posted.bookedAt = previousRows[index].bookedAt
-                posted.fingerprint = key
-                if prior.contains(where: { HoldMatcher.matches(hold: $0, posted: posted) }) {
-                    result.current.insert(index)
-                    return false
-                }
+            if history.confirmsPosting(row, at: current[index], previous: (previousRows[index], key)) {
+                result.current.insert(index)
+                return false
             }
             // Устойчивые номера сверяются обычным путём. Удалённый холд
             // не даёт разрешения выбрать вместо него другой.
@@ -434,15 +536,13 @@ struct PageExchange {
     /// и исходным суммам. Если нет единственного распределения, оставляем обычную сверку.
     private static func repeatedHolds(
         rows: [ParsedRow], previousRows: [ParsedRow], previous: [String], current: [String],
-        shown: Set<String>, history: History, existing: Set<String>, accountID: Account.ID,
+        protected: Set<Int>, contested: Set<Int>, shown: Set<String>,
+        history: History, existing: Set<String>, accountID: Account.ID,
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [Int: [Int: String]] {
         // Банк может сдвинуть время проведения. Проверяем его в окне
         // HoldMatcher только после подбора операций с одним описанием.
-        func merchant(_ name: String) -> String {
-            name.lowercased().filter { !$0.isWhitespace }
-        }
-        let indices = previousRows.indices.filter { previousRows[$0].bankReference == nil }
+        let indices = previousRows.indices.filter { previousRows[$0].bankReference == nil && !protected.contains($0) }
         // Строки могли совпадать до исправления описания, после него
         // либо в обеих версиях. Каждую связанную группу сверяем один раз,
         // чтобы разные стыки не назначили один холд разным покупкам.
@@ -546,6 +646,20 @@ struct PageExchange {
             // холдов не должна мешать сверке прежних покупок.
             let count = options.count
             guard count > 0, Set(options.values.flatMap { $0.map(\.key) }).count == count else { continue }
+            // При полном наборе холдов банк мог пропустить MCC одного
+            // проведения. Для спорного имени принимаем прежний номер, только
+            // если MCC подтверждает его однозначно с обеих сторон. Ни одно
+            // соответствие не вступает в силу без проверки остальных пар.
+            if count > 1, !contested.isDisjoint(with: options.keys) {
+                let coded = options.mapValues { $0.filter(\.sameCode) }
+                let owners = Dictionary(grouping: coded.values.joined(), by: \.key)
+                for index in indices where contested.contains(index) {
+                    guard let choices = coded[index], choices.count == 1, let match = choices.first,
+                          match.legacy, match.key == "p" + previous[index], owners[match.key]?.count == 1,
+                          options[index]?.allSatisfy(\.legacy) == true else { continue }
+                    options[index] = [match]
+                }
+            }
             let pairs = try assign(&options, doubts: &doubts, checkCancellation: checkCancellation)
             // Неточное совпадение с нынешним именем проверит обычная
             // сверка. Не превращаем его в точный номер старой группы.

@@ -87,6 +87,7 @@ public enum ImportDeduplicator {
         var evidence = HoldMatcher.StatementEvidence()
         var fingerprints: Set<String> = []
         fileprivate var uncertain: Set<Int> = []
+        fileprivate var fixedDescriptions: Set<Int> = []
         var deferredCount = 0
         var previousStatus: [String: (fingerprint: String, description: String, exactOnly: Bool)] = [:]
 
@@ -133,7 +134,8 @@ public enum ImportDeduplicator {
         }
         let seeds = result.uncertain.union(result.disputedHolds.keys)
         for group in try repeatGroups(
-            containing: seeds, in: rows, accountID: accountID, checkCancellation: checkCancellation
+            containing: seeds, in: rows, accountID: accountID,
+            fixedDescriptions: result.fixedDescriptions, checkCancellation: checkCancellation
         ) {
             // Риск повторной записи касается всей нумерации. Спор о холде
             // касается только его кандидатов. У покупки с соседним номером
@@ -176,9 +178,10 @@ public enum ImportDeduplicator {
 
     /// После восстановления соседней строки у одинаковых покупок может
     /// сдвинуться номер повтора. Откладываем всю связанную группу, учитывая
-    /// оба описания. Каждый ключ и каждую строку обходим не более одного раза.
+    /// оба описания. Если прежнее имя уже занято прямой парой, оно не
+    /// участвует в перенумерации. У такой строки проверяем только текущее имя.
     private static func repeatGroups(
-        containing seeds: Set<Int>, in rows: [ParsedRow], accountID: Account.ID,
+        containing seeds: Set<Int>, in rows: [ParsedRow], accountID: Account.ID, fixedDescriptions: Set<Int> = [],
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [[Int]] {
         guard !seeds.isEmpty else { return [] }
@@ -186,7 +189,7 @@ public enum ImportDeduplicator {
         let keys = try rows.enumerated().map { index, row in
             try checkCancellation?()
             let current = fingerprint(for: row, accountID: accountID, occurrence: 0)
-            let previous = row.previousPageDescription == nil
+            let previous = row.previousPageDescription == nil || fixedDescriptions.contains(index)
                 ? current : fingerprint(for: previousRow(row), accountID: accountID, occurrence: 0)
             groups[current, default: []].append(index)
             if previous != current { groups[previous, default: []].append(index) }
@@ -352,6 +355,10 @@ public enum ImportDeduplicator {
             rows: rows, previousRows: previousRows, accountID: accountID, history: history,
             previous: previous, current: current, existing: existing, checkCancellation: checkCancellation
         )
+        // Прямая пара на стыке уже заняла прежнее имя. Повтор такой
+        // строки не должен забирать её номер у соседнего проведения.
+        result.fixedDescriptions = exchange.fixedDescriptions
+        result.uncertain.formUnion(exchange.fixedDescriptions)
         result.disputedHolds = exchange.unverifiedHolds
         // Сохранённое решение по соседней строке не доказывает положение
         // разрыва на момент первого выбора. Проверяем, какие блокировки
