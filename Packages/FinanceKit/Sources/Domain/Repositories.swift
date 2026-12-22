@@ -15,6 +15,10 @@ public struct TransactionQuery: Hashable, Sendable {
     /// импортом холды с deletedAt. Обычная история по-прежнему их не видит.
     package var includeSupersededHolds = false
 
+    /// Узкая выборка для нумерации повторных оплат. Только для указанного
+    /// счёта и указанных отпечатков, включая удалённые пользователем покупки.
+    package var repeatedPostings: Set<String>?
+
     /// Подтверждение в другом файле не исключает платёж из сверки.
     /// Занятые в текущей выписке платежи определяет план по её отпечаткам.
     package static func postings(in batchIDs: Set<UUID>) -> Self {
@@ -104,6 +108,9 @@ public struct ImportFingerprints: Equatable, Sendable {
 
     /// Собственные отпечатки операций, в том числе удалённых пользователем.
     public let exact: Set<String>
+    /// Партии собственных отпечатков не зависят от правки даты и удаления
+    /// платежа. Две строки, впервые показанные в одной выписке, независимы.
+    package var batches: [String: UUID] = [:]
     /// Дополнительный отпечаток → платёж, с которым пользователь сверил строку.
     public let confirmed: [String: Confirmation]
 
@@ -388,6 +395,29 @@ public struct ImportSnapshot: Sendable {
     /// До применения связей сохраняем основания автоматического выбора.
     /// Снятые связи сохраняют состав исключений и при проверке конкурентов в базе.
     package var transfers: (any ImportTransferSnapshot)?
+
+    /// Перепроверяем также невыбранные холды. Даже незначительное изменение
+    /// другого кандидата может изменить выбор между проведением и новой покупкой.
+    package struct HoldWindow: Sendable, Equatable {
+        package let interval: DateInterval
+        package let pending: Set<FinanceTransaction>
+        package let postings: Set<FinanceTransaction.ID>
+        package let ready: Bool
+
+        package init(interval: DateInterval, pending: Set<FinanceTransaction>,
+                     postings: Set<FinanceTransaction.ID>, ready: Bool) {
+            self.interval = interval
+            self.pending = pending
+            self.postings = postings
+            self.ready = ready
+        }
+    }
+
+    package var holdWindow: HoldWindow?
+    /// При проверке конкурента важно, видел ли банк холд и покупку вместе.
+    /// Откат и повторная загрузка могут сохранить ключ, но поменять партию.
+    package var holdBatches: [String: UUID]?
+
     /// Исходная история точного файла. Для партии с хешем обязателен даже пустой снимок.
     /// Повторный выбор счёта и пересчёт превью не обновляют его перед записью.
     public var file: ImportFileSnapshot?

@@ -391,9 +391,17 @@ public struct GRDBTransactionRepository: TransactionRepository {
     /// История привязана к счёту. Дата покупки может лежать за пределами
     /// окна поиска переводов, поэтому исходный отпечаток читаем здесь же.
     fileprivate static func importFingerprints(accountID: Account.ID, in db: Database) throws -> ImportFingerprints {
-        let exact = try String.fetchSet(db, sql: """
-            SELECT fingerprint FROM transactions WHERE accountID = ? AND fingerprint IS NOT NULL
+        let original = try Row.fetchCursor(db, sql: """
+            SELECT fingerprint, importBatchID FROM transactions
+            WHERE accountID = ? AND fingerprint IS NOT NULL
             """, arguments: [accountID.rawValue])
+        var exact = Set<String>()
+        var batches: [String: UUID] = [:]
+        while let row = try original.next() {
+            let key: String = row["fingerprint"]
+            exact.insert(key)
+            if let batch: UUID = row["importBatchID"] { batches[key] = batch }
+        }
         let rows = try Row.fetchCursor(db, sql: """
             SELECT e.fingerprint, e.transactionID, e.batchID, t.fingerprint AS original
             FROM importPostingExclusions e JOIN transactions t ON t.id = e.transactionID
@@ -406,13 +414,20 @@ public struct GRDBTransactionRepository: TransactionRepository {
                 originalFingerprint: row["original"], batchID: row["batchID"]
             )
         }
-        return ImportFingerprints(exact: exact, confirmed: confirmed)
+        var result = ImportFingerprints(exact: exact, confirmed: confirmed)
+        result.batches = batches
+        return result
     }
 
     fileprivate static func request(for query: TransactionQuery) -> QueryInterfaceRequest<TransactionRecord> {
         var visible: SQLExpression = deletedAt == nil
         if query.includeSupersededHolds {
             visible = visible || (Column("supersededByBatchID") != nil && Column("isPending") == true)
+        }
+        if let keys = query.repeatedPostings {
+            guard query.accountID != nil else { return TransactionRecord.none() }
+            visible = keys.contains(Column("fingerprint")) && Column("isPending") == false
+                && Column("source") == FinanceTransaction.Source.imported.rawValue
         }
         var request = TransactionRecord.filter(visible)
         if let accountID = query.accountID {
@@ -663,6 +678,23 @@ public struct GRDBImportRepository: ImportRepository {
                 } else if !links.isEmpty {
                     throw ImportCommitError.transactionChanged
                 }
+                if let window = snapshot.holdWindow {
+                    guard window.ready, !batch.createdAccount,
+                          supersededHolds.count == snapshot.supersededHoldIDs.count,
+                          supersededHolds.count == snapshot.supersededHolds.count else {
+                        throw ImportCommitError.stalePreview
+                    }
+                    let posted = transactions.lazy.filter {
+                        $0.accountID == batch.accountID && $0.importBatchID == batch.id && !$0.isPending
+                    }.map(\.id)
+                    let pending = try TransactionRecord.filter(Column("accountID") == batch.accountID.rawValue)
+                        .filter(deletedAt == nil && Column("isPending") == true)
+                        .filter(Column("bookedAt") >= window.interval.start && Column("bookedAt") < window.interval.end)
+                        .fetchAll(db).map(\.domain)
+                    guard Set(pending) == window.pending, window.postings.isSubset(of: Set(posted)) else {
+                        throw ImportCommitError.stalePreview
+                    }
+                }
             }
             // Внешний ключ не защищает от мягкого удаления после показа превью.
             if !categoryIDs.isEmpty {
@@ -906,7 +938,8 @@ public struct GRDBImportRepository: ImportRepository {
             }
         }
         let fingerprints = try GRDBTransactionRepository.importFingerprints(accountID: batch.accountID, in: db)
-        guard fingerprints.exact == snapshot.fingerprints, fingerprints.confirmed == snapshot.confirmedPostings else {
+        guard fingerprints.exact == snapshot.fingerprints, fingerprints.confirmed == snapshot.confirmedPostings,
+              snapshot.holdBatches.map({ $0 == fingerprints.batches }) ?? true else {
             throw ImportCommitError.stalePreview
         }
     }

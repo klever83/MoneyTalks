@@ -25,6 +25,9 @@ public enum HoldMatcher {
         /// Новые строки для сверки. Они не влияют на остаток и не получают
         /// отметку дубля, чтобы следующая выписка могла уточнить соответствие.
         package var deferred: Set<FinanceTransaction.ID> = []
+        /// Только проведение из полной выписки и живые холды выбранного счёта.
+        /// Откладываем старый входящий холд без предложения менять историю.
+        var review: [FinanceTransaction.ID: [FinanceTransaction]] = [:]
 
         /// Переносит решения только на сопоставленное проведение. У холда перевод
         /// без пары и отказ от него всегда явные. Ответ анкеты остаётся со своим
@@ -181,6 +184,28 @@ public enum HoldMatcher {
         exactOnly: Set<FinanceTransaction.ID> = [],
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> Resolution {
+        try resolve(
+            new: new, existing: existing, statementFingerprints: statementFingerprints,
+            period: period, incomplete: incomplete, hasDeferredRows: hasDeferredRows, exactOnly: exactOnly,
+            evidence: nil, checkCancellation: checkCancellation
+        )
+    }
+
+    /// Отпечаток остаётся даже после правки или удаления операции. Связь со
+    /// второй строкой проверяем по тексту самой выписки до переноса решений.
+    struct StatementEvidence {
+        var repeated: [(row: ParsedRow, fingerprint: String)] = []
+        var batches: [String: UUID]?
+        /// Претенденты каждой строки, включая дубли после частичного выбора.
+        var disputed: [String: Set<FinanceTransaction.ID>] = [:]
+        var atBoundary: Set<String> = []
+    }
+
+    static func resolve(
+        new: [FinanceTransaction], existing: [FinanceTransaction], statementFingerprints: Set<String>,
+        period: DateInterval?, incomplete: Bool, hasDeferredRows: Bool, exactOnly: Set<FinanceTransaction.ID>,
+        evidence: StatementEvidence?, checkCancellation: (() throws -> Void)?
+    ) rethrows -> Resolution {
         var resolution = Resolution()
         // Одна выписка не показывает одну операцию дважды: холд, который она всё ещё показывает
         // в обработке, не проведён её же строками (соседняя поездка в метро на ту же сумму — другая операция).
@@ -188,23 +213,93 @@ public enum HoldMatcher {
             transaction.fingerprint.map(statementFingerprints.contains) ?? false
         }
         let holds = existing.filter { $0.isPending && $0.deletedAt == nil && !inStatement($0) }
-        let posted = new.filter { !$0.isPending }
+        var posted: [FinanceTransaction] = []
         var unresolved = Set<FinanceTransaction.ID>()
+        func deferPair(_ hold: FinanceTransaction, _ posting: FinanceTransaction) {
+            unresolved.insert(hold.id)
+            resolution.deferred.insert(posting.id)
+            if !incomplete, hold.source == .imported, hold.transferPairID == nil {
+                resolution.review[posting.id, default: []].append(hold)
+            }
+        }
+        // Потеря строки делает неполной всю выписку. Спор на стыке листов
+        // ограничивает только связанные холды. Иначе после ответа по одному
+        // продавцу повтор автоматически проводил отложенный платёж другого.
+        for item in new where !item.isPending {
+            try checkCancellation?()
+            guard let key = item.fingerprint, let candidates = evidence?.disputed[key] else {
+                posted.append(item)
+                continue
+            }
+            resolution.deferred.insert(item.id)
+            for hold in holds where candidates.contains(hold.id) {
+                try checkCancellation?()
+                deferPair(hold, item)
+            }
+        }
+        // Подтверждённая отдельная покупка уже попала в дубли. Она всё
+        // ещё участвует в споре за тот же холд, даже если его второе
+        // проведение точно совпало с отпечатком банковского канала.
+        if let evidence, !evidence.disputed.isEmpty {
+            for (_, key) in evidence.repeated {
+                try checkCancellation?()
+                guard let candidates = evidence.disputed[key] else { continue }
+                for hold in holds where candidates.contains(hold.id) {
+                    if let batch = hold.importBatchID, batch == evidence.batches?[key] { continue }
+                    unresolved.insert(hold.id)
+                }
+            }
+        }
         let selected = try pairs(
             holds, posted, exactOnly: exactOnly, incomplete: incomplete, directOnly: hasDeferredRows,
-            onReview: { hold, posting in
-                unresolved.insert(hold.id)
-                resolution.deferred.insert(posting.id)
-            }, checkCancellation: checkCancellation
+            disputed: unresolved, onReview: deferPair, checkCancellation: checkCancellation
         )
-        for (hold, transaction) in selected { resolution.replaced[transaction.id] = hold }
+        let repeated = try repeatedPostings(
+            evidence: evidence, holds: holds, existing: existing, inStatement: inStatement,
+            checkCancellation: checkCancellation
+        )
+        func hasCompetitor(_ hold: FinanceTransaction, for incoming: FinanceTransaction? = nil) throws -> Bool {
+            try repeated.contains { record in
+                let posting = record.current
+                try checkCancellation?()
+                // Если банк уже показал холд и проведение рядом в одной
+                // партии, это разные покупки, например две поездки на метро.
+                if let batch = hold.importBatchID, batch == posting.importBatchID { return false }
+                // Две старые строки на подтверждённом стыке уже
+                // сопоставлены. Их прежнее название могло совпасть
+                // с именем следующей покупки.
+                if let incoming {
+                    if record.restored { return false }
+                    if exactOnly.contains(incoming.id),
+                       let a = hold.mcc, let b = posting.mcc, a != b { return false }
+                }
+                if relation(hold: hold, posted: posting) != .independent { return true }
+                // На неразрешённом стыке сверяли обе версии строки, включая
+                // канал с той же суммой. После ответа «Отдельная операция»
+                // они по-прежнему защищают соседний платёж и отложенный холд.
+                guard let old = record.previous else { return false }
+                return sameDetails(hold: hold, posted: posting) || sameDetails(hold: hold, posted: old)
+            }
+        }
+        for (hold, transaction) in selected {
+            if relation(hold: hold, posted: transaction, exactOnly: exactOnly) != .exact,
+               try hasCompetitor(hold, for: transaction) {
+                deferPair(hold, transaction)
+            } else {
+                resolution.replaced[transaction.id] = hold
+            }
+        }
 
         let replacedIDs = Set(resolution.replaced.values.map(\.id))
         if !incomplete, !hasDeferredRows, let period {
-            resolution.cancelled = holds.filter { hold in
+            let expired = holds.filter { hold in
                 !replacedIDs.contains(hold.id) && !unresolved.contains(hold.id)
                     && period.contains(hold.bookedAt)
                     && period.end.timeIntervalSince(hold.bookedAt) >= expiry
+            }
+            resolution.cancelled = try expired.filter { hold in
+                try checkCancellation?()
+                return try !hasCompetitor(hold)
             }
         }
 
@@ -223,6 +318,49 @@ public enum HoldMatcher {
         return resolution
     }
 
+    private struct RepeatedPosting {
+        var current: FinanceTransaction
+        var restored = false
+        var previous: FinanceTransaction?
+    }
+
+    /// Сохранённая копия могла получить другое время, примечание или признак
+    /// канала. Из неё нужен только номер партии, чтобы узнать две покупки,
+    /// впервые показанные банком вместе. На повторе сравниваем исходные строки,
+    /// включая ранее подтверждённое второе описание и мягко удалённый платёж.
+    private static func repeatedPostings(
+        evidence: StatementEvidence?, holds: [FinanceTransaction], existing: [FinanceTransaction],
+        inStatement: (FinanceTransaction) -> Bool, checkCancellation: (() throws -> Void)?
+    ) rethrows -> [RepeatedPosting] {
+        guard let account = holds.first?.accountID else { return [] }
+        guard let evidence else {
+            return existing.compactMap {
+                guard !$0.isPending, $0.deletedAt == nil, $0.source == .imported, inStatement($0) else { return nil }
+                return RepeatedPosting(current: $0)
+            }
+        }
+        var batches = evidence.batches ?? [:]
+        if evidence.batches == nil {
+            for item in existing where !item.isPending && item.source == .imported && inStatement(item) {
+                if let key = item.fingerprint { batches[key] = item.importBatchID }
+            }
+        }
+        var repeated: [RepeatedPosting] = []
+        for (row, key) in evidence.repeated {
+            try checkCancellation?()
+            var candidate = row.holdCandidate(accountID: account, fingerprint: key)
+            candidate.importBatchID = batches[key]
+            var record = RepeatedPosting(current: candidate, restored: evidence.atBoundary.contains(key))
+            if !record.restored, let name = row.previousPageDescription {
+                candidate.merchantRaw = name
+                candidate.bookedAt = row.previousPageDate ?? row.bookedAt
+                record.previous = candidate
+            }
+            repeated.append(record)
+        }
+        return repeated
+    }
+
     /// Сначала резервируем взаимно однозначные точные совпадения. Среди
     /// оставшихся допускаем только пару без конкурентов с обеих сторон.
     /// Близкая дата не разрешает спор. Пока пара не установлена, каждая
@@ -230,6 +368,7 @@ public enum HoldMatcher {
     static func pairs(
         _ holds: [FinanceTransaction], _ posted: [FinanceTransaction],
         exactOnly: Set<FinanceTransaction.ID> = [], incomplete: Bool = false, directOnly: Bool = false,
+        disputed: Set<FinanceTransaction.ID> = [],
         onReview: (FinanceTransaction, FinanceTransaction) -> Void = { _, _ in },
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [(hold: FinanceTransaction, posted: FinanceTransaction)] {
@@ -251,7 +390,9 @@ public enum HoldMatcher {
                 // В полной выписке спор о другой строке не отменяет прямую
                 // пару. Восстановленный отпечаток такой гарантии не даёт.
                 let direct = match == .exact && !exactOnly.contains(hold.id) && !exactOnly.contains(transaction.id)
-                edges.append(Edge(hold: h, posted: p, relation: directOnly && !direct ? .review : match))
+                // Другой платёж не может занять холд, по которому уже ждём явного ответа.
+                let manual = disputed.contains(hold.id) || (directOnly && !direct)
+                edges.append(Edge(hold: h, posted: p, relation: manual ? .review : match))
             }
         }
         var usedHolds = Set<Int>()

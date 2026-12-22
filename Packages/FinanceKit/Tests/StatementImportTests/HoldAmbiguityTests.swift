@@ -51,9 +51,15 @@ extension ImportPlannerTests {
         }
     }
 
-    @Test("Спор двух проведений защищает свой холд, а пропуски в истории защищают и независимые",
-          arguments: [false, true], [false, true])
-    func expiryWithDispute(incomplete: Bool, pageDeferred: Bool) {
+    enum DisputedPage: CaseIterable, Sendable {
+        case none, hold, legacyReference
+    }
+
+    @Test("Конкретный спор защищает свой холд, а пропуск в истории защищает и независимые",
+          arguments: [false, true], DisputedPage.allCases)
+    func expiryWithDispute(incomplete: Bool, page: DisputedPage) {
+        let pageDeferred = page != .none
+        let skipped = page == .legacyReference
         let card = Account(name: "Карта", kind: .card, currency: .byn)
         let period = DateInterval(start: start, duration: 40 * 86_400)
         func hold(_ name: String) -> FinanceTransaction {
@@ -73,6 +79,9 @@ extension ImportPlannerTests {
             var candidate = row(-3510, "ON", hours: 12)
             candidate.previousPageDescription = "ORI ON"
             candidate.previousPageBreaks = [2]
+            // Раньше суффикс «#1» мог означать вторую строку с тем же
+            // номером. Такой спор нельзя разрешить просто выбором холда.
+            if skipped { candidate.bankReference = "SHOP#1" }
             rows += [neighbor, candidate]
         }
         let notices: [ParseWarning] = incomplete ? [.init(line: 9, reason: .unreadableAmount)] : []
@@ -80,10 +89,17 @@ extension ImportPlannerTests {
                                     rows: rows, warnings: notices)
         let plan = ImportPlanner.plan(
             statement: input, bank: bank, account: card, isNewAccount: false,
-            existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: [card],
+            existingFingerprints: Set(saved.compactMap(\.fingerprint)).union(skipped ? ["ref:SHOP#1"] : []),
+            existingAccounts: [card],
             earliestTransactionDate: start, recentTransactions: saved, accountTransactions: saved, walletName: "Наличные"
         )
-        let expected = incomplete || pageDeferred ? [] : [independent.id]
+        // Ответ о конкретном проведении доступен на полной выписке.
+        // Дубль с неоднозначным номером таким ответом подтвердить нельзя.
+        let expected = incomplete || skipped ? [] : [independent.id]
+        if pageDeferred {
+            let positions = plan.holdReview?.rows.map(\.position) ?? []
+            #expect(positions.contains(4) == (!incomplete && !skipped))
+        }
         #expect(plan.cancelledHolds.map(\.id) == expected)
         #expect(plan.replacedHolds.isEmpty)
         let names = pageDeferred ? ["VEGA ORI"] : []

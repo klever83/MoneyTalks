@@ -82,6 +82,16 @@ public struct ImportPlan: Sendable {
     public var cancelledHolds: [FinanceTransaction] = []
     /// Холды новых строк выписки.
     public var newHoldCount: Int { newTransactions.filter(\.isPending).count }
+    /// Спорные проведения полной выписки. Выбор хранится только до закрытия превью.
+    package var holdReview: HoldReview?
+
+    /// Ручной выбор может менять только выбранное проведение. При пересчёте
+    /// автоматические замены должны по-прежнему опираться на тот же снимок.
+    package var automaticReplacements: [FinanceTransaction.ID: FinanceTransaction] {
+        guard let holdReview else { return replacedHoldByTransactionID }
+        return replacedHoldByTransactionID.filter { holdReview.choices[$0.key] == nil }
+    }
+
     /// Холды, которые удаляет импорт: откат партии их вернёт.
     public var supersededHolds: [FinanceTransaction.ID] { (replacedHolds + cancelledHolds).map(\.id) }
 
@@ -209,6 +219,10 @@ public enum ImportPlanner {
     ///   - excludedLinks: снятые связи текущего счёта с обеими исходными операциями.
     ///     Даже когда одну из строк временно зачли как повтор, вторая сторона
     ///     остаётся исключённой. При возврате строки восстанавливаем переключатель.
+    ///   - fingerprintBatches: исходные партии отпечатков, включая удалённые
+    ///     и перемещённые за пределы периода покупки. Сверяем при записи вместе с ключами.
+    ///   - holdDecisions: решения для спорных проведений этого счёта. Возможные пары
+    ///     строятся заново. При расхождении нужно отклонить устаревшие решения.
     ///   - excludedPostingIDs: только подтверждённые повторы на существующем счёте.
     ///     Снимок пар проверяется отдельно при записи. Холды и их проведения недоступны для выбора.
     ///   - checkCancellation: проверка отмены для фонового превью. При ошибке план не выдаётся.
@@ -231,6 +245,8 @@ public enum ImportPlanner {
         unavailableCategories: Set<FinanceTransaction.ID> = [],
         deferredCategoryIDs: Set<FinanceTransaction.ID> = [],
         excludedLinks: [ImportLink] = [],
+        fingerprintBatches: [String: UUID]? = nil,
+        holdDecisions: [FinanceTransaction.ID: HoldDecision] = [:],
         excludedPostingIDs: Set<FinanceTransaction.ID> = [],
         batchID: UUID = UUID(),
         now: Date = .now,
@@ -302,15 +318,23 @@ public enum ImportPlanner {
         })
         // Если строка могла пропасть, соседняя покупка на ту же сумму не доказывает
         // проведение холда. Не снимаем его ни по совпадению, ни по давности.
-        let holds = try HoldMatcher.resolve(
+        var evidence = split.evidence
+        if !evidence.repeated.isEmpty, accountHistory.contains(where: { $0.isPending && $0.deletedAt == nil }) {
+            evidence.batches = fingerprintBatches
+        }
+        var holds = try HoldMatcher.resolve(
             new: split.previousStatus.isEmpty ? imported : imported.map(split.forHoldMatching),
             existing: accountHistory,
             statementFingerprints: split.fingerprints,
             period: statement.period,
             incomplete: incomplete, hasDeferredRows: split.deferredCount > 0,
-            exactOnly: exactOnly, checkCancellation: checkCancellation
+            exactOnly: exactOnly, evidence: evidence, checkCancellation: checkCancellation
         )
         try checkCancellation?()
+        let review = try HoldReview(
+            imported: imported, positions: split.newPositions, choices: holdDecisions,
+            resolution: &holds, checkCancellation: checkCancellation
+        )
         imported.removeAll { holds.alreadyPosted.contains($0.id) }
         var statement = statement
         let deferredCount = holds.deferred.count + split.deferredCount
@@ -319,7 +343,7 @@ public enum ImportPlanner {
             // не получают отпечатка, категории, пары перевода или кошелька.
             imported.removeAll { holds.deferred.contains($0.id) }
             let reason: ParseWarning.Reason
-            if split.deferredCount > 0 {
+            if split.deferredCount > 0 || !split.evidence.disputed.isEmpty {
                 reason = .deferredTransactions(count: deferredCount)
             } else if incomplete {
                 reason = .deferredHolds(count: deferredCount)
@@ -511,7 +535,7 @@ public enum ImportPlanner {
             )
         }
 
-        return ImportPlan(
+        var plan = ImportPlan(
             statement: statement,
             bank: bank,
             account: account,
@@ -536,6 +560,22 @@ public enum ImportPlanner {
             replacedHoldByTransactionID: holds.replaced,
             cancelledHolds: holds.cancelled
         )
+        plan.snapshot.holdBatches = evidence.batches
+        if let review, let first = review.rows.map(\.posted.bookedAt).min(),
+           let last = review.rows.map(\.posted.bookedAt).max() {
+            let interval = DateInterval(start: first.addingTimeInterval(-HoldMatcher.window),
+                                        end: last.addingTimeInterval(HoldMatcher.window + 1))
+            let pending = Set(accountHistory.filter {
+                $0.deletedAt == nil && $0.isPending && $0.bookedAt >= interval.start && $0.bookedAt < interval.end
+            })
+            plan.holdReview = review
+            plan.snapshot.holdWindow = ImportSnapshot.HoldWindow(
+                interval: interval, pending: pending,
+                postings: Set(review.choices.keys).subtracting(skipped.map(\.id)),
+                ready: review.choices == holdDecisions && !review.needsMoreChoices
+            )
+        }
+        return plan
     }
 
     /// Сверяет обе суммы банка и все проведённые операции периода один к одному.

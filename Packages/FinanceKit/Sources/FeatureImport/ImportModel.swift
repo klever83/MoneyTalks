@@ -96,6 +96,7 @@ final class ImportModel {
     /// Сохраняем обе стороны явного решения. Повторное включение допустимо лишь
     /// для той же пары. После её публикации дальнейший подбор проверяет снимок.
     private var transferSelection = PreviewTransferSelection()
+    private var holdDecisions: [FinanceTransaction.ID: HoldDecision] = [:]
     private var categoryEdits: [FinanceTransaction.ID: PreviewCategoryEdit] = [:]
     private var batchID = UUID()
     /// Переключение связи в превью не должно подтверждать появление второго счёта.
@@ -227,6 +228,27 @@ final class ImportModel {
             invalidatePreview()
             phase = .failed(Self.message(for: error, during: .comparePostings))
         }
+    }
+
+    /// Отдельный ответ по одному списанию. Выбор холда заменяет только эту
+    /// блокировку. Отмена не помечает ни один платёж как уже обработанный.
+    /// Возврат на прежний счёт не восстанавливает старые ответы.
+    func chooseHold(_ posting: FinanceTransaction.ID, decision: HoldDecision?, reviewID: UUID) async {
+        guard phase == .preview, !isPlanning, !Task.isCancelled, session.canWrite, !fileRevoked,
+              let plan, plan.batchID == batchID, target == .existing(plan.account.id),
+              let review = plan.holdReview, review.id == reviewID, review.choices == holdDecisions,
+              review.rows.contains(where: { $0.id == posting }), review.choices[posting] != decision else { return }
+        if case let .same(id) = decision {
+            guard review.canUse(hold: id, for: posting) else { return }
+        }
+        holdDecisions[posting] = decision
+        // Ручное исправление относится к прежней версии платежа. Не переносим
+        // его на другой холд и не возвращаем после отмены выбора.
+        categoryEdits[posting] = nil
+        transferSelection.forget(posting)
+        postingSelection[posting] = nil
+        acceptedOverlap = []
+        await replan()
     }
 
     /// Ручной выбор одной пары, включая неоднозначные группы. Повторно
@@ -588,6 +610,11 @@ final class ImportModel {
     func setTarget(_ target: Target) async {
         guard phase == .preview, !Task.isCancelled, target != .choose, target != self.target else { return }
         rememberAccount = false
+        for id in holdDecisions.keys {
+            categoryEdits[id] = nil
+            transferSelection.forget(id)
+        }
+        holdDecisions.removeAll()
         plan?.useProposedOpeningBalance(false)
         postingResult = nil
         postingSelection = [:]
@@ -672,7 +699,8 @@ final class ImportModel {
     /// При восстановлении даже план нового счёта без пересечений недействителен.
     var canConfirm: Bool {
         session.canWrite && !fileRevoked && phase == .preview && !isPlanning && pendingReview == nil
-            && plan?.hasChanges == true && !overlapBlocksImport
+            && plan?.hasChanges == true && !overlapBlocksImport && plan?.holdReview?.needsMoreChoices != true
+            && (plan?.holdReview?.choices ?? [:]) == holdDecisions
     }
 
     /// Фиксируем именно показанные платежи до смены фазы и остановки наблюдения.
@@ -767,6 +795,7 @@ final class ImportModel {
         proposedAccount = nil
         bankOptions = []
         transferSelection = PreviewTransferSelection()
+        holdDecisions = [:]
         categoryEdits = [:]
         target = .new
         accountSelection = nil
@@ -792,6 +821,41 @@ final class ImportModel {
         accountCheck = nil
         work?.cancel()
         work = nil
+    }
+
+    /// Ответ «Отдельная операция» добавляет строку для сравнения.
+    /// Перестраиваем группы по уже показанной истории и проверяем,
+    /// что каждая другая выбранная пара по-прежнему допустима.
+    private nonisolated static func refreshPostings(
+        before: ImportPlan, plan: ImportPlan, priorPostings: (query: PostingQuery, matches: PostingMatches),
+        postingSelection: [FinanceTransaction.ID: FinanceTransaction.ID]
+    ) throws -> PostingMatches {
+        let old = before.postingCandidates.map(\.id)
+        let current = plan.postingCandidates.map(\.id)
+        let toggled = Set(before.holdReview?.rows.compactMap { row in
+            (before.holdReview?.choices[row.id] == .separate) != (plan.holdReview?.choices[row.id] == .separate)
+                ? row.id : nil
+        } ?? [])
+        guard !toggled.isEmpty,
+              old.filter({ !toggled.contains($0) }) == current.filter({ !toggled.contains($0) }),
+              priorPostings.query.incoming == old,
+              priorPostings.query.usedPostingIDs == plan.snapshot.usedPostingIDs
+        else { throw ImportCommitError.stalePreview }
+        let refreshed = try PostingMatches(
+            incoming: plan.postingCandidates, saved: Array(priorPostings.matches.reviewed),
+            accounts: priorPostings.query.accounts, target: plan.account.id,
+            statementFingerprints: plan.statementFingerprints,
+            usedPostingIDs: plan.snapshot.usedPostingIDs, checkCancellation: Task.checkCancellation
+        )
+        var verified = 0
+        for group in refreshed.groups {
+            let saved = Set(group.saved.map(\.id))
+            for incoming in group.incoming {
+                if let id = postingSelection[incoming.id], saved.contains(id) { verified += 1 }
+            }
+        }
+        guard verified == postingSelection.count else { throw ImportCommitError.stalePreview }
+        return refreshed
     }
 
     /// Выполняет один этап вне главного актора. Отмена вызывающей задачи прерывает
@@ -878,6 +942,7 @@ final class ImportModel {
         fileSnapshot = nil
         accountSelection = nil
         rememberAccount = false
+        holdDecisions.removeAll()
         acceptedOverlap = []
         plan = nil
         phase = .failed(Self.message(for: ImportCommitError.stalePreview))
@@ -929,8 +994,8 @@ final class ImportModel {
         }
         let build = { @Sendable [
             transactionRepository, accountRepository, categorizer, categoryRepository,
-            transferSelection, postingSelection, acceptedOverlap, batchID, categoryEdits, previous = plan,
-            previousFileBatches = fileSnapshot.activeBatches
+            transferSelection, postingSelection, holdDecisions, acceptedOverlap, batchID, categoryEdits, previous = plan,
+            priorPostings = postingResult, previousFileBatches = fileSnapshot.activeBatches
         ] in
             let fingerprints = isNew ? ImportFingerprints()
                 : try await transactionRepository.importFingerprints(accountID: account.id)
@@ -963,6 +1028,18 @@ final class ImportModel {
                     var query = TransactionQuery(interval: DateInterval(start: start, end: end), accountID: account.id)
                     query.includeSupersededHolds = statement.rows.contains { $0.previousPageDescription != nil }
                     accountTransactions = try await transactionRepository.transactions(query)
+                    let missing = try ImportDeduplicator.missingRepeatKeys(
+                        for: statement.rows, accountID: account.id, existing: fingerprints.exact,
+                        history: accountTransactions, checkCancellation: Task.checkCancellation
+                    )
+                    // Короткие запросы не зависят от лимита параметров SQLite.
+                    let keys = Array(missing)
+                    for start in stride(from: 0, to: keys.count, by: 400) {
+                        try Task.checkCancellation()
+                        var lookup = TransactionQuery(accountID: account.id)
+                        lookup.repeatedPostings = Set(keys[start...].prefix(400))
+                        accountTransactions += try await transactionRepository.transactions(lookup)
+                    }
                 }
             }
             let categories = PreviewCategories(try await categoryRepository.categories())
@@ -991,6 +1068,8 @@ final class ImportModel {
                 unavailableCategories: decisions.unavailableCategories,
                 deferredCategoryIDs: decisions.deferredCategoryIDs,
                 excludedLinks: decisions.excludedLinks,
+                fingerprintBatches: fingerprints.batches,
+                holdDecisions: holdDecisions,
                 excludedPostingIDs: skipped,
                 batchID: batchID,
                 checkCancellation: Task.checkCancellation
@@ -1000,10 +1079,17 @@ final class ImportModel {
             try Task.checkCancellation()
             // Пересчёт из-за изменения справочника не должен незаметно
             // заменить снимок проверенных операций или отменяемых и проводимых холдов.
+            guard (plan.holdReview?.choices ?? [:]) == holdDecisions else {
+                throw ImportCommitError.stalePreview
+            }
             if let previous, previous.batchID == plan.batchID, previous.account.id == plan.account.id,
                previous.snapshot.openingBalanceRows != plan.snapshot.openingBalanceRows
                    || Set(previous.cancelledHolds) != Set(plan.cancelledHolds)
-                   || previous.replacedHoldByTransactionID != plan.replacedHoldByTransactionID {
+                   || previous.automaticReplacements != plan.automaticReplacements
+                   || previous.holdReview?.candidates != plan.holdReview?.candidates
+                   || previous.holdReview?.positions != plan.holdReview?.positions
+                   || previous.snapshot.holdWindow?.pending != plan.snapshot.holdWindow?.pending
+                   || previous.snapshot.holdBatches != plan.snapshot.holdBatches {
                 throw ImportCommitError.stalePreview
             }
             try decisions.applyEdits(to: &plan, categories: categories)
@@ -1023,18 +1109,26 @@ final class ImportModel {
                 throw ImportCommitError.stalePreview
             }
             // Не подменяем снимок истории при смене связи или обновлении справочника.
+            var updatedMatches: PostingMatches?
             if !postingSelection.isEmpty {
                 guard let before = previous,
                       before.snapshot.fingerprints == plan.snapshot.fingerprints,
                       before.snapshot.confirmedPostings == plan.snapshot.confirmedPostings,
-                      before.postingCandidates.map(\.id) == plan.postingCandidates.map(\.id),
                       Set(plan.excludedPostings.map(\.id)) == Set(postingSelection.keys)
                 else { throw ImportCommitError.stalePreview }
+                let old = before.postingCandidates.map(\.id)
+                let current = plan.postingCandidates.map(\.id)
+                if old != current {
+                    guard let priorPostings else { throw ImportCommitError.stalePreview }
+                    updatedMatches = try Self.refreshPostings(
+                        before: before, plan: plan, priorPostings: priorPostings, postingSelection: postingSelection
+                    )
+                }
             }
-            return (plan, categories, updatedSelection)
+            return (plan, categories, updatedSelection, updatedMatches)
         }
         do {
-            guard let (plan, categories, updatedSelection) = try await perform(build, keepPreviewOnCancel: keepPreviewOnCancel)
+            guard let (plan, categories, updatedSelection, updated) = try await perform(build, keepPreviewOnCancel: keepPreviewOnCancel)
             else { return }
             // За время расчёта могли измениться сам счёт и состав пересекающихся партий.
             guard isNew ? matchingAccountIDs == initialAccountIDs : accounts.contains(account),
@@ -1043,6 +1137,11 @@ final class ImportModel {
             transferSelection = updatedSelection
             self.categories = categories
             self.plan = plan
+            if let updated {
+                guard let query = postingQuery, updated.reviewed == postingResult?.matches.reviewed,
+                      query.accounts == postingResult?.query.accounts else { throw ImportCommitError.stalePreview }
+                postingResult = (query, updated)
+            }
             checkOpeningBalanceOverlap()
             // Сначала учитываем актуальные периоды. При неизменных получателе, сумме
             // и выборе пар пересчёт категорий и переводов не отменяет отдельное согласие.

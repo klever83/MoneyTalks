@@ -263,6 +263,30 @@ extension ImportModelTests {
         }
     }
 
+    @Test("Сверка холдов различает выбор пары, отдельный платёж и отсрочку на обоих языках")
+    func holdReviewLocalization() throws {
+        let (ru, en) = try importBundles()
+        let labels = [
+            ("Это тот же платёж", "Same payment"),
+            ("Отдельная операция", "Separate transaction"),
+            ("Отложить", "Decide later"),
+            ("Для этой строки нужен ответ", "Choose an option for this row"),
+            ("Закрыть превью без импорта", "Close the preview without importing"),
+        ]
+        for (key, translation) in labels {
+            #expect(ru.localizedString(forKey: key, value: nil, table: nil) == key)
+            #expect(en.localizedString(forKey: key, value: nil, table: nil) == translation)
+        }
+        let row = 17, hold = 3
+        let context: String.LocalizationValue = "Строка \(row), платёж в обработке №\(hold)"
+        #expect(String(localized: context, bundle: ru) == "Строка 17, платёж в обработке №3")
+        #expect(String(localized: context, bundle: en) == "Row 17, pending payment #3")
+        let name = "Кафе 50% %@"
+        let category: String.LocalizationValue = "Ваша категория · \(name) (скрыта)"
+        #expect(String(localized: category, bundle: ru) == "Ваша категория · Кафе 50% %@ (скрыта)")
+        #expect(String(localized: category, bundle: en) == "Your category · Кафе 50% %@ (hidden)")
+    }
+
     @Test("Все причины предупреждений переводятся, а язык и регион выбираются независимо")
     func localizedWarnings() throws {
         let (ru, en) = try importBundles()

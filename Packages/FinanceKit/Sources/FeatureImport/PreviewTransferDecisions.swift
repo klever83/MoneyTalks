@@ -26,6 +26,17 @@ struct PreviewTransferSelection: Sendable {
     private var original: [ImportLink] = []
     private var suspended: [Suspended] = []
 
+    /// Отмена или смена решения по холду меняет саму покупку с этим ID.
+    /// Не применяем к новой версии отказ от пары, снятый с прежней.
+    mutating func forget(_ id: FinanceTransaction.ID) {
+        func involves(_ link: ImportLink) -> Bool { link.outgoing.id == id || link.incoming.id == id }
+        choices = choices.filter { !involves($0.value) }
+        reserved.removeAll(where: involves)
+        original.removeAll(where: involves)
+        for index in suspended.indices { suspended[index].links.removeAll(where: involves) }
+        suspended.removeAll { $0.links.isEmpty }
+    }
+
     /// Состав занятых сторон определяет полный план до первой отметки.
     /// Промежуточная пара не меняет результат следующей отметки. Явный отказ
     /// или самостоятельная правка имеют приоритет перед исходной связью.
@@ -162,7 +173,10 @@ struct PreviewTransferDecisions {
     /// строк или счёта допускает новый подбор после сверки истории. Решения
     /// и снимки вступают в силу только при публикации соответствующего плана.
     func validatedSelection(for plan: ImportPlan) throws -> PreviewTransferSelection {
+        // «Отложить» возвращает строку из списка к записи в список вопросов.
+        // Её наличие, состав кандидатов и версии холдов проверяются в ImportModel.
         let rows = Set(plan.newTransactions.map(\.id)).union(plan.excludedPostings.map(\.id))
+            .union(plan.holdReview?.rows.map(\.id) ?? [])
         guard expectedNew.isSubset(of: rows), rows.isDisjoint(with: recent.lazy.map(\.id)) else {
             throw ImportCommitError.stalePreview
         }
