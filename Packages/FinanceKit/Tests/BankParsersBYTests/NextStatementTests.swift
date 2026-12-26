@@ -84,6 +84,12 @@ private extension ImportRun {
         let cold = hasCodes ? ["luna", "nimbus", "bravo"] : ["luna", "bravo", "orbita"]
         #expect(stores == (learned ? ["nimbus"] : cold))
         #expect(session.questions.count == stores.count + 2)
+        // В октябре всё разобрано. Для полного декабря считаем и четвёртый
+        // магазин за пределами первых пяти карточек. Каждый платёж — отдельный ответ.
+        let allStores = QuickReview.queue(review.groups, limit: .max)
+        let payments = review.channels.flatMap(\.transactions)
+        #expect(payments.count == 2)
+        #expect(allStores.count + payments.count == (learned ? 3 : 6))
         // Подсказка по MCC из другого банка всё ещё требует нажатия.
         if !learned && hasCodes {
             for case .merchant(let group) in session.questions {
@@ -122,7 +128,8 @@ private extension ImportRun {
         try #require(session.current == nil && session.ownTransfers == 1)
         let saved = try await transactions.transactions(TransactionQuery())
         let people = FinanceCategory.systemID(for: "transfers_people")
-        #expect(saved.contains { $0.amount.minorUnits == -811 && $0.categoryID == people && $0.categoryLocked })
+        let outgoing = try #require(saved.first { $0.amount.minorUnits == -811 })
+        #expect(outgoing.kind == .expense && outgoing.categoryID == people && outgoing.categoryLocked)
         #expect(saved.contains { $0.amount.minorUnits == -812 && $0.kind == .transfer })
         return saved
     }
