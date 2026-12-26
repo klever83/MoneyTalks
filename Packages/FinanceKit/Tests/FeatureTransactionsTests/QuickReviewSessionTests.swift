@@ -23,6 +23,61 @@ extension TransactionsViewModelTests {
         )
     }
 
+    @Test("Месяц по Минску, три магазина и два равных платежа одного канала с разными ответами")
+    func monthlyReview() async throws {
+        let account = try await cardAccount()
+        let defaults = try #require(UserDefaults(suiteName: "QuickReviewTests-\(UUID())"))
+        let review = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
+        let start = try #require(ISO8601DateFormatter().date(from: "2026-09-30T21:00:00Z"))
+        func row(_ name: String, _ amount: Int64, _ offset: TimeInterval = 0) -> FinanceTransaction {
+            var item = imported(name, account: account, minor: amount)
+            item.bookedAt = start.addingTimeInterval(offset)
+            return item
+        }
+        let previous = row("LUNA", -800, -1)
+        let first = row("MOBILE BANK", -900, 2)
+        let second = row("MOBILE BANK", -900, 1)
+        let skipped = row("MOBILE BANK", -200, 3)
+        var locked = row("MOBILE BANK", -9_000, 40 * 86_400)
+        locked.categoryLocked = true
+        try await transactions.save([
+            previous, row("LUNA", -600), row("Alpha", -400), row("Bravo", -300),
+            first, second, skipped, locked
+        ])
+        let session = try #require(await review.startSession())
+        #expect(session.month?.start == start)
+        #expect(session.months.count == 2)
+        #expect(session.start.byCurrency.first?.count == 6)
+        #expect(session.questions.map(\.id) == [
+            "merchant-luna", "merchant-alpha", "merchant-bravo", "payment-\(first.id)", "payment-\(second.id)"
+        ])
+        let earlier = review.session(in: session.months.last, months: session.months)
+        #expect(earlier.start.byCurrency.first?.count == 1)
+        let all = review.session(in: nil, months: session.months)
+        #expect(all.questions.last?.id == "channel-mobile")
+        await session.answerMerchant("merchant-luna", categoryID: groceries)
+        #expect(try await stored(previous).categoryID == nil)
+        session.skip()
+        session.skip()
+        let question = try #require(session.current)
+        await session.answerChannel(question.id, answers: [second.id: .ownTransfer])
+        #expect(session.current?.id == question.id)
+        await session.answerChannel(question.id, answers: [first.id: .expense(gifts)])
+        await session.answerChannel(question.id, answers: [second.id: .ownTransfer])
+        #expect(session.index == 4)
+        await session.answerChannel("payment-\(second.id)", answers: [second.id: .ownTransfer])
+        #expect(session.current == nil && session.ownTransfers == 1)
+        #expect(review.progress(in: session.month).byCurrency.first?.count == 5)
+        #expect(try await stored(first).categoryID == gifts)
+        #expect(try await stored(second).kind == .transfer)
+        #expect(try await stored(locked).categoryLocked)
+        #expect(try await rules.rules().map(\.categoryID) == [groceries])
+        let again = try #require(await review.startSession())
+        #expect(again.questions.map(\.id) == ["payment-\(skipped.id)"])
+        again.skip()
+        #expect(try await stored(skipped).categoryID == nil)
+    }
+
     @Test("QA-93 и #95: импорт, магазин, смешанный канал, остаток, новый импорт без обучения канала")
     func shortReviewImport() async throws {
         let account = try await cardAccount()
@@ -39,7 +94,7 @@ extension TransactionsViewModelTests {
             imported("Аванс", account: account, minor: 50_000),
             own, payment, skipped
         ], account: account)
-        let session = try #require(await review.startSession())
+        let session = try #require(await review.startSession(allHistory: true))
         #expect(session.questions.map(\.id) == ["merchant-luna", "channel-mobile"])
         let first = try #require(session.current)
         await session.answerMerchant(first.id, categoryID: groceries)
@@ -61,7 +116,7 @@ extension TransactionsViewModelTests {
         #expect(review.channels.first?.transactions.map(\.id) == [skipped.id])
 
         let restarted = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
-        let next = try #require(await restarted.startSession())
+        let next = try #require(await restarted.startSession(allHistory: true))
         #expect(next.questions.map(\.id) == ["channel-mobile"])
         #expect(next.start == review.progress)
         next.skip()
@@ -70,7 +125,7 @@ extension TransactionsViewModelTests {
         let laterShop = imported("LUNA 3", account: account, minor: -150)
         let laterChannel = imported("MOBILE BANK", account: account, minor: -250)
         try await importForReview([laterShop, laterChannel], account: account)
-        let again = try #require(await restarted.startSession())
+        let again = try #require(await restarted.startSession(allHistory: true))
         #expect(again.questions.map(\.id) == ["channel-mobile"])
         let rows = try await transactions.transactions(TransactionQuery())
         #expect(rows.first { $0.id == laterShop.id }?.categoryID == groceries)
@@ -111,7 +166,7 @@ extension TransactionsViewModelTests {
         try await transactions.save([own, payment, shop])
         let defaults = try #require(UserDefaults(suiteName: "QuickReviewTests-\(UUID())"))
         let review = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
-        let first = try #require(await review.startSession())
+        let first = try #require(await review.startSession(allHistory: true))
         let merchant = try #require(first.current)
         await first.answerMerchant(merchant.id, categoryID: FinanceCategory.ID())
         #expect(first.index == 0 && !first.saving && review.errorMessage != nil)
@@ -121,7 +176,7 @@ extension TransactionsViewModelTests {
         #expect(first.index == 1)
 
         // Закрываем сессию до ответа на второй вопрос и открываем анкету заново.
-        let session = try #require(await review.startSession())
+        let session = try #require(await review.startSession(allHistory: true))
         #expect(session.questions.map(\.id) == ["channel-mobile"])
         let channel = try #require(session.current)
         await session.answerChannel(channel.id, answers: [:])
@@ -208,7 +263,7 @@ extension TransactionsViewModelTests {
         let defaults = try #require(UserDefaults(suiteName: "QuickReviewTests-\(UUID())"))
         let review = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
         try await transactions.save(["MOBILE BANK", "INTERNET BANK"].map { imported($0, account: account) })
-        let first = try #require(await review.startSession())
+        let first = try #require(await review.startSession(allHistory: true))
         first.skip()
         first.skip()
         #expect(first.current == nil && first.start == review.progress)
@@ -217,11 +272,11 @@ extension TransactionsViewModelTests {
         let shops = ["Alpha", "Bravo", "Charlie", "Delta", "Echo"]
         try await transactions.save(shops.map { imported($0, account: account) })
         let restarted = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
-        let second = try #require(await restarted.startSession())
+        let second = try #require(await restarted.startSession(allHistory: true))
         #expect(second.questions.count == 5)
         #expect(second.questions.allSatisfy { if case .merchant = $0 { true } else { false } })
         for _ in second.questions { second.skip() }
-        let third = try #require(await restarted.startSession())
+        let third = try #require(await restarted.startSession(allHistory: true))
         #expect(third.questions.count == 2)
         #expect(third.questions.allSatisfy { if case .channel = $0 { true } else { false } })
         #expect(restarted.progress.byCurrency.first?.remainingAmount.money == Money(minorUnits: 7_000, currency: .byn))

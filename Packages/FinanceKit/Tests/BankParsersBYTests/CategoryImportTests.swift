@@ -70,7 +70,7 @@ struct CategoryImportTests {
 
 /// Отдельная база на каждый порядок, режим MCC и набор семейств.
 @MainActor
-private struct ImportRun {
+struct ImportRun {
     let model: ImportModel
     let transactions: GRDBTransactionRepository
     let rules: GRDBCategoryRuleRepository
@@ -148,9 +148,11 @@ private struct ImportRun {
         return samples.sorted { $0.key < $1.key }
     }
 
-    func load(_ statement: CategoryStatement, in folder: URL) async throws -> UUID {
+    func load(
+        _ statement: CategoryStatement, in folder: URL, pdf: Data? = nil, newAccount: Bool? = nil
+    ) async throws -> UUID {
         let url = folder.appendingPathComponent(statement.fileName)
-        try statement.pdf().data().write(to: url)
+        try (pdf ?? statement.pdf().data()).write(to: url)
         await model.open(url)
         let file = statement.fileName
         try #require(model.phase == .preview, "\(file)")
@@ -158,7 +160,7 @@ private struct ImportRun {
         let count = statement.expected.count
         #expect(plan.bank == statement.format.bank, "\(file)")
         #expect(plan.account.currency == statement.currency, "\(file)")
-        #expect(plan.isNewAccount == !statement.afterReview, "\(file)")
+        #expect(plan.isNewAccount == (newAccount ?? !statement.afterReview), "\(file)")
         #expect(plan.statement.warnings.isEmpty, "\(file)")
         #expect(plan.statement.rows.count == count, "\(file)")
         #expect(plan.duplicates == 0, "\(file)")
@@ -212,8 +214,8 @@ private struct ImportRun {
         return plan.batchID
     }
 
-    private func check(_ saved: [FinanceTransaction], against statement: CategoryStatement,
-                       catalog: [FinanceCategory]) throws -> [CategorySample] {
+    func check(_ saved: [FinanceTransaction], against statement: CategoryStatement,
+               catalog: [FinanceCategory]) throws -> [CategorySample] {
         let file = statement.fileName
         var remaining = saved
         var samples: [CategorySample] = []
@@ -242,7 +244,7 @@ private struct ImportRun {
     }
 
     /// До обратной раскладки видно, какие решения действительно записала анкета.
-    private func checkSaved(_ decisions: [FinanceTransaction]) async throws {
+    func checkSaved(_ decisions: [FinanceTransaction]) async throws {
         let final = try await transactions.transactions(TransactionQuery())
         for choice in decisions {
             let item = try #require(final.first { $0.id == choice.id })

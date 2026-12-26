@@ -47,11 +47,17 @@ struct QuickReviewView: View {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
+                if let session, !session.months.isEmpty {
+                    ToolbarItem(placement: .principal) {
+                        periodMenu(session)
+                    }
+                }
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Закрыть") { dismiss() }.disabled(session?.saving == true)
                 }
             }
         }
+        .environment(\.timeZone, ExchangeRateKey.minsk)
         .interactiveDismissDisabled(session?.saving == true)
         .task(id: introSeen) { if introSeen { await load() } }
         .errorAlert(Binding(get: { review.errorMessage }, set: { review.errorMessage = $0 }))
@@ -64,11 +70,35 @@ struct QuickReviewView: View {
         loadFailed = session == nil
     }
 
+    private func periodMenu(_ active: QuickReviewSession) -> some View {
+        Menu {
+            Button("Вся история") { select(nil, in: active) }
+            ForEach(active.months, id: \.start) { month in
+                Button { select(month, in: active) } label: { monthTitle(month) }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if let month = active.month { monthTitle(month) } else { Text("Вся история") }
+                Image(systemName: "chevron.down")
+            }
+        }
+        .disabled(active.saving)
+    }
+
+    private func monthTitle(_ month: DateInterval) -> Text {
+        Text(month.start, format: .dateTime.month(.wide).year())
+    }
+
+    private func select(_ month: DateInterval?, in active: QuickReviewSession) {
+        guard month != active.month, !active.saving else { return }
+        session = review.session(in: month, months: active.months)
+    }
+
     private var intro: some View {
         ContentUnavailableView {
             Label("Разложим траты по категориям", systemImage: "square.grid.2x2")
         } description: {
-            Text("До пяти вопросов. Категории магазинов запомнятся для следующих выписок. Для платежей через банк отметь нужные операции. Всё остаётся на телефоне.")
+            Text("До пяти вопросов за месяц. Категории магазинов запомнятся для следующих выписок. Платежи через банк разберём по одному. Для группового выбора открой «Вся история».")
         } actions: {
             Button("Начать") { introSeen = true }
                 .buttonStyle(.borderedProminent)
@@ -110,9 +140,15 @@ struct QuickReviewView: View {
                     }
                     Button("Другая") { pickingCategory = true }
                         .disabled(categories.isEmpty)
-                    Text(FinanceCategory.Kind.expense.ruleScope(group.transactions.count))
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    Group {
+                        if session.month == nil {
+                            Text(FinanceCategory.Kind.expense.ruleScope(group.transactions.count))
+                        } else {
+                            Text("Выбор касается расходов и возвратов этого магазина за выбранный месяц на всех счетах.")
+                        }
+                    }
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
                     Text("Ответ запомнится для следующих выписок.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -130,7 +166,7 @@ struct QuickReviewView: View {
             }) {
                 CategoryListSheet(categories: categories) { picked = $0 }
             }
-        case .channel(let channel):
+        case .channel(let channel), .payment(let channel, _):
             QuickReviewChannelCard(model: model, session: session, channel: channel, questionID: question.id)
         }
     }

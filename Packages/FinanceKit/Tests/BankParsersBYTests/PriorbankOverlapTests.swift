@@ -31,12 +31,6 @@ struct PriorbankOverlapTests {
         return url
     }
 
-    private func wait(for condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(5)
-        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
-        try #require(condition())
-    }
-
     /// В прежнем импорте платежи прочитаны из того же PDF, а оба остатка пропущены.
     /// Маска счёта приложения отличается от маски в шапке. Подсказка не заменяет
     /// проверку исходной партии и отдельное согласие на изменение начальной суммы.
@@ -67,7 +61,7 @@ struct PriorbankOverlapTests {
         defer { oldHistory.cancel() }
         await old.open(url)
         await old.setTarget(.existing(target.id))
-        try await wait { old.canConfirm }
+        try await waitForPreview("возможность первого импорта") { old.canConfirm }
         let original = try #require(old.plan?.batchID)
         old.setRememberAccount(true, for: target.id, batchID: original)
         try #require(old.rememberAccount)
@@ -78,7 +72,7 @@ struct PriorbankOverlapTests {
         let current = model(PriorbankParser())
         let history = Task { await current.observeBatches() }
         defer { history.cancel() }
-        try await wait { current.batches.count == 1 }
+        try await waitForPreview("партию исходного импорта") { current.batches.count == 1 }
 
         // Те же платежи и подсказка, но другой хеш. Одного совпадения строк для
         // замены остатка счёта с другой маской недостаточно.
@@ -147,10 +141,10 @@ struct PriorbankOverlapTests {
         let b = Task { await model.observeBatches() }
         defer { a.cancel(); b.cancel() }
         await model.open(contractFirst ? card : account)
-        try await wait { !model.overlapBlocksImport }
+        try await waitForPreview("проверку пересечения периодов") { !model.overlapBlocksImport }
         await model.confirm()
         try #require(model.phase == .done(imported: 6))
-        try await wait { model.accounts.count == 1 && model.batches.count == 1 }
+        try await waitForPreview("счёт и партию после импорта") { model.accounts.count == 1 && model.batches.count == 1 }
         let original = try #require(model.accounts.first)
         let before = try await transactions.transactions(TransactionQuery())
         let balance = [original.id: Money(minorUnits: 41_834, currency: .byn)]
@@ -163,7 +157,7 @@ struct PriorbankOverlapTests {
         #expect(model.overlapBlocksImport)
         let comparing = Task { await model.observePostingMatches() }
         defer { comparing.cancel() }
-        try await wait { model.postingCounts.values.first == 6 }
+        try await waitForPreview("шесть возможных совпадений по дате проведения") { model.postingCounts.values.first == 6 }
         let previous = try #require(model.postingMatches)
         #expect(previous.groups.isEmpty)
         await model.confirm()
@@ -172,7 +166,7 @@ struct PriorbankOverlapTests {
         await model.setTarget(.existing(original.id))
         let watching = Task { await model.observePostingMatches() }
         defer { watching.cancel() }
-        try await wait { model.postingMatches != nil }
+        try await waitForPreview("сверку платежей выбранного счёта") { model.postingMatches != nil }
         let review = try #require(model.postingMatches)
         try #require(review.groups.count == 6 && review.groups.allSatisfy(\.isSinglePair))
         for group in review.groups {
@@ -196,7 +190,7 @@ struct PriorbankOverlapTests {
         model.overlapAccepted = true
         await model.confirm()
         try #require(model.phase == .done(imported: 0))
-        try await wait { model.batches.count == 2 }
+        try await waitForPreview("обе партии после сверки") { model.batches.count == 2 }
         #expect(model.batches.first?.transactionCount == 0 && model.batches.first?.duplicateCount == 6)
         #expect(model.accounts == [original])
         #expect(Set(try await transactions.transactions(TransactionQuery())) == Set(before))
@@ -224,7 +218,7 @@ struct PriorbankOverlapTests {
         try #require(model.plan?.duplicates == 5 && model.plan?.newTransactions.count == 1)
         let updated = Task { await model.observePostingMatches() }
         defer { updated.cancel() }
-        try await wait { model.postingMatches != nil }
+        try await waitForPreview("сверку платежей выбранного счёта") { model.postingMatches != nil }
         let revision = try #require(model.postingMatches)
         try #require(revision.possibleCount == 1)
         let group = try #require(revision.groups.first)
