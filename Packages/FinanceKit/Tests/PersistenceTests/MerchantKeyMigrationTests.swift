@@ -1,3 +1,4 @@
+import Categorization
 import Domain
 import Foundation
 import GRDB
@@ -53,37 +54,100 @@ struct MerchantKeyMigrationTests {
         #expect(migrated[rules[4].id] == [.merchantContains("EVROOPT")])
     }
 
-    @Test("Правила, совпавшие после перевода ключа, сливаются: остаётся последнее изменённое")
+    @Test("С v11 конфликт SPAR требует выбора, оба исходных правила сохраняются", arguments: [false, true])
+    func keepsConflictingRules(reverseDates: Bool) throws {
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        let groceries = FinanceCategory.systemID(for: "groceries")
+        let minsk = CategoryRule(conditions: [.merchantKey("spar")], categoryID: cafes, origin: .user)
+        var tbilisi = CategoryRule(conditions: [.merchantKey("geo tbilisi spar")], categoryID: groceries, origin: .user)
+        let (queue, purchase) = try migrateSPAR(reverseDates ? [tbilisi, minsk] : [minsk, tbilisi])
+        tbilisi.conditions = minsk.conditions
+
+        let live = try liveRules(in: queue)
+        #expect(Set(live) == [minsk, tbilisi])
+        for rules in [live, Array(live.reversed())] {
+            #expect(RuleCategorizer(rules: rules).suggest(for: purchase) == nil)
+        }
+
+        let answer = try #require(AlwaysRule.make(for: purchase, categoryID: cafes, existing: live))
+        try queue.write { db in
+            try CategoryRuleRecord(answer, createdAt: .now, updatedAt: .now).insert(db)
+        }
+        let saved = try liveRules(in: queue)
+        #expect(Set(saved) == [minsk, tbilisi, answer])
+        for rules in [saved, Array(saved.reversed())] {
+            let suggestion = RuleCategorizer(rules: rules).suggest(for: purchase)
+            #expect(suggestion?.ruleID == answer.id)
+            #expect(suggestion?.categoryID == cafes)
+        }
+    }
+
+    @Test("Только полные дубли сливаются, остаётся последнее изменённое правило с исходным UUID")
     func mergesDuplicates() throws {
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        let old = CategoryRule(conditions: [.merchantKey("geo tbilisi spar")], categoryID: cafes, origin: .user)
+        let recent = CategoryRule(conditions: [.merchantKey("spar")], categoryID: cafes, origin: .user)
+        let priority = CategoryRule(conditions: recent.conditions, categoryID: cafes, priority: 1, origin: .user)
+        let builtIn = CategoryRule(conditions: recent.conditions, categoryID: cafes, origin: .builtIn)
+        let (queue, _) = try migrateSPAR([old, recent, priority, builtIn])
+        let live = try liveRules(in: queue)
+        #expect(Set(live) == [recent, priority, builtIn])
+        let hidden = try queue.read { db in try CategoryRuleRecord.fetchOne(db, key: old.id.rawValue) }
+        #expect(hidden?.deletedAt != nil)
+    }
+
+    @Test("После v13 ранее скрытый вариант SPAR не восстанавливается")
+    func keepsPreviouslyHiddenRule() throws {
+        let queue = try DatabaseQueue()
+        let migrator = AppDatabase.migrator
+        try migrator.migrate(queue, upTo: "v13-merchant-key-last-country")
+        let date = Date(timeIntervalSince1970: 1_000)
+        let hidden = CategoryRule(conditions: [.merchantKey("spar")], categoryID: FinanceCategory.systemID(for: "cafes"), origin: .user)
+        let kept = CategoryRule(conditions: hidden.conditions, categoryID: FinanceCategory.systemID(for: "groceries"), origin: .user)
+        try queue.write { db in
+            var record = try CategoryRuleRecord(hidden, createdAt: date, updatedAt: date)
+            record.deletedAt = date
+            try record.insert(db)
+            try CategoryRuleRecord(kept, createdAt: date, updatedAt: date).insert(db)
+        }
+
+        try migrator.migrate(queue)
+        let stored = try queue.read { db in try CategoryRuleRecord.fetchOne(db, key: hidden.id.rawValue) }
+        #expect(stored?.deletedAt == date)
+        #expect(stored?.domain == hidden)
+        #expect(try liveRules(in: queue) == [kept])
+    }
+
+    private func migrateSPAR(_ rules: [CategoryRule]) throws -> (DatabaseQueue, FinanceTransaction) {
         let queue = try DatabaseQueue()
         let migrator = AppDatabase.migrator
         try migrator.migrate(queue, upTo: "v11-transfer-declined")
 
         let account = Account(name: "Карта", kind: .card, currency: .byn)
-        let cafes = FinanceCategory.systemID(for: "cafes")
-        let groceries = FinanceCategory.systemID(for: "groceries")
-        let minsk = CategoryRule(conditions: [.merchantKey("spar")], categoryID: cafes, origin: .user)
-        let tbilisi = CategoryRule(conditions: [.merchantKey("geo tbilisi spar")], categoryID: groceries, origin: .user)
+        let date = Date(timeIntervalSince1970: 1_000)
+        let purchase = FinanceTransaction(
+            accountID: account.id, bookedAt: date,
+            amount: Money(minorUnits: -100, currency: .byn), merchantRaw: "Retail GEO TBILISI SPAR",
+            source: .imported, createdAt: date, updatedAt: date
+        )
         try queue.write { db in
             try AccountRecord(account).insert(db)
-            let transaction = FinanceTransaction(
-                accountID: account.id, bookedAt: .now,
-                amount: Money(minorUnits: -100, currency: .byn), merchantRaw: "Retail GEO TBILISI SPAR", source: .imported
-            )
-            try insertLegacyTransaction(transaction, in: db)
-            try CategoryRuleRecord(minsk, createdAt: .now, updatedAt: Date(timeIntervalSince1970: 1_000)).insert(db)
-            try CategoryRuleRecord(tbilisi, createdAt: .now, updatedAt: Date(timeIntervalSince1970: 2_000)).insert(db)
+            try insertLegacyTransaction(purchase, in: db)
+            for (index, rule) in rules.enumerated() {
+                try CategoryRuleRecord(rule, createdAt: date, updatedAt: date.addingTimeInterval(Double(index))).insert(db)
+            }
         }
 
         try migrator.migrate(queue)
+        let stored = try queue.read { db in try TransactionRecord.fetchOne(db, key: purchase.id.rawValue)?.domain }
+        #expect(stored == purchase)
+        return (queue, purchase)
+    }
 
-        let live = try queue.read { db in
+    private func liveRules(in queue: DatabaseQueue) throws -> [CategoryRule] {
+        try queue.read { db in
             try CategoryRuleRecord.filter(Column("deletedAt") == nil).fetchAll(db).compactMap(\.domain)
         }
-        #expect(live.count == 1)
-        #expect(live.first?.id == tbilisi.id)
-        #expect(live.first?.conditions == [.merchantKey("spar")])
-        #expect(live.first?.categoryID == groceries)
     }
 
     @Test("v13 переводит ключи v12: код страны внутри названия больше не режет его")

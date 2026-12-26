@@ -8,12 +8,19 @@ import GRDB
 /// Обе версии передаются замороженными копиями, кроме последней (живая функция): тогда старая
 /// база проходит v1 → v2 → v3 по шагам.
 enum MerchantKeyMigration {
+    private struct DuplicateKey: Hashable {
+        let conditions: [CategoryRule.Condition]
+        let priority: Int
+        let categoryID: UUID
+        let origin: String
+    }
+
     /// Ключ, который текущая функция уже даёт хотя бы одной живой операции, верный и не меняется.
     /// Иначе новый ключ берётся по операциям, у которых был старый: у `evropochta minskiy rayon`
     /// это `evropochta`, самый частый, если вариантов несколько. Без таких операций из ключа
     /// убираются только служебные слова (`MerchantNormalizer.withoutServiceWords`), а пустой
     /// результат оставляет правило как было.
-    /// После перевода правила с одинаковыми условиями сливаются: остаётся последнее изменённое.
+    /// Среди полных дублей после перевода остаётся последнее изменённое правило.
     static func migrate(
         _ db: Database,
         from legacyKey: (String) -> String,
@@ -53,8 +60,9 @@ enum MerchantKeyMigration {
         }
 
         let now = Date()
-        // Условия правила после перевода и время прежнего изменения: по нему выбирается, кто остаётся.
-        var migrated: [(record: CategoryRuleRecord, conditions: [CategoryRule.Condition], changedAt: Date)] = []
+        // Дата определяет выбор только среди полных дублей. При разных категориях
+        // RuleCategorizer нужны оба правила, чтобы отложить выбор до ответа пользователя.
+        var groups: [DuplicateKey: [(record: CategoryRuleRecord, changedAt: Date)]] = [:]
         for var record in records {
             guard let rule = record.domain else { continue }
             let changedAt = record.updatedAt
@@ -66,12 +74,12 @@ enum MerchantKeyMigration {
                 record.updatedAt = now
                 try record.update(db)
             }
-            migrated.append((record, conditions, changedAt))
+            let key = DuplicateKey(
+                conditions: conditions, priority: record.priority, categoryID: record.categoryID, origin: record.origin
+            )
+            groups[key, default: []].append((record, changedAt))
         }
 
-        // `spar` и `geo tbilisi spar` стали одним ключом: два правила с равными условиями
-        // разложили бы операции в случайном порядке. Остаётся последнее, что выбрал пользователь.
-        let groups = Dictionary(grouping: migrated, by: { $0.conditions })
         for group in groups.values where group.count > 1 {
             let keep = group.max { ($0.changedAt, $0.record.id.uuidString) < ($1.changedAt, $1.record.id.uuidString) }
             for var item in group where item.record.id != keep?.record.id {
