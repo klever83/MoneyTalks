@@ -1,6 +1,6 @@
 import Domain
 
-/// Правило «всегда так»: после ручной смены категории операции её мерчант всегда получает эту категорию.
+/// «Всегда так» запоминает ответ для одной стороны мерчанта и указанного банком MCC.
 public enum AlwaysRule {
     /// Обновляем только правило той же стороны. Общее правило старой версии
     /// и уточнения по счёту или MCC остаются самостоятельными.
@@ -10,13 +10,16 @@ public enum AlwaysRule {
         existing: [CategoryRule]
     ) -> CategoryRule? {
         guard let key = merchantKey(for: transaction) else { return nil }
-        return make(key: key, side: transaction.merchantSide, categoryID: categoryID, existing: existing)
+        return make(key: key, side: transaction.merchantSide, mcc: transaction.mcc,
+                    categoryID: categoryID, existing: existing)
     }
 
     package static func make(
-        key: String, side: FinanceCategory.Kind, categoryID: FinanceCategory.ID, existing: [CategoryRule]
+        key: String, side: FinanceCategory.Kind, mcc: Int?,
+        categoryID: FinanceCategory.ID, existing: [CategoryRule]
     ) -> CategoryRule? {
-        let conditions: [CategoryRule.Condition] = [.merchantKey(key), .merchantSide(side)]
+        var conditions: [CategoryRule.Condition] = [.merchantKey(key), .merchantSide(side)]
+        if side == .expense, let mcc { conditions.append(.mccRange(mcc...mcc)) }
         let scope = Set(conditions)
         let matching = existing.filter { $0.origin == .user && Set($0.conditions) == scope }
         var priority = matching.map(\.priority).max() ?? 0

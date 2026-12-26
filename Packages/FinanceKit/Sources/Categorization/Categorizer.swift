@@ -54,6 +54,29 @@ public struct RuleCategorizer: Categorizer {
     }
 
     func suggest(for transaction: FinanceTransaction, side: FinanceCategory.Kind?) -> CategorySuggestion? {
+        guard let rule = matchingRule(for: transaction, side: side) else { return nil }
+        // Общее правило по названию могло относиться к другому продавцу.
+        // Оба варианта оставляем для анкеты, если код противоречит выбору.
+        if side == .expense, transaction.mcc != nil, rule.isGeneralMerchantRule,
+           let bank = BuiltInRules.byMCC.matchingRule(for: transaction, side: side),
+           bank.categoryID != rule.categoryID {
+            return nil
+        }
+        return CategorySuggestion(
+            categoryID: rule.categoryID,
+            ruleID: rule.id,
+            confidence: rule.origin == .user ? 1 : 0.8,
+            reason: rule.reason,
+            rulesVersion: rule.origin == .builtIn ? BuiltInRules.version : nil
+        )
+    }
+
+    /// Анкета показывает и тот вариант, который нельзя применить без уточнения.
+    /// При подборе сохраняем код операции, в том числе для распознавания наличных.
+    func matchingRule(
+        for transaction: FinanceTransaction, side: FinanceCategory.Kind?,
+        visibleHints: Set<FinanceCategory.ID>? = nil
+    ) -> CategoryRule? {
         guard let side, transaction.kind != .transfer, !BankOperation.isCashOperation(transaction) else { return nil }
         let fee = BankOperation.isSeparateFee(transaction)
         var cachedKey: String?
@@ -75,6 +98,8 @@ public struct RuleCategorizer: Categorizer {
         var best: Int?
         for (index, candidate) in rules.enumerated() {
             if let best, ranks[index] != ranks[best] { break }
+            // Только в подсказках скрытое уточнение уступает видимому варианту.
+            if let visibleHints, !visibleHints.contains(candidate.categoryID) { continue }
             if fee && (candidate.origin != .builtIn || candidate.categoryID != Self.fees) { continue }
             guard candidate.matches(transaction, merchantKey: merchantKey, scopedKey: scopedKey, side: side) else { continue }
             if let best {
@@ -93,19 +118,28 @@ public struct RuleCategorizer: Categorizer {
             }
             if conflict { return nil }
         }
-        return CategorySuggestion(
-            categoryID: rule.categoryID,
-            ruleID: rule.id,
-            confidence: rule.origin == .user ? 1 : 0.8,
-            reason: rule.reason,
-            rulesVersion: rule.origin == .builtIn ? BuiltInRules.version : nil
-        )
+        return rule
     }
 }
 
 private typealias RuleRank = (user: Int, constraints: Int, first: Int, second: Int, third: Int, mcc: Int)
 
 private extension CategoryRule {
+    /// Старые правила по ключу могли ограничиваться знаком вместо стороны.
+    /// Уточнения по счёту, MCC и самостоятельные правила по тексту сохраняют силу.
+    var isGeneralMerchantRule: Bool {
+        guard origin == .user else { return false }
+        var hasKey = false
+        for condition in conditions {
+            switch condition {
+            case .merchantKey: hasKey = true
+            case .merchantSide, .amountSign: continue
+            default: return false
+            }
+        }
+        return hasKey
+    }
+
     var reason: CategorySuggestion.Reason {
         if origin == .user { return .user }
         if priority == BuiltInRules.mccPriority { return .mcc }

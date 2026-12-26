@@ -149,9 +149,15 @@ struct QuickReviewView: View {
                     }
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                    Text("Ответ запомнится для следующих выписок.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    if let mcc = group.mcc {
+                        Text("Ответ запомнится для этого магазина с кодом MCC \(String(mcc)).")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Ответ запомнится для следующих выписок.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                     Button("Не знаю") { session.skip() }
                         .foregroundStyle(.secondary)
                     Text("Вернёмся к этому магазину через 30 дней.")

@@ -47,7 +47,7 @@ extension BuiltInRulesTests {
 
     @Test("Уточнение по MCC сильнее общего правила, конфликт не передаётся словарю")
     func scopedConflict() throws {
-        let shop = transaction("EVROOPT", mcc: 5411)
+        let shop = transaction("EVROOPT")
         let cafe = transaction("EVROOPT", mcc: 5812)
         let gifts = FinanceCategory.systemID(for: "gifts")
         let cafes = FinanceCategory.systemID(for: "cafes")
@@ -66,6 +66,51 @@ extension BuiltInRulesTests {
             #expect(engine.apply(to: [cafe]) == [cafe])
             #expect(AlwaysRule.affected(by: general, in: [cafe], existing: rules).isEmpty)
         }
+    }
+
+    @Test("Явное уточнение по коду и названию подтверждает ответ для спортзала")
+    func compatibleGym() throws {
+        let sport = FinanceCategory.systemID(for: "sport")
+        let gym = try #require(AlwaysRule.make(for: transaction("GYM TOPAZ"), categoryID: sport, existing: []))
+        let result = RuleCategorizer(rules: [gym] + BuiltInRules.all).suggest(for: transaction("GYM TOPAZ", mcc: 7997))
+        #expect(result?.ruleID == gym.id)
+        #expect(result?.categoryID == sport)
+    }
+
+    @Test("Спорный MCC требует ответа, уточнение действует только для этого кода")
+    func differentCodes() throws {
+        let shop = transaction("BRAVO")
+        let same = transaction("BRAVO", mcc: 5411)
+        let cafe = transaction("BRAVO", mcc: 5812)
+        let unknown = transaction("BRAVO", mcc: 9999)
+        let groceries = FinanceCategory.systemID(for: "groceries")
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        let general = try #require(AlwaysRule.make(for: shop, categoryID: groceries, existing: []))
+        let exact = try #require(AlwaysRule.make(for: cafe, categoryID: gifts, existing: [general]))
+        #expect(exact.id != general.id)
+        #expect(AlwaysRule.affected(by: general, in: [shop, same, cafe, unknown]) == [shop, same, unknown])
+        #expect(RuleCategorizer(rules: [exact]).suggest(for: shop) == nil)
+        for rules in [[general, exact], [exact, general]] {
+            let engine = RuleCategorizer(rules: rules + BuiltInRules.all)
+            #expect(engine.suggest(for: cafe)?.categoryID == gifts)
+            #expect(engine.suggest(for: transaction("Возврат BRAVO", minor: 500, mcc: 5812))?.categoryID == gifts)
+            #expect(engine.suggest(for: transaction("BRAVO", mcc: 5814)) == nil)
+            #expect(engine.suggest(for: same)?.categoryID == groceries)
+            #expect(engine.suggest(for: shop)?.categoryID == groceries)
+            #expect(AlwaysRule.make(for: cafe, categoryID: groceries, existing: rules)?.id == exact.id)
+        }
+    }
+
+    @Test("Пропуск одного кода не скрывает одноимённый магазин")
+    func snoozeOneCode() throws {
+        let cafe = transaction("BRAVO", mcc: 5812)
+        let shop = transaction("BRAVO", mcc: 5411)
+        let groups = UncategorizedReview.groups([shop, cafe])
+        let questions = QuickReview.monthlyQuestions(merchants: groups, channels: [])
+        #expect(Set(questions.map(\.id)).count == 2)
+        let key = try #require(groups.first { $0.mcc == 5812 }?.reviewKey)
+        let rest = QuickReview.queue(groups, snoozedUntil: [key: .distantFuture])
+        #expect(rest.flatMap(\.transactions) == [shop])
     }
 
     @Test("Названия банковских услуг и переводов не становятся мерчантами", arguments: [

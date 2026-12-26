@@ -5,7 +5,7 @@ public enum UncategorizedReview {
     public struct Group: Identifiable, Sendable {
         public enum ID: Hashable, Sendable {
             /// Операции одного мерчанта (ключ `MerchantNormalizer.key`), покупки вместе с возвратами.
-            case merchant(String)
+            case merchant(String, mcc: Int? = nil)
             /// Поступления от той же организации разбираются отдельно.
             case income(String)
             /// Операция без мерчанта в описании: переводы, ЕРИП, платежи из приложения банка.
@@ -28,9 +28,20 @@ public enum UncategorizedReview {
 
         package var merchantKey: String? {
             switch id {
-            case .merchant(let key), .income(let key): key
+            case .merchant(let key, _), .income(let key): key
             case .single: nil
             }
+        }
+
+        package var mcc: Int? {
+            guard case .merchant(_, let code) = id else { return nil }
+            return code
+        }
+
+        /// Карточки одного названия с разными кодами имеют независимые ответы и пропуски.
+        package var reviewKey: String? {
+            guard let key = merchantKey, let mcc else { return merchantKey }
+            return "\(key)|mcc:\(mcc)"
         }
 
         public var canCreateRule: Bool { merchantKey != nil }
@@ -59,7 +70,10 @@ public enum UncategorizedReview {
         var order: [Group.ID] = []
         var buckets: [Group.ID: [FinanceTransaction]] = [:]
         for transaction in pending {
-            let id = sides.groupID(for: transaction) ?? .single(transaction.id)
+            var id = sides.groupID(for: transaction) ?? .single(transaction.id)
+            if case .merchant(let key, _) = id {
+                id = .merchant(key, mcc: transaction.mcc)
+            }
             if buckets[id] == nil { order.append(id) }
             buckets[id, default: []].append(transaction)
         }
@@ -99,7 +113,8 @@ public enum UncategorizedReview {
         rules: [CategoryRule]
     ) -> Assignment {
         let rule = always ? group.merchantKey.flatMap {
-            AlwaysRule.make(key: $0, side: group.isExpense ? .expense : .income, categoryID: categoryID, existing: rules)
+            AlwaysRule.make(key: $0, side: group.isExpense ? .expense : .income, mcc: group.mcc,
+                            categoryID: categoryID, existing: rules)
         } : nil
         let updated = group.transactions.map { transaction in
             if let rule, !transaction.amount.isZero {

@@ -193,11 +193,13 @@ final class TransactionsViewModel {
             let category = categories.first { $0.id == categoryID }
             guard let side = MerchantSides(all).side(of: edited),
                   category == nil || category?.kind == side,
-                  let rule = AlwaysRule.make(key: key, side: side, categoryID: categoryID, existing: rules) else { return nil }
+                  let rule = AlwaysRule.make(key: key, side: side, mcc: edited.mcc,
+                                             categoryID: categoryID, existing: rules) else { return nil }
             let past = AlwaysRule.affected(by: rule, in: all, existing: rules)
             return AlwaysOffer(
                 rule: rule,
-                merchant: key.capitalized(with: Locale(identifier: "ru_BY")),
+                merchant: key.capitalized(with: Locale(identifier: "ru_BY"))
+                    + (side == .expense ? edited.mcc.map { " · MCC \($0)" } ?? "" : ""),
                 side: side,
                 category: category,
                 past: past

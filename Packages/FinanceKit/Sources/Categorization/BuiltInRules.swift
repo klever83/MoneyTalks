@@ -193,6 +193,14 @@ public enum BuiltInRules {
         ("electronics", [5045...5045, 5732...5732]),
     ]
 
+    /// Учитываем и уточнения по коду и названию вместе, например GYM с MCC 7997.
+    static let byMCC = RuleCategorizer(rules: all.filter { rule in
+        rule.conditions.contains { condition in
+            if case .mccRange = condition { return true }
+            return false
+        }
+    })
+
     static let mccRules: [CategoryRule] = mcc.flatMap { entry in
         entry.ranges.map { range in
             rule(entry.key, [.mccRange(range)], priority: mccPriority, name: "mcc:\(range.lowerBound)-\(range.upperBound)")

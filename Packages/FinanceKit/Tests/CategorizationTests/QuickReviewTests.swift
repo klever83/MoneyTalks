@@ -32,6 +32,26 @@ struct QuickReviewTests {
         FinanceCategory(id: FinanceCategory.systemID(for: key), name: key, systemImage: "tag", colorHex: "#888888", kind: kind)
     }
 
+    @Test("Подсказка учитывает, что с кодом покупки ATM BRAVO не является банкоматом")
+    func restoredHints() throws {
+        let gifts = category("gifts")
+        let rule = try #require(AlwaysRule.make(for: transaction("BRAVO"), categoryID: gifts.id, existing: []))
+        let payment = transaction("ATM BRAVO", mcc: 5812)
+        let group = try #require(UncategorizedReview.groups([payment]).first)
+        let hints = QuickReview.suggestions(
+            for: group, index: .init([]), categories: [category("cafes"), category("groceries"), category("taxi"), gifts],
+            rules: RuleCategorizer(rules: [rule])
+        )
+        #expect(Array(hints.prefix(2)) == [gifts.id, cafes])
+        // Скрытое уточнение не должно вытеснить доступную общую категорию.
+        let hidden = try #require(AlwaysRule.make(for: payment, categoryID: taxi, existing: [rule]))
+        let visible = QuickReview.suggestions(
+            for: group, index: .init([]), categories: [category("cafes"), category("groceries"), gifts],
+            rules: RuleCategorizer(rules: [rule, hidden])
+        )
+        #expect(Array(visible.prefix(2)) == [gifts.id, cafes])
+    }
+
     @Test("Очередь: только расходы, частые первыми, без отложенных и не длиннее лимита")
     func queue() {
         let items = [

@@ -7,6 +7,64 @@ import Persistence
 import Testing
 
 extension CategoryImportTests {
+    @Test("BRAVO без кода и одноимённое кафе в другой выписке требуют разных ответов")
+    @MainActor
+    func differentMerchantCode() async throws {
+        let run = try ImportRun()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("MCC-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let observing = Task { await run.model.observeAccounts() }
+        let histories = Task { await run.model.observeBatches() }
+        defer {
+            observing.cancel()
+            histories.cancel()
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let defaults = try #require(UserDefaults(suiteName: "ReviewMCC-\(UUID())"))
+        let review = UncategorizedViewModel(transactions: run.transactions, rules: run.rules, defaults: defaults)
+        _ = try await run.answerFirstMonth(in: folder, review: review)
+        var file = CategoryStatement(format: .belarusbank, currency: .byn, set: .development,
+                                     includeMCC: true, afterReview: true)
+        file.reviewRows = [
+            .init("BRAVO", -1550, "cafes", 5812), .init("BRAVO", -300, "groceries", 5411),
+            .init("BRAVO", -200, "groceries")
+        ]
+        let batch = try await run.load(file, in: folder, newAccount: true)
+        let rows = try await run.transactions.transactions(TransactionQuery()).filter { $0.importBatchID == batch }
+        let groceries = FinanceCategory.systemID(for: "groceries")
+        let cafes = FinanceCategory.systemID(for: "cafes")
+        let disputed = try #require(rows.first { $0.mcc == 5812 })
+        #expect(disputed.categoryID == nil)
+        #expect(rows.count == 3)
+        #expect(rows.filter { $0.id != disputed.id }.allSatisfy { $0.categoryID == groceries })
+        let session = try #require(await review.startSession())
+        let question = try #require(session.current)
+        guard case .merchant(let group) = question else {
+            Issue.record("Ожидался вопрос о кафе")
+            return
+        }
+        #expect(group.transactions.map(\.id) == [disputed.id])
+        let catalog = try await run.categories.categories()
+        let hints = review.suggestions(for: group, categories: catalog)
+        let restored = QuickReview.suggestions(
+            for: group, index: .init([]), categories: catalog,
+            rules: RuleCategorizer(rules: try await run.rules.rules())
+        )
+        #expect(Set(restored.prefix(2)) == [groceries, cafes])
+        #expect(Set(hints.prefix(2)) == [groceries, cafes])
+        await session.answerMerchant(question.id, categoryID: cafes)
+        #expect(session.current == nil)
+        let saved = try await run.transactions.transactions(TransactionQuery())
+        #expect(saved.first { $0.id == disputed.id }?.categoryID == cafes)
+        // Повторяем только подбор правил на новых покупках, без дедупликации файлов.
+        let again = try await run.categorizer.categorize(rows.map { row in
+            var next = row
+            next.categoryID = nil
+            return next
+        })
+        #expect(again.allSatisfy { $0.categoryID == ($0.mcc == 5812 ? cafes : groceries) })
+    }
+
     /// В каждой паре вторая выписка побайтно одинакова. Отличие — есть ли в базе
     /// октябрьская выписка с ответами из настоящей месячной анкеты.
     @Test("Следующая выписка после 3 + 2 и на чистой базе", arguments: [true, false])

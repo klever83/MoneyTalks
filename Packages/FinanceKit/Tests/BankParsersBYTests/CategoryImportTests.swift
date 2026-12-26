@@ -19,7 +19,7 @@ struct CategoryImportTests {
         #expect(CategoryPDF.allCases.count == 8)
     }
 
-    @Test("Ответ по LUNA важнее MCC следующего банка и не затрагивает KAFE LUNA")
+    @Test("При конфликте ответа по LUNA с MCC покупка и возврат ждут уточнения, KAFE LUNA отдельно")
     @MainActor
     func explicitChoice() async throws {
         let run = try ImportRun()
@@ -49,7 +49,10 @@ struct CategoryImportTests {
         let saved = try await run.transactions.transactions(TransactionQuery()).filter { $0.importBatchID == id }
         let bare = saved.filter { [-1284, 312].contains($0.amount.minorUnits) }
         let cafe = saved.filter { abs($0.amount.minorUnits) == 701 }
-        #expect(bare.count == 2 && bare.allSatisfy { $0.mcc == 5812 && $0.categoryID == gifts })
+        #expect(bare.count == 2 && bare.allSatisfy { $0.mcc == 5812 && $0.categoryID == nil })
+        let disputed = try #require(UncategorizedReview.groups(bare).first)
+        #expect(disputed.id == .merchant("luna", mcc: 5812))
+        #expect(disputed.transactions.count == 2)
         #expect(cafe.count == 3 && cafe.allSatisfy { $0.categoryID == FinanceCategory.systemID(for: "cafes") })
     }
 
