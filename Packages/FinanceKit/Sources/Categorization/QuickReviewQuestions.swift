@@ -10,7 +10,7 @@ extension QuickReview {
 
         package var id: String {
             switch self {
-            case .merchant(let group): "merchant-\(group.merchantKey ?? group.title)"
+            case .merchant(let group): "merchant-\(group.reviewKey ?? group.title)"
             case .channel(let group): "channel-\(group.id)"
             case .payment(_, let id): "payment-\(id)"
             }
@@ -42,7 +42,7 @@ extension QuickReview {
     ) -> [UncategorizedReview.Group] {
         guard limit > 0 else { return [] }
         var candidates = groups.compactMap { group -> Candidate? in
-            guard group.isExpense, case .merchant(let key) = group.id,
+            guard group.isExpense, let key = group.reviewKey,
                   (snoozedUntil[key] ?? .distantPast) <= now else { return nil }
             // Когда покупка уже разобрана, возврат доступен в конце очереди.
             guard group.transactions.allSatisfy({ !$0.amount.isNegative || isExpense($0) }) else { return nil }

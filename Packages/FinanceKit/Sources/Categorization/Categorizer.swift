@@ -85,6 +85,12 @@ public struct RuleCategorizer: Categorizer {
         }
         guard let best else { return nil }
         let rule = rules[best]
+        // «Всегда так» по одному названию могло относиться к другому продавцу.
+        // При противоречии не подставляем автоматически и категорию самого банка.
+        if side == .expense, rule.isGeneralMerchantRule, let code = transaction.mcc,
+           let bank = BuiltInRules.category(forMCC: code), bank != rule.categoryID {
+            return nil
+        }
         if rule.origin == .builtIn, rule.priority == BuiltInRules.ambiguousPriority {
             // GREEN CAFE без MCC даёт два несовместимых признака.
             let conflict = rules.contains {
@@ -106,6 +112,21 @@ public struct RuleCategorizer: Categorizer {
 private typealias RuleRank = (user: Int, constraints: Int, first: Int, second: Int, third: Int, mcc: Int)
 
 private extension CategoryRule {
+    /// Старые правила по ключу могли ограничиваться знаком вместо стороны.
+    /// Уточнения по счёту, MCC и самостоятельные правила по тексту сохраняют силу.
+    var isGeneralMerchantRule: Bool {
+        guard origin == .user else { return false }
+        var hasKey = false
+        for condition in conditions {
+            switch condition {
+            case .merchantKey: hasKey = true
+            case .merchantSide, .amountSign: continue
+            default: return false
+            }
+        }
+        return hasKey
+    }
+
     var reason: CategorySuggestion.Reason {
         if origin == .user { return .user }
         if priority == BuiltInRules.mccPriority { return .mcc }

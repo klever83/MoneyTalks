@@ -27,6 +27,7 @@ final class UncategorizedViewModel {
     /// Подсказки по тому же мерчанту из других банков: собираются один раз на изменение операций,
     /// а не на каждой карточке анкеты.
     @ObservationIgnored private var suggestionIndex = QuickReview.SuggestionIndex([])
+    @ObservationIgnored private var sessionRules: RuleCategorizer?
     var errorMessage: String?
 
     private let transactionRepository: any TransactionRepository
@@ -57,6 +58,13 @@ final class UncategorizedViewModel {
     func startSession(now: Date = .now, allHistory: Bool = false) async -> QuickReviewSession? {
         do {
             let items = try await transactionRepository.transactions(TransactionQuery())
+            // Правила нужны только для подсказок к вопросам с кодом продавца.
+            // Сбой чтения подсказок не мешает разобрать банковские платежи.
+            sessionRules = nil
+            if items.contains(where: { $0.mcc != nil && UncategorizedReview.isPending($0) }),
+               let rules = try? await ruleRepository.rules() {
+                sessionRules = RuleCategorizer(rules: rules)
+            }
             try Task.checkCancellation()
             if !isLoaded || !confirmed.isEmpty || items != observed { receive(items) }
             var calendar = Calendar(identifier: .gregorian)
@@ -115,12 +123,12 @@ final class UncategorizedViewModel {
     }
 
     func suggestions(for group: UncategorizedReview.Group, categories: [FinanceCategory]) -> [FinanceCategory.ID] {
-        QuickReview.suggestions(for: group, index: suggestionIndex, categories: categories)
+        QuickReview.suggestions(for: group, index: suggestionIndex, categories: categories, rules: sessionRules)
     }
 
     /// «Не знаю»: мерчант не попадёт в анкету 30 дней. Просроченные отметки заодно чистятся.
     func snooze(_ group: UncategorizedReview.Group, now: Date = .now) {
-        guard case .merchant(let key) = group.id else { return }
+        guard group.isExpense, let key = group.reviewKey else { return }
         var stored = (defaults.dictionary(forKey: Self.snoozeKey) as? [String: Double] ?? [:])
             .filter { $0.value > now.timeIntervalSince1970 }
         stored[key] = now.addingTimeInterval(QuickReview.snoozeInterval).timeIntervalSince1970
@@ -318,7 +326,7 @@ private struct UncategorizedGroupRow: View {
     }
 
     var body: some View {
-        FinanceRow(title: Text(group.title), detail: detail) {
+        FinanceRow(title: Text(group.title + (group.mcc.map { " · MCC \($0)" } ?? "")), detail: detail) {
             ForEach(group.currencyTotals, id: \.currency) { total in
                 if let money = total.money {
                     MoneyText(money)
@@ -370,6 +378,9 @@ private struct AssignCategorySheet: View {
                         if always {
                             let side: FinanceCategory.Kind = group.isExpense ? .expense : .income
                             Text(side.ruleScope(group.transactions.count))
+                            if let mcc = group.mcc {
+                                Text("Ответ запомнится для этого магазина с кодом MCC \(String(mcc)).")
+                            }
                         } else {
                             Text("Операций: \(group.transactions.count)")
                         }

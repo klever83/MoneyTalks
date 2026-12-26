@@ -151,6 +151,7 @@ public enum QuickReview {
     }
 
     /// Варианты ответа для мерчанта, лучшие первыми, не больше `limit`:
+    /// При наличии кода сначала предлагаем сохранённый ответ по названию и категорию кода.
     /// 1. категория, которую тот же мерчант уже получил в другой операции (например, по MCC в выписке
     ///    другого банка, где код есть);
     /// 2. категория по MCC, если он есть у какой-то операции мерчанта;
@@ -160,6 +161,7 @@ public enum QuickReview {
         for group: UncategorizedReview.Group,
         index: SuggestionIndex,
         categories: [FinanceCategory],
+        rules: RuleCategorizer? = nil,
         limit: Int = 3
     ) -> [FinanceCategory.ID] {
         let allowed = Set(categories.map(\.id))
@@ -170,11 +172,19 @@ public enum QuickReview {
         }
 
         let frequent = group.isExpense ? index.frequentExpense : index.frequentIncome
-        guard group.canCreateRule else {
+        guard let key = group.merchantKey else {
             frequent.forEach(add)
             return result
         }
-        let sameMerchant = index.byMerchant[group.id] ?? []
+        let sameMerchant = index.byMerchant[group.isExpense ? .merchant(key) : .income(key)] ?? []
+        // При конфликте оба варианта должны остаться на виду, даже если на других
+        // счетах по этому названию уже встречалось много разных категорий.
+        if let mcc = group.mcc, var sample = group.transactions.first {
+            // Сохранённое правило может пережить удаление исходной выписки.
+            sample.mcc = nil
+            add(rules?.suggest(for: sample, side: .expense)?.categoryID)
+            add(BuiltInRules.category(forMCC: mcc))
+        }
         // 1. Тот же мерчант уже разложен в другой операции.
         let known = Dictionary(grouping: sameMerchant.compactMap(\.categoryID)) { $0 }
         known.sorted { $0.value.count > $1.value.count }.forEach { add($0.key) }
