@@ -73,7 +73,10 @@ public struct RuleCategorizer: Categorizer {
 
     /// Анкета показывает и тот вариант, который нельзя применить без уточнения.
     /// При подборе сохраняем код операции, в том числе для распознавания наличных.
-    func matchingRule(for transaction: FinanceTransaction, side: FinanceCategory.Kind?) -> CategoryRule? {
+    func matchingRule(
+        for transaction: FinanceTransaction, side: FinanceCategory.Kind?,
+        visibleHints: Set<FinanceCategory.ID>? = nil
+    ) -> CategoryRule? {
         guard let side, transaction.kind != .transfer, !BankOperation.isCashOperation(transaction) else { return nil }
         let fee = BankOperation.isSeparateFee(transaction)
         var cachedKey: String?
@@ -95,6 +98,8 @@ public struct RuleCategorizer: Categorizer {
         var best: Int?
         for (index, candidate) in rules.enumerated() {
             if let best, ranks[index] != ranks[best] { break }
+            // Только в подсказках скрытое уточнение уступает видимому варианту.
+            if let visibleHints, !visibleHints.contains(candidate.categoryID) { continue }
             if fee && (candidate.origin != .builtIn || candidate.categoryID != Self.fees) { continue }
             guard candidate.matches(transaction, merchantKey: merchantKey, scopedKey: scopedKey, side: side) else { continue }
             if let best {

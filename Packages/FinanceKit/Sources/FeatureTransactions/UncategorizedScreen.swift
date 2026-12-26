@@ -235,14 +235,17 @@ final class UncategorizedViewModel {
     @discardableResult
     func assign(_ group: UncategorizedReview.Group, to categoryID: FinanceCategory.ID, always: Bool) async -> Bool {
         do {
-            let assignment = UncategorizedReview.assign(
-                group, to: categoryID, always: always,
-                rules: try await ruleRepository.rules()
-            )
-            return await save(
+            let rules = try await ruleRepository.rules()
+            let assignment = UncategorizedReview.assign(group, to: categoryID, always: always, rules: rules)
+            let saved = await save(
                 assignment.updated, replacing: group.transactions,
                 rule: assignment.rule, checking: group.supportingPurchases
             )
+            if saved, let rule = assignment.rule {
+                // При смене месяца анкета использует тот же снимок подсказок.
+                sessionRules = RuleCategorizer(rules: rules.filter { $0.id != rule.id } + [rule])
+            }
+            return saved
         } catch {
             errorMessage = String(localized: "Не удалось загрузить правила категорий.")
             return false
