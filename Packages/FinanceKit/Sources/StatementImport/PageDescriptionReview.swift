@@ -59,7 +59,7 @@ enum PageDescriptionReview {
             var variants = withoutTail[label] ?? []
             for cut in cuts[label] ?? [] {
                 variants.insert(String(label.dropFirst(cut)))
-                variants.insert(label + label.prefix(cut))
+                variants.insert(label + String(label.prefix(cut)))
             }
             if let previous = place.previous {
                 let full = compact(previous)
@@ -85,7 +85,7 @@ enum PageDescriptionReview {
         var verified: [String: [String]] = [:]
         var details: [String: Details] = [:]
         var printings = Printings()
-        private let hasUnindexedKeys: Bool
+        var numbered: [String: Set<String>] = [:]
 
         init(
             _ history: [FinanceTransaction], accountID: Account.ID, existing: Set<String>,
@@ -94,13 +94,21 @@ enum PageDescriptionReview {
             let names = Dictionary(grouping: rows, by: { Int64($0.bookedAt.timeIntervalSince1970) })
                 .mapValues { Set($0.compactMap(\.printedPlace?.name)) }
             var places = Set(rows.compactMap(\.printedPlace?.detail))
-            var unknown = existing
             for item in history {
                 try checkCancellation?()
                 guard item.accountID == accountID, item.source == .imported, !item.isPending,
-                      let key = item.fingerprint, key.hasPrefix("h:"), unknown.remove(key) != nil,
-                      let types = names[Int64(item.bookedAt.timeIntervalSince1970)] else { continue }
+                      let key = item.fingerprint, key.hasPrefix("h:"), existing.contains(key) else { continue }
+                // Дату и сумму можно отредактировать, не меняя исходного ключа.
+                // MCC и валютную сумму ищем по нему независимо от даты в истории.
                 details[key] = Details(mcc: item.mcc, original: item.originalAmount)
+                // Старый парсер мог включить номер листа в «Место». До проверки
+                // изменяемых полей запоминаем только реально сохранённые написания.
+                let text = item.merchantRaw
+                if text.last?.isNumber == true, let footer = text.firstMatch(of: #/ (?:\d+ ?/ ?\d+|Стр\. \d+)$/#) {
+                    let label = compact(String(text[..<footer.range.lowerBound]))
+                    numbered[label, default: []].insert(text)
+                }
+                guard let types = names[Int64(item.bookedAt.timeIntervalSince1970)] else { continue }
                 let row = ParsedRow(bookedAt: item.bookedAt, amount: item.amount, description: item.merchantRaw)
                 let base = ImportDeduplicator.fingerprint(for: row, accountID: accountID, occurrence: 0)
                 keys[base, default: []].insert(key)
@@ -114,33 +122,30 @@ enum PageDescriptionReview {
                     }
                 }
             }
-            hasUnindexedKeys = unknown.contains { $0.hasPrefix("h:") }
             for place in places {
                 try checkCancellation?()
                 printings.add(place)
             }
         }
 
+        /// После ручной правки или удаления у платежа остаётся исходный
+        /// отпечаток. Индекс по текущим полям помогает при откатах, но никогда
+        /// не ограничивает число прямых повторов и не отменяет проверку варианта.
+        /// Каждый образец проверяем один раз. За пределами размера своей группы
+        /// идём только по занятым номерам до первого свободного.
         mutating func verify(
             _ samples: [String: ParsedRow], counts: [String: Int], accountID: Account.ID,
             existing: Set<String>, checkCancellation: (() throws -> Void)?
         ) rethrows {
-            // При наличии одних отпечатков проверяем и следующий номер после
-            // пропуска. По записям в истории видны также произвольные разрывы.
             for (base, row) in samples {
                 try checkCancellation?()
-                // При полной истории для альтернатив достаточно индекса. Номер
-                // проверяем только для прямого совпадения с записью в истории.
-                if !hasUnindexedKeys, counts[base] == nil || (keys[base] == nil && !existing.contains(base)) { continue }
-                let known = keys[base]?.count ?? 0
-                let limit = max(known, counts[base] ?? 1)
+                let limit = max(keys[base]?.count ?? 0, counts[base] ?? 1)
                 var number = 0
                 var key = base
                 while true {
                     if existing.contains(key) {
                         verified[base, default: []].append(key)
                         keys[base, default: []].insert(key)
-                        if !hasUnindexedKeys, verified[base]?.count == known { break }
                     } else if number >= limit {
                         break
                     }
@@ -177,7 +182,15 @@ enum PageDescriptionReview {
             samples[base] = row
             byName[base, default: []].append(index)
             groups[purchase, default: Group()].indices.append(index)
-            for variant in recorded.printings.alternatives(place) {
+            var variants = recorded.printings.alternatives(place)
+            // С номером могли сохраниться и полное, и усечённое названия.
+            // Их отпечатки проверяем только для предупреждения и отсрочки.
+            if !recorded.numbered.isEmpty {
+                for text in variants.union([row.description]) {
+                    variants.formUnion(recorded.numbered[compact(text)] ?? [])
+                }
+            }
+            for variant in variants {
                 try checkCancellation?()
                 var old = row
                 old.description = variant

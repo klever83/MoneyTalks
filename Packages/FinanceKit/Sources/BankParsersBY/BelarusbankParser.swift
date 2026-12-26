@@ -71,10 +71,15 @@ public struct BelarusbankParser: StatementParser {
         // границы колонок. Для проверки соседства сохраняем исходный лист.
         let pages = layout.pages.map { page in
             let footer = PagedStatementTable.PrintedNumber(page) == nil ? nil : page.lines.last
+            // Дробь вплотную под временем может быть последней строкой «Места».
+            let above = page.lines.dropLast().last?.frame ?? .zero
             return TableExtractor.tableLines(
                 in: TextLayout(pages: [page]),
                 isHeader: { $0.text == "по счету" },
-                isFooter: { $0 == footer && $0.frame.minY >= page.size.height * 0.95 }
+                isFooter: {
+                    $0 == footer && $0.frame.minY >= page.size.height * 0.95
+                        && $0.frame.minY - above.maxY >= above.height
+                }
             )
         }
         // Шапка центрирована и уже данных: длинное «Место» может перейти середину просвета шапки
