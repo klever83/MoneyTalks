@@ -109,7 +109,11 @@ struct CategoryStatement {
                               year: 2026, month: month, day: row.minor > 0 ? 9 : 8, hour: time.0, minute: time.1, second: time.2).date!
     }
 
+    /// Отдельный набор операций для проверки переноса ответов на следующий месяц.
+    var reviewRows: [CategoryRow]?
+
     var rows: [CategoryRow] {
+        if let reviewRows { return reviewRows }
         var rows = set.merchants
         guard set == .development, currency == .byn else { return rows }
         switch format {
