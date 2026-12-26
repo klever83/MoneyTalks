@@ -1,20 +1,23 @@
 import BankParsersBY
 import Domain
 import Foundation
+import Persistence
 @testable import StatementImport
 import Testing
 
 extension StatementWrapTests {
-    private func reviewPDF(_ rows: [(String, Int)], euro: Int? = nil, wrap: Int? = nil) throws -> ParsedStatement {
+    private func reviewPDF(
+        _ rows: [(String, Int)], euro: [Int: String] = [:], wrap: Int? = nil, samePrice: Bool = false
+    ) throws -> ParsedStatement {
         var balance = 100
         let purchases = rows.enumerated().map { index, purchase in
             let (place, code) = purchase
-            let cost = place.hasPrefix("CAFE") ? 5 : 7
+            let cost = samePrice || place.hasPrefix("CAFE") ? 5 : 7
             balance -= cost
             let time = ("01.10.2026", cost == 5 ? "10:00" : "10:01")
             return BelarusbankParserTests.Row(
-                performed: time, posted: time, place: [place], currency: index == euro ? "EUR" : "BYN",
-                amount: index == euro ? "1.50" : "\(cost).00", accountAmount: "\(cost).00",
+                performed: time, posted: time, place: [place], currency: euro[index] == nil ? "BYN" : "EUR",
+                amount: euro[index] ?? "\(cost).00", accountAmount: "\(cost).00",
                 balance: "\(balance).00", mcc: String(code)
             )
         }
@@ -95,11 +98,12 @@ extension StatementWrapTests {
           arguments: [[0, 1, 2], [1, 0, 2], [0, 3, 1, 2], [0, 1, 3, 2]], [false, true])
     func reflowReviewOriginal(order: [Int], reverse: Bool) throws {
         let bank = BankParsersBY.belarusbank
-        let old = try reviewPDF([("CAFE", 5411), ("MARKET", 5411)], euro: 0, wrap: 0)
+        let old = try reviewPDF([("CAFE", 5411), ("MARKET", 5411)], euro: [0: "1.50"], wrap: 0)
         let first = try firstImport(old, bank: bank)
         let cafe = ("CAFE CENTRAL", 5411)
         let purchases = [cafe, cafe, ("MARKET", 5411), ("LUNA", 5411)]
-        var file = try reviewPDF(order.map { purchases[$0] }, euro: order.firstIndex(of: 0))
+        let index = try #require(order.firstIndex(of: 0))
+        var file = try reviewPDF(order.map { purchases[$0] }, euro: [index: "1.50"])
         if reverse { file.rows.reverse() }
         let plan = replay(file, on: first.account, history: first.newTransactions, bank: bank)
         #expect(plan.duplicates == 2 && plan.statement.warnings.isEmpty)
@@ -129,6 +133,71 @@ extension StatementWrapTests {
         #expect(balance(after: plan, history: first.newTransactions) == 7_100)
         let again = replay(file, on: first.account, history: first.newTransactions + plan.newTransactions, bank: bank)
         #expect(again.duplicates == 5 && !again.hasChanges)
+    }
+
+    @Test("Если банк не указал исходную сумму, две разные суммы в евро неразличимы",
+          arguments: [false, true])
+    func reflowReviewMissingOriginal(reverse: Bool) throws {
+        let bank = BankParsersBY.belarusbank
+        let old = try reviewPDF([("CAFE", 5411), ("MARKET", 5411)], wrap: 0, samePrice: true)
+        let first = try firstImport(old, bank: bank)
+        var file = try reviewPDF(
+            [("CAFE CEN TRAL", 5411), ("CAFE CENTRAL", 5411), ("MARKET", 5411)],
+            euro: [0: "1.50", 1: "2.00"], samePrice: true
+        )
+        if reverse { file.rows.reverse() }
+        let plan = replay(file, on: first.account, history: first.newTransactions, bank: bank)
+        #expect(plan.newTransactions.isEmpty && plan.duplicates == 0)
+        #expect(plan.statement.warnings.contains(ParseWarning(reason: .deferredTransactions(count: 3))))
+    }
+
+    enum IndependentPurchase: CaseIterable {
+        case euro, byn, anotherEuro, anotherEuroWithoutDirect
+    }
+
+    @Test("При любом порядке строк после записи остаётся именно самостоятельная покупка",
+          arguments: IndependentPurchase.allCases)
+    func reflowReviewCurrencyRepeats(_ purchase: IndependentPurchase) async throws {
+        let bank = BankParsersBY.belarusbank
+        let direct = purchase == .euro ? [("CAFE", 5912)] : (purchase == .anotherEuro ? [("CAFE", 5411)] : [])
+        let old = try reviewPDF(
+            [("CAFE", 5411), ("MARKET", 5411)] + direct,
+            euro: purchase == .euro ? [:] : [0: "1.50"], wrap: 0, samePrice: true
+        )
+        let split = purchase == .byn ? "CAFE CEN TRAL" : "CAFE CENTRAL"
+        let twoAmounts = purchase == .anotherEuro || purchase == .anotherEuroWithoutDirect
+        let file = try reviewPDF(
+            [(split, 5411), ("CAFE CENTRAL", 5411), ("MARKET", 5411)] + direct,
+            euro: twoAmounts ? [0: "1.50", 1: "2.00"] : [0: "1.50"], samePrice: true
+        )
+        let expected = purchase == .byn ? nil : Money(minorUnits: twoAmounts ? -200 : -150, currency: .eur)
+        let first = try firstImport(old, bank: bank)
+        // Переставляем обе одноимённые строки, в том числе через MARKET и прямой повтор.
+        for i in file.rows.indices {
+            for j in file.rows.indices where j != i {
+                var current = file
+                current.rows = Array(file.rows.dropFirst(2))
+                current.rows.insert(file.rows[0], at: j < i ? i - 1 : i)
+                current.rows.insert(file.rows[1], at: j)
+                let db = try AppDatabase.inMemory()
+                try await saveImport(first, in: db)
+                let (plan, _) = try await storedReplay(current, in: db, bank: bank)
+                let added = try #require(plan.newTransactions.first)
+                try #require(plan.newTransactions.count == 1 && plan.duplicates == old.rows.count)
+                #expect(plan.statement.warnings.isEmpty)
+                #expect(added.merchantRaw == "Оплата товаров и услуг CAFE CENTRAL")
+                #expect(added.originalAmount == expected && added.mcc == 5411)
+                try await saveImport(plan, in: db)
+                for reverse in [false, true] {
+                    if reverse { current.rows.reverse() }
+                    let (again, saved) = try await storedReplay(current, in: db, bank: bank)
+                    #expect(again.duplicates == file.rows.count && !again.hasChanges && again.statement.warnings.isEmpty)
+                    #expect(balance(after: again, history: saved) == file.closingBalance?.minorUnits)
+                    let stored = saved.filter { $0.importBatchID == plan.batchID && $0.deletedAt == nil }
+                    #expect(stored.map(\.id) == [added.id] && stored.first?.originalAmount == expected)
+                }
+            }
+        }
     }
 
     private func reviewRow(_ name: String, at date: Date) -> ParsedRow {

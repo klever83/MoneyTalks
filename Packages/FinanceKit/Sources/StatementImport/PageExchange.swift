@@ -106,9 +106,6 @@ struct PageExchange {
         let archived = history.archived
         let keys = Set(current)
         let shown = Set(previous).union(keys)
-        let recorded = Dictionary(grouping: saved.values.filter {
-            $0.originalAmount != nil && $0.fingerprint.map(keys.contains) == true
-        }, by: \.amount)
         // Перестановка меняет номера всей серии одинаковых покупок. Если
         // признак сохранился только у одной строки, проверяем и её соседей.
         func alternate(_ index: Int) -> String {
@@ -149,15 +146,12 @@ struct PageExchange {
                 guard saved[opposite] != nil, reordered.contains(groupKey(index)) else { return false }
             }
             guard !existing.contains(key) || keys.contains(key) else { return false }
-            // При повторе банк может опустить валютную сумму или поменять
-            // порядок одинаковых покупок. Сверяем всю группу сохранённых строк.
-            if recorded[row.amount]?.contains(where: { item in
-                item.isPending == row.isPending && item.bookedAt == row.bookedAt
-                    && (item.mcc == nil || row.mcc == nil || item.mcc == row.mcc)
-                    && (row.originalAmount == nil || row.originalAmount == item.originalAmount)
-                    && item.merchantRaw.lowercased().filter { !$0.isWhitespace }
-                        == row.description.lowercased().filter { !$0.isWhitespace }
-            }) == true {
+            // Номера уже распределены с учётом MCC и исходной суммы.
+            // Валютная покупка подтверждает только свой экземпляр повтора.
+            if existing.contains(current[index]), let item = saved[current[index]], item.originalAmount != nil,
+               item.isPending == row.isPending, item.bookedAt == row.bookedAt,
+               ReflowedStatement.compatible(item, row),
+               ReflowedStatement.compact(item.merchantRaw) == ReflowedStatement.compact(row.description) {
                 result.current.insert(index)
             }
             return row.originalAmount != nil || result.current.contains(index) || saved[opposite] != nil
@@ -267,9 +261,7 @@ struct PageExchange {
     ) rethrows -> [Int: [Int: String]] {
         // Банк может сдвинуть время проведения. Проверяем его в окне
         // HoldMatcher только после подбора операций с одним описанием.
-        func merchant(_ name: String) -> String {
-            name.lowercased().filter { !$0.isWhitespace }
-        }
+        let merchant = ReflowedStatement.compact
         let indices = previousRows.indices.filter { previousRows[$0].bankReference == nil }
         // Строки могли совпадать до исправления описания, после него
         // либо в обеих версиях. Каждую связанную группу сверяем один раз,

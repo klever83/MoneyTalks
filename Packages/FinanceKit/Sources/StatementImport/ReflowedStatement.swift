@@ -68,6 +68,8 @@ enum ReflowedStatement {
         let amount: Money
         let mcc: Int?
         let pending: Bool
+        var postedAt: Date?
+        var original: Money?
 
         init(_ row: ParsedRow, as saved: FinanceTransaction? = nil) {
             name = compact(row.description)
@@ -75,6 +77,17 @@ enum ReflowedStatement {
             amount = saved?.amount ?? row.amount
             mcc = saved == nil ? row.mcc : saved?.mcc
             pending = saved?.isPending ?? row.isPending
+            postedAt = saved == nil ? row.postedAt : saved?.postedAt
+            original = saved == nil ? row.originalAmount : saved?.originalAmount
+        }
+
+        // В группе повторов сравниваем исходные суммы отдельно. При сверке
+        // холда с проведением дата проведения тоже может измениться.
+        func group(forSettlement: Bool = false) -> Self {
+            var key = self
+            key.original = nil
+            if forSettlement { key.postedAt = nil }
+            return key
         }
     }
 
@@ -204,14 +217,7 @@ enum ReflowedStatement {
             guard item.source == .imported, item.accountID == accountID,
                   let batch = item.importBatchID, let key = item.fingerprint, existing.contains(key)
             else { continue }
-            // Номер с совместимыми реквизитами уже принадлежит конкретному
-            // платежу. Нельзя заменить его другой строкой, даже когда число
-            // дублей и остаток при такой подмене случайно не изменятся.
-            // Одно прямое совпадение может оставить вторую строку без
-            // объяснения. Учитываем эту пару при поиске неоднозначности.
-            let index = direct[key].flatMap { compatible(item, rows[$0]) ? $0 : nil }
-            if let index { directIndices.insert(index) }
-            let entry = Entry(item: item, key: key, batch: batch, directIndex: index)
+            let entry = Entry(item: item, key: key, batch: batch, directIndex: nil)
             groups[Identity(item), default: []].append(entry)
             if let replacement = item.supersededByBatchID { archivedBatches.insert(replacement) }
         }
@@ -228,22 +234,26 @@ enum ReflowedStatement {
                 return ImportDeduplicator.fingerprint(for: copy, accountID: accountID, occurrence: number)
             })
             // До восстановления описаний в выписке может быть меньше повторов,
-            // чем в истории. Оставшийся прямой платёж с другим MCC мог иметь
-            // более поздний номер. Занимаем его только при единственном выборе.
+            // чем в истории. Сначала резервируем точные реквизиты по всей
+            // группе, затем допускаем пропуск реквизитов у исходного номера.
             if entries.count > 1 {
-                let free = entries.indices.filter { !entries[$0].reserved && keys.contains(entries[$0].key) }
-                let missing = free.compactMap { direct[entries[$0].key] }
-                if missing.count == 1, let index = missing.first {
-                    let slots = free.filter { compatible(entries[$0].item, rows[index]) }
-                    if slots.count == 1, let slot = slots.first,
-                       entries[slot].item.mcc == rows[index].mcc,
-                       entries[slot].item.originalAmount == rows[index].originalAmount {
-                        entries[slot].directIndex = index
-                        groups[identity] = entries
-                        directIndices.insert(index)
-                    }
+                let slots = entries.indices.filter { keys.contains(entries[$0].key) }
+                let incoming = slots.compactMap { direct[entries[$0].key] }
+                let byRow = Dictionary(grouping: incoming) { Status(rows[$0]) }
+                let byItem = Dictionary(grouping: slots) { Status(copy, as: entries[$0].item) }
+                for (status, indices) in byRow where indices.count == 1 {
+                    guard let numbers = byItem[status], numbers.count == 1 else { continue }
+                    entries[numbers[0]].directIndex = indices[0]
+                    directIndices.insert(indices[0])
                 }
             }
+            for slot in entries.indices where !entries[slot].reserved {
+                guard let index = direct[entries[slot].key], !directIndices.contains(index),
+                      compatible(entries[slot].item, rows[index]) else { continue }
+                entries[slot].directIndex = index
+                directIndices.insert(index)
+            }
+            if entries.contains(where: \.reserved) { groups[identity] = entries }
             for entry in entries where keys.contains(entry.key) {
                 verified.insert(entry.item.id)
                 // При повторе банк может опустить исходную сумму уже проведённой
@@ -329,15 +339,15 @@ enum ReflowedStatement {
 
         var statuses: [Status: Set<Money?>] = [:]
         var competing: [Int: Set<Int>] = [:]
-        // Сравниваем и разметку PDF. Одного сходства названий недостаточно,
-        // чтобы предпочесть другой экземпляр строки на том же стыке.
-        var available = Set<ParsedRow>()
+        var available: [Status: Set<Money?>] = [:]
         for (index, row) in observed.enumerated() {
             try checkCancellation?()
             let status = Status(row)
-            statuses[status, default: []].insert(row.originalAmount)
+            statuses[status.group(forSettlement: true), default: []].insert(row.originalAmount)
             guard !existing.contains(initial[index]) else { continue }
-            available.insert(row)
+            if row.bankReference == nil, row.pageDetail != nil {
+                available[status.group(), default: []].insert(row.originalAmount)
+            }
             // Проверяем, не претендует ли на показанный холд ещё и проведение.
             guard !pendingByAmount.isEmpty, !row.isPending, row.bankReference == nil else { continue }
             for amount in amounts[index] {
@@ -378,28 +388,40 @@ enum ReflowedStatement {
                 posted: replacements[index], postings: postings, statuses: statuses, verified: verified,
                 deferOnly: deferOnly, checkCancellation: checkCancellation
             ) else { return nil }
-            if !deferOnly, let match = found.unique, match.item.isPending == row.isPending {
-                // Соседство не важнее прямого повтора или явно указанной
-                // валюты. Для переноса берём свободную строку с теми же данными.
-                if directIndices.contains(index), available.contains(row) { return nil }
-                if row.originalAmount == nil, let original = match.item.originalAmount {
-                    var exact = row
-                    exact.originalAmount = original
-                    if available.contains(exact) { return nil }
-                }
-                // Номер с этим кодом уже занят. Не оспариваем свободный
-                // номер с другим известным MCC и точными реквизитами.
-                if match.reserved, let group = groups[Identity(match.item)] {
-                    for other in group where !other.reserved && verified.contains(other.item.id) {
-                        try checkCancellation?()
-                        guard other.item.bookedAt == date, other.item.postedAt == row.postedAt,
-                              let code = other.item.mcc, row.mcc != nil, code != row.mcc
-                        else { continue }
-                        var exact = row
-                        exact.mcc = code
-                        exact.originalAmount = other.item.originalAmount
-                        if available.contains(exact) { return nil }
+            if !deferOnly {
+                let current = Status(row)
+                let originals = available[current.group()]
+                if let match = found.unique, match.item.isPending == row.isPending {
+                    if directIndices.contains(index), originals?.contains(row.originalAmount) == true { return nil }
+                    if !match.reserved, match.item.originalAmount != row.originalAmount, let originals {
+                        if originals.contains(match.item.originalAmount) { return nil }
+                        // При пропуске суммы несколько разных цен одинаково
+                        // возможны. Оставляем весь стык на сверку.
+                        if match.item.originalAmount == nil, originals.count > 1 {
+                            return Line(index, name: name, date: date, pending: row.isPending,
+                                        match: nil, reserved: false)
+                        }
                     }
+                }
+                // Слабое совпадение не оспаривает свободную строку с точными
+                // реквизитами. Пробелы и разметка листов не меняют её номер.
+                if found.reserved || found.unique == nil {
+                    var exactElsewhere = false
+                    for entry in entries where !entry.reserved && verified.contains(entry.item.id) {
+                        try checkCancellation?()
+                        let item = entry.item
+                        guard item.isPending == row.isPending, item.bookedAt == date,
+                              item.amount == row.amount, item.postedAt == row.postedAt,
+                              item.supersededByBatchID == nil else { continue }
+                        // Несколько подходящих номеров по-прежнему требуют сверки.
+                        if compatible(item, row) {
+                            exactElsewhere = false
+                            break
+                        }
+                        let exact = Status(row, as: item)
+                        if available[exact.group()]?.contains(exact.original) == true { exactElsewhere = true }
+                    }
+                    if exactElsewhere { return nil }
                 }
             }
             return Line(index, name: name, date: date, pending: row.isPending,
@@ -483,7 +505,7 @@ enum ReflowedStatement {
             var pending: [(lines: [Line], tail: String, index: Int, detail: Detail)] = []
             for space in source.cuts {
                 try checkCancellation?()
-                let a = source.prefix + source.text[..<space]
+                let a = source.prefix + String(source.text[..<space])
                 guard var first = try line(left, a, source.date) else { continue }
                 let tail = source.tail(space)
                 // Неизменившуюся пару проверит сам видимый стык. Одного
@@ -515,7 +537,7 @@ enum ReflowedStatement {
                 }
                 for space in detail.cuts {
                     try checkCancellation?()
-                    let head = name + detail.text[..<space]
+                    let head = name + String(detail.text[..<space])
                     guard var part = try line(index, head, detail.date) else { continue }
                     part.inferred = detail.inferred || detail.text[space] != " "
                     let rest = detail.tail(space)
@@ -705,7 +727,7 @@ enum ReflowedStatement {
         row.previousPageBreaks.contains { $0 < 0 }
     }
 
-    private static func compact(_ value: String) -> String {
+    static func compact(_ value: String) -> String {
         value.lowercased().filter { !$0.isWhitespace }
     }
 
@@ -752,7 +774,7 @@ enum ReflowedStatement {
 
     /// Совпадение отпечатка уже фиксирует дату, сумму и текст. Противоречие
     /// двух известных кодов или сумм покупки отличает другой платёж того же дня.
-    private static func compatible(_ saved: FinanceTransaction, _ row: ParsedRow) -> Bool {
+    static func compatible(_ saved: FinanceTransaction, _ row: ParsedRow) -> Bool {
         guard saved.amount == row.amount else { return false }
         if let a = saved.mcc, let b = row.mcc, a != b { return false }
         if let a = saved.originalAmount, let b = row.originalAmount, a != b { return false }
@@ -811,7 +833,8 @@ enum ReflowedStatement {
             }
             // Показанный в файле холд может быть самостоятельным. Он не
             // отменяет уже подтверждённую связь архивной записи с проведением.
-            if !confirmsPosting, saved.isPending != row.isPending, let originals = statuses[Status(row, as: saved)] {
+            if !confirmsPosting, saved.isPending != row.isPending,
+               let originals = statuses[Status(row, as: saved).group(forSettlement: true)] {
                 if originals.contains(saved.originalAmount) { continue }
                 if saved.originalAmount == nil || originals.contains(nil) {
                     // Банк не напечатал исходную сумму. Остатка в BYN недостаточно
