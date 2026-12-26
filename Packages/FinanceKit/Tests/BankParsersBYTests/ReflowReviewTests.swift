@@ -146,6 +146,26 @@ extension StatementWrapTests {
             #expect(proposed.newTransactions.isEmpty && proposed.supersededHolds.isEmpty)
             #expect(proposed.statement.warnings.contains { !$0.isInformational })
             #expect(balance(after: proposed, history: history) == 8_500)
+
+            // При том же видимом стыке PDF номер строки сохраняет смысл.
+            // Различие между холдом и проведением даёт курсовую разницу.
+            guard holdLast && !reverse else { continue }
+            var visible = settlement
+            visible.rows[0].previousPageDescription = "CAFE"
+            visible.rows[1].previousPageDescription = "CENTRAL MARKET"
+            visible.rows[0].previousPageBreaks = [2]
+            visible.rows[1].previousPageBreaks = [2]
+            let original = Money(minorUnits: -150, currency: .eur)
+            var held = equal
+            held.rows[1].originalAmount = original
+            held.rows[2].originalAmount = original
+            let foreign = try firstImport(held)
+            visible.rows[1].originalAmount = original
+            visible.rows[2].originalAmount = original
+            visible.rows[1].amount = Money(minorUnits: -510, currency: .byn)
+            let posted = replay(visible, on: foreign.account, history: foreign.newTransactions)
+            #expect(posted.supersededHolds.count == 1)
+            #expect(balance(after: posted, history: foreign.newTransactions) == 8_490)
         }
 
         let shown = ("CENTRAL MARKET", 5912, true)

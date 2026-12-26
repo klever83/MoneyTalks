@@ -630,6 +630,14 @@ enum ReflowedStatement {
                 uncertain.formUnion(parts.map(\.index))
                 continue
             }
+            // Если исходный PDF уже показывает тот же стык, сохраняем
+            // его номер и порядок строк при сопоставлении одинаковых холдов.
+            if let page = result[index].previousPageBreaks.first, page >= 0,
+               parts.allSatisfy({ part in
+                   let row = result[part.index]
+                   return row.previousPageBreaks == [page] && row.previousPageDescription == part.name
+                       && (row.previousPageDate ?? row.bookedAt) == part.date
+               }) { continue }
             // Номера настоящих листов неотрицательны. Восстановленный
             // фрагмент сверяем целиком, не смешивая с видимыми границами.
             let boundary = -(index + 1)
