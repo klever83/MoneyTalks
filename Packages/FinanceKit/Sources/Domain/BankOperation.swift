@@ -39,7 +39,7 @@ package extension FinanceTransaction {
         // Место отсекаем только для проверки, сохраняя ключи известных получателей.
         guard !hasBankWord else { return "" }
         let text = name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        let channel = text.firstMatch(of: /(?i)\bpay[ .-]*bycard(?:\.by)?(?=[\s>]+[gг]\.?\s)/)
+        let channel = text.firstMatch(of: /(?i)\bpay[ .-]*bycard(?:\.by)?(?=[\s>]+[gг][.\s])/)
         let recipient = channel.map { MerchantNormalizer.key(String(text[..<$0.range.upperBound])) } ?? key
         // Канал без получателя не подходит для «всегда так». В «Retail BLR TRANSPORT
         // PAYBYCARD» нормализатор может принять TRANSPORT за город после кода страны.

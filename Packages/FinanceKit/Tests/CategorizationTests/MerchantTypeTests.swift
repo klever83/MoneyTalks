@@ -106,6 +106,7 @@ extension BuiltInRulesTests {
     @Test("Банк и город не становятся получателем даже у правила без стороны", arguments: [
         "TRANSPORT PAYBYCARD.BY BANK", "Retail BLR TRANSPORT PAYBYCARD.BY BANK",
         "PAYBYCARD.BY >g PINSK BY", "PAYBYCARD.BY г. ПИНСК BY", "Retail BLR PAYBYCARD.BY >g PINSK BY",
+        "PAYBYCARD.BY >g.PINSK BY", "PAYBYCARD.BY г.ПИНСК BY",
         "PAY \nBYCARD.BY >g PINSK BY", "PAY  BYCARD.BY"
     ])
     func unsafeMerchantTypeKeys(_ raw: String) {
