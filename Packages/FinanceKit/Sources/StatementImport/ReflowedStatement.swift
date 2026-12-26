@@ -236,13 +236,15 @@ enum ReflowedStatement {
             // До восстановления описаний в выписке может быть меньше повторов,
             // чем в истории. Сначала резервируем точные реквизиты по всей
             // группе, затем допускаем пропуск реквизитов у исходного номера.
+            // После частичного проведения банк нумерует оставшиеся холды
+            // заново. Архивный номер не конкурирует с ещё видимым холдом
+            // ни при точном совпадении, ни при пропущенном MCC.
+            let active = entries.indices.filter { entries[$0].item.supersededByBatchID == nil }
             if entries.count > 1 {
                 let slots = entries.indices.filter { keys.contains(entries[$0].key) }
                 let incoming = slots.compactMap { direct[entries[$0].key] }
                 let byRow = Dictionary(grouping: incoming) { Status(rows[$0]) }
-                // После частичного проведения банк нумерует оставшиеся холды
-                // заново. Архивный номер не конкурирует с ещё видимым холдом.
-                let current = slots.filter { entries[$0].item.supersededByBatchID == nil }
+                let current = active.filter { keys.contains(entries[$0].key) }
                 let byItem = Dictionary(grouping: current) { Status(copy, as: entries[$0].item) }
                 for (status, indices) in byRow where indices.count == 1 {
                     guard let numbers = byItem[status], numbers.count == 1 else { continue }
@@ -250,7 +252,7 @@ enum ReflowedStatement {
                     directIndices.insert(indices[0])
                 }
             }
-            for slot in entries.indices where !entries[slot].reserved {
+            for slot in active where !entries[slot].reserved {
                 guard let index = direct[entries[slot].key], !directIndices.contains(index),
                       compatible(entries[slot].item, rows[index]) else { continue }
                 entries[slot].directIndex = index

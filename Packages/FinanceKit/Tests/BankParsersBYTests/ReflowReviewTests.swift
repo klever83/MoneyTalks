@@ -94,47 +94,47 @@ extension StatementWrapTests {
         #expect(plan.statement.warnings.contains(ParseWarning(reason: .deferredTransactions(count: 2))))
     }
 
-    @Test("БНБ сохраняет показанный холд при одноимённой покупке и проведении другого холда",
-          arguments: [false, true], [false, true])
-    func reflowReviewPendingRepeat(holdLast: Bool, reverse: Bool) async throws {
-        func statement(_ rows: [(String, Int, Bool)]) throws -> ParsedStatement {
-            var pdf = BNBBankParserTests.statement(opening: "100.00", closing: "\(100 - 5 * rows.count).00")
-            pdf.pages.removeLast()
-            pdf.pages[1].removeAll { $0.y >= 169 }
-            for (i, row) in rows.enumerated() {
-                let (name, code, pending) = row
-                let y = CGFloat(169 + 36 * i)
-                pdf.text(pending ? "В обработке" : "31.10.2026 10:00:", x: 55, y: y)
-                if !pending { pdf.text("00", x: 82, y: y + 10) }
-                pdf.text("31.10.2026", x: 124, y: y)
-                pdf.text("10:00:00", x: 129, y: y + 10)
-                pdf.text("Безналичная оплата", x: 173, y: y)
-                for (line, word) in name.split(separator: " ").enumerated() {
-                    pdf.text(String(word), x: 263, y: y + CGFloat(line * 10))
-                }
-                pdf.text("- 5.00 BYN", x: 325, y: y)
-                pdf.text("- 5.00", x: 379, y: y)
-                pdf.text("BYN", x: 384, y: y + 10)
-                pdf.text("\(95 - 5 * i).00", x: 416, y: y)
-                pdf.text(String(code), x: 513, y: y)
+    private func holdStatement(_ rows: [(String, Int, Bool)]) throws -> ParsedStatement {
+        var pdf = BNBBankParserTests.statement(opening: "100.00", closing: "\(100 - 5 * rows.count).00")
+        pdf.pages.removeLast()
+        pdf.pages[1].removeAll { $0.y >= 169 }
+        for (i, row) in rows.enumerated() {
+            let (name, code, pending) = row
+            let y = CGFloat(169 + 36 * i)
+            pdf.text(pending ? "В обработке" : "31.10.2026 10:00:", x: 55, y: y)
+            if !pending { pdf.text("00", x: 82, y: y + 10) }
+            pdf.text("31.10.2026", x: 124, y: y)
+            pdf.text("10:00:00", x: 129, y: y + 10)
+            pdf.text("Безналичная оплата", x: 173, y: y)
+            for (line, word) in name.split(separator: " ").enumerated() {
+                pdf.text(String(word), x: 263, y: y + CGFloat(line * 10))
             }
-            let file = try BNBBankParserTests.parse(pdf)
-            try #require(file.rows.count == rows.count && file.warnings.allSatisfy(\.isInformational))
-            try #require(file.rows.map(\.description) == rows.map { $0.0 })
-            try #require(file.rows.map(\.mcc) == rows.map { $0.1 })
-            try #require(file.rows.map(\.isPending) == rows.map { $0.2 })
-            try #require(file.rows.allSatisfy { $0.amount.minorUnits == -500 })
-            return file
+            pdf.text("- 5.00 BYN", x: 325, y: y)
+            pdf.text("- 5.00", x: 379, y: y)
+            pdf.text("BYN", x: 384, y: y + 10)
+            pdf.text("\(95 - 5 * i).00", x: 416, y: y)
+            pdf.text(String(code), x: 513, y: y)
         }
+        let file = try BNBBankParserTests.parse(pdf)
+        try #require(file.rows.count == rows.count && file.warnings.allSatisfy(\.isInformational))
+        try #require(file.rows.map(\.description) == rows.map { $0.0 })
+        try #require(file.rows.map(\.mcc) == rows.map { $0.1 })
+        try #require(file.rows.map(\.isPending) == rows.map { $0.2 })
+        try #require(file.rows.allSatisfy { $0.amount.minorUnits == -500 })
+        return file
+    }
 
+    @Test("БНБ сохраняет неоднозначные холды и различает видимый и восстановленный стык",
+          arguments: [false, true], [false, true])
+    func reflowReviewVisibleAndMissing(holdLast: Bool, reverse: Bool) throws {
         // Один холд проведён, другой виден в PDF. Если нельзя различить их
         // даже по MCC, не меняем ни баланс, ни привязку заметок к холдам.
         let same = ("CENTRAL MARKET", 5411, true)
-        var equal = try statement([("CAFE", 5411, false), same, same])
+        var equal = try holdStatement([("CAFE", 5411, false), same, same])
         var next = [("CAFE CENTRAL", 5411, false), ("MARKET", 5411, false)]
         next.insert(same, at: holdLast ? next.count : 1)
         if reverse { next.reverse() }
-        var settlement = try statement(next)
+        var settlement = try holdStatement(next)
         for omitCode in [false, true] {
             if omitCode {
                 for i in equal.rows.indices { equal.rows[i].mcc = nil }
@@ -171,37 +171,48 @@ extension StatementWrapTests {
             let both = replay(visible, on: foreign.account, history: foreign.newTransactions)
             #expect(both.supersededHolds.count == 2)
             #expect(balance(after: both, history: foreign.newTransactions) == 8_490)
-
-            if !omitCode {
-                // Отдельное проведение в следующей выписке не меняет
-                // уже разобранную пару у видимого разрыва.
-                let pending = ("LUNA", 5912, true)
-                var start = try statement([("CAFE", 5411, false), same, same, pending])
-                start.rows[3].originalAmount = original
-                let db = try AppDatabase.inMemory()
-                try await saveImport(firstImport(start), in: db)
-                var partial = settlement
-                partial.rows[0].previousPageDescription = "CAFE"
-                partial.rows[1].previousPageDescription = "CENTRAL MARKET"
-                partial.rows[0].previousPageBreaks = [2]
-                partial.rows[1].previousPageBreaks = [2]
-                partial.rows.append(start.rows[3])
-                let (first, _) = try await storedReplay(partial, in: db)
-                try #require(first.supersededHolds.count == 1)
-                try await saveImport(first, in: db)
-                partial.rows[3].isPending = false
-                partial.rows[3].amount = Money(minorUnits: -510, currency: .byn)
-                let (second, prior) = try await storedReplay(partial, in: db)
-                #expect(second.supersededHolds.count == 1)
-                #expect(balance(after: second, history: prior) == 7_990)
-                try await saveImport(second, in: db)
-                let (repeatPlan, _) = try await storedReplay(partial, in: db)
-                #expect(repeatPlan.duplicates == 4 && !repeatPlan.hasChanges)
-            }
         }
+    }
 
+    @Test("БНБ проводит отдельную покупку после частичного проведения одинаковых холдов",
+          arguments: [2, 3], [false, true])
+    func reflowReviewLaterPayment(count: Int, hideCode: Bool) async throws {
+        let same = ("CENTRAL MARKET", 5411, true)
+        let original = Money(minorUnits: -150, currency: .eur)
+        // Отдельное проведение в следующей выписке не меняет
+        // уже разобранную пару у видимого разрыва.
+        let pending = ("LUNA", 5912, true)
+        let holds = Array(repeating: same, count: count)
+        let last = count + 1
+        var start = try holdStatement([("CAFE", 5411, false)] + holds + [pending])
+        start.rows[last].originalAmount = original
+        let db = try AppDatabase.inMemory()
+        try await saveImport(firstImport(start), in: db)
+        var partial = try holdStatement([("CAFE CENTRAL", 5411, false), ("MARKET", 5411, false), same])
+        partial.rows[0].previousPageDescription = "CAFE"
+        partial.rows[1].previousPageDescription = "CENTRAL MARKET"
+        partial.rows[0].previousPageBreaks = [2]
+        partial.rows[1].previousPageBreaks = [2]
+        partial.rows.append(contentsOf: start.rows[3...])
+        let (first, _) = try await storedReplay(partial, in: db)
+        try #require(first.supersededHolds.count == 1)
+        try await saveImport(first, in: db)
+        if hideCode { partial.rows[2].mcc = nil }
+        partial.rows[last].isPending = false
+        partial.rows[last].amount = Money(minorUnits: -510, currency: .byn)
+        let (second, prior) = try await storedReplay(partial, in: db)
+        #expect(second.supersededHolds.count == 1)
+        #expect(balance(after: second, history: prior) == 8_990 - Int64(count * 500))
+        try await saveImport(second, in: db)
+        let (repeatPlan, _) = try await storedReplay(partial, in: db)
+        #expect(repeatPlan.duplicates == count + 2 && !repeatPlan.hasChanges)
+    }
+
+    @Test("БНБ сохраняет показанный холд при одноимённой покупке и проведении другого холда",
+          arguments: [false, true], [false, true])
+    func reflowReviewPendingRepeat(holdLast: Bool, reverse: Bool) async throws {
         let shown = ("CENTRAL MARKET", 5912, true)
-        let old = try statement([("CAFE", 5411, false), ("CENTRAL MARKET", 5411, true), shown])
+        let old = try holdStatement([("CAFE", 5411, false), ("CENTRAL MARKET", 5411, true), shown])
         var first = try firstImport(old)
         first.newTransactions[1].note = "Бронь 5411"
         first.newTransactions[2].note = "Бронь 5912"
@@ -210,7 +221,7 @@ extension StatementWrapTests {
         var rows = [("CENTRAL MARKET", 5912, false), ("MARKET", 5411, false), ("CAFE CENTRAL", 5411, false)]
         rows.insert(shown, at: holdLast ? rows.count : 1)
         if reverse { rows.reverse() }
-        let file = try statement(rows)
+        let file = try holdStatement(rows)
         for i in file.rows.indices where file.rows[i].mcc == 5912 {
             var ambiguous = file
             ambiguous.rows[i].mcc = nil
