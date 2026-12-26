@@ -77,8 +77,16 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
             return false
         }
         return !conditions.isEmpty && conditions.allSatisfy { condition in
-            condition.matches(transaction, merchantKey: {
-                usesMerchantSide ? scopedKey() : merchantKey()
+            // Прежний ключ «paybycard» сохраняет силу только для той поездки,
+            // где нормализатор принял TRANSPORT за город после кода страны.
+            if case .merchantKey(let saved) = condition, saved.lowercased() == "paybycard" {
+                guard side == .expense, scopedKey() == "transport paybycard" else { return false }
+                return (usesMerchantSide ? MerchantNormalizer.key(transaction.ruleMerchantName) : merchantKey()) == "paybycard"
+            }
+            return condition.matches(transaction, merchantKey: {
+                if usesMerchantSide { return scopedKey() }
+                if transaction.hasPayByCard && scopedKey().isEmpty { return "" }
+                return merchantKey()
             }, side: side)
         }
     }

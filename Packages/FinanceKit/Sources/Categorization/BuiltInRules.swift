@@ -249,13 +249,15 @@ public enum BuiltInRules {
 
     /// «BISTRO BANK», комиссия или перевод с названием заведения не доказывают покупку.
     static func excludesMerchantType(_ rule: CategoryRule, for transaction: FinanceTransaction) -> Bool {
+        // Банк может повторить MCC автомойки в строке платы за услугу.
+        if rule.origin == .builtIn, rule.priority == mccPriority, transaction.mcc == 7542 {
+            return BankOperation.isFee(transaction.merchantRaw)
+        }
         guard rule.priority == keywordPriority, merchantTypeRules.contains(rule),
               case .merchantWord(let word)? = rule.conditions.first else { return false }
         // Нормализатор убирает номера терминалов и может соединить два разрозненных слова.
         let raw = transaction.merchantRaw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return !raw.localizedCaseInsensitiveContains(word)
-            || CategoryRule.Condition.merchantWord("BANK").matches(transaction)
-            || CategoryRule.Condition.merchantWord("БАНК").matches(transaction)
+        return !raw.localizedCaseInsensitiveContains(word) || transaction.hasBankWord
             || AlwaysRule.merchantKey(for: transaction) == nil
     }
 

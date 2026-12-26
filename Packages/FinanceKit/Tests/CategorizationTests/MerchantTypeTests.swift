@@ -44,6 +44,7 @@ extension BuiltInRulesTests {
         #expect(key("BISTRO", mcc: 9999) == cafes)
         #expect(key("TRANSPORT PAYBYCARD.BY", mcc: 5411) == groceries)
         #expect(key("PAYBYCARD.BY", mcc: 7542) == FinanceCategory.systemID(for: "transport"))
+        #expect(categorizer.suggest(for: transaction("AVTOMOYKA NO FEE", mcc: 7542))?.reason == .mcc)
         #expect(key("AVTOMOYKA", mcc: 6011) == nil)
         #expect(key("Комиссия: AVTOMOYKA", mcc: 7542) == FinanceCategory.systemID(for: "fees"))
         #expect(categorizer.apply(to: [bistro], visible: [cafes]) == [bistro])
@@ -78,6 +79,49 @@ extension BuiltInRulesTests {
         }
         #expect(AlwaysRule.merchantKey(for: transaction("LUNA PAYBYCARD.BY")) == "luna paybycard")
         #expect(AlwaysRule.merchantKey(for: transaction("Retail BLR TRANSPORT PAYBYCARD.BY")) == "transport paybycard")
+    }
+
+    @Test("Старый ответ сохраняет сторону и область действия, уточнение MCC важнее")
+    func legacyMerchantType() throws {
+        let raw = "Retail BLR TRANSPORT PAYBYCARD.BY"
+        let legacy = MerchantNormalizer.key(raw)
+        #expect(legacy == "paybycard")
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        let old = CategoryRule(conditions: [.merchantKey(legacy), .merchantSide(.expense)],
+                               categoryID: gifts, origin: .user)
+        let engine = RuleCategorizer(rules: [old] + BuiltInRules.all)
+        let trip = transaction(raw)
+        let refund = transaction("REFUND: \(raw)", minor: 100)
+        let coded = transaction(raw, mcc: 4111)
+        #expect(engine.suggest(for: refund)?.ruleID == old.id)
+        #expect(engine.suggest(for: coded) == nil)
+        #expect(engine.suggest(for: transaction(raw, minor: 100)) == nil)
+        let unknown = transaction("Retail BLR NOVA PAYBYCARD.BY")
+        #expect(MerchantNormalizer.key(unknown.merchantRaw) == legacy)
+        #expect(AlwaysRule.affected(by: old, in: [trip, refund, coded, unknown]) == [trip, refund])
+        let exact = try #require(AlwaysRule.make(for: coded, categoryID: gifts, existing: [old]))
+        #expect(RuleCategorizer(rules: [old, exact] + BuiltInRules.all).suggest(for: coded)?.ruleID == exact.id)
+    }
+
+    @Test("Банк и город не становятся получателем даже у правила без стороны", arguments: [
+        "TRANSPORT PAYBYCARD.BY BANK", "Retail BLR TRANSPORT PAYBYCARD.BY BANK",
+        "PAYBYCARD.BY >g PINSK BY", "PAYBYCARD.BY г. ПИНСК BY", "Retail BLR PAYBYCARD.BY >g PINSK BY",
+        "PAY \nBYCARD.BY >g PINSK BY", "PAY  BYCARD.BY"
+    ])
+    func unsafeMerchantTypeKeys(_ raw: String) {
+        let item = transaction(raw)
+        let legacy = CategoryRule(conditions: [.merchantKey(MerchantNormalizer.key(raw))],
+                                  categoryID: FinanceCategory.systemID(for: "travel"), origin: .user)
+        #expect(AlwaysRule.merchantKey(for: item) == nil)
+        #expect(!legacy.matches(item))
+        #expect(RuleCategorizer(rules: [legacy] + BuiltInRules.all).suggest(for: item) == nil)
+    }
+
+    @Test("Город после канала не меняет ключ явно названного получателя")
+    func namedMerchantTypeWithPlace() {
+        for raw in ["LUNA PAYBYCARD.BY >g PINSK BY", "Retail BLR TRANSPORT PAYBYCARD.BY >g PINSK BY"] {
+            #expect(AlwaysRule.merchantKey(for: transaction(raw)) == MerchantNormalizer.key(raw))
+        }
     }
 }
 
