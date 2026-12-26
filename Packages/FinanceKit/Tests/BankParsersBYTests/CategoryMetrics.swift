@@ -26,7 +26,7 @@ func checkCategories(_ samples: [CategorySample], set: MerchantSet) {
 }
 
 /// Доли по расходам. Переводы и возвраты проверяем отдельно.
-private struct Score {
+struct Score {
     var count = 0
     var assigned = 0
     var correct = 0
@@ -49,7 +49,7 @@ private struct Score {
     var amountCoverage: Decimal? { totalMinor == 0 ? nil : Decimal(assignedMinor) / Decimal(totalMinor) }
 }
 
-private struct BankScores {
+struct BankScores {
     let banks: [String: Score]
 
     init(_ samples: [CategorySample]) {
