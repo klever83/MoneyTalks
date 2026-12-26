@@ -471,7 +471,7 @@ enum ReflowedStatement {
                     for end in target.cuts + [target.text.endIndex] where end > target.text.startIndex {
                         try checkCancellation?()
                         guard end <= limit else { break }
-                        let name = source.prefix + head + target.text[..<end]
+                        let name = source.prefix + head + String(target.text[..<end])
                         guard var first = try line(left, name, source.date, deferOnly: true) else { continue }
                         let rest = end == target.text.endIndex ? "" : target.tail(end)
                         // Прочерк сам по себе скрывался. С фрагментом перед
