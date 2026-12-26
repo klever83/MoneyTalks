@@ -112,14 +112,14 @@ public struct ParsedRow: Hashable, Sendable {
         let name: String
         let detail: String
         let previous: String?
-        /// Убрана надпись у нижней границы листа. Нужна только для сверки старого отпечатка.
-        let footer: String?
+        /// Прежняя группировка строк того же PDF. Только для сверки старого отпечатка.
+        let priorDescription: String?
 
-        package init(name: String, detail: String, previous: String?, footer: String? = nil) {
+        package init(name: String, detail: String, previous: String?, priorDescription: String? = nil) {
             self.name = name
             self.detail = detail
             self.previous = previous
-            self.footer = footer
+            self.priorDescription = priorDescription
         }
     }
 

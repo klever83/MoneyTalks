@@ -6,10 +6,13 @@ extension BelarusbankParser {
     /// на уровне суммы и под временем дают повод только проверить полную версию.
     static func readPages(
         _ pages: [[TextLine]], layout: TextLayout, boundaries: [CGFloat], into table: inout PagedStatementTable,
-        footers: inout [Int: String]
+        priorDescriptions: inout [Int: String]
     ) -> [Int: (printed: String, full: String)] {
         var missing: [Int: (printed: String, full: String)] = [:]
         var previous: TableExtractor.Row?
+        var originalPages = pages
+        var needsComparison = false
+        var prior = table
         for (index, page) in layout.pages.enumerated() {
             let lines = pages[index]
             let leading = leadingPlace(
@@ -20,11 +23,10 @@ extension BelarusbankParser {
                 lines, pageIndex: index, page: page, boundaries: boundaries,
                 leadingText: leading, isAnchor: isAnchor
             )
-            // Прежний парсер мог включить снятый колонтитул в последнюю
-            // операцию листа. Понадобится даже после ручной правки даты.
-            if !printed.isEmpty, let footer = page.lines.last, lines.last != footer,
-               PagedStatementTable.PrintedNumber(page) != nil {
-                footers[table.rows.count - 1] = footer.text
+            if leading == .unassigned { needsComparison = true }
+            if let footer = page.lines.last, lines.last != footer, PagedStatementTable.PrintedNumber(page) != nil {
+                originalPages[index].append(footer)
+                needsComparison = true
             }
             if let place = printed.first?.columns[Column.place.rawValue], place.count == 2,
                let previous = previous?.columns[Column.place.rawValue], lines.count >= 4,
@@ -37,6 +39,19 @@ extension BelarusbankParser {
                 }
             }
             previous = printed.last
+        }
+        // При снятом номере или пропуске листа старая таблица могла иначе
+        // распределить продолжение между двумя операциями. Воспроизводим
+        // прежнюю группировку только как подсказку для проверки отпечатка.
+        guard needsComparison else { return missing }
+        for (index, page) in layout.pages.enumerated() {
+            prior.append(originalPages[index], pageIndex: index, page: page, boundaries: boundaries, isAnchor: isAnchor)
+        }
+        guard prior.rows.count == table.rows.count else { return missing }
+        for (index, cells) in prior.rows.enumerated() where cells != table.rows[index] {
+            let text = [cells[Column.name.rawValue], cells[Column.place.rawValue]]
+                .filter { !$0.isEmpty }.joined(separator: " ")
+            if !text.isEmpty { priorDescriptions[index] = text }
         }
         return missing
     }

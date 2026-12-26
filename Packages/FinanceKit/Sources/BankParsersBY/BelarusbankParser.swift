@@ -97,8 +97,10 @@ public struct BelarusbankParser: StatementParser {
             descriptionColumn: Column.place.rawValue, centerColumn: Column.direction.rawValue,
             amountColumns: [Column.amount.rawValue, Column.accountAmount.rawValue]
         )
-        var footers: [Int: String] = [:]
-        let missing = Self.readPages(pages, layout: layout, boundaries: boundaries, into: &table, footers: &footers)
+        var priorDescriptions: [Int: String] = [:]
+        let missing = Self.readPages(
+            pages, layout: layout, boundaries: boundaries, into: &table, priorDescriptions: &priorDescriptions
+        )
 
         var rows: [ParsedRow] = []
         var warnings = table.warnings
@@ -145,7 +147,7 @@ public struct BelarusbankParser: StatementParser {
             let previous = missing[index]
             rows[rows.count - 1].printedPlace = ParsedRow.PrintedPlace(
                 name: cell(.name), detail: cell(.place),
-                previous: previous?.printed == cell(.place) ? previous?.full : nil, footer: footers[index]
+                previous: previous?.printed == cell(.place) ? previous?.full : nil, priorDescription: priorDescriptions[index]
             )
             rows[rows.count - 1].unassignedPageTail = table.unassignedTails[index]
             // При пустом «Месте» продолжение с прошлого листа шло сразу после названия.

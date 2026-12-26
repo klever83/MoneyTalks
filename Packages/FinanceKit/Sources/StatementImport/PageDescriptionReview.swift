@@ -94,6 +94,7 @@ enum PageDescriptionReview {
             let names = Dictionary(grouping: rows, by: { Int64($0.bookedAt.timeIntervalSince1970) })
                 .mapValues { Set($0.compactMap(\.printedPlace?.name)) }
             var places = Set(rows.compactMap(\.printedPlace?.detail))
+            let operations = Set(rows.compactMap(\.printedPlace?.name))
             for item in history {
                 try checkCancellation?()
                 guard item.accountID == accountID, item.source == .imported, !item.isPending,
@@ -106,6 +107,10 @@ enum PageDescriptionReview {
                 let text = item.merchantRaw
                 if text.contains("/") || text.contains("Стр.") {
                     for footer in text.matches(of: #/ (?:\d+ ?/ ?\d+|Стр\. \d+)(?= |$)/#) {
+                        // В старой выписке номер завершал одну из двух колонок.
+                        // Дробь посередине адреса оставляем частью названия.
+                        guard footer.range.upperBound == text.endIndex ||
+                              operations.contains(String(text[..<footer.range.lowerBound])) else { continue }
                         var label = text
                         label.removeSubrange(footer.range)
                         numbered[compact(label), default: []].insert(text)
@@ -189,16 +194,12 @@ enum PageDescriptionReview {
             var variants = recorded.printings.alternatives(place)
             // С номером могли сохраниться и полное, и усечённое названия.
             // Их отпечатки проверяем только для предупреждения и отсрочки.
-            if place.footer != nil || !recorded.numbered.isEmpty {
+            if !recorded.numbered.isEmpty {
                 for text in variants.union([row.description]) {
                     variants.formUnion(recorded.numbered[compact(text)] ?? [])
-                    if let footer = place.footer {
-                        // Номер попадал или в конец «Места», или сразу после «Наименования».
-                        variants.insert(text + " " + footer)
-                        variants.insert(place.name + " " + footer + " " + String(text.dropFirst(place.name.count)))
-                    }
                 }
             }
+            if let prior = place.priorDescription { variants.insert(prior) }
             // Одна и та же короткая запись могла получиться из нескольких
             // строк. После отката первые номера повтора бывают свободны.
             counts[base, default: 0] += 1

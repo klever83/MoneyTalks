@@ -183,6 +183,51 @@ extension CenteredPlaceTests {
         #expect(plan(next, history + result.newTransactions).newTransactions.isEmpty)
     }
 
+    @Test("Старое расположение номера и фрагмента защищает от дубля при пустом листе и продолжении")
+    func historyInterruptedTable() throws {
+        var blank = Self.pdf(split: true)
+        blank.pages.insert([], at: 1)
+        blank.pages[0].append(.init(text: "1/3", x: 298, y: 826))
+        blank.pages[2].append(.init(text: "3/3", x: 298, y: 826))
+        var continued = Self.pdf(split: true)
+        for i in continued.pages[0].indices where continued.pages[0][i].y > 770 {
+            continued.pages[0][i].y -= 200
+        }
+        continued.pages[1].removeAll { $0.y == 92 && $0.x == 300 }
+        for i in continued.pages[1].indices where continued.pages[1][i].y >= 94 {
+            continued.pages[1][i].y += 36
+        }
+        continued.text("DEPT", x: 300, y: 92)
+        for page in 0...1 {
+            continued.pages[page].append(.init(text: "\(page + 1)/2", x: 298, y: 826))
+        }
+        var separated = try Fixture.parse(Self.pdf(split: false))
+        separated.rows[0].description += " 1/3"
+        separated.rows[1].description += " 3/3"
+        var withTail = try previousStatement(["1/2", "2/2"])
+        withTail.rows[0].description += " DEPT"
+        for (old, pdf) in [(separated, blank), (withTail, continued)] {
+            let history = plan(old).newTransactions
+            let result = plan(try Fixture.parse(pdf), history)
+            #expect(result.newTransactions.isEmpty)
+            #expect(!result.statement.warnings.isEmpty)
+            #expect((history + result.newTransactions).reduce(Int64(10_000)) { $0 + $1.amount.minorUnits } == 7_100)
+        }
+    }
+
+    @Test("Дробь внутри названия не связывает две независимые покупки")
+    func historyAddress() throws {
+        for fraction in ["12/1", "1/2"] {
+            var rows = Self.rows
+            rows[1].place = ["CENTRAL", fraction, "MINSK"]
+            let history = plan(try Fixture.parse(Self.pdf(split: false, rows: rows))).newTransactions
+            rows[1].place = ["ORBIT", "CENTRAL", "MINSK"]
+            let result = plan(try Fixture.parse(Self.pdf(split: false, rows: rows)), history)
+            #expect(result.newTransactions.map(\.amount.minorUnits) == [-1_700])
+            #expect(result.statement.warnings.isEmpty)
+        }
+    }
+
     @Test("Правка одного из двух одинаковых платежей сохраняет оба исходных номера")
     func historyEditedRepeat() throws {
         var extra = Self.rows[1]
