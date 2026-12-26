@@ -89,7 +89,8 @@ struct PageExchange {
         let saved = history.saved
         result.repeatKeys = try repeatedHolds(
             rows: rows, previousRows: previousRows, previous: previous, current: current,
-            saved: saved, existing: existing, accountID: accountID, checkCancellation: checkCancellation
+            saved: saved, existing: existing, accountID: accountID,
+            uncertain: &result.uncertain, checkCancellation: checkCancellation
         )
         for (index, group) in result.repeatKeys where !rows[index].isPending {
             if let key = group[index] {
@@ -253,11 +254,11 @@ struct PageExchange {
 
     /// После частичного проведения банк нумерует оставшиеся холды с нуля.
     /// Сопоставляем их одновременно с проведениями по доступным MCC
-    /// и исходным суммам. Если нет единственного распределения, оставляем обычную сверку.
+    /// и исходным суммам. При конкуренции за показанный холд порядок строк ненадёжен.
     private static func repeatedHolds(
         rows: [ParsedRow], previousRows: [ParsedRow], previous: [String], current: [String],
         saved: [String: FinanceTransaction], existing: Set<String>, accountID: Account.ID,
-        checkCancellation: (() throws -> Void)? = nil
+        uncertain: inout Set<Int>, checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [Int: [Int: String]] {
         // Банк может сдвинуть время проведения. Проверяем его в окне
         // HoldMatcher только после подбора операций с одним описанием.
@@ -325,10 +326,25 @@ struct PageExchange {
                     options[index, default: []].append(Option(key: key, legacy: true, exact: false, distance: 0))
                 }
             }
+            // Если все подходящие холды однозначно остаются в выписке,
+            // отдельная покупка вне стыка не может быть их проведением.
+            let shown = Set(options.compactMap { index, choices in
+                rows[index].isPending && choices.count == 1 ? choices[0].key : nil
+            })
+            for index in remaining where !rows[index].isPending && rows[index].previousPageDescription == nil {
+                if options[index]?.allSatisfy({ shown.contains($0.key) }) == true {
+                    options[index] = nil
+                }
+            }
             // Отдельная новая покупка у того же продавца без подходящих
             // холдов не должна мешать сверке прежних покупок.
             let count = options.count
-            guard count > 0, Set(options.values.flatMap { $0.map(\.key) }).count == count else { continue }
+            let keyCount = Set(options.values.flatMap { $0.map(\.key) }).count
+            if count > keyCount, options.keys.contains(where: { rows[$0].isPending }) {
+                // Номеров не хватило. Сверка по порядку могла бы снять показанный холд.
+                uncertain.formUnion(options.keys)
+            }
+            guard count > 0, keyCount == count else { continue }
             let pairs = try assign(&options, checkCancellation: checkCancellation)
             guard pairs.count == count else { continue }
             let keys = pairs.mapValues { String($0.key.dropFirst()) }
