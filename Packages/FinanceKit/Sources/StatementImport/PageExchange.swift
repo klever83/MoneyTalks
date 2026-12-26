@@ -60,6 +60,9 @@ struct PageExchange {
     struct History {
         let saved: [String: FinanceTransaction]
         var archived: [UUID: [FinanceTransaction]] = [:]
+        /// Отпечаток вручную удалённой покупки нужен при распределении номеров
+        /// повторов. Он не подтверждает наличие действующей операции или холда.
+        var deleted: [String: FinanceTransaction] = [:]
 
         init(_ items: [FinanceTransaction], accountID: Account.ID, existing: Set<String>) {
             var active: [String: FinanceTransaction] = [:]
@@ -69,6 +72,8 @@ struct PageExchange {
                     active[key] = item
                 } else if item.isPending, let batch = item.supersededByBatchID, existing.contains(key) {
                     archived[batch, default: []].append(item)
+                } else if item.supersededByBatchID == nil, existing.contains(key) {
+                    deleted[key] = item
                 }
             }
             saved = active
@@ -84,7 +89,8 @@ struct PageExchange {
         let saved = history.saved
         result.repeatKeys = try repeatedHolds(
             rows: rows, previousRows: previousRows, previous: previous, current: current,
-            saved: saved, existing: existing, accountID: accountID, checkCancellation: checkCancellation
+            saved: saved, existing: existing, accountID: accountID,
+            uncertain: &result.uncertain, checkCancellation: checkCancellation
         )
         for (index, group) in result.repeatKeys where !rows[index].isPending {
             if let key = group[index] {
@@ -101,9 +107,6 @@ struct PageExchange {
         let archived = history.archived
         let keys = Set(current)
         let shown = Set(previous).union(keys)
-        let recorded = Dictionary(grouping: saved.values.filter {
-            $0.originalAmount != nil && $0.fingerprint.map(keys.contains) == true
-        }, by: \.amount)
         // Перестановка меняет номера всей серии одинаковых покупок. Если
         // признак сохранился только у одной строки, проверяем и её соседей.
         func alternate(_ index: Int) -> String {
@@ -144,15 +147,12 @@ struct PageExchange {
                 guard saved[opposite] != nil, reordered.contains(groupKey(index)) else { return false }
             }
             guard !existing.contains(key) || keys.contains(key) else { return false }
-            // При повторе банк может опустить валютную сумму или поменять
-            // порядок одинаковых покупок. Сверяем всю группу сохранённых строк.
-            if recorded[row.amount]?.contains(where: { item in
-                item.isPending == row.isPending && item.bookedAt == row.bookedAt
-                    && (item.mcc == nil || row.mcc == nil || item.mcc == row.mcc)
-                    && (row.originalAmount == nil || row.originalAmount == item.originalAmount)
-                    && item.merchantRaw.lowercased().filter { !$0.isWhitespace }
-                        == row.description.lowercased().filter { !$0.isWhitespace }
-            }) == true {
+            // Номера уже распределены с учётом MCC и исходной суммы.
+            // Валютная покупка подтверждает только свой экземпляр повтора.
+            if existing.contains(current[index]), let item = saved[current[index]], item.originalAmount != nil,
+               item.isPending == row.isPending, item.bookedAt == row.bookedAt,
+               ReflowedStatement.compatible(item, row),
+               ReflowedStatement.compact(item.merchantRaw) == ReflowedStatement.compact(row.description) {
                 result.current.insert(index)
             }
             return row.originalAmount != nil || result.current.contains(index) || saved[opposite] != nil
@@ -254,17 +254,15 @@ struct PageExchange {
 
     /// После частичного проведения банк нумерует оставшиеся холды с нуля.
     /// Сопоставляем их одновременно с проведениями по доступным MCC
-    /// и исходным суммам. Если нет единственного распределения, оставляем обычную сверку.
+    /// и исходным суммам. При конкуренции за показанный холд порядок строк ненадёжен.
     private static func repeatedHolds(
         rows: [ParsedRow], previousRows: [ParsedRow], previous: [String], current: [String],
         saved: [String: FinanceTransaction], existing: Set<String>, accountID: Account.ID,
-        checkCancellation: (() throws -> Void)? = nil
+        uncertain: inout Set<Int>, checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [Int: [Int: String]] {
         // Банк может сдвинуть время проведения. Проверяем его в окне
         // HoldMatcher только после подбора операций с одним описанием.
-        func merchant(_ name: String) -> String {
-            name.lowercased().filter { !$0.isWhitespace }
-        }
+        let merchant = ReflowedStatement.compact
         let indices = previousRows.indices.filter { previousRows[$0].bankReference == nil }
         // Строки могли совпадать до исправления описания, после него
         // либо в обеих версиях. Каждую связанную группу сверяем один раз,
@@ -328,12 +326,34 @@ struct PageExchange {
                     options[index, default: []].append(Option(key: key, legacy: true, exact: false, distance: 0))
                 }
             }
+            // Если все подходящие холды однозначно остаются в выписке,
+            // отдельная покупка вне стыка не может быть их проведением.
+            let shown = Set(options.compactMap { index, choices in
+                rows[index].isPending && choices.count == 1 ? choices[0].key : nil
+            })
+            for index in remaining where !rows[index].isPending && rows[index].previousPageDescription == nil {
+                if options[index]?.allSatisfy({ shown.contains($0.key) }) == true {
+                    options[index] = nil
+                }
+            }
             // Отдельная новая покупка у того же продавца без подходящих
             // холдов не должна мешать сверке прежних покупок.
-            let count = options.count
-            guard count > 0, Set(options.values.flatMap { $0.map(\.key) }).count == count else { continue }
-            let pairs = try assign(&options, checkCancellation: checkCancellation)
-            guard pairs.count == count else { continue }
+            guard !options.isEmpty else { continue }
+            let candidates = options.keys
+            let keyCount = Set(options.values.flatMap { $0.map(\.key) }).count
+            let pairs: [Int: Option] = keyCount == candidates.count
+                ? try assign(&options, checkCancellation: checkCancellation) : [:]
+            guard pairs.count == candidates.count else {
+                // На видимом стыке порядок строк помогает различить одинаковые
+                // холды. При восстановленном стыке порядок мог измениться.
+                let reconstructed = indices.contains { ReflowedStatement.hasReconstructedBoundary(rows[$0]) }
+                let hasPosting = candidates.contains { !rows[$0].isPending }
+                if candidates.contains(where: { rows[$0].isPending }),
+                   candidates.count > keyCount || (reconstructed && hasPosting) {
+                    uncertain.formUnion(candidates)
+                }
+                continue
+            }
             let keys = pairs.mapValues { String($0.key.dropFirst()) }
             for index in indices where rows[index].previousPageDescription != nil {
                 if keys[index] != nil || (!rows[index].isPending && saved[current[index]] != nil) {

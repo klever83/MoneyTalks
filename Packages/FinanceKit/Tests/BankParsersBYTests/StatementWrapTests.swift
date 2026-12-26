@@ -1,6 +1,7 @@
 import BankParsersBY
 import Domain
 import Foundation
+import Persistence
 @testable import StatementImport
 import Testing
 
@@ -15,7 +16,7 @@ struct StatementWrapTests {
     }
 
     // В середине — зачисление, по краям — покупки. Белинвестбанк печатает их в обратном порядке.
-    private func fixture(_ bank: Bank, _ variant: Variant) -> PDFFixture {
+    func fixture(_ bank: Bank, _ variant: Variant) -> PDFFixture {
         let big = variant == .thousands
         let credit = big ? "1 234.56" : "12.34"
         let closing = big ? "1334.54" : "112.32"
@@ -149,7 +150,7 @@ struct StatementWrapTests {
         return pdf
     }
 
-    private func parse(_ pdf: PDFFixture, bank: Bank) throws -> ParsedStatement {
+    func parse(_ pdf: PDFFixture, bank: Bank) throws -> ParsedStatement {
         let document = try PDFStatementReader.document(from: pdf.data(), fileName: "test.pdf")
         let parser = try #require(ParserRegistry(parsers: BankParsersBY.all).bestMatch(for: document))
         #expect(parser.bank.id == "by." + bank.rawValue)

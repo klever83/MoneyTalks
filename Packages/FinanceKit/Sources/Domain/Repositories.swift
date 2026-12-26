@@ -15,6 +15,11 @@ public struct TransactionQuery: Hashable, Sendable {
     /// импортом холды с deletedAt. Обычная история по-прежнему их не видит.
     package var includeSupersededHolds = false
 
+    /// Только для подтверждения старого переноса по паре исходных описаний.
+    /// Удалённая вручную строка защищает от повтора, но не участвует в остатке
+    /// и не даёт разрешения заменить холд или перенести его заметку.
+    package var includeDeletedForPageComparison = false
+
     /// Подтверждение в другом файле не исключает платёж из сверки.
     /// Занятые в текущей выписке платежи определяет план по её отпечаткам.
     package static func postings(in batchIDs: Set<UUID>) -> Self {
