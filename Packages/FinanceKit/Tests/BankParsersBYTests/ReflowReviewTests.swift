@@ -94,6 +94,92 @@ extension StatementWrapTests {
         #expect(plan.statement.warnings.contains(ParseWarning(reason: .deferredTransactions(count: 2))))
     }
 
+    @Test("БНБ сохраняет показанный холд при одноимённой покупке и проведении другого холда",
+          arguments: [false, true], [false, true])
+    func reflowReviewPendingRepeat(holdLast: Bool, reverse: Bool) async throws {
+        func statement(_ rows: [(String, Int, Bool)]) throws -> ParsedStatement {
+            var pdf = BNBBankParserTests.statement(opening: "100.00", closing: "\(100 - 5 * rows.count).00")
+            pdf.pages.removeLast()
+            pdf.pages[1].removeAll { $0.y >= 169 }
+            for (i, row) in rows.enumerated() {
+                let (name, code, pending) = row
+                let y = CGFloat(169 + 36 * i)
+                pdf.text(pending ? "В обработке" : "31.10.2026 10:00:", x: 55, y: y)
+                if !pending { pdf.text("00", x: 82, y: y + 10) }
+                pdf.text("31.10.2026", x: 124, y: y)
+                pdf.text("10:00:00", x: 129, y: y + 10)
+                pdf.text("Безналичная оплата", x: 173, y: y)
+                for (line, word) in name.split(separator: " ").enumerated() {
+                    pdf.text(String(word), x: 263, y: y + CGFloat(line * 10))
+                }
+                pdf.text("- 5.00 BYN", x: 325, y: y)
+                pdf.text("- 5.00", x: 379, y: y)
+                pdf.text("BYN", x: 384, y: y + 10)
+                pdf.text("\(95 - 5 * i).00", x: 416, y: y)
+                pdf.text(String(code), x: 513, y: y)
+            }
+            let file = try BNBBankParserTests.parse(pdf)
+            try #require(file.rows.count == rows.count && file.warnings.allSatisfy(\.isInformational))
+            try #require(file.rows.map(\.description) == rows.map { $0.0 })
+            try #require(file.rows.map(\.mcc) == rows.map { $0.1 })
+            try #require(file.rows.map(\.isPending) == rows.map { $0.2 })
+            try #require(file.rows.allSatisfy { $0.amount.minorUnits == -500 })
+            return file
+        }
+
+        // Один холд проведён, другой виден в PDF. Если нельзя различить их
+        // даже по MCC, не меняем ни баланс, ни привязку заметок к холдам.
+        let same = ("CENTRAL MARKET", 5411, true)
+        var equal = try statement([("CAFE", 5411, false), same, same])
+        var next = [("CAFE CENTRAL", 5411, false), ("MARKET", 5411, false)]
+        next.insert(same, at: holdLast ? next.count : 1)
+        if reverse { next.reverse() }
+        var settlement = try statement(next)
+        for omitCode in [false, true] {
+            if omitCode {
+                for i in equal.rows.indices { equal.rows[i].mcc = nil }
+                for i in settlement.rows.indices { settlement.rows[i].mcc = nil }
+            }
+            let initial = try firstImport(equal)
+            let history = initial.newTransactions
+            let proposed = replay(settlement, on: initial.account, history: history)
+            #expect(proposed.newTransactions.isEmpty && proposed.supersededHolds.isEmpty)
+            #expect(proposed.statement.warnings.contains { !$0.isInformational })
+            #expect(balance(after: proposed, history: history) == 8_500)
+        }
+
+        let shown = ("CENTRAL MARKET", 5912, true)
+        let old = try statement([("CAFE", 5411, false), ("CENTRAL MARKET", 5411, true), shown])
+        var first = try firstImport(old)
+        first.newTransactions[1].note = "Бронь 5411"
+        first.newTransactions[2].note = "Бронь 5912"
+        let db = try AppDatabase.inMemory()
+        try await saveImport(first, in: db)
+        var rows = [("CENTRAL MARKET", 5912, false), ("MARKET", 5411, false), ("CAFE CENTRAL", 5411, false)]
+        rows.insert(shown, at: holdLast ? rows.count : 1)
+        if reverse { rows.reverse() }
+        let file = try statement(rows)
+        for i in file.rows.indices where file.rows[i].mcc == 5912 {
+            var ambiguous = file
+            ambiguous.rows[i].mcc = nil
+            let (deferred, _) = try await storedReplay(ambiguous, in: db)
+            #expect(deferred.supersededHolds.isEmpty && deferred.newTransactions.isEmpty)
+            #expect(deferred.statement.warnings.contains(ParseWarning(reason: .deferredTransactions(count: 3))))
+        }
+
+        let (plan, initial) = try await storedReplay(file, in: db)
+        #expect(plan.duplicates == 2 && balance(after: plan, history: initial) == 8_000)
+        #expect(plan.supersededHolds == [first.newTransactions[1].id])
+        #expect(plan.newTransactions.filter { $0.mcc == 5411 }.map(\.note) == ["Бронь 5411"])
+        #expect(plan.newTransactions.filter { $0.mcc == 5912 }.map(\.note) == [""])
+        try await saveImport(plan, in: db)
+        let (again, saved) = try await storedReplay(file, in: db)
+        let active = saved.filter { $0.isPending && $0.deletedAt == nil }
+        #expect(active.map(\.id) == [first.newTransactions[2].id] && active.map(\.note) == ["Бронь 5912"])
+        #expect(again.duplicates == 4 && !again.hasChanges)
+        #expect(balance(after: again, history: saved) == 8_000)
+    }
+
     @Test("Старую сумму в евро подтверждает точный повтор, соседняя покупка в BYN самостоятельна",
           arguments: [[0, 1, 2], [1, 0, 2], [0, 3, 1, 2], [0, 1, 3, 2]], [false, true])
     func reflowReviewOriginal(order: [Int], reverse: Bool) throws {
