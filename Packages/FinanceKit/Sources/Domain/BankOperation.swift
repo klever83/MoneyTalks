@@ -9,6 +9,21 @@ package extension FinanceTransaction {
 
     /// «Возврат» уже исключён нормализатором. Убираем и составную пометку банка,
     /// не меняя нормализацию сохранённых ключей и отпечатков операций.
+    var ruleMerchantName: String {
+        amount.isNegative ? merchantRaw
+            : merchantRaw.replacing(/(?i)\b(?:возврат\s+(?:покупки|товара)|refund)\b/, with: " ")
+    }
+
+    var hasBankWord: Bool {
+        CategoryRule.Condition.merchantWord("BANK").matches(self)
+            || CategoryRule.Condition.merchantWord("БАНК").matches(self)
+    }
+
+    var hasPayByCard: Bool {
+        // PDF может разорвать название канала пробелом или переносом строки.
+        merchantRaw.contains(/(?i)(?:^|[^\p{L}\p{N}])pay[\s.-]*bycard(?![\p{L}\p{N}])/)
+    }
+
     var ruleMerchantKey: String {
         guard kind != .transfer, transferPairID == nil, deletedAt == nil, !amount.isZero,
               !BankOperation.isFee(merchantRaw), !BankOperation.isCashOperation(self),
@@ -17,9 +32,24 @@ package extension FinanceTransaction {
         if merchantRaw.contains(/(?i)\b(?:р2р|person to person|между счетами физических лиц|услуг банка|единого вознаграждения)\b/) {
             return ""
         }
-        guard !amount.isNegative else { return MerchantNormalizer.key(merchantRaw) }
-        let name = merchantRaw.replacing(/(?i)\b(?:возврат\s+(?:покупки|товара)|refund)\b/, with: " ")
-        return MerchantNormalizer.key(name)
+        let name = ruleMerchantName
+        let key = MerchantNormalizer.key(name)
+        // После удаления BANK остаётся одно слово, например BISTRO.
+        // Его недостаточно, чтобы применить ответ для одноимённого кафе.
+        let viaCard = hasPayByCard
+        if (viaCard || !key.contains(" ")) && hasBankWord { return "" }
+        guard viaCard else { return key }
+        // Место отсекаем только для проверки, сохраняя ключи известных получателей.
+        let text = name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let channel = text.firstMatch(of: /(?i)\bpay[ .-]*bycard(?:\.by)?(?=[\s>]+[gг][.\s])/)
+        let recipient = channel.map { MerchantNormalizer.key(String(text[..<$0.range.upperBound])) } ?? key
+        // Канал без получателя не подходит для «всегда так». В «Retail BLR TRANSPORT
+        // PAYBYCARD» нормализатор может принять TRANSPORT за город после кода страны.
+        if recipient == "paybycard" || recipient == "pay bycard" || recipient == "transport paybycard" {
+            guard CategoryRule.Condition.containsWord("TRANSPORT PAYBYCARD", in: text) else { return "" }
+            return key == "paybycard" ? "transport paybycard" : key
+        }
+        return key
     }
 }
 
