@@ -43,6 +43,13 @@ struct QuickReviewTests {
             rules: RuleCategorizer(rules: [rule])
         )
         #expect(Array(hints.prefix(2)) == [gifts.id, cafes])
+        // Скрытое уточнение не должно вытеснить доступную общую категорию.
+        let hidden = try #require(AlwaysRule.make(for: payment, categoryID: taxi, existing: [rule]))
+        let visible = QuickReview.suggestions(
+            for: group, index: .init([]), categories: [category("cafes"), category("groceries"), gifts],
+            rules: RuleCategorizer(rules: [rule, hidden])
+        )
+        #expect(Array(visible.prefix(2)) == [gifts.id, cafes])
     }
 
     @Test("Очередь: только расходы, частые первыми, без отложенных и не длиннее лимита")

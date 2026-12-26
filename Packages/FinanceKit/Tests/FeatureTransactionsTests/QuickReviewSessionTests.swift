@@ -23,6 +23,34 @@ extension TransactionsViewModelTests {
         )
     }
 
+    @Test("Сохранённое уточнение видно в подсказках после перехода в другой месяц")
+    func earlierMonthHints() async throws {
+        let account = try await cardAccount()
+        let defaults = try #require(UserDefaults(suiteName: "Review-\(UUID())"))
+        let review = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
+        var payment = imported("BRAVO", account: account, minor: -700)
+        let general = try #require(AlwaysRule.make(for: payment, categoryID: groceries, existing: []))
+        try await rules.save(general)
+        payment.mcc = 5812
+        let now = try #require(ISO8601DateFormatter().date(from: "2026-10-15T12:00:00Z"))
+        payment.bookedAt = now
+        var earlier = imported("BRAVO", account: account, minor: -600)
+        earlier.mcc = 5812
+        earlier.bookedAt = now.addingTimeInterval(-30 * 86_400)
+        try await transactions.save([payment, earlier])
+        let session = try #require(await review.startSession())
+        let question = try #require(session.current)
+        await session.answerMerchant(question.id, categoryID: gifts)
+        let previous = review.session(in: session.months.last, months: session.months)
+        guard case .merchant(let group) = previous.current else {
+            Issue.record("Покупка за прошлый месяц должна остаться в очереди")
+            return
+        }
+        let catalog = try await GRDBCategoryRepository(database: database).categories()
+        #expect(review.suggestions(for: group, categories: catalog).first == gifts)
+        #expect(try await stored(earlier).categoryID == nil)
+    }
+
     @Test("Месяц по Минску, три магазина и два равных платежа одного канала с разными ответами")
     func monthlyReview() async throws {
         let account = try await cardAccount()

@@ -181,7 +181,7 @@ public enum QuickReview {
         // счетах по этому названию уже встречалось много разных категорий.
         if group.mcc != nil, let sample = group.transactions.first {
             // Сохранённое правило может пережить удаление исходной выписки.
-            add(rules?.matchingRule(for: sample, side: .expense)?.categoryID)
+            add(rules?.matchingRule(for: sample, side: .expense, visibleHints: allowed)?.categoryID)
             add(BuiltInRules.byMCC.matchingRule(for: sample, side: .expense)?.categoryID)
         }
         // 1. Тот же мерчант уже разложен в другой операции.
