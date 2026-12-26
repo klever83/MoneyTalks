@@ -1,0 +1,31 @@
+name: Ошибка
+description: Описать воспроизводимый сбой или неверный результат.
+body:
+  - type: markdown
+    attributes:
+      value: Репозиторий открыт. Только вымышленные примеры. Не добавляйте выписки, реквизиты, снимки экрана с личными данными и полные логи.
+  - type: input
+    id: environment
+    attributes:
+      label: Версия сборки, iOS и устройство
+      placeholder: Например, симулятор iPhone или физический iPhone
+  - type: textarea
+    id: steps
+    attributes:
+      label: Как повторить
+      description: Укажите действие, состояние до него и формат выписки, если он важен.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Что произошло
+      description: Если затронуты данные или остаток, поясните на условных суммах.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Что должно было произойти
+    validations:
+      required: true

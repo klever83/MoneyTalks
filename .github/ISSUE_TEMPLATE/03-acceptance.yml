@@ -1,0 +1,30 @@
+name: Проверка на устройстве
+description: Поставить отдельную задачу на ручную проверку готового сценария.
+body:
+  - type: markdown
+    attributes:
+      value: Используйте тестовую базу. Репозиторий открыт. Не публикуйте личные данные и банковские документы.
+  - type: input
+    id: source
+    attributes:
+      label: Исходная задача или PR и проверяемая сборка
+    validations:
+      required: true
+  - type: textarea
+    id: setup
+    attributes:
+      label: Что подготовить
+      description: Устройство, версия iOS, вымышленные данные и начальное состояние.
+    validations:
+      required: true
+  - type: textarea
+    id: scenario
+    attributes:
+      label: Действия и ожидаемый результат каждого шага
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Что сообщить по итогам
+      value: Сообщите в комментарии версию сборки, устройство, результат и первый шаг с расхождением. Только вымышленные примеры.
