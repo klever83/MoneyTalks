@@ -2,7 +2,9 @@ import Foundation
 import StatementImport
 
 extension BelarusbankParser {
-    private static func columnBoundaries(_ pages: [[TextLine]], headerBoundaries: [CGFloat]) -> [CGFloat] {
+    private static func columnBoundaries(
+        _ pages: [[TextLine]], headerBoundaries: [CGFloat], preservePlace: Bool
+    ) -> [CGFloat] {
         // Шапка центрирована и уже данных: длинное «Место» может перейти середину просвета шапки
         // и уехать в «Валюту». Поэтому точные границы — по просветам в данных, если они дают те же
         // колонки, что и шапка (пустая во всей выписке колонка, например, их не даст); иначе по шапке.
@@ -13,7 +15,29 @@ extension BelarusbankParser {
             (index == 0 || fromData[index] > headerBoundaries[index - 1])
                 && (index == fromData.count - 1 || fromData[index] < headerBoundaries[index + 1])
         }
-        return sameColumns ? fromData : headerBoundaries
+        if sameColumns { return fromData }
+
+        // Лишний просвет внутри «Места» исчезает при добавлении другой покупки.
+        // Шапка не должна из-за этого разрезать цельную строку «MINSK XL».
+        // Сдвигаем только правый край «Места». Внизу должна быть одна
+        // группа слов, а на уровне суммы — отдельная читаемая валюта.
+        let place = Column.place.rawValue
+        guard preservePlace, let gap = fromData.first(where: { $0 > headerBoundaries[place] }),
+              gap < headerBoundaries[Column.currency.rawValue] else { return headerBoundaries }
+        let moved = headerBoundaries[place]..<gap
+        let inside = headerBoundaries[place - 1]..<headerBoundaries[place]
+        for page in pages {
+            for (index, line) in page.enumerated() where line.words.contains(where: { moved.contains($0.frame.midX) }) {
+                guard index >= 2, let first = line.words.first, inside.contains(first.frame.midX),
+                      line.frame.maxX < gap, line.segmentWords(minGap: 3).count == 1 else { return headerBoundaries }
+                let center = TableExtractor.cells(of: page[index - 2], boundaries: headerBoundaries)
+                guard ["Расход", "Приход"].contains(center[Column.direction.rawValue]),
+                      center[Column.currency.rawValue].wholeMatch(of: /[A-Z]{3}/) != nil else { return headerBoundaries }
+            }
+        }
+        var result = headerBoundaries
+        result[place] = gap
+        return result
     }
 
     /// Если на следующем листе вообще нет верхнего текста, две нижние строки
@@ -22,7 +46,9 @@ extension BelarusbankParser {
         _ pages: [[TextLine]], layout: TextLayout, headerBoundaries: [CGFloat], into table: inout PagedStatementTable,
         priorDescriptions: inout [Int: String]
     ) -> [Int: (printed: String, full: String)] {
-        let boundaries = columnBoundaries(pages, headerBoundaries: headerBoundaries)
+        let boundaries = columnBoundaries(
+            pages, headerBoundaries: headerBoundaries, preservePlace: layout.uncertainWords == 0
+        )
         var missing: [Int: (printed: String, full: String)] = [:]
         var previous: TableExtractor.Row?
         var originalPages = pages
@@ -58,9 +84,17 @@ extension BelarusbankParser {
         // При снятом номере или пропуске листа старая таблица могла иначе
         // распределить продолжение между двумя операциями. Воспроизводим
         // прежнюю группировку только как подсказку для проверки отпечатка.
-        guard needsComparison else { return missing }
-        // Номер листа мог сдвинуть границу «Места» и отсечь последнее слово.
-        let originalBoundaries = columnBoundaries(originalPages, headerBoundaries: headerBoundaries)
+        // Короткая выписка могла читаться по шапке независимо от положения
+        // номера. Проверяем только слова, которые действительно попали за её край.
+        let place = Column.place.rawValue
+        let clipped = boundaries[place] > headerBoundaries[place] && pages.joined().contains { line in
+            line.words.contains { (headerBoundaries[place]..<boundaries[place]).contains($0.frame.midX) }
+        }
+        guard needsComparison || clipped else { return missing }
+        var originalBoundaries = needsComparison
+            ? columnBoundaries(originalPages, headerBoundaries: headerBoundaries, preservePlace: false)
+            : boundaries
+        if clipped { originalBoundaries[place] = min(originalBoundaries[place], headerBoundaries[place]) }
         for (index, page) in layout.pages.enumerated() {
             prior.append(
                 originalPages[index], pageIndex: index, page: page, boundaries: originalBoundaries, isAnchor: isAnchor

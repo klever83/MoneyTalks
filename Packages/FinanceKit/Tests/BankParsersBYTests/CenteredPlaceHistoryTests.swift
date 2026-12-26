@@ -233,18 +233,7 @@ extension CenteredPlaceTests {
         for split in [true, false] {
             for x: CGFloat in [294, 298] {
                 let numbers = split ? ["1/2", "2/2"] : ["1/1"]
-                var pdf = Self.numbered(numbers, x: x)
-                for page in pdf.pages.indices {
-                    for i in pdf.pages[page].indices where pdf.pages[page][i].x == 300 {
-                        if pdf.pages[page][i].text == "SECTOR-R" {
-                            pdf.pages[page][i].text = "MINSK XL"
-                            pdf.pages[page][i].x = 364
-                            pdf.pages[page][i].alignment = .right
-                        } else {
-                            pdf.pages[page][i].x = 315
-                        }
-                    }
-                }
+                let pdf = Self.terminalPDF(split: split, city: "CITY-NORTH", footer: x)
                 var old = try previousStatement(numbers)
                 for i in old.rows.indices {
                     old.rows[i].description = old.rows[i].description.replacing("SECTOR-R", with: "MINSK")
@@ -255,6 +244,133 @@ extension CenteredPlaceTests {
                 let result = plan(current, saved)
                 #expect(result.newTransactions.isEmpty)
                 #expect((saved + result.newTransactions).reduce(Int64(10_000)) { $0 + $1.amount.minorUnits } == 7_100)
+                let reprinted = try Fixture.parse(Self.terminalPDF(split: !split, city: "CITY-NORTH", footer: x))
+                let changed = plan(reprinted, saved)
+                #expect(changed.newTransactions.isEmpty)
+                #expect(changed.statement.warnings.map(\.reason) == [.deferredTransactions(count: 2)])
+            }
+        }
+    }
+
+    /// «MINSK XL» начинается правее «CITY». Только дополнительная покупка
+    /// перекрывает просвет внутри «Места», из-за которого менялся разбор колонок.
+    private static func terminalPDF(
+        split: Bool, extra: Bool = false, terminal: String = "XL", city: String = "CITY", footer: CGFloat? = 298
+    ) -> PDFFixture {
+        var rows = Self.rows
+        for i in rows.indices { rows[i].place = ["LUNA", city, "MINSK \(terminal)"] }
+        let more = Fixture.Row(
+            performed: ("10.10.2026", "12:18"), posted: ("11.10.2026", "11:00"),
+            place: ["ORBIT", "SHOP MARKET", "MINSK"], amount: "5.00", accountAmount: "5.00", balance: "95.00"
+        )
+        if extra {
+            rows[0].balance = "83.00"
+            rows[1].balance = "66.00"
+            if !split { rows.insert(more, at: 0) }
+        }
+        var pdf = Self.pdf(split: split, rows: rows, closing: extra ? "66.00" : "71.00")
+        if split && extra {
+            let first = Self.pdf(split: false, rows: [more])
+            pdf.pages[0] += first.pages[0].filter { $0.y > 345 }
+        }
+        for page in pdf.pages.indices {
+            for i in pdf.pages[page].indices where pdf.pages[page][i].x == 300 {
+                if pdf.pages[page][i].text == "MINSK \(terminal)" {
+                    pdf.pages[page][i].x = 364
+                    pdf.pages[page][i].alignment = .right
+                } else {
+                    pdf.pages[page][i].x = 315
+                }
+            }
+            if let footer {
+                pdf.pages[page].append(.init(text: "\(page + 1)/\(pdf.pages.count)", x: footer, y: 826))
+            }
+        }
+        return pdf
+    }
+
+    @Test("Покупка на 5 BYN не меняет терминал у двух прежних покупок", arguments: [false, true])
+    func historyTerminalWidth(_ split: Bool) throws {
+        let pair = try Fixture.parse(Self.terminalPDF(split: split))
+        let three = try Fixture.parse(Self.terminalPDF(split: split, extra: true))
+        for (first, next) in [(pair, three), (three, pair)] {
+            #expect(first.rows.suffix(2).map(\.pageDetail) == ["LUNA CITY MINSK XL", "LUNA CITY MINSK XL"])
+            #expect(first.warnings.isEmpty)
+            let saved = plan(first).newTransactions
+            let result = plan(next, saved)
+            #expect(result.duplicates == 2)
+            #expect(result.newTransactions.map(\.amount.minorUnits) == (first.rows.count == 2 ? [-500] : []))
+            #expect(result.updatedTransactions.isEmpty)
+            #expect(result.statement.warnings.isEmpty)
+            let after = saved + result.newTransactions
+            #expect(after.reduce(Int64(10_000)) { $0 + $1.amount.minorUnits } == 6_600)
+            for file in [first, next] {
+                let control = plan(file, after)
+                #expect(control.duplicates == file.rows.count)
+                #expect(control.newTransactions.isEmpty)
+            }
+        }
+    }
+
+    @Test("Разные терминалы при одинаковых суммах, датах и MCC остаются разными покупками")
+    func historyDistinctTerminals() throws {
+        let first = try Fixture.parse(Self.terminalPDF(split: true))
+        let other = try Fixture.parse(Self.terminalPDF(split: true, terminal: "XS"))
+        let saved = plan(first).newTransactions
+        let result = plan(other, saved)
+        #expect(result.duplicates == 0)
+        #expect(result.newTransactions.map(\.amount.minorUnits) == [-1_200, -1_700])
+        #expect(result.newTransactions.allSatisfy { $0.merchantRaw.hasSuffix("MINSK XS") })
+        #expect(result.statement.warnings.isEmpty)
+    }
+
+    @Test("Без отдельной валюты граница «Места» остаётся по шапке")
+    func historyUncertainCurrency() throws {
+        var pdf = Self.terminalPDF(split: true)
+        pdf.pages[1].removeAll { $0.text == "BYN" }
+        let file = try Fixture.parse(pdf)
+        #expect(file.rows.last?.pageDetail == "CITY MINSK")
+        #expect(file.warnings.map(\.reason).contains(.unassignedFragment(page: 2)))
+        #expect(file.rows.map(\.amount.minorUnits) == [-1_200, -1_700])
+    }
+
+    @Test("Одних отпечатков хватает для сверки целого терминала с номером листа")
+    func historyNumberedTerminalKeys() throws {
+        let file = try Fixture.parse(Self.terminalPDF(split: true, extra: true, footer: 315))
+        var old = file
+        try #require(old.rows.count == 3)
+        old.rows[1].description += " 1/2"
+        old.rows[2].description = "Оплата товаров и услуг CITY MINSK XL 2/2"
+        let saved = plan(old).newTransactions
+        let next = ImportPlanner.plan(
+            statement: file, bank: BankParsersBY.belarusbank, account: card, isNewAccount: false,
+            existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: [card],
+            earliestTransactionDate: saved.map(\.bookedAt).min(), recentTransactions: [],
+            accountTransactions: [], walletName: "Наличные"
+        )
+        #expect(next.newTransactions.isEmpty)
+        #expect(next.duplicates == 1)
+        #expect(next.statement.warnings.map(\.reason) == [.deferredTransactions(count: 2)])
+    }
+
+    @Test("Старое место без окончания и номера листа позволяет только отложить покупку", arguments: [false, true])
+    func historyClippedTerminal(_ split: Bool) throws {
+        var old = try Fixture.parse(Self.terminalPDF(split: split))
+        try #require(old.rows.count == 2)
+        old.rows[0].description = "Оплата товаров и услуг LUNA CITY MINSK"
+        old.rows[1].description = split ? "Оплата товаров и услуг CITY MINSK" : old.rows[0].description
+        let saved = plan(old).newTransactions
+        for (extra, footer) in [(false, nil), (true, CGFloat(298)), (true, CGFloat(24))] {
+            for layout in [split, !split] {
+                let pdf = Self.terminalPDF(split: layout, extra: extra, footer: footer)
+                let file = try Fixture.parse(pdf)
+                let next = plan(file, saved)
+                #expect(next.duplicates == 0)
+                #expect(next.newTransactions.map(\.amount.minorUnits) == (extra ? [-500] : []))
+                #expect(next.statement.warnings.map(\.reason) == [.deferredTransactions(count: 2)])
+                #expect(next.updatedTransactions.isEmpty)
+                let after = saved + next.newTransactions
+                #expect(plan(file, after).newTransactions.isEmpty)
             }
         }
     }

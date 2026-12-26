@@ -34,6 +34,21 @@ enum PageDescriptionReview {
     private struct Printings {
         var cuts: [String: Set<Int>] = [:]
         var withoutTail: [String: Set<String>] = [:]
+        var clipped: [String: Set<String>] = [:]
+
+        /// Правый край мог отсечь терминал, а разрыв листа — первую строку.
+        /// Укороченное справа место берём только из прежнего разбора той же
+        /// полной ячейки. Совпадение даёт отсрочку, но не подтверждает дубль.
+        mutating func addPrior(_ place: ParsedRow.PrintedPlace) {
+            guard let prior = place.priorDescription else { return }
+            let prefix = place.name + " "
+            for label in [prior] + withoutNumber(prior, names: [place.name]).map(\.text) where label.hasPrefix(prefix) {
+                let detail = String(label.dropFirst(prefix.count))
+                guard place.detail.hasPrefix(detail + " ") else { continue }
+                clipped[place.detail, default: []].insert(compact(detail))
+                add(detail)
+            }
+        }
 
         mutating func add(_ detail: String) {
             let words = detail.lowercased().split(whereSeparator: \.isWhitespace)
@@ -56,10 +71,13 @@ enum PageDescriptionReview {
 
         func alternatives(_ place: ParsedRow.PrintedPlace) -> Set<String> {
             let label = compact(place.detail)
-            var variants = withoutTail[label] ?? []
-            for cut in cuts[label] ?? [] {
-                variants.insert(String(label.dropFirst(cut)))
-                variants.insert(label + String(label.prefix(cut)))
+            var variants = clipped[place.detail] ?? []
+            for printing in variants.union([label]) {
+                variants.formUnion(withoutTail[printing] ?? [])
+                for cut in cuts[printing] ?? [] {
+                    variants.insert(String(printing.dropFirst(cut)))
+                    variants.insert(printing + String(printing.prefix(cut)))
+                }
             }
             if let previous = place.previous {
                 let full = compact(previous)
@@ -68,12 +86,41 @@ enum PageDescriptionReview {
                 }
             }
             // Сокращения не затрагивают наименование операции.
-            return Set(variants.map { place.name + " " + $0 })
+            var descriptions = Set(variants.map { place.name + " " + $0 })
+            if let prior = place.priorDescription {
+                descriptions.insert(prior)
+                // За пределами выборки истории остаётся лишь отпечаток.
+                // Номер мог сохраниться и с целым окончанием на том же месте.
+                if let shorter = clipped[place.detail] {
+                    for (text, end) in withoutNumber(prior, names: [place.name]) {
+                        let printed = compact(String(text.dropFirst(place.name.count)))
+                        for stem in shorter where stem.hasSuffix(printed) {
+                            var full = prior
+                            full.insert(contentsOf: label.dropFirst(stem.count), at: end)
+                            descriptions.insert(full)
+                        }
+                    }
+                }
+            }
+            return descriptions
         }
     }
 
     private static func compact(_ value: String) -> String {
         value.lowercased().filter { !$0.isWhitespace }
+    }
+
+    /// Номер листа мог завершать название операции или «Место».
+    /// Дробь посередине адреса оставляем частью названия.
+    private static func withoutNumber(_ text: String, names: Set<String>) -> [(text: String, placeEnd: String.Index)] {
+        guard text.contains("/") || text.contains("Стр.") else { return [] }
+        return text.matches(of: #/ (?:\d+ ?/ ?\d+|Стр\. \d+)(?= |$)/#).compactMap { footer in
+            guard footer.range.upperBound == text.endIndex ||
+                  names.contains(String(text[..<footer.range.lowerBound])) else { return nil }
+            var label = text
+            label.removeSubrange(footer.range)
+            return (label, footer.range.upperBound == text.endIndex ? footer.range.lowerBound : text.endIndex)
+        }
     }
 
     /// Ключи индексируем по исходному тексту самой операции. После отката
@@ -93,8 +140,15 @@ enum PageDescriptionReview {
         ) rethrows {
             let names = Dictionary(grouping: rows, by: { Int64($0.bookedAt.timeIntervalSince1970) })
                 .mapValues { Set($0.compactMap(\.printedPlace?.name)) }
-            var places = Set(rows.compactMap(\.printedPlace?.detail))
-            let operations = Set(rows.compactMap(\.printedPlace?.name))
+            var places = Set<String>()
+            var operations = Set<String>()
+            for row in rows {
+                try checkCancellation?()
+                guard let place = row.printedPlace else { continue }
+                places.insert(place.detail)
+                operations.insert(place.name)
+                printings.addPrior(place)
+            }
             for item in history {
                 try checkCancellation?()
                 guard item.accountID == accountID, item.source == .imported, !item.isPending,
@@ -105,16 +159,8 @@ enum PageDescriptionReview {
                 // Старый парсер мог включить номер листа в «Место». До проверки
                 // изменяемых полей запоминаем только реально сохранённые написания.
                 let text = item.merchantRaw
-                if text.contains("/") || text.contains("Стр.") {
-                    for footer in text.matches(of: #/ (?:\d+ ?/ ?\d+|Стр\. \d+)(?= |$)/#) {
-                        // В старой выписке номер завершал одну из двух колонок.
-                        // Дробь посередине адреса оставляем частью названия.
-                        guard footer.range.upperBound == text.endIndex ||
-                              operations.contains(String(text[..<footer.range.lowerBound])) else { continue }
-                        var label = text
-                        label.removeSubrange(footer.range)
-                        numbered[compact(label), default: []].insert(text)
-                    }
+                for label in withoutNumber(text, names: operations) {
+                    numbered[compact(label.text), default: []].insert(text)
                 }
                 guard let types = names[Int64(item.bookedAt.timeIntervalSince1970)] else { continue }
                 let row = ParsedRow(bookedAt: item.bookedAt, amount: item.amount, description: item.merchantRaw)
@@ -199,7 +245,6 @@ enum PageDescriptionReview {
                     variants.formUnion(recorded.numbered[compact(text)] ?? [])
                 }
             }
-            if let prior = place.priorDescription { variants.insert(prior) }
             // Одна и та же короткая запись могла получиться из нескольких
             // строк. После отката первые номера повтора бывают свободны.
             counts[base, default: 0] += 1
