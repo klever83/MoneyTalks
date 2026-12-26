@@ -338,15 +338,22 @@ struct PageExchange {
             }
             // Отдельная новая покупка у того же продавца без подходящих
             // холдов не должна мешать сверке прежних покупок.
-            let count = options.count
+            guard !options.isEmpty else { continue }
+            let candidates = options.keys
             let keyCount = Set(options.values.flatMap { $0.map(\.key) }).count
-            if count > keyCount, options.keys.contains(where: { rows[$0].isPending }) {
-                // Номеров не хватило. Сверка по порядку могла бы снять показанный холд.
-                uncertain.formUnion(options.keys)
+            let pairs: [Int: Option] = keyCount == candidates.count
+                ? try assign(&options, checkCancellation: checkCancellation) : [:]
+            guard pairs.count == candidates.count else {
+                // На видимом стыке порядок строк помогает различить одинаковые
+                // холды. При восстановленном стыке порядок мог измениться.
+                let reconstructed = indices.contains { ReflowedStatement.hasReconstructedBoundary(rows[$0]) }
+                let hasPosting = candidates.contains { !rows[$0].isPending }
+                if candidates.contains(where: { rows[$0].isPending }),
+                   candidates.count > keyCount || (reconstructed && hasPosting) {
+                    uncertain.formUnion(candidates)
+                }
+                continue
             }
-            guard count > 0, keyCount == count else { continue }
-            let pairs = try assign(&options, checkCancellation: checkCancellation)
-            guard pairs.count == count else { continue }
             let keys = pairs.mapValues { String($0.key.dropFirst()) }
             for index in indices where rows[index].previousPageDescription != nil {
                 if keys[index] != nil || (!rows[index].isPending && saved[current[index]] != nil) {

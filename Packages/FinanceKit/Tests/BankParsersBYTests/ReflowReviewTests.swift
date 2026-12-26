@@ -127,6 +127,27 @@ extension StatementWrapTests {
             return file
         }
 
+        // Один холд проведён, другой виден в PDF. Если нельзя различить их
+        // даже по MCC, не меняем ни баланс, ни привязку заметок к холдам.
+        let same = ("CENTRAL MARKET", 5411, true)
+        var equal = try statement([("CAFE", 5411, false), same, same])
+        var next = [("CAFE CENTRAL", 5411, false), ("MARKET", 5411, false)]
+        next.insert(same, at: holdLast ? next.count : 1)
+        if reverse { next.reverse() }
+        var settlement = try statement(next)
+        for omitCode in [false, true] {
+            if omitCode {
+                for i in equal.rows.indices { equal.rows[i].mcc = nil }
+                for i in settlement.rows.indices { settlement.rows[i].mcc = nil }
+            }
+            let initial = try firstImport(equal)
+            let history = initial.newTransactions
+            let proposed = replay(settlement, on: initial.account, history: history)
+            #expect(proposed.newTransactions.isEmpty && proposed.supersededHolds.isEmpty)
+            #expect(proposed.statement.warnings.contains { !$0.isInformational })
+            #expect(balance(after: proposed, history: history) == 8_500)
+        }
+
         let shown = ("CENTRAL MARKET", 5912, true)
         let old = try statement([("CAFE", 5411, false), ("CENTRAL MARKET", 5411, true), shown])
         var first = try firstImport(old)
