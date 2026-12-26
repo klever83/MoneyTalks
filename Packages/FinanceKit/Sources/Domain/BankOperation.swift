@@ -34,10 +34,12 @@ package extension FinanceTransaction {
         }
         let name = ruleMerchantName
         let key = MerchantNormalizer.key(name)
-        guard hasPayByCard else { return key }
-        // BANK исчезает из ключа, а город после «>g» может в нём остаться.
+        // После удаления BANK остаётся одно слово, например BISTRO.
+        // Его недостаточно, чтобы применить ответ для одноимённого кафе.
+        let viaCard = hasPayByCard
+        if (viaCard || !key.contains(" ")) && hasBankWord { return "" }
+        guard viaCard else { return key }
         // Место отсекаем только для проверки, сохраняя ключи известных получателей.
-        guard !hasBankWord else { return "" }
         let text = name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         let channel = text.firstMatch(of: /(?i)\bpay[ .-]*bycard(?:\.by)?(?=[\s>]+[gг][.\s])/)
         let recipient = channel.map { MerchantNormalizer.key(String(text[..<$0.range.upperBound])) } ?? key

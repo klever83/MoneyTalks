@@ -248,10 +248,12 @@ public enum BuiltInRules {
     }
 
     /// «BISTRO BANK», комиссия или перевод с названием заведения не доказывают покупку.
-    static func excludesMerchantType(_ rule: CategoryRule, for transaction: FinanceTransaction) -> Bool {
+    static func excludesMerchantType(
+        _ rule: CategoryRule, for transaction: FinanceTransaction, side: FinanceCategory.Kind
+    ) -> Bool {
         // Банк может повторить MCC автомойки в строке платы за услугу.
         if rule.origin == .builtIn, rule.priority == mccPriority, transaction.mcc == 7542 {
-            return BankOperation.isFee(transaction.merchantRaw)
+            return side != .expense || BankOperation.isFee(transaction.merchantRaw)
         }
         guard rule.priority == keywordPriority, merchantTypeRules.contains(rule),
               case .merchantWord(let word)? = rule.conditions.first else { return false }

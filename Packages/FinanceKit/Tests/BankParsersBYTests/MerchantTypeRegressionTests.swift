@@ -29,7 +29,11 @@ extension CategoryImportTests {
                 let page = format == .bnb ? 1 : 0
                 for index in pdf.pages[page].indices {
                     let cell = pdf.pages[page][index]
-                    guard entries.contains(where: { $0.name == cell.text }) else { continue }
+                    if format == .bnb, cell.text == "Возврат" {
+                        // БНБ может указать MCC и у обычного поступления.
+                        pdf.pages[page][index].text = "Зачисление на счет"
+                    }
+                    guard cell.text.contains(" "), entries.contains(where: { $0.name == cell.text }) else { continue }
                     let split = format == .bnb ? cell.text.lastIndex(of: " ") : cell.text.firstIndex(of: " ")
                     let space = try #require(split)
                     pdf.pages[page][index].text = String(cell.text[..<space])
@@ -64,7 +68,8 @@ extension CategoryImportTests {
         ])
         _ = try await load(.bnb, [
             .init("FEE AVTOMOYKA", -150, nil, 7542),
-            .init("Плата за услуги AVTOMOYKA", -151, nil, 7542)
+            .init("Плата за услуги AVTOMOYKA", -151, nil, 7542),
+            .init("AVTOMOYKA", 200, nil, 7542)
         ])
         let channel = try await load(.belinvestbank, [
             .init("PAYBYCARD.BY >g PINSK BY", -240, nil), .init("PAYBYCARD.BY >g PINSK BY", -241, nil)

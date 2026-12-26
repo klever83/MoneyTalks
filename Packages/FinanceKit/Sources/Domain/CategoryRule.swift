@@ -85,7 +85,7 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
             }
             return condition.matches(transaction, merchantKey: {
                 if usesMerchantSide { return scopedKey() }
-                if transaction.hasPayByCard && scopedKey().isEmpty { return "" }
+                if (transaction.hasPayByCard || transaction.hasBankWord) && scopedKey().isEmpty { return "" }
                 return merchantKey()
             }, side: side)
         }
