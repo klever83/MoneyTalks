@@ -193,11 +193,13 @@ public enum BuiltInRules {
         ("electronics", [5045...5045, 5732...5732]),
     ]
 
-    /// Категория, которую однозначно задаёт сам код, без проверки названия.
-    static func category(forMCC code: Int) -> FinanceCategory.ID? {
-        guard let entry = mcc.first(where: { $0.ranges.contains { $0.contains(code) } }) else { return nil }
-        return FinanceCategory.systemID(for: entry.key)
-    }
+    /// Учитываем и уточнения по коду и названию вместе, например GYM с MCC 7997.
+    static let byMCC = RuleCategorizer(rules: all.filter { rule in
+        rule.conditions.contains { condition in
+            if case .mccRange = condition { return true }
+            return false
+        }
+    })
 
     static let mccRules: [CategoryRule] = mcc.flatMap { entry in
         entry.ranges.map { range in

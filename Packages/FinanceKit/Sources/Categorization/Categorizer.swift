@@ -54,6 +54,26 @@ public struct RuleCategorizer: Categorizer {
     }
 
     func suggest(for transaction: FinanceTransaction, side: FinanceCategory.Kind?) -> CategorySuggestion? {
+        guard let rule = matchingRule(for: transaction, side: side) else { return nil }
+        // Общее правило по названию могло относиться к другому продавцу.
+        // Оба варианта оставляем для анкеты, если код противоречит выбору.
+        if side == .expense, transaction.mcc != nil, rule.isGeneralMerchantRule,
+           let bank = BuiltInRules.byMCC.matchingRule(for: transaction, side: side),
+           bank.categoryID != rule.categoryID {
+            return nil
+        }
+        return CategorySuggestion(
+            categoryID: rule.categoryID,
+            ruleID: rule.id,
+            confidence: rule.origin == .user ? 1 : 0.8,
+            reason: rule.reason,
+            rulesVersion: rule.origin == .builtIn ? BuiltInRules.version : nil
+        )
+    }
+
+    /// Анкета показывает и тот вариант, который нельзя применить без уточнения.
+    /// При подборе сохраняем код операции, в том числе для распознавания наличных.
+    func matchingRule(for transaction: FinanceTransaction, side: FinanceCategory.Kind?) -> CategoryRule? {
         guard let side, transaction.kind != .transfer, !BankOperation.isCashOperation(transaction) else { return nil }
         let fee = BankOperation.isSeparateFee(transaction)
         var cachedKey: String?
@@ -85,12 +105,6 @@ public struct RuleCategorizer: Categorizer {
         }
         guard let best else { return nil }
         let rule = rules[best]
-        // «Всегда так» по одному названию могло относиться к другому продавцу.
-        // При противоречии не подставляем автоматически и категорию самого банка.
-        if side == .expense, rule.isGeneralMerchantRule, let code = transaction.mcc,
-           let bank = BuiltInRules.category(forMCC: code), bank != rule.categoryID {
-            return nil
-        }
         if rule.origin == .builtIn, rule.priority == BuiltInRules.ambiguousPriority {
             // GREEN CAFE без MCC даёт два несовместимых признака.
             let conflict = rules.contains {
@@ -99,13 +113,7 @@ public struct RuleCategorizer: Categorizer {
             }
             if conflict { return nil }
         }
-        return CategorySuggestion(
-            categoryID: rule.categoryID,
-            ruleID: rule.id,
-            confidence: rule.origin == .user ? 1 : 0.8,
-            reason: rule.reason,
-            rulesVersion: rule.origin == .builtIn ? BuiltInRules.version : nil
-        )
+        return rule
     }
 }
 

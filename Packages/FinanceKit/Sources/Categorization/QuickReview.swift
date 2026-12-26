@@ -179,19 +179,17 @@ public enum QuickReview {
         let sameMerchant = index.byMerchant[group.isExpense ? .merchant(key) : .income(key)] ?? []
         // При конфликте оба варианта должны остаться на виду, даже если на других
         // счетах по этому названию уже встречалось много разных категорий.
-        if let mcc = group.mcc, var sample = group.transactions.first {
+        if group.mcc != nil, let sample = group.transactions.first {
             // Сохранённое правило может пережить удаление исходной выписки.
-            sample.mcc = nil
-            add(rules?.suggest(for: sample, side: .expense)?.categoryID)
-            add(BuiltInRules.category(forMCC: mcc))
+            add(rules?.matchingRule(for: sample, side: .expense)?.categoryID)
+            add(BuiltInRules.byMCC.matchingRule(for: sample, side: .expense)?.categoryID)
         }
         // 1. Тот же мерчант уже разложен в другой операции.
         let known = Dictionary(grouping: sameMerchant.compactMap(\.categoryID)) { $0 }
         known.sorted { $0.value.count > $1.value.count }.forEach { add($0.key) }
         // 2. MCC из операции, где он есть.
-        let byMCC = RuleCategorizer(rules: BuiltInRules.mccRules)
         for transaction in sameMerchant where transaction.mcc != nil {
-            add(byMCC.suggest(for: transaction)?.categoryID)
+            add(BuiltInRules.byMCC.suggest(for: transaction)?.categoryID)
         }
         // 3. Частые категории пользователя. На первом импорте истории может ещё не быть.
         frequent.forEach(add)

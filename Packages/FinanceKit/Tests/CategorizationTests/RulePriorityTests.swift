@@ -68,6 +68,15 @@ extension BuiltInRulesTests {
         }
     }
 
+    @Test("Явное уточнение по коду и названию подтверждает ответ для спортзала")
+    func compatibleGym() throws {
+        let sport = FinanceCategory.systemID(for: "sport")
+        let gym = try #require(AlwaysRule.make(for: transaction("GYM TOPAZ"), categoryID: sport, existing: []))
+        let result = RuleCategorizer(rules: [gym] + BuiltInRules.all).suggest(for: transaction("GYM TOPAZ", mcc: 7997))
+        #expect(result?.ruleID == gym.id)
+        #expect(result?.categoryID == sport)
+    }
+
     @Test("Спорный MCC требует ответа, уточнение действует только для этого кода")
     func differentCodes() throws {
         let shop = transaction("BRAVO")
