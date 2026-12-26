@@ -228,6 +228,37 @@ extension CenteredPlaceTests {
         }
     }
 
+    @Test("Старые границы колонок могли отсечь последнее слово длинного названия")
+    func historyPriorBoundaries() throws {
+        for split in [true, false] {
+            for x: CGFloat in [294, 298] {
+                let numbers = split ? ["1/2", "2/2"] : ["1/1"]
+                var pdf = Self.numbered(numbers, x: x)
+                for page in pdf.pages.indices {
+                    for i in pdf.pages[page].indices where pdf.pages[page][i].x == 300 {
+                        if pdf.pages[page][i].text == "SECTOR-R" {
+                            pdf.pages[page][i].text = "MINSK XL"
+                            pdf.pages[page][i].x = 364
+                            pdf.pages[page][i].alignment = .right
+                        } else {
+                            pdf.pages[page][i].x = 315
+                        }
+                    }
+                }
+                var old = try previousStatement(numbers)
+                for i in old.rows.indices {
+                    old.rows[i].description = old.rows[i].description.replacing("SECTOR-R", with: "MINSK")
+                }
+                let saved = plan(old).newTransactions
+                let current = try Fixture.parse(pdf)
+                #expect(current.rows.allSatisfy { $0.description.hasSuffix("MINSK XL") })
+                let result = plan(current, saved)
+                #expect(result.newTransactions.isEmpty)
+                #expect((saved + result.newTransactions).reduce(Int64(10_000)) { $0 + $1.amount.minorUnits } == 7_100)
+            }
+        }
+    }
+
     @Test("Правка одного из двух одинаковых платежей сохраняет оба исходных номера")
     func historyEditedRepeat() throws {
         var extra = Self.rows[1]

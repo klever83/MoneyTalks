@@ -2,12 +2,27 @@ import Foundation
 import StatementImport
 
 extension BelarusbankParser {
+    private static func columnBoundaries(_ pages: [[TextLine]], headerBoundaries: [CGFloat]) -> [CGFloat] {
+        // Шапка центрирована и уже данных: длинное «Место» может перейти середину просвета шапки
+        // и уехать в «Валюту». Поэтому точные границы — по просветам в данных, если они дают те же
+        // колонки, что и шапка (пустая во всей выписке колонка, например, их не даст); иначе по шапке.
+        // Порог 3 pt: шире пробела в номере карты (~2 pt), уже самого узкого отступа колонок (~5 pt).
+        let fromData = TableExtractor.columnBoundaries(for: pages.flatMap { $0 }, minGap: 3)
+        // Граница из данных должна лежать между соседними границами шапки: тогда колонки те же.
+        let sameColumns = fromData.count == headerBoundaries.count && fromData.indices.allSatisfy { index in
+            (index == 0 || fromData[index] > headerBoundaries[index - 1])
+                && (index == fromData.count - 1 || fromData[index] < headerBoundaries[index + 1])
+        }
+        return sameColumns ? fromData : headerBoundaries
+    }
+
     /// Если на следующем листе вообще нет верхнего текста, две нижние строки
     /// на уровне суммы и под временем дают повод только проверить полную версию.
     static func readPages(
-        _ pages: [[TextLine]], layout: TextLayout, boundaries: [CGFloat], into table: inout PagedStatementTable,
+        _ pages: [[TextLine]], layout: TextLayout, headerBoundaries: [CGFloat], into table: inout PagedStatementTable,
         priorDescriptions: inout [Int: String]
     ) -> [Int: (printed: String, full: String)] {
+        let boundaries = columnBoundaries(pages, headerBoundaries: headerBoundaries)
         var missing: [Int: (printed: String, full: String)] = [:]
         var previous: TableExtractor.Row?
         var originalPages = pages
@@ -44,8 +59,12 @@ extension BelarusbankParser {
         // распределить продолжение между двумя операциями. Воспроизводим
         // прежнюю группировку только как подсказку для проверки отпечатка.
         guard needsComparison else { return missing }
+        // Номер листа мог сдвинуть границу «Места» и отсечь последнее слово.
+        let originalBoundaries = columnBoundaries(originalPages, headerBoundaries: headerBoundaries)
         for (index, page) in layout.pages.enumerated() {
-            prior.append(originalPages[index], pageIndex: index, page: page, boundaries: boundaries, isAnchor: isAnchor)
+            prior.append(
+                originalPages[index], pageIndex: index, page: page, boundaries: originalBoundaries, isAnchor: isAnchor
+            )
         }
         guard prior.rows.count == table.rows.count else { return missing }
         for (index, cells) in prior.rows.enumerated() where cells != table.rows[index] {

@@ -82,24 +82,13 @@ public struct BelarusbankParser: StatementParser {
                 }
             )
         }
-        // Шапка центрирована и уже данных: длинное «Место» может перейти середину просвета шапки
-        // и уехать в «Валюту». Поэтому точные границы — по просветам в данных, если они дают те же
-        // колонки, что и шапка (пустая во всей выписке колонка, например, их не даст); иначе по шапке.
-        // Порог 3 pt: шире пробела в номере карты (~2 pt), уже самого узкого отступа колонок (~5 pt).
-        let fromData = TableExtractor.columnBoundaries(for: pages.flatMap { $0 }, minGap: 3)
-        // Граница из данных должна лежать между соседними границами шапки: тогда колонки те же.
-        let sameColumns = fromData.count == headerBoundaries.count && fromData.indices.allSatisfy { index in
-            (index == 0 || fromData[index] > headerBoundaries[index - 1])
-                && (index == fromData.count - 1 || fromData[index] < headerBoundaries[index + 1])
-        }
-        let boundaries = sameColumns ? fromData : headerBoundaries
         var table = PagedStatementTable(
             descriptionColumn: Column.place.rawValue, centerColumn: Column.direction.rawValue,
             amountColumns: [Column.amount.rawValue, Column.accountAmount.rawValue]
         )
         var priorDescriptions: [Int: String] = [:]
         let missing = Self.readPages(
-            pages, layout: layout, boundaries: boundaries, into: &table, priorDescriptions: &priorDescriptions
+            pages, layout: layout, headerBoundaries: headerBoundaries, into: &table, priorDescriptions: &priorDescriptions
         )
 
         var rows: [ParsedRow] = []
