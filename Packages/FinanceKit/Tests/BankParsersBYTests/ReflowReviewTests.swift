@@ -171,6 +171,33 @@ extension StatementWrapTests {
             let both = replay(visible, on: foreign.account, history: foreign.newTransactions)
             #expect(both.supersededHolds.count == 2)
             #expect(balance(after: both, history: foreign.newTransactions) == 8_490)
+
+            if !omitCode {
+                // Отдельное проведение в следующей выписке не меняет
+                // уже разобранную пару у видимого разрыва.
+                let pending = ("LUNA", 5912, true)
+                var start = try statement([("CAFE", 5411, false), same, same, pending])
+                start.rows[3].originalAmount = original
+                let db = try AppDatabase.inMemory()
+                try await saveImport(firstImport(start), in: db)
+                var partial = settlement
+                partial.rows[0].previousPageDescription = "CAFE"
+                partial.rows[1].previousPageDescription = "CENTRAL MARKET"
+                partial.rows[0].previousPageBreaks = [2]
+                partial.rows[1].previousPageBreaks = [2]
+                partial.rows.append(start.rows[3])
+                let (first, _) = try await storedReplay(partial, in: db)
+                try #require(first.supersededHolds.count == 1)
+                try await saveImport(first, in: db)
+                partial.rows[3].isPending = false
+                partial.rows[3].amount = Money(minorUnits: -510, currency: .byn)
+                let (second, prior) = try await storedReplay(partial, in: db)
+                #expect(second.supersededHolds.count == 1)
+                #expect(balance(after: second, history: prior) == 7_990)
+                try await saveImport(second, in: db)
+                let (repeatPlan, _) = try await storedReplay(partial, in: db)
+                #expect(repeatPlan.duplicates == 4 && !repeatPlan.hasChanges)
+            }
         }
 
         let shown = ("CENTRAL MARKET", 5912, true)

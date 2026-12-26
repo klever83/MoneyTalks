@@ -240,7 +240,10 @@ enum ReflowedStatement {
                 let slots = entries.indices.filter { keys.contains(entries[$0].key) }
                 let incoming = slots.compactMap { direct[entries[$0].key] }
                 let byRow = Dictionary(grouping: incoming) { Status(rows[$0]) }
-                let byItem = Dictionary(grouping: slots) { Status(copy, as: entries[$0].item) }
+                // После частичного проведения банк нумерует оставшиеся холды
+                // заново. Архивный номер не конкурирует с ещё видимым холдом.
+                let current = slots.filter { entries[$0].item.supersededByBatchID == nil }
+                let byItem = Dictionary(grouping: current) { Status(copy, as: entries[$0].item) }
                 for (status, indices) in byRow where indices.count == 1 {
                     guard let numbers = byItem[status], numbers.count == 1 else { continue }
                     entries[numbers[0]].directIndex = indices[0]
