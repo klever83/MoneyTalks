@@ -19,24 +19,25 @@ extension BelarusbankParser {
 
         // Лишний просвет внутри «Места» исчезает при добавлении другой покупки.
         // Шапка не должна из-за этого разрезать цельную строку «MINSK XL».
-        // Сдвигаем только правый край «Места». Внизу должна быть одна
-        // группа слов, а на уровне суммы — отдельная читаемая валюта.
+        // На любом уровне переносим только цельный сегмент, начавшийся
+        // в «Месте». Код валюты на уровне суммы должен остаться отдельно.
         let place = Column.place.rawValue
         guard preservePlace, let gap = fromData.first(where: { $0 > headerBoundaries[place] }),
               gap < headerBoundaries[Column.currency.rawValue] else { return headerBoundaries }
         let moved = headerBoundaries[place]..<gap
         let inside = headerBoundaries[place - 1]..<headerBoundaries[place]
-        for page in pages {
-            for (index, line) in page.enumerated() where line.words.contains(where: { moved.contains($0.frame.midX) }) {
-                guard index >= 2, let first = line.words.first, inside.contains(first.frame.midX),
-                      line.frame.maxX < gap, line.segmentWords(minGap: 3).count == 1 else { return headerBoundaries }
-                let center = TableExtractor.cells(of: page[index - 2], boundaries: headerBoundaries)
-                guard ["Расход", "Приход"].contains(center[Column.direction.rawValue]),
-                      center[Column.currency.rawValue].wholeMatch(of: /[A-Z]{3}/) != nil else { return headerBoundaries }
-            }
-        }
         var result = headerBoundaries
         result[place] = gap
+        for line in pages.joined() {
+            let cells = TableExtractor.cells(of: line, boundaries: result)
+            if ["Расход", "Приход"].contains(cells[Column.direction.rawValue]),
+               cells[Column.currency.rawValue].wholeMatch(of: /[A-Z]{3}/) == nil { return headerBoundaries }
+            guard line.words.contains(where: { moved.contains($0.frame.midX) }) else { continue }
+            for segment in line.segmentWords(minGap: 3) where segment.contains(where: { moved.contains($0.frame.midX) }) {
+                guard let first = segment.first, inside.contains(first.frame.midX),
+                      segment.allSatisfy({ $0.frame.maxX < gap }) else { return headerBoundaries }
+            }
+        }
         return result
     }
 

@@ -255,10 +255,13 @@ extension CenteredPlaceTests {
     /// «MINSK XL» начинается правее «CITY». Только дополнительная покупка
     /// перекрывает просвет внутри «Места», из-за которого менялся разбор колонок.
     private static func terminalPDF(
-        split: Bool, extra: Bool = false, terminal: String = "XL", city: String = "CITY", footer: CGFloat? = 298
+        split: Bool, extra: Bool = false, terminal: String = "XL", city: String = "CITY", footer: CGFloat? = 298,
+        position: Int = 2
     ) -> PDFFixture {
         var rows = Self.rows
-        for i in rows.indices { rows[i].place = ["LUNA", city, "MINSK \(terminal)"] }
+        var place = ["LUNA", city, "MINSK \(terminal)"]
+        place.swapAt(position, 2)
+        for i in rows.indices { rows[i].place = place }
         let more = Fixture.Row(
             performed: ("10.10.2026", "12:18"), posted: ("11.10.2026", "11:00"),
             place: ["ORBIT", "SHOP MARKET", "MINSK"], amount: "5.00", accountAmount: "5.00", balance: "95.00"
@@ -289,12 +292,13 @@ extension CenteredPlaceTests {
         return pdf
     }
 
-    @Test("Покупка на 5 BYN не меняет терминал у двух прежних покупок", arguments: [false, true])
-    func historyTerminalWidth(_ split: Bool) throws {
-        let pair = try Fixture.parse(Self.terminalPDF(split: split))
-        let three = try Fixture.parse(Self.terminalPDF(split: split, extra: true))
+    @Test("Покупка на 5 BYN не меняет терминал у двух прежних покупок", arguments: [false, true], 0...2)
+    func historyTerminalWidth(_ split: Bool, _ position: Int) throws {
+        let pair = try Fixture.parse(Self.terminalPDF(split: split, position: position))
+        let three = try Fixture.parse(Self.terminalPDF(split: split, extra: true, position: position))
+        let expected = ["MINSK XL CITY LUNA", "LUNA MINSK XL CITY", "LUNA CITY MINSK XL"][position]
         for (first, next) in [(pair, three), (three, pair)] {
-            #expect(first.rows.suffix(2).map(\.pageDetail) == ["LUNA CITY MINSK XL", "LUNA CITY MINSK XL"])
+            #expect(first.rows.suffix(2).map(\.pageDetail) == [expected, expected])
             #expect(first.warnings.isEmpty)
             let saved = plan(first).newTransactions
             let result = plan(next, saved)
@@ -334,13 +338,14 @@ extension CenteredPlaceTests {
         #expect(file.rows.map(\.amount.minorUnits) == [-1_200, -1_700])
     }
 
-    @Test("Одних отпечатков хватает для сверки целого терминала с номером листа")
-    func historyNumberedTerminalKeys() throws {
-        let file = try Fixture.parse(Self.terminalPDF(split: true, extra: true, footer: 315))
+    @Test("Одних отпечатков хватает для сверки целого терминала с номером листа", arguments: 0...2)
+    func historyNumberedTerminalKeys(_ position: Int) throws {
+        let file = try Fixture.parse(Self.terminalPDF(split: true, extra: true, footer: 315, position: position))
         var old = file
         try #require(old.rows.count == 3)
         old.rows[1].description += " 1/2"
-        old.rows[2].description = "Оплата товаров и услуг CITY MINSK XL 2/2"
+        let short = ["CITY LUNA", "MINSK XL CITY", "CITY MINSK XL"][position]
+        old.rows[2].description = "Оплата товаров и услуг \(short) 2/2"
         let saved = plan(old).newTransactions
         let next = ImportPlanner.plan(
             statement: file, bank: BankParsersBY.belarusbank, account: card, isNewAccount: false,
@@ -353,16 +358,19 @@ extension CenteredPlaceTests {
         #expect(next.statement.warnings.map(\.reason) == [.deferredTransactions(count: 2)])
     }
 
-    @Test("Старое место без окончания и номера листа позволяет только отложить покупку", arguments: [false, true])
-    func historyClippedTerminal(_ split: Bool) throws {
-        var old = try Fixture.parse(Self.terminalPDF(split: split))
+    @Test("Старое место без терминала и номера листа позволяет только отложить покупку",
+          arguments: [false, true], 0...2)
+    func historyClippedTerminal(_ split: Bool, _ position: Int) throws {
+        var old = try Fixture.parse(Self.terminalPDF(split: split, position: position))
         try #require(old.rows.count == 2)
-        old.rows[0].description = "Оплата товаров и услуг LUNA CITY MINSK"
-        old.rows[1].description = split ? "Оплата товаров и услуг CITY MINSK" : old.rows[0].description
+        var words = ["LUNA", "CITY", "MINSK"]
+        words.swapAt(position, 2)
+        old.rows[0].description = "Оплата товаров и услуг " + words.joined(separator: " ")
+        old.rows[1].description = "Оплата товаров и услуг " + words.dropFirst(split ? 1 : 0).joined(separator: " ")
         let saved = plan(old).newTransactions
         for (extra, footer) in [(false, nil), (true, CGFloat(298)), (true, CGFloat(24))] {
             for layout in [split, !split] {
-                let pdf = Self.terminalPDF(split: layout, extra: extra, footer: footer)
+                let pdf = Self.terminalPDF(split: layout, extra: extra, footer: footer, position: position)
                 let file = try Fixture.parse(pdf)
                 let next = plan(file, saved)
                 #expect(next.duplicates == 0)
