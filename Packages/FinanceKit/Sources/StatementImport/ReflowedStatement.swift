@@ -457,6 +457,16 @@ enum ReflowedStatement {
                 }
                 guard !lines.allSatisfy(\.reserved) else { return }
             }
+            // Если исходный PDF уже показывает тот же стык, сохраняем
+            // его номер и порядок строк при сопоставлении одинаковых холдов.
+            if !lines.contains(where: \.reserved),
+               let page = rows[lines[0].index].previousPageBreaks.first, page >= 0,
+               lines.allSatisfy({ part in
+                   let row = rows[part.index]
+                   return row.previousPageBreaks == [page]
+                       && row.previousPageDescription.map(compact) == compact(part.name)
+                       && (row.previousPageDate ?? row.bookedAt) == part.date
+               }) { return }
             // Одна часть уже занята точным дублем. Не забираем его номер
             // и не импортируем вторую часть как заведомо новую покупку.
             guard !lines.contains(where: { $0.reserved || $0.inferred }), let batch = lines[0].batch,
@@ -630,14 +640,6 @@ enum ReflowedStatement {
                 uncertain.formUnion(parts.map(\.index))
                 continue
             }
-            // Если исходный PDF уже показывает тот же стык, сохраняем
-            // его номер и порядок строк при сопоставлении одинаковых холдов.
-            if let page = result[index].previousPageBreaks.first, page >= 0,
-               parts.allSatisfy({ part in
-                   let row = result[part.index]
-                   return row.previousPageBreaks == [page] && row.previousPageDescription == part.name
-                       && (row.previousPageDate ?? row.bookedAt) == part.date
-               }) { continue }
             // Номера настоящих листов неотрицательны. Восстановленный
             // фрагмент сверяем целиком, не смешивая с видимыми границами.
             let boundary = -(index + 1)

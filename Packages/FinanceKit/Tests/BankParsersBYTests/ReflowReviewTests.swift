@@ -166,6 +166,11 @@ extension StatementWrapTests {
             let posted = replay(visible, on: foreign.account, history: foreign.newTransactions)
             #expect(posted.supersededHolds.count == 1)
             #expect(balance(after: posted, history: foreign.newTransactions) == 8_490)
+
+            visible.rows[2].isPending = false
+            let both = replay(visible, on: foreign.account, history: foreign.newTransactions)
+            #expect(both.supersededHolds.count == 2)
+            #expect(balance(after: both, history: foreign.newTransactions) == 8_490)
         }
 
         let shown = ("CENTRAL MARKET", 5912, true)
