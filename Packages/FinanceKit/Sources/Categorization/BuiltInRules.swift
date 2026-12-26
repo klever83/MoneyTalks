@@ -22,9 +22,10 @@ public enum BuiltInRules {
     /// 7: комиссии Альфы и БСБ, связь через ЕРИП БНБ, отмена P2P БСБ.
     /// 8: «Плата за …» только отдельным словом.
     /// 9: комиссии отдельно от покупок, общие слова уступают MCC.
-    public static let version = 9
+    /// 10: проезд, автомойки, бистро и строительные магазины.
+    public static let version = 10
 
-    public static let all: [CategoryRule] = merchantRules + mccRules + keywordRules
+    public static let all: [CategoryRule] = merchantRules + mccRules + keywordRules + merchantTypeRules
 
     /// Эти слова встречаются и в названиях магазинов, и в названиях заведений.
     private static let ambiguous: Set<String> = ["GREEN", "ГРИН", "SANTA", "САНТА", "MILA", "МИЛА"]
@@ -176,7 +177,7 @@ public enum BuiltInRules {
         ("groceries", [5411...5411, 5422...5422, 5441...5441, 5451...5451, 5462...5462, 5499...5499]),
         ("cafes", [5811...5814]),
         ("taxi", [4121...4121]),
-        ("transport", [4111...4112, 4131...4131, 4784...4784, 4789...4789, 5541...5542, 5983...5983, 7523...7523]),
+        ("transport", [4111...4112, 4131...4131, 4784...4784, 4789...4789, 5541...5542, 5983...5983, 7523...7523, 7542...7542]),
         ("housing", [4900...4900, 6513...6513]),
         ("telecom", [4812...4816]),
         ("subscriptions", [4899...4899, 5815...5815, 5817...5818]),
@@ -232,6 +233,30 @@ public enum BuiltInRules {
         entry.words.map { word in
             rule(entry.key, [.merchantWord(word)], priority: keywordPriority, name: "keyword:\(word)")
         }
+    }
+
+    /// Вид заведения указывает на покупку или возврат, но не на источник дохода.
+    /// Для проезда нужны оба слова подряд, поскольку PAYBYCARD обслуживает и другие платежи.
+    private static let merchantTypeRules: [CategoryRule] = [
+        ("transport", ["TRANSPORT PAYBYCARD", "АВТОМОЙКА", "AVTOMOYKA", "AVTOMOIKA"]),
+        ("cafes", ["БИСТРО", "BISTRO"]),
+        ("home", ["СТРОЙМАРКЕТ", "STROYMARKET", "STROIMARKET", "СТРОИТЕЛЬНЫЙ МАГАЗИН"]),
+    ].flatMap { key, words in
+        words.map { word in
+            rule(key, [.merchantWord(word), .merchantSide(.expense)], priority: keywordPriority, name: "keyword:\(word)")
+        }
+    }
+
+    /// «BISTRO BANK», комиссия или перевод с названием заведения не доказывают покупку.
+    static func excludesMerchantType(_ rule: CategoryRule, for transaction: FinanceTransaction) -> Bool {
+        guard rule.priority == keywordPriority, merchantTypeRules.contains(rule),
+              case .merchantWord(let word)? = rule.conditions.first else { return false }
+        // Нормализатор убирает номера терминалов и может соединить два разрозненных слова.
+        let raw = transaction.merchantRaw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return !raw.localizedCaseInsensitiveContains(word)
+            || CategoryRule.Condition.merchantWord("BANK").matches(transaction)
+            || CategoryRule.Condition.merchantWord("БАНК").matches(transaction)
+            || AlwaysRule.merchantKey(for: transaction) == nil
     }
 
     // MARK: -

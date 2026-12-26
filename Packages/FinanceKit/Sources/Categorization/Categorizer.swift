@@ -105,6 +105,7 @@ public struct RuleCategorizer: Categorizer {
         }
         guard let best else { return nil }
         let rule = rules[best]
+        if BuiltInRules.excludesMerchantType(rule, for: transaction) { return nil }
         if rule.origin == .builtIn, rule.priority == BuiltInRules.ambiguousPriority {
             // GREEN CAFE без MCC даёт два несовместимых признака.
             let conflict = rules.contains {

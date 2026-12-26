@@ -17,9 +17,16 @@ package extension FinanceTransaction {
         if merchantRaw.contains(/(?i)\b(?:р2р|person to person|между счетами физических лиц|услуг банка|единого вознаграждения)\b/) {
             return ""
         }
-        guard !amount.isNegative else { return MerchantNormalizer.key(merchantRaw) }
-        let name = merchantRaw.replacing(/(?i)\b(?:возврат\s+(?:покупки|товара)|refund)\b/, with: " ")
-        return MerchantNormalizer.key(name)
+        let name = amount.isNegative ? merchantRaw
+            : merchantRaw.replacing(/(?i)\b(?:возврат\s+(?:покупки|товара)|refund)\b/, with: " ")
+        let key = MerchantNormalizer.key(name)
+        // Канал без получателя не подходит для «всегда так». В «Retail BLR TRANSPORT
+        // PAYBYCARD» нормализатор может принять TRANSPORT за город после кода страны.
+        if key == "paybycard" || key == "pay bycard" || key == "transport paybycard" {
+            let text = name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            return CategoryRule.Condition.containsWord("TRANSPORT PAYBYCARD", in: text) ? "transport paybycard" : ""
+        }
+        return key
     }
 }
 
