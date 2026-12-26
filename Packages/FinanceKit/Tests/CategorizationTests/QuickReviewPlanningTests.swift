@@ -48,6 +48,25 @@ extension QuickReviewTests {
         #expect(QuickReview.questions(merchants: [], channels: [], deferred: deferred).isEmpty)
     }
 
+    @Test("За месяц берём до двух платежей из всех каналов, свободные места отдаем магазинам")
+    func monthlyQuestions() {
+        let shops = ["Alpha", "Bravo", "Charlie", "Delta", "Echo"].map { transaction($0) }
+        let merchants = QuickReview.queue(UncategorizedReview.groups(shops))
+        let mobile = transaction("MOBILE BANK", minor: -800)
+        let internet = transaction("INTERNET BANK", minor: -900)
+        let smaller = transaction("MOBILE BANK", minor: -100)
+        let rubles = transaction("SMS BANK", minor: .min) { $0.amount.currency = .rub }
+        func questions(_ payments: [FinanceTransaction]) -> [String] {
+            QuickReview.monthlyQuestions(merchants: merchants, channels: QuickReview.channelGroups(payments)).map(\.id)
+        }
+        let stores = merchants.map { "merchant-\($0.merchantKey ?? "")" }
+        #expect(questions([]) == stores)
+        #expect(questions([mobile]) == Array(stores.prefix(4)) + ["payment-\(mobile.id)"])
+        let expected = Array(stores.prefix(3)) + ["payment-\(internet.id)", "payment-\(mobile.id)"]
+        #expect(questions([mobile, smaller, rubles, internet]) == expected)
+        #expect(questions([internet, rubles, smaller, mobile]) == expected)
+    }
+
     @Test("Приоритет сравнивает суммы в одной валюте, возвраты не вытесняют покупки")
     func compatibleAmounts() {
         let items = [

@@ -19,6 +19,8 @@ final class UncategorizedViewModel {
     private(set) var isLoaded = false
     /// Последний полный снимок подписки. Для доли трат нужны и уже разобранные покупки.
     @ObservationIgnored private var observed: [FinanceTransaction] = []
+    /// Тот же снимок, что в итогах за всю историю, включая уже записанные ответы.
+    private var currentItems: [FinanceTransaction] = []
     private typealias Answer = (original: FinanceTransaction, saved: FinanceTransaction)
     /// Подтверждённые базой ответы, для которых подписка пока возвращает исходные строки.
     @ObservationIgnored private var confirmed: [FinanceTransaction.ID: Answer] = [:]
@@ -52,22 +54,51 @@ final class UncategorizedViewModel {
 
     /// После импорта подписка может ещё показывать предыдущую выписку. Для новой
     /// сессии берём свежую историю целиком, включая операции за пределами ленты.
-    func startSession(now: Date = .now) async -> QuickReviewSession? {
+    func startSession(now: Date = .now, allHistory: Bool = false) async -> QuickReviewSession? {
         do {
             let items = try await transactionRepository.transactions(TransactionQuery())
             try Task.checkCancellation()
             if !isLoaded || !confirmed.isEmpty || items != observed { receive(items) }
-            let questions = QuickReview.questions(
-                merchants: quickQueue(now: now), channels: channels,
-                deferred: defaults.stringArray(forKey: Self.deferredKey) ?? []
-            )
-            return QuickReviewSession(review: self, questions: questions)
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = ExchangeRateKey.minsk
+            let stores = QuickReview.queue(groups, snoozedUntil: snoozedUntil, now: now, limit: .max)
+            let pending = stores.flatMap(\.transactions) + channels.flatMap(\.transactions)
+            let months = Set(pending.compactMap { calendar.dateInterval(of: .month, for: $0.bookedAt) })
+                .sorted { $0.start > $1.start }
+            return session(in: allHistory ? nil : months.first, months: months, now: now)
         } catch is CancellationError {
             return nil
         } catch {
             errorMessage = error.localizedDescription
             return nil
         }
+    }
+
+    /// Вопросы ограничены выбранным месяцем. Подсказки и проверка
+    /// принадлежности возврата по-прежнему учитывают всю историю.
+    func session(in month: DateInterval?, months: [DateInterval], now: Date = .now) -> QuickReviewSession {
+        let questions: [QuickReview.Question]
+        if let month {
+            let period = month.start..<month.end
+            let items = currentItems.filter { period.contains($0.bookedAt) }
+            let groups = UncategorizedReview.groups(items, sides: suggestionIndex.sides)
+            let payments = QuickReview.channelGroups(items)
+            questions = QuickReview.monthlyQuestions(
+                merchants: QuickReview.queue(groups, snoozedUntil: snoozedUntil, now: now), channels: payments
+            )
+        } else {
+            questions = QuickReview.questions(
+                merchants: quickQueue(now: now), channels: channels,
+                deferred: defaults.stringArray(forKey: Self.deferredKey) ?? []
+            )
+        }
+        return QuickReviewSession(review: self, questions: questions, months: months, month: month)
+    }
+
+    func progress(in month: DateInterval?) -> QuickReview.Progress {
+        guard let month else { return progress }
+        let items = currentItems.filter { (month.start..<month.end).contains($0.bookedAt) }
+        return QuickReview.Progress(items, sides: suggestionIndex.sides)
     }
 
     /// Пропуск меняет лишь порядок вопросов. Храним ключи каналов, без сумм и реквизитов.
@@ -185,8 +216,9 @@ final class UncategorizedViewModel {
         }
         // Если подписка опередила возврат из saveReview, итог уже пересчитан.
         if afterSave && confirmed.isEmpty { return }
+        currentItems = items
         suggestionIndex = QuickReview.SuggestionIndex(items)
-        groups = UncategorizedReview.groups(items)
+        groups = UncategorizedReview.groups(items, sides: suggestionIndex.sides)
         channels = QuickReview.channelGroups(items)
         progress = QuickReview.Progress(items, sides: suggestionIndex.sides)
     }

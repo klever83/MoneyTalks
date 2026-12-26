@@ -19,7 +19,7 @@ extension StatementWrapTests {
         return old
     }
 
-    private func checkIncompletePair(_ old: ParsedStatement, _ file: ParsedStatement, bank: Bank) async throws {
+    func checkIncompletePair(_ old: ParsedStatement, _ file: ParsedStatement, bank: Bank) async throws {
         let info = try #require(BankParsersBY.all.first { $0.bank.id == "by." + bank.rawValue }?.bank)
         let db = try AppDatabase.inMemory()
         let first = try firstImport(old, bank: info)
@@ -39,7 +39,7 @@ extension StatementWrapTests {
         #expect(balance(after: again, history: saved) == 11_232)
     }
 
-    private func splitRefund(day: String) throws -> (ParsedStatement, PDFFixture) {
+    func splitRefund(day: String) throws -> (ParsedStatement, PDFFixture) {
         var pdf = fixture(.alfabank, .pageWrap)
         let head = try #require(pdf.pages[0].firstIndex { $0.text == "EAST" })
         let tail = try #require(pdf.pages[1].firstIndex { $0.text == "PART-EAST" })
@@ -112,7 +112,7 @@ extension StatementWrapTests {
 
     /// Все реквизиты SOUTH напечатаны внизу листа. За границей остаётся
     /// только вторая строка той же колонки, без следующей даты.
-    private func lastPage(_ bank: Bank, header: Bool = true) throws -> PDFFixture {
+    func lastPage(_ bank: Bank, header: Bool = true) throws -> PDFFixture {
         var pdf = fixture(bank, .comma)
         let page = pdf.pages.count - 1
         let bottom: CGFloat

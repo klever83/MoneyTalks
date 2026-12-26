@@ -1,6 +1,56 @@
 {
   "sourceLanguage": "ru",
   "strings": {
+    "Выбор касается расходов и возвратов этого магазина за выбранный месяц на всех счетах.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your choice applies to purchases and refunds at this store for the selected month across all accounts."
+          }
+        }
+      }
+    },
+    "Вся история": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All time"
+          }
+        }
+      }
+    },
+    "Расходы за месяц": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Monthly expenses"
+          }
+        }
+      }
+    },
+    "Кому ушли деньги?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Who did you pay?"
+          }
+        }
+      }
+    },
+    "Ответ касается только этого платежа.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your answer applies only to this payment."
+          }
+        }
+      }
+    },
     "В обработке у банка · %lld": {
       "localizations": {
         "en": {
@@ -41,12 +91,12 @@
         }
       }
     },
-    "До пяти вопросов. Категории магазинов запомнятся для следующих выписок. Для платежей через банк отметь нужные операции. Всё остаётся на телефоне.": {
+    "До пяти вопросов за месяц. Категории магазинов запомнятся для следующих выписок. Платежи через банк разберём по одному. Для группового выбора открой «Вся история».": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Up to five questions. Store categories will carry over to future statements. For bank payments, select the transactions you want to review. Everything stays on your phone."
+            "value": "Up to five questions per month. Store categories will carry over to future statements. Review bank payments one at a time, or choose All time to select several at once."
           }
         }
       }

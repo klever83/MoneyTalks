@@ -9,7 +9,7 @@ struct PagedStatementTable {
     private let amountColumns: [Int]
     /// Ненадёжные координаты запрещают склеивать описание, но не исключают,
     /// что цифра со следующего листа относится к последнему платежу.
-    private var previousRowPage: Int?
+    private(set) var previousRowPage: Int?
     private var pageEndingAtBottom: (index: Int, number: PrintedNumber?)?
     /// Для сверки со старым импортом восстанавливаем обе ячейки на границе листов.
     private(set) var previousCells: [Int: (boundaries: [Int], text: String, values: [String])] = [:]

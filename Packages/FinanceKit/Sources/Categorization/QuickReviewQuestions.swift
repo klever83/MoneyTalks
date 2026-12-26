@@ -2,17 +2,33 @@ import Domain
 import Foundation
 
 extension QuickReview {
-    /// Один вопрос относится ко всей группе магазина или к одному каналу с выбором строк.
+    /// В месяце спрашиваем о конкретном платеже, во всей истории — о группе канала.
     package enum Question: Identifiable, Sendable {
         case merchant(UncategorizedReview.Group)
         case channel(ChannelGroup)
+        case payment(ChannelGroup, FinanceTransaction.ID)
 
         package var id: String {
             switch self {
             case .merchant(let group): "merchant-\(group.merchantKey ?? group.title)"
             case .channel(let group): "channel-\(group.id)"
+            case .payment(_, let id): "payment-\(id)"
             }
         }
+    }
+
+    /// Вопросы о канале занимают максимум два места. Сравниваем суммы
+    /// только внутри валюты, как в режиме «Сначала крупные» полного списка.
+    package static func monthlyQuestions(
+        merchants: [UncategorizedReview.Group], channels: [ChannelGroup]
+    ) -> [Question] {
+        let ranked = channels.flatMap { group in
+            group.transactions.map { (group, $0) }
+        }.sorted { ChannelGroup.largerFirst($0.1, $1.1) }
+        let payments = ranked.prefix(2).compactMap { group, item in
+            group.selecting([item.id]).map { Question.payment($0, item.id) }
+        }
+        return merchants.prefix(defaultLimit - payments.count).map(Question.merchant) + payments
     }
 
     /// Очередь магазинов. Первые два места — по числу списаний, третье — по сумме

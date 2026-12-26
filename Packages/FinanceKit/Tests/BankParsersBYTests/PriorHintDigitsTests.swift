@@ -61,10 +61,7 @@ final class PriorHintDigitsTests {
         model.didPresent(plan.batchID, visible: true)
         await model.checkAccountSelection(for: plan.batchID)
         if model.target != .choose {
-            let deadline = ContinuousClock.now + .seconds(5)
-            while model.overlapBlocksImport && ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(5))
-            }
+            try await waitForPreview("проверку пересечения периодов") { !model.overlapBlocksImport }
             try #require(model.canConfirm)
         }
         task.cancel()

@@ -55,7 +55,7 @@ let package = Package(
         .testTarget(name: "StatementImportTests", dependencies: ["StatementImport", "Domain", "Analytics"]),
         .testTarget(
             name: "BankParsersBYTests",
-            dependencies: ["BankParsersBY", "StatementImport", "Domain", "FeatureImport", "Persistence", "Categorization"]
+            dependencies: ["BankParsersBY", "StatementImport", "Domain", "FeatureImport", "FeatureTransactions", "Persistence", "Categorization"]
         ),
         .testTarget(name: "CategorizationTests", dependencies: ["Categorization"]),
         .testTarget(name: "ExchangeRatesTests", dependencies: ["ExchangeRates"]),
