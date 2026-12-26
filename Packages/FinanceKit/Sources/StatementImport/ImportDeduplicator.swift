@@ -137,9 +137,17 @@ public enum ImportDeduplicator {
                 for (i, key) in zip(independent + deferred, slots) { matched[i] = key }
             }
         }
+        // Если фрагмент не перешёл к соседу, проверяем потерю строки
+        // отдельно, сохраняя уже подтверждённые стыки и решения по холдам.
+        let review = try PageDescriptionReview.deferred(
+            rows, accountID: accountID, initial: keys, matched: &matched, existing: existing,
+            history: accountHistory, checkCancellation: checkCancellation
+        )
         for (index, fingerprint) in matched.enumerated() {
             if index.isMultiple(of: 64) { try checkCancellation?() }
-            if existing.contains(fingerprint) {
+            if review.contains(index) {
+                result.deferredCount += 1
+            } else if existing.contains(fingerprint) {
                 result.duplicates.append(rows[index])
             } else if result.uncertain.contains(index) {
                 result.deferredCount += 1
