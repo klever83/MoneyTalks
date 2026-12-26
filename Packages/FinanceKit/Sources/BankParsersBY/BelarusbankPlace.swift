@@ -5,7 +5,8 @@ extension BelarusbankParser {
     /// Если на следующем листе вообще нет верхнего текста, две нижние строки
     /// на уровне суммы и под временем дают повод только проверить полную версию.
     static func readPages(
-        _ pages: [[TextLine]], layout: TextLayout, boundaries: [CGFloat], into table: inout PagedStatementTable
+        _ pages: [[TextLine]], layout: TextLayout, boundaries: [CGFloat], into table: inout PagedStatementTable,
+        footers: inout [Int: String]
     ) -> [Int: (printed: String, full: String)] {
         var missing: [Int: (printed: String, full: String)] = [:]
         var previous: TableExtractor.Row?
@@ -19,6 +20,12 @@ extension BelarusbankParser {
                 lines, pageIndex: index, page: page, boundaries: boundaries,
                 leadingText: leading, isAnchor: isAnchor
             )
+            // Прежний парсер мог включить снятый колонтитул в последнюю
+            // операцию листа. Понадобится даже после ручной правки даты.
+            if !printed.isEmpty, let footer = page.lines.last, lines.last != footer,
+               PagedStatementTable.PrintedNumber(page) != nil {
+                footers[table.rows.count - 1] = footer.text
+            }
             if let place = printed.first?.columns[Column.place.rawValue], place.count == 2,
                let previous = previous?.columns[Column.place.rawValue], lines.count >= 4,
                isAnchor(TableExtractor.cells(of: lines[0], boundaries: boundaries)) {

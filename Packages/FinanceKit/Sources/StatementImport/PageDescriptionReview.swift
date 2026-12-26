@@ -104,9 +104,12 @@ enum PageDescriptionReview {
                 // Старый парсер мог включить номер листа в «Место». До проверки
                 // изменяемых полей запоминаем только реально сохранённые написания.
                 let text = item.merchantRaw
-                if text.last?.isNumber == true, let footer = text.firstMatch(of: #/ (?:\d+ ?/ ?\d+|Стр\. \d+)$/#) {
-                    let label = compact(String(text[..<footer.range.lowerBound]))
-                    numbered[label, default: []].insert(text)
+                if text.contains("/") || text.contains("Стр.") {
+                    for footer in text.matches(of: #/ (?:\d+ ?/ ?\d+|Стр\. \d+)(?= |$)/#) {
+                        var label = text
+                        label.removeSubrange(footer.range)
+                        numbered[compact(label), default: []].insert(text)
+                    }
                 }
                 guard let types = names[Int64(item.bookedAt.timeIntervalSince1970)] else { continue }
                 let row = ParsedRow(bookedAt: item.bookedAt, amount: item.amount, description: item.merchantRaw)
@@ -168,6 +171,7 @@ enum PageDescriptionReview {
         var groups: [Purchase: Group] = [:]
         var byName: [String: [Int]] = [:]
         var samples: [String: ParsedRow] = [:]
+        var counts: [String: Int] = [:]
         var reserved = Set<String>()
         for (index, row) in rows.enumerated() {
             try checkCancellation?()
@@ -185,11 +189,19 @@ enum PageDescriptionReview {
             var variants = recorded.printings.alternatives(place)
             // С номером могли сохраниться и полное, и усечённое названия.
             // Их отпечатки проверяем только для предупреждения и отсрочки.
-            if !recorded.numbered.isEmpty {
+            if place.footer != nil || !recorded.numbered.isEmpty {
                 for text in variants.union([row.description]) {
                     variants.formUnion(recorded.numbered[compact(text)] ?? [])
+                    if let footer = place.footer {
+                        // Номер попадал или в конец «Места», или сразу после «Наименования».
+                        variants.insert(text + " " + footer)
+                        variants.insert(place.name + " " + footer + " " + String(text.dropFirst(place.name.count)))
+                    }
                 }
             }
+            // Одна и та же короткая запись могла получиться из нескольких
+            // строк. После отката первые номера повтора бывают свободны.
+            counts[base, default: 0] += 1
             for variant in variants {
                 try checkCancellation?()
                 var old = row
@@ -197,14 +209,18 @@ enum PageDescriptionReview {
                 let other = ImportDeduplicator.fingerprint(for: old, accountID: accountID, occurrence: 0)
                 guard other != base else { continue }
                 samples[other] = old
+                counts[other, default: 0] += 1
                 groups[purchase, default: Group()].alternatives.insert(other)
             }
         }
         try recorded.verify(
-            samples, counts: byName.mapValues(\.count), accountID: accountID,
+            samples, counts: counts, accountID: accountID,
             existing: existing, checkCancellation: checkCancellation
         )
 
+        // После правки суммы или времени одна запись может попасть в индекс
+        // под другим именем. Исходный отпечаток однозначно задаёт её группу.
+        let confirmed = Set(recorded.verified.values.joined())
         // Сначала распределяем точные реквизиты. Пропущенный MCC не должен
         // забрать у другой покупки её единственный подтверждённый номер.
         var direct = Set<Int>()
@@ -221,7 +237,9 @@ enum PageDescriptionReview {
             }
             guard exact.count < group.indices.count else { continue }
             for base in group.alternatives.union([purchase.base]) {
+                let verified = Set(recorded.verified[base] ?? [])
                 for key in recorded.keys[base] ?? [] {
+                    if confirmed.contains(key) && !verified.contains(key) { continue }
                     try checkCancellation?()
                     if recorded.details[key].map(purchase.details.compatible) != false {
                         candidates[key, default: []].insert(purchase)

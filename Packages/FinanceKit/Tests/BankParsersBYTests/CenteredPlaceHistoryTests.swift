@@ -1,13 +1,14 @@
+import BankParsersBY
 import Domain
 import Foundation
 @testable import StatementImport
 import Testing
 
 extension CenteredPlaceTests {
-    private static func numbered(_ numbers: [String]) -> PDFFixture {
+    private static func numbered(_ numbers: [String], x: CGFloat = 298) -> PDFFixture {
         var pdf = Self.pdf(split: numbers.count == 2)
         for (page, number) in numbers.enumerated() {
-            pdf.pages[page].append(.init(text: number, x: 298, y: 826))
+            pdf.pages[page].append(.init(text: number, x: x, y: 826))
         }
         return pdf
     }
@@ -109,6 +110,77 @@ extension CenteredPlaceTests {
                 #expect(replay.statement.warnings.map(\.reason) == [.deferredTransactions(count: 1)])
             }
         }
+    }
+
+    @Test("Старый номер в названии операции и в конце места защищает повтор даже вне окна истории")
+    func historyFooterOutsideInterval() throws {
+        for x: CGFloat in [200, 298] {
+            for numbers in [["1/1"], ["1/2", "2/2"]] {
+                var old = try previousStatement(numbers)
+                if x == 200 {
+                    for (page, number) in numbers.enumerated() {
+                        let index = old.rows.count - numbers.count + page
+                        let original = old.rows[index].description.dropLast(number.count + 1)
+                        old.rows[index].description = String(original).replacing("услуг ", with: "услуг \(number) ")
+                    }
+                }
+                var history = plan(old).newTransactions
+                try #require(history.count == 2)
+                let file = try Fixture.parse(Self.numbered(numbers, x: x))
+                for outside in [false, true] {
+                    if outside { history[1].bookedAt.addTimeInterval(-61 * 86_400) }
+                    let interval = file.historyInterval(first: file.rows[0].bookedAt, last: file.rows[1].bookedAt)
+                    let selected = history.filter { interval.contains($0.bookedAt) }
+                    #expect(selected.count == (outside ? 1 : 2))
+                    let result = ImportPlanner.plan(
+                        statement: file, bank: BankParsersBY.belarusbank, account: card, isNewAccount: false,
+                        existingFingerprints: Set(history.compactMap(\.fingerprint)), existingAccounts: [card],
+                        earliestTransactionDate: history.map(\.bookedAt).min(), recentTransactions: selected,
+                        accountTransactions: selected, walletName: "Наличные"
+                    )
+                    #expect(result.newTransactions.isEmpty)
+                    #expect(result.statement.warnings.map(\.reason) == [.deferredTransactions(count: numbers.count)])
+                    #expect(result.duplicates == 2 - numbers.count)
+                }
+                // При другой вёрстке в новом файле номера может уже не быть.
+                let next = try Fixture.parse(Self.pdf(split: false))
+                #expect(plan(next, history).newTransactions.isEmpty)
+            }
+        }
+    }
+
+    @Test("После ручной правки суммы отдельная покупка на изменённую сумму сохраняется")
+    func historyIndependentAmount() throws {
+        var history = plan(try legacy()).newTransactions
+        history[1].amount = Money(minorUnits: -1_500, currency: .byn)
+        var extra = Self.rows[1]
+        extra.amount = "15.00"
+        extra.accountAmount = "15.00"
+        extra.balance = "56.00"
+        let next = try Fixture.parse(Self.pdf(split: false, rows: Self.rows + [extra], closing: extra.balance))
+        let result = plan(next, history)
+        #expect(result.duplicates == 1)
+        #expect(result.newTransactions.map(\.amount.minorUnits) == [-1_500])
+        #expect(result.statement.warnings.map(\.reason) == [.deferredTransactions(count: 1)])
+        #expect(plan(next, history + result.newTransactions).newTransactions.isEmpty)
+    }
+
+    @Test("После отката двух старых номеров и правки времени третий номер занят")
+    func historyGapAfterRollback() throws {
+        var old = try legacy()
+        let short = try #require(old.rows.last)
+        old.rows += [short, short]
+        let previous = plan(old).newTransactions
+        try #require(previous.count == 4)
+        var last = previous[3]
+        last.bookedAt.addTimeInterval(60)
+        let history = [previous[0], last]
+        var next = try Fixture.parse(Self.pdf(split: false))
+        let full = try #require(next.rows.last)
+        next.rows += [full, short]
+        let result = plan(next, history)
+        #expect(result.newTransactions.count == 2)
+        #expect(plan(next, history + result.newTransactions).newTransactions.isEmpty)
     }
 
     @Test("Правка одного из двух одинаковых платежей сохраняет оба исходных номера")
