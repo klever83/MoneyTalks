@@ -84,8 +84,9 @@ struct QuickReviewTests {
         #expect(hints == [cafes, groceries, taxi])
     }
 
-    @Test("После скрытия категории на третьем счёте спор общего правила с MCC остаётся в подсказках")
-    func disputedMCCAcrossAccounts() throws {
+    @Test("После скрытия категории на третьем счёте спор общих правил с MCC остаётся в подсказках",
+          arguments: [false, true], [false, true])
+    func disputedMCCAcrossAccounts(twoGeneral: Bool, reverse: Bool) throws {
         let third = Account.ID()
         let purchases = [card, otherBank, third].map { transaction("LUNA", account: $0, mcc: 5812) }
         let health = category("health")
@@ -95,7 +96,9 @@ struct QuickReviewTests {
         let scoped = [(otherBank, health.id), (otherBank, gifts.id), (third, taxi), (third, travel.id)].map { account, id in
             CategoryRule(conditions: general.conditions + [.account(account)], categoryID: id, origin: .user)
         }
-        let engine = RuleCategorizer(rules: [general] + scoped + BuiltInRules.all)
+        let another = CategoryRule(conditions: general.conditions, categoryID: health.id, origin: .user)
+        let rules = (twoGeneral ? [general, another] : [general]) + scoped
+        let engine = RuleCategorizer(rules: (reverse ? Array(rules.reversed()) : rules) + BuiltInRules.all)
         let imported = engine.apply(to: purchases)
         #expect(imported.allSatisfy { $0.categoryID == nil })
         let group = try #require(UncategorizedReview.groups(imported).first)

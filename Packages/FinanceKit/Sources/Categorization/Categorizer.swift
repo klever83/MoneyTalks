@@ -122,7 +122,7 @@ public struct RuleCategorizer: Categorizer {
         // Общее правило по названию могло относиться к другому продавцу.
         // Оба варианта оставляем для анкеты, если код противоречит выбору.
         var conflictingMCC: FinanceCategory.ID?
-        if alternatives.isEmpty, side == .expense, transaction.mcc != nil, rule.isGeneralMerchantRule,
+        if side == .expense, transaction.mcc != nil, rule.isGeneralMerchantRule,
            let bank = BuiltInRules.byMCC.matchingRule(for: transaction, side: side),
            bank.categoryID != rule.categoryID {
             conflictingMCC = bank.categoryID

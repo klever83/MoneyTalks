@@ -183,12 +183,12 @@ public enum QuickReview {
             for item in group.transactions {
                 guard let match = engine.leadingRules(for: item, side: side, visibleHints: allowed),
                       match.first.origin == .user else { continue }
-                if !match.alternatives.isEmpty {
+                // Два общих ответа могут спорить и между собой, и с кодом банка.
+                let bank = match.conflictingMCC.flatMap { allowed.contains($0) ? $0 : nil }
+                if !match.alternatives.isEmpty || bank != nil {
                     disputed.insert(match.first.categoryID)
                     disputed.formUnion(match.alternatives)
-                } else if let bank = match.conflictingMCC, allowed.contains(bank) {
-                    disputed.insert(match.first.categoryID)
-                    disputedMCC.insert(bank)
+                    if let bank { disputedMCC.insert(bank) }
                 } else {
                     saved.insert(match.first.categoryID)
                 }
