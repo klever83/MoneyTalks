@@ -718,6 +718,36 @@
         }
       }
     },
+    "Разовый возврат": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "One-time refund"
+          }
+        }
+      }
+    },
+    "Чтобы учесть разовый возврат, выберите категорию расхода.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose an expense category to record a one-time refund."
+          }
+        }
+      }
+    },
+    "Возврат уменьшает расходы на %@. В доходы эта сумма не входит.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This refund reduces expenses by %@ and does not count as income."
+          }
+        }
+      }
+    },
     "расходы и возвраты": {
       "localizations": {
         "en": {

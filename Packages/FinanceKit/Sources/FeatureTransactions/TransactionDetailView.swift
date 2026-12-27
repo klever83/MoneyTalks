@@ -9,7 +9,7 @@ struct AlwaysOffer: Identifiable {
     /// Мерчант для показа: `Evroopt`.
     let merchant: String
     let side: FinanceCategory.Kind
-    let category: FinanceCategory?
+    let category: FinanceCategory
     /// Прошлые операции мерчанта, которым правило поменяет категорию.
     let past: [FinanceTransaction]
 }
@@ -33,7 +33,13 @@ struct TransactionDetailView: View {
         let original: FinanceTransaction
         let account: Account
         var amountText: String
-        var isExpense: Bool
+        var isExpense: Bool {
+            didSet {
+                if isExpense { oneOffRefund = false }
+            }
+        }
+        // Запоминаем явный выбор до сохранения, даже если подписка найдёт покупку.
+        var oneOffRefund = false
         var title: String
         var categoryID: FinanceCategory.ID?
         var date: Date
@@ -97,7 +103,8 @@ struct TransactionDetailView: View {
         let isTransfer = transaction.kind == .transfer
         let item = edited ?? transaction
         let side = model.review.side(of: item)
-        let isRefund = !item.amount.isNegative && side == .expense
+        let picker = categoryPicker(for: binding, side: side)
+        let isRefund = !item.amount.isNegative && (side == .expense || picker.isOneOffRefund)
 
         Form {
             if stale && !save.isSaving {
@@ -146,10 +153,16 @@ struct TransactionDetailView: View {
                 if isTransfer {
                     LabeledContent("Категория", value: String(localized: "Перевод между счетами"))
                 } else {
-                    categoryPicker(for: binding, side: side)
+                    picker
                 }
                 DatePicker("Дата", selection: binding.date)
                 TextField("Заметка", text: binding.note, axis: .vertical)
+            } footer: {
+                if picker.isOneOffRefund, let edited {
+                    Text("Возврат уменьшает расходы на \(edited.amount.reviewAmount). В доходы эта сумма не входит.")
+                } else if picker.showsOneOffRefunds && binding.categoryID.wrappedValue == nil {
+                    Text("Чтобы учесть разовый возврат, выберите категорию расхода.")
+                }
             }
 
             if isTransfer, transaction.transferPairID == nil {
@@ -189,7 +202,7 @@ struct TransactionDetailView: View {
                           save.begin() else { return }
                     Task {
                         do {
-                            if let result = try await model.save(edited, original: current.original, account: current.account) {
+                            if let result = try await saveChanges(edited, from: current) {
                                 offer = result
                             } else {
                                 dismiss()
@@ -230,18 +243,46 @@ struct TransactionDetailView: View {
         }
     }
 
+    func saveChanges(_ edited: FinanceTransaction, from draft: Draft) async throws -> AlwaysOffer? {
+        try await model.save(
+            edited, original: draft.original, account: draft.account, oneOffRefund: draft.oneOffRefund
+        )
+    }
+
     /// Привязка и список используют один выбор черновика. При смене стороны
     /// действующая категория сохраняет своё название, а удалённая требует замены или снятия.
     func categoryPicker(for binding: Binding<Draft>, side: FinanceCategory.Kind?) -> TransactionCategoryPicker {
-        TransactionCategoryPicker(
-            selection: binding.categoryID,
-            items: model.pickerCategories(kind: side, current: binding.categoryID.wrappedValue)
+        let draft = binding.wrappedValue
+        let original = draft.original
+        // Смена знака покупки не открывает разовый возврат. Для зачисления из выписки
+        // ждём полный снимок, иначе можно пропустить пару за пределами ленты.
+        let allowRefund = original.amount.minorUnits > 0 && !draft.isExpense
+            && original.kind == .income && original.transferPairID == nil && !original.isPending
+            && side != .expense && (original.importBatchID == nil || model.review.isLoaded)
+            && (original.categoryID == nil || model.category(for: original)?.kind == .expense)
+        let items = model.pickerCategories(kind: allowRefund ? nil : side, current: draft.categoryID)
+        let selection = Binding<FinanceCategory.ID?>(
+            get: { binding.wrappedValue.categoryID },
+            set: { id in
+                var current = binding.wrappedValue
+                current.categoryID = id
+                // Новая покупка из подписки не меняет разовый выбор при смене расходной категории.
+                let oneOff = allowRefund || current.oneOffRefund
+                current.oneOffRefund = oneOff && !current.isExpense && items.contains {
+                    $0.category.id == id && $0.category.kind == .expense
+                }
+                binding.wrappedValue = current
+            }
+        )
+        return TransactionCategoryPicker(
+            selection: selection, items: items, showsOneOffRefunds: allowRefund,
+            selectedRefundID: draft.oneOffRefund ? draft.categoryID : nil
         )
     }
 
     private var alwaysTitle: String {
         guard let offer else { return "" }
-        let category = offer.category?.displayName ?? String(localized: "Без категории")
+        let category = offer.category.displayName
         return String(localized: "Всегда относить «\(offer.merchant)» к «\(category)»?")
     }
 

@@ -139,6 +139,13 @@ struct AddTransactionForm: View {
 struct TransactionCategoryPicker: View {
     @Binding var selection: FinanceCategory.ID?
     let items: [(category: FinanceCategory, depth: Int)]
+    var showsOneOffRefunds = false
+    var selectedRefundID: FinanceCategory.ID?
+
+    var isOneOffRefund: Bool {
+        guard let selection, showsOneOffRefunds || selection == selectedRefundID else { return false }
+        return items.contains { $0.category.id == selection && $0.category.kind == .expense }
+    }
 
     /// Пункт исчезает сразу после выбора другой категории или снятия привязки.
     var unavailableID: FinanceCategory.ID? {
@@ -152,9 +159,19 @@ struct TransactionCategoryPicker: View {
                 Text("Категория недоступна").tag(Optional(unavailableID)).disabled(true)
             }
             Text("Без категории").tag(FinanceCategory.ID?.none)
-            ForEach(items, id: \.category.id) { item in
-                CategoryPickerLabel(category: item.category, depth: item.depth).tag(Optional(item.category.id))
+            if showsOneOffRefunds {
+                Section("Доход") { categoryRows(kind: .income) }
+                Section("Разовый возврат") { categoryRows(kind: .expense) }
+            } else {
+                categoryRows()
             }
+        }
+    }
+
+    private func categoryRows(kind: FinanceCategory.Kind? = nil) -> some View {
+        let rows = kind.map { side in items.filter { $0.category.kind == side } } ?? items
+        return ForEach(rows, id: \.category.id) { item in
+            CategoryPickerLabel(category: item.category, depth: item.depth).tag(Optional(item.category.id))
         }
     }
 }
