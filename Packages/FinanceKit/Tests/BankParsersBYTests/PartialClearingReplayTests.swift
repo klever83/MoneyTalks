@@ -19,7 +19,9 @@ struct PartialClearingReplayTests {
         return row
     }
 
-    private func run(_ steps: [[ParsedRow]], days: Int = 1, rollbackFirst: Bool = false) async throws -> ([ImportPlan], [FinanceTransaction]) {
+    private func run(
+        _ steps: [[ParsedRow]], days: Int = 1, rollbackFirst: Bool = false, editTime: Bool = false
+    ) async throws -> ([ImportPlan], [FinanceTransaction]) {
         let db = try AppDatabase.inMemory()
         let tx = GRDBTransactionRepository(database: db)
         let repo = GRDBImportRepository(database: db)
@@ -49,6 +51,13 @@ struct PartialClearingReplayTests {
                                     duplicateCount: plan.duplicates, createdAccount: false)
             try await repo.commitImport(batch: batch, accounts: plan.accountsToSave, transactions: plan.transactionsToSave,
                                         links: plan.transferLinks, supersededHolds: plan.supersededHolds, snapshot: plan.snapshot)
+            if i == 1 && editTime {
+                let stored = try await tx.transactions(TransactionQuery(accountID: card.id))
+                let original = try #require(stored.first { $0.isPending && $0.mcc == 5812 })
+                var edited = original
+                edited.bookedAt.addTimeInterval(60)
+                try await tx.saveFromForm(edited, replacing: original, in: account)
+            }
         }
         let visible = try await tx.transactions(TransactionQuery(accountID: card.id))
         return (plans, visible)
@@ -266,5 +275,45 @@ struct PartialClearingReplayTests {
         #expect(added == [5541, 5999])
         #expect(!plans[3].hasChanges)
         #expect(balance == -1500)
+    }
+
+    @Test("Время холда исправлено на минуту перед повтором", arguments: [false, true], [false, true])
+    func correctedTime(reverse: Bool, edit: Bool) async throws {
+        let a = shop(5411, pending: true)
+        let b = shop(5812, pending: true)
+        let payment = shop(5411)
+        let old = reverse ? [b, a] : [a, b]
+        let (plans, active) = try await run([[payment], old, [payment, b]], editTime: edit)
+        try #require(plans[1].newTransactions.compactMap(\.mcc) == [5812])
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        let minutes = active.filter(\.isPending).map { $0.bookedAt.timeIntervalSince(day) / 60 }.sorted()
+        #expect(!plans[2].hasChanges)
+        #expect(minutes == [edit ? 1.0 : 0.0])
+        #expect(balance == -1000)
+    }
+
+    @Test("Правка времени не заменяет отдельную покупку через минуту")
+    func newHoldAtEditedTime() async throws {
+        let payment = shop(5411)
+        let hold = shop(5812, pending: true)
+        var another = hold
+        another.bookedAt.addTimeInterval(60)
+        let (plans, active) = try await run([[payment], [hold], [another]], editTime: true)
+        #expect(plans[2].newTransactions.count == 1)
+        #expect(active.count == 3)
+    }
+
+    @Test("Старая выписка с двумя холдами после отката ранней партии", arguments: [false, true])
+    func reverseAfterRollback(reverse: Bool) async throws {
+        let a = shop(5411, pending: true)
+        let b = shop(5812, pending: true)
+        let c = shop(5541, pending: true)
+        let paid = [shop(5411), c]
+        let old = reverse ? [c, a] : [a, c]
+        let (plans, active) = try await run([[a, b], paid, old], rollbackFirst: true)
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(!plans[2].hasChanges)
+        #expect(active.compactMap(\.mcc).sorted() == [5411, 5541])
+        #expect(balance == -1000)
     }
 }

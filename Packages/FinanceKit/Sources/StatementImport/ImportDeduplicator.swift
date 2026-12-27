@@ -234,7 +234,10 @@ public enum ImportDeduplicator {
             for source in [live, history.archivedByKey, history.deleted] {
                 for (key, hold) in source {
                     try checkCancellation?()
-                    guard hold.isPending, key.hasPrefix("ph:"), !shown.contains(key) else { continue }
+                    // Поля отредактированной операции не подтверждают её исходную
+                    // группу. Для неё ниже сверяем только исходные отпечатки.
+                    guard hold.isPending, hold.createdAt == hold.updatedAt,
+                          key.hasPrefix("ph:"), !shown.contains(key) else { continue }
                     let row = ParsedRow(bookedAt: hold.bookedAt, amount: hold.amount,
                                         description: hold.merchantRaw, isPending: true)
                     let group = fingerprint(for: row, accountID: accountID, occurrence: 0)
@@ -276,11 +279,12 @@ public enum ImportDeduplicator {
             // учитываем номер подходящего холда (в обратном порядке — проведения).
             // Иначе при перестановке строк его может занять покупка с другим MCC.
             let first = indices[0]
-            let mixed = keys[first].hasPrefix("ph:") && groups[String(keys[first].dropFirst())] != nil
+            let pending = keys[first].hasPrefix("ph:")
+            let posted = pending ? groups[String(keys[first].dropFirst())] : nil
             // В смешанной группе прежний номер холда важнее номера соседнего
             // проведения. Это относится и к отмене банком, и к ручному удалению.
             func knownItem(_ key: String) -> FinanceTransaction? {
-                live[key] ?? history.deleted[key] ?? (mixed ? history.archivedByKey[key] : nil)
+                live[key] ?? history.deleted[key] ?? (pending ? history.archivedByKey[key] : nil)
             }
             let known = indices.filter { knownItem(keys[$0]) != nil }
             let free = indices.filter { knownItem(keys[$0]) == nil }
@@ -318,7 +322,7 @@ public enum ImportDeduplicator {
                 available.remove(slot)
             }
             // При частичном проведении номера холдов начинаются с нуля заново.
-            if !remaining.isEmpty, mixed {
+            if !remaining.isEmpty, pending {
                 var displaced: [Int] = []
                 for slot in available.sorted() {
                     try checkCancellation?()
@@ -333,7 +337,16 @@ public enum ImportDeduplicator {
                     }
                     displaced.append(slot)
                 }
-                let later = otherHolds[keys[first], default: []].sorted { left, right in
+                // При ручной правке времени отпечаток не меняется. Для номеров
+                // до частичного проведения используем поля самой выписки.
+                var candidates = Set(otherHolds[keys[first], default: []])
+                for offset in 0..<(indices.count + (posted?.count ?? 0)) {
+                    try checkCancellation?()
+                    let original = fingerprint(for: rows[first], accountID: accountID,
+                                               occurrence: indices.count + offset)
+                    if knownItem(original) != nil { candidates.insert(original) }
+                }
+                let later = candidates.sorted { left, right in
                     if (live[left] == nil) != (live[right] == nil) { return live[left] != nil }
                     return left < right
                 }
@@ -349,7 +362,7 @@ public enum ImportDeduplicator {
                 // На каждую отдельную новую покупку нужен свой свободный номер,
                 // независимо от того, сколько строк банк уже успел провести.
                 var occurrence = indices.count
-                for slot in displaced where existing.contains(keys[slot]) {
+                for slot in displaced where posted != nil && existing.contains(keys[slot]) {
                     guard let index = remaining.min() else { break }
                     var key: String
                     repeat {
