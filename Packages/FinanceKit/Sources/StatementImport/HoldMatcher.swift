@@ -32,16 +32,21 @@ public enum HoldMatcher {
             from items: inout [FinanceTransaction], rows: ImportDeduplicator.Match,
             checkCancellation: (() throws -> Void)?
         ) rethrows {
-            let skipped = deferred.union(alreadyPosted)
-            guard !skipped.isEmpty else { return }
-            let groups = try Dictionary(grouping: items.indices) { index in
+            // Уже проведённый холд занимает свой номер. Без него в старой
+            // выписке две одинаковые строки канала станут тремя при повторе.
+            guard !deferred.isEmpty else {
+                items.removeAll { alreadyPosted.contains($0.id) }
+                return
+            }
+            let candidates = items.indices.filter { !alreadyPosted.contains(items[$0].id) }
+            let groups = try Dictionary(grouping: candidates) { index in
                 try checkCancellation?()
                 return ImportDeduplicator.fingerprint(
                     for: rows.new[index].row, accountID: items[index].accountID, occurrence: 0
                 )
             }
             let original = items
-            let removed = Set(items.indices.filter { skipped.contains(items[$0].id) })
+            let removed = Set(candidates.filter { deferred.contains(items[$0].id) })
             for group in groups.values where group.count > 1 {
                 let kept = group.filter { !removed.contains($0) }
                 for (index, slot) in zip(kept, group) where index != slot {
@@ -52,7 +57,7 @@ public enum HoldMatcher {
                     replaced[items[index].id] = replaced.removeValue(forKey: oldID)
                 }
             }
-            items = items.indices.compactMap { removed.contains($0) ? nil : items[$0] }
+            items = candidates.compactMap { removed.contains($0) ? nil : items[$0] }
         }
 
         /// Переносит решения только на проведение, найденное при сопоставлении.
@@ -215,10 +220,13 @@ public enum HoldMatcher {
         onAmbiguity: (FinanceTransaction, FinanceTransaction) -> Void = { _, _ in },
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [(hold: FinanceTransaction, posted: FinanceTransaction)] {
+        enum MatchRank: Int, CaseIterable {
+            case fingerprint, sameFieldsAndMCC, other
+        }
         struct Edge {
             let hold: Int
             let posted: Int
-            let exact: Bool
+            let rank: MatchRank
         }
         var edges: [Edge] = []
         for (h, hold) in holds.enumerated() {
@@ -226,16 +234,24 @@ public enum HoldMatcher {
                 if p.isMultiple(of: 64) { try checkCancellation?() }
                 guard matches(hold: hold, posted: transaction, exactOnly: exactOnly) else { continue }
                 let exact = transaction.fingerprint.map { hold.fingerprint == "p" + $0 } ?? false
-                edges.append(Edge(hold: h, posted: p, exact: exact))
+                // Порядковый номер среди одинаковых строк не учитывает MCC.
+                // Банк может поменять соседей местами. После точных пар сверяем
+                // все поля хешируемого ключа и явный MCC без номера повтора.
+                let samePurchase = hold.fingerprint?.hasPrefix("ph:") == true
+                    && transaction.fingerprint?.hasPrefix("h:") == true
+                    && hold.bookedAt == transaction.bookedAt && hold.amount == transaction.amount
+                    && hold.mcc != nil && hold.mcc == transaction.mcc
+                let rank: MatchRank = exact ? .fingerprint : (samePurchase ? .sameFieldsAndMCC : .other)
+                edges.append(Edge(hold: h, posted: p, rank: rank))
             }
         }
         var usedHolds = Set<Int>()
         var usedPosted = Set<Int>()
         var result: [(FinanceTransaction, FinanceTransaction)] = []
-        for exactPass in [true, false] {
+        for rank in MatchRank.allCases {
             try checkCancellation?()
             let available = edges.filter {
-                (!exactPass || $0.exact) && !usedHolds.contains($0.hold) && !usedPosted.contains($0.posted)
+                $0.rank.rawValue <= rank.rawValue && !usedHolds.contains($0.hold) && !usedPosted.contains($0.posted)
             }
             var holdCounts = Array(repeating: 0, count: holds.count)
             var postedCounts = Array(repeating: 0, count: posted.count)
@@ -249,7 +265,7 @@ public enum HoldMatcher {
                     usedHolds.insert(edge.hold)
                     usedPosted.insert(edge.posted)
                     result.append((holds[edge.hold], posted[edge.posted]))
-                } else if !exactPass {
+                } else if rank == .other {
                     onAmbiguity(holds[edge.hold], posted[edge.posted])
                 }
             }

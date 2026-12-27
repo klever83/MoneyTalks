@@ -37,6 +37,47 @@ extension ImportPlannerTests {
         #expect(plan.previewWarnings.filter(\.isInformational) == (addCafe ? [expected] : []))
     }
 
+    @Test("При повторе старой выписки номер проведённого холда остаётся занятым",
+          arguments: ["MOBILE BANK", "777", "SHOP"])
+    func olderRepeatedHolds(name: String) {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let hint = AccountHint(currency: .byn)
+        var item = row(-500, name, hours: 10, mcc: 5411)
+        item.pageDetail = name
+        let posted = holdPlan(ParsedStatement(accountHint: hint, rows: [item]), on: card, saved: []).newTransactions
+        item.isPending = true
+        let older = ParsedStatement(accountHint: hint, rows: [item, item])
+        let first = holdPlan(older, on: card, saved: posted)
+        #expect(first.newHoldCount == 1)
+        let saved = posted + first.newTransactions
+        let second = holdPlan(older, on: card, saved: saved)
+        #expect(second.duplicates == 2 && !second.hasChanges)
+        #expect((saved + second.transactionsToSave).reduce(0) { $0 + $1.amount.minorUnits } == -1_000)
+    }
+
+    @Test("Проведение холда при разных MCC в одну секунду не зависит от порядка строк",
+          arguments: [false, true], [false, true])
+    func repeatedShopWithDifferentCodes(reverse: Bool, olderFirst: Bool) throws {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let hint = AccountHint(currency: .byn)
+        var a = row(-500, "SHOP", hours: 10, mcc: 5411)
+        a.pageDetail = a.description
+        var b = a
+        b.mcc = 5812
+        var later = a
+        later.bookedAt = start.addingTimeInterval(11 * 3_600)
+        var pending = a
+        pending.isPending = true
+        let holds = ParsedStatement(accountHint: hint, rows: [pending])
+        let posted = ParsedStatement(accountHint: hint, rows: reverse ? [b, a, later] : [a, b, later])
+        let saved = holdPlan(olderFirst ? holds : posted, on: card, saved: []).newTransactions
+        let result = holdPlan(olderFirst ? posted : holds, on: card, saved: saved)
+        let active = saved.filter { !result.supersededHolds.contains($0.id) } + result.transactionsToSave
+        #expect(active.count == 3 && active.allSatisfy { !$0.isPending })
+        #expect(result.statement.warnings.isEmpty)
+        #expect(holdPlan(posted, on: card, saved: active).duplicates == 3)
+    }
+
     @Test("Полная выписка не добавляет третье списание при двух подходящих холдах",
           arguments: [11.0, 13.0], [false, true])
     func competingHoldsInFullStatement(hour: Double, reverse: Bool) {
