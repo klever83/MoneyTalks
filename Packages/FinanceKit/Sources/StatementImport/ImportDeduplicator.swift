@@ -362,6 +362,12 @@ public enum ImportDeduplicator {
                 var next = 1
                 for slot in displaced where posted != nil && existing.contains(keys[slot]) {
                     guard let index = remaining.min() else { break }
+                    // У канала или пустого ключа заменить холд можно только
+                    // по точному номеру. Дополнительный номер такому описанию
+                    // не выдаём, иначе проведение оставит второе списание.
+                    let name = rows[index].description
+                    let merchant = MerchantNormalizer.key(name)
+                    guard !merchant.isEmpty, !HoldMatcher.isChannel(name, key: merchant) else { break }
                     var key: String
                     repeat {
                         try checkCancellation?()

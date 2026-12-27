@@ -364,4 +364,27 @@ struct PartialClearingReplayTests {
         #expect(count == 1)
         #expect(balance == -1000)
     }
+
+    @Test("Выписка с проведением покупки, требующей точного отпечатка", arguments: ["SHOP", "MOBILE BANK", "12345", "Оплата услуг"], [false, true])
+    func settle(name: String, reverse: Bool) async throws {
+        func row(_ mcc: Int, pending: Bool = false) -> ParsedRow {
+            var r = shop(mcc, pending: pending)
+            r.description = name
+            r.pageDetail = name
+            return r
+        }
+        let a = row(5411)
+        let b = row(5812)
+        let mixed = [a, row(5812, pending: true)]
+        let file = reverse ? [b, a] : [a, b]
+        let (plans, active) = try await run([[row(5411, pending: true)], [a], mixed, file, file])
+        try #require(plans[1].replacedHolds.compactMap(\.mcc) == [5411])
+        let first = plans[2].newTransactions.filter(\.isPending)
+        let pending = active.filter(\.isPending).compactMap(\.mcc)
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(first.count == (name == "SHOP" ? 1 : 0))
+        #expect(pending.isEmpty)
+        #expect(balance == -1000)
+        #expect(!plans[4].hasChanges)
+    }
 }
