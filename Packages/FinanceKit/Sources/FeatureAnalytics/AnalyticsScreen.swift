@@ -10,12 +10,28 @@ final class OverviewViewModel {
     /// Сколько месяцев показывать на графике динамики.
     static let historyLength = 6
 
-    /// Любой день выбранного месяца.
-    var month: Date = .now
+    /// Кнопки сдвигают окно, а выбор на графике не меняет ни его, ни подписку.
+    private(set) var historyEnd: Date = .now
+    private var chartSelection: Date?
+    var month: Date {
+        get { chartSelection ?? historyEnd }
+        set {
+            historyEnd = newValue
+            chartSelection = nil
+        }
+    }
     var selectedCurrency: Currency?
     /// Пересчёт в основную валюту или итоги по каждой валюте (настройка).
     var mode: AmountDisplayMode = .converted(to: .byn)
-    private(set) var summaries: [PeriodSummary] = []
+    /// Перед шестью видимыми месяцами нужен ещё один только для сравнения.
+    /// Он не должен добавлять валюты в переключатель или скрывать график.
+    private var periods: [PeriodSummary] = []
+    var summaries: ArraySlice<PeriodSummary> {
+        // После нажатия стрелки новый заголовок появляется раньше запуска .task.
+        // Не показываем под ним столбцы и валюты предыдущей подписки.
+        guard let last = periods.last?.interval, last.start <= historyEnd, historyEnd < last.end else { return [] }
+        return periods.suffix(Self.historyLength)
+    }
     private(set) var categories: [FinanceCategory] = []
     var errorMessage: String?
 
@@ -37,8 +53,20 @@ final class OverviewViewModel {
         self.loadRates = loadRates
     }
 
-    var current: PeriodSummary? { summaries.last }
-    var previous: PeriodSummary? { summaries.dropLast().last }
+    var current: PeriodSummary? {
+        guard let chartSelection else { return summaries.last }
+        return summaries.first { $0.interval.start == chartSelection }
+    }
+
+    var previous: PeriodSummary? {
+        guard let start = current?.interval.start else { return nil }
+        return periods.first { $0.interval.end == start }
+    }
+
+    private var otherMonths: [PeriodSummary] {
+        let selected = current?.interval.start
+        return summaries.filter { $0.interval.start != selected }
+    }
 
     /// Основная валюта, если итоги пересчитываются.
     var base: Currency? {
@@ -61,9 +89,9 @@ final class OverviewViewModel {
         (current?.unconvertedCurrencies ?? []).sorted { $0.code < $1.code }
     }
 
-    /// В предупреждении за прошлые месяцы каждый код показываем один раз.
+    /// В предупреждении за остальные месяцы каждый код показываем один раз.
     var unconvertedHistory: [Currency] {
-        Currency.mostPreciseByCode(summaries.dropLast().flatMap(\.unconvertedCurrencies)).values.sorted { $0.code < $1.code }
+        Currency.mostPreciseByCode(otherMonths.flatMap(\.unconvertedCurrencies)).values.sorted { $0.code < $1.code }
     }
 
     /// Неполнота относится ко всему месяцу, даже когда выбранная валюта доступна.
@@ -76,12 +104,13 @@ final class OverviewViewModel {
 
     /// Пропуски в истории не влияют на полноту выбранного месяца.
     var overflowHistory: [Currency] {
-        Currency.mostPreciseByCode(summaries.dropLast().flatMap(\.overflowCurrencies)).values.sorted { $0.code < $1.code }
+        Currency.mostPreciseByCode(otherMonths.flatMap(\.overflowCurrencies)).values.sorted { $0.code < $1.code }
     }
 
     var missingRates: Set<ExchangeRateKey> {
         guard base != nil else { return [] }
-        return summaries.reduce(into: []) { $0.formUnion($1.missingRates) }
+        // Курсы скрытого месяца нужны только при выборе первого столбца.
+        return summaries.reduce(into: previous?.missingRates ?? []) { $0.formUnion($1.missingRates) }
     }
 
     var isLoadingRates: Bool { !ratesInFlight.isDisjoint(with: missingRates) }
@@ -97,7 +126,7 @@ final class OverviewViewModel {
     /// Переполнение относится к конкретной валюте и месяцу, а не ко всей подписке.
     var isMonthOverflow: Bool { current?.overflowCurrencies.contains { $0.code == currency.code } == true }
 
-    /// Различаем отсутствие курсов и переполнение в прошлых месяцах.
+    /// Различаем отсутствие курсов и переполнение в остальных месяцах.
     var hasHistoryOverflow: Bool { overflowHistory.contains { $0.code == currency.code } }
 
     /// Не подменяем ошибку, ожидание данных или отсутствие всех курсов нулями.
@@ -122,12 +151,14 @@ final class OverviewViewModel {
     }
 
     /// При отсутствии суммы не рисуем ряд с пропуском, похожим на нулевой расход.
-    var history: [(month: Date, expense: Money)]? {
+    var history: [MonthlyExpense]? {
         let selected = currency
-        var values: [(Date, Money)] = []
+        var values: [MonthlyExpense] = []
         for summary in summaries {
             guard let totals = summary.incomeExpense(in: selected) else { return nil }
-            values.append((summary.interval.start, totals.expense))
+            values.append(MonthlyExpense(
+                month: summary.interval.start, expense: totals.expense, isIncomplete: summary.isIncomplete
+            ))
         }
         return values
     }
@@ -145,20 +176,25 @@ final class OverviewViewModel {
         month = shifted
     }
 
+    func selectMonth(_ date: Date) {
+        guard date != current?.interval.start, summaries.contains(where: { $0.interval.start == date }) else { return }
+        let knownMissing = missingRates
+        chartSelection = date
+        requestRates(missingRates.subtracting(knownMissing))
+    }
+
     /// Новый период или режим не должен показывать итоги предыдущей подписки.
     func observeSummaries() async {
-        summaries = []
-        let months = Totals.months(endingAt: month, count: Self.historyLength, calendar: calendar)
-        var previousMissing: Set<ExchangeRateKey> = []
+        periods = []
+        let months = Totals.months(endingAt: historyEnd, count: Self.historyLength + 1, calendar: calendar)
         do {
             for try await items in analytics.observeSummaries(months, convertingTo: base) {
                 guard !Task.isCancelled else { return }
-                summaries = items
+                let previousMissing = missingRates
+                periods = items
                 // Запись части курсов тоже обновляет итоги. Автоматически запрашиваем
                 // только новые пропуски, в том числе после восстановления копии.
-                let missing = missingRates
-                requestRates(missing.subtracting(previousMissing))
-                previousMissing = missing
+                requestRates(missingRates.subtracting(previousMissing))
             }
         } catch {
             errorMessage = String(localized: "Не удалось загрузить данные для обзора.")
@@ -210,7 +246,7 @@ public struct AnalyticsScreen: View {
     }
 
     private struct ObservationKey: Hashable {
-        var month: Date
+        var historyEnd: Date
         var mode: AmountDisplayMode
     }
 
@@ -251,21 +287,22 @@ public struct AnalyticsScreen: View {
                     }
 
                     if let history = model.history {
-                        if history.contains(where: { $0.expense.minorUnits > 0 }) {
+                        if let selected = model.current?.interval.start,
+                           history.contains(where: { $0.expense.minorUnits > 0 }) {
                             Section("Расходы по месяцам") {
-                                historyChart(history)
+                                HistoryChart(history: history, selected: selected, select: model.selectMonth)
                             }
                         }
                     } else if model.hasHistoryOverflow {
                         Section("Расходы по месяцам") {
-                            Text("График недоступен. Сумма за один из прошлых месяцев выходит за допустимый диапазон.")
+                            Text("График недоступен. Сумма за один из месяцев выходит за допустимый диапазон.")
                         }
                     }
                 }
             }
             .navigationTitle("Обзор")
             .errorAlert($model.errorMessage)
-            .task(id: ObservationKey(month: model.month, mode: mode)) {
+            .task(id: ObservationKey(historyEnd: model.historyEnd, mode: mode)) {
                 model.mode = mode
                 await model.observeSummaries()
             }
@@ -298,7 +335,7 @@ public struct AnalyticsScreen: View {
             }
             if !model.hasHistoryOverflow && !model.overflowHistory.isEmpty {
                 let codes = model.overflowHistory.map(\.code).joined(separator: ", ")
-                Text("Итоги за прошлые месяцы неполные. Суммы в \(codes) выходят за допустимый диапазон.")
+                Text("Итоги за другие месяцы неполные. Суммы в \(codes) выходят за допустимый диапазон.")
             }
             if !model.unconvertedCurrencies.isEmpty {
                 let codes = model.unconvertedCurrencies.map(\.code).joined(separator: ", ")
@@ -306,7 +343,7 @@ public struct AnalyticsScreen: View {
             }
             if !model.unconvertedHistory.isEmpty {
                 let history = model.unconvertedHistory.map(\.code).joined(separator: ", ")
-                Text("Итоги за прошлые месяцы неполные. Не хватает курсов \(history).")
+                Text("Итоги за другие месяцы неполные. Не хватает курсов \(history).")
             }
             if model.summaries.contains(where: \.hasRoundedToZero) {
                 Text("При пересчёте некоторые суммы округлились до нуля. Чтобы увидеть исходные суммы, отключите пересчёт в настройках.")
@@ -397,27 +434,6 @@ public struct AnalyticsScreen: View {
         .padding(.vertical, 8)
         .accessibilityLabel("Расходы по категориям")
     }
-
-    private func historyChart(_ history: [(month: Date, expense: Money)]) -> some View {
-        Chart(history, id: \.month) { item in
-            BarMark(
-                x: .value("Месяц", item.month, unit: .month),
-                y: .value("Расходы", item.expense.chartValue)
-            )
-            .foregroundStyle(
-                Calendar.current.isDate(item.month, equalTo: model.month, toGranularity: .month)
-                    ? Color.accentColor : Color.accentColor.opacity(0.35)
-            )
-            .cornerRadius(4)
-        }
-        .chartXAxis {
-            AxisMarks(values: .stride(by: .month)) { _ in
-                AxisValueLabel(format: .dateTime.month(.abbreviated), centered: true)
-            }
-        }
-        .frame(height: 180)
-        .padding(.vertical, 8)
-    }
 }
 
 private struct SliceRow: View {
@@ -451,7 +467,7 @@ private struct SliceRow: View {
     }
 }
 
-private extension Money {
+extension Money {
     /// Значение для осей Swift Charts. Только для отрисовки: суммы считаются в `minorUnits`.
     var chartValue: Double {
         NSDecimalNumber(decimal: decimalValue).doubleValue
