@@ -76,7 +76,7 @@ extension TransactionsViewModelTests {
         try await transactions.save([imported("LUNA", account: account)])
         review.receive(try await transactions.transactions(TransactionQuery()))
         let group = try #require(review.quickQueue().first)
-        // Несуществующая категория нарушает внешний ключ в транзакции записи правила.
+        // Несуществующая категория должна отклонить весь ответ, включая правило.
         #expect(await review.assign(group, to: FinanceCategory.ID(), always: true) == false)
         #expect(review.errorMessage != nil)
         #expect(review.quickQueue().first?.id == group.id)
@@ -92,6 +92,80 @@ extension TransactionsViewModelTests {
         #expect(review.errorMessage == nil)
         #expect(review.count == 0)
         #expect(review.progress.byCurrency.first?.amountShare == 1)
+    }
+
+    @Test("Удаление категории до подтверждения оставляет группу для повторного выбора", arguments: [false, true])
+    func deletedReviewCategory(always: Bool) async throws {
+        let account = try await cardAccount()
+        let categories = GRDBCategoryRepository(database: database)
+        let chosen = FinanceCategory(name: "Тест", systemImage: "cart", colorHex: "123456", kind: .expense)
+        try await categories.save(chosen)
+        try await transactions.save([imported("LUNA", account: account), imported("LUNA", account: account, minor: -500)])
+        let before = try await transactions.transactions(TransactionQuery())
+        let review = model.review
+        review.receive(before)
+        let group = try #require(review.merchants.first)
+        let progress = review.progress
+        var confirmations: [Bool] = []
+
+        try await categories.delete(chosen.id)
+        let saved = await review.assign(group, to: chosen.id, always: always) { confirmations.append($0) }
+        #expect(!saved)
+        #expect(confirmations.isEmpty)
+        #expect(review.errorMessage == String(localized: "Эта категория больше недоступна. Выберите другую категорию."))
+        #expect(review.merchants.first?.transactions == group.transactions)
+        #expect(review.progress == progress)
+        #expect(try await transactions.transactions(TransactionQuery()) == before)
+        #expect(try await rules.rules().isEmpty)
+
+        review.errorMessage = nil
+        let retried = await review.assign(group, to: groceries, always: always) { confirmations.append($0) }
+        #expect(retried && review.count == 0 && review.errorMessage == nil)
+        #expect(confirmations == [always])
+        let after = try await transactions.transactions(TransactionQuery())
+        #expect(after.count == 2 && after.allSatisfy { $0.categoryID == groceries && $0.categoryLocked == !always })
+        #expect(try await rules.rules().map(\.categoryID) == (always ? [groceries] : []))
+    }
+
+    @Test("Разбор проверяет и второе назначение, и правило без операций, но позволяет снять старую категорию")
+    func reviewCategoryHistory() async throws {
+        let account = try await cardAccount()
+        let categories = GRDBCategoryRepository(database: database)
+        let removed = FinanceCategory(name: "Тест", systemImage: "cart", colorHex: "123456", kind: .expense)
+        try await categories.save(removed)
+        try await categories.delete(removed.id)
+
+        // В старой истории возможна ссылка на уже удалённую категорию.
+        let old = imported("MARKET", account: account, categoryID: removed.id, locked: true)
+        let other = imported("LUNA", account: account)
+        try await transactions.save([old, other])
+        let original = try await stored(old)
+        let pending = try await stored(other)
+        var cleared = original
+        cleared.categoryID = nil
+        var answer = pending
+        answer.categoryID = removed.id
+        await #expect(throws: CategoryError.unavailable) {
+            try await transactions.saveReview([cleared, answer], replacing: [original, pending], rule: nil)
+        }
+        let existing = try #require(AlwaysRule.make(for: pending, categoryID: groceries, existing: []))
+        try await rules.save(existing)
+        var rule = existing
+        rule.categoryID = removed.id
+        await #expect(throws: CategoryError.unavailable) {
+            try await transactions.saveReview([], replacing: [], rule: rule)
+        }
+        #expect(try await rules.rules() == [existing])
+        #expect(try await stored(old) == original)
+        #expect(try await stored(other) == pending)
+
+        answer.categoryID = gifts
+        try await transactions.saveReview([answer], replacing: [pending], rule: nil, checking: [original])
+        #expect(try await stored(old) == original)
+        try await transactions.saveReview([cleared], replacing: [original], rule: nil)
+        let saved = try await stored(old)
+        #expect(saved.categoryID == nil && saved.categoryLocked)
+        #expect(try await stored(other).categoryID == gifts)
     }
 
     @Test("Перевод без пары получает свою подпись и значок, отмена возвращает платёж в разбор")
