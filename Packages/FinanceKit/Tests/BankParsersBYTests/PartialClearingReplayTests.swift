@@ -387,4 +387,46 @@ struct PartialClearingReplayTests {
         #expect(balance == -1000)
         #expect(!plans[4].hasChanges)
     }
+
+    @Test("В трёх ранних выписках нет пробелов в названии канала", arguments: ["MOBILE BANK", "INTERNET BANK", "SMS BANK", "Мобильный банк", "SHOP 123", "Оплата услуг"], [false, true])
+    func allCompact(name: String, reverse: Bool) async throws {
+        func row(_ mcc: Int, pending: Bool = false, compact: Bool = true) -> ParsedRow {
+            var r = shop(mcc, pending: pending)
+            r.description = compact ? name.filter { !$0.isWhitespace } : name
+            r.pageDetail = r.description
+            return r
+        }
+        let a = row(5411)
+        let mixed = [a, row(5812, pending: true)]
+        let file = (reverse ? [5812, 5411] : [5411, 5812]).map { row($0, compact: false) }
+        let (plans, active) = try await run([[row(5411, pending: true)], [a], mixed, file, file])
+        try #require(plans[1].replacedHolds.compactMap(\.mcc) == [5411])
+        let pending = active.filter(\.isPending).compactMap(\.mcc)
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(pending.isEmpty)
+        #expect(balance == -1000)
+        #expect(!plans[4].hasChanges)
+    }
+
+    @Test("После обратного импорта для отдельной покупки остался свободный номер", arguments: ["MOBILE BANK", "12345", "SHOP"], [false, true])
+    func freeSlot(name: String, reverse: Bool) async throws {
+        func row(_ mcc: Int, pending: Bool = false) -> ParsedRow {
+            var r = shop(mcc, pending: pending)
+            r.description = name
+            r.pageDetail = name
+            return r
+        }
+        let a = row(5411, pending: true)
+        let b = row(5812, pending: true)
+        let c = row(5999, pending: true)
+        let d = row(5541, pending: true)
+        let paid = [row(5411), row(5812)]
+        let file = paid + (reverse ? [d, c] : [c, d])
+        let (plans, active) = try await run([[a], paid, [a, b, c], file, file])
+        let pending = active.filter(\.isPending).compactMap(\.mcc).sorted()
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(pending == [5541, 5999])
+        #expect(balance == -2000)
+        #expect(!plans[4].hasChanges)
+    }
 }

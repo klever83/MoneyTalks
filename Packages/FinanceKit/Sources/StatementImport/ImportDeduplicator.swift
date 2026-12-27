@@ -205,6 +205,13 @@ public enum ImportDeduplicator {
         return components
     }
 
+    // В отпечатке нет пробелов. Банк может склеить MOBILE BANK в MOBILEBANK,
+    // а при проведении разделить слова. Нормализатор удаляет отдельное слово BANK.
+    private static let compactChannels = Set(MerchantNormalizer.channelKeys.flatMap { key in
+        let compact = key.filter { !$0.isWhitespace }
+        return [compact, compact + "bank"]
+    })
+
     /// После исправления переноса две разные покупки могут получить одно
     /// описание. Если банк поменял их местами, уже проведённая покупка
     /// сохраняет номер, подтверждённый MCC и валютной суммой. Переставляем
@@ -348,6 +355,9 @@ public enum ImportDeduplicator {
                     if (live[left] == nil) != (live[right] == nil) { return live[left] != nil }
                     return left < right
                 }
+                // Возвращая холду прежний номер, сначала убираем из списка
+                // занятое место. Свободное остаётся для независимой покупки.
+                displaced.sort { !existing.contains(keys[$0]) && existing.contains(keys[$1]) }
                 for key in later {
                     guard !displaced.isEmpty else { break }
                     try checkCancellation?()
@@ -367,7 +377,8 @@ public enum ImportDeduplicator {
                     // не выдаём, иначе проведение оставит второе списание.
                     let name = rows[index].description
                     let merchant = MerchantNormalizer.key(name)
-                    guard !merchant.isEmpty, !HoldMatcher.isChannel(name, key: merchant) else { break }
+                    guard !merchant.isEmpty, !compactChannels.contains(merchant.filter { !$0.isWhitespace })
+                    else { break }
                     var key: String
                     repeat {
                         try checkCancellation?()
