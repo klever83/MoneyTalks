@@ -59,15 +59,13 @@ final class UncategorizedViewModel {
     func startSession(now: Date = .now, allHistory: Bool = false) async -> QuickReviewSession? {
         do {
             let items = try await transactionRepository.transactions(TransactionQuery())
-            // Правила нужны только для подсказок к вопросам с кодом продавца.
-            // Сбой чтения подсказок не мешает разобрать банковские платежи.
-            sessionRules = nil
-            if items.contains(where: { $0.mcc != nil && UncategorizedReview.isPending($0) }),
-               let rules = try? await ruleRepository.rules() {
-                sessionRules = RuleCategorizer(rules: rules)
-            }
             try Task.checkCancellation()
             if !isLoaded || !confirmed.isEmpty || items != observed { receive(items) }
+            // Равные правила встречаются и без MCC. При сбое чтения анкета доступна без этих подсказок.
+            let hasMerchants = groups.contains { $0.isExpense && $0.canCreateRule }
+            let rules = hasMerchants ? try? await ruleRepository.rules() : nil
+            try Task.checkCancellation()
+            sessionRules = rules.map(RuleCategorizer.init(rules:))
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = ExchangeRateKey.minsk
             let stores = QuickReview.queue(groups, snoozedUntil: snoozedUntil, now: now, limit: .max)

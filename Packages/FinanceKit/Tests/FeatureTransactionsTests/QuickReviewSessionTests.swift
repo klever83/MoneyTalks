@@ -23,6 +23,49 @@ extension TransactionsViewModelTests {
         )
     }
 
+    @Test("Равные правила видны раньше частой истории с MCC и без него", arguments: [false, true], [false, true])
+    func conflictChoices(withCode: Bool, reverse: Bool) async throws {
+        let account = try await cardAccount()
+        var purchase = imported("LUNA", account: account)
+        if withCode { purchase.mcc = 5812 }
+        let first = try #require(AlwaysRule.make(for: purchase, categoryID: groceries, existing: []))
+        let second = try #require(AlwaysRule.make(for: purchase, categoryID: gifts, existing: []))
+        for rule in reverse ? [second, first] : [first, second] { try await rules.save(rule) }
+        let history = ["taxi", "health", "travel"].map {
+            imported("LUNA", account: account, categoryID: FinanceCategory.systemID(for: $0), locked: true)
+        }
+        try await importForReview(history + [purchase], account: account)
+        let defaults = try #require(UserDefaults(suiteName: "Review-\(UUID())"))
+        let review = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)
+        let session = try #require(await review.startSession())
+        let question = try #require(session.current)
+        guard case .merchant(let group) = question else {
+            Issue.record("Ожидался вопрос о покупке с двумя равными правилами")
+            return
+        }
+        let categories = GRDBCategoryRepository(database: database)
+        let catalog = try await categories.categories()
+        let hints = review.suggestions(for: group, categories: catalog)
+        #expect(hints.count == 3 && Set(hints.prefix(2)) == [groceries, gifts])
+        var hidden = try #require(catalog.first { $0.id == groceries })
+        hidden.isHidden = true
+        try await categories.save(hidden)
+        let remaining = review.suggestions(for: group, categories: try await categories.categories())
+        #expect(remaining.first == gifts && !remaining.contains(groceries) && remaining.count == 3)
+        #expect(try await stored(purchase).categoryID == nil)
+
+        await session.answerMerchant(question.id, categoryID: gifts)
+        #expect(session.current == nil)
+        #expect(try await stored(purchase).categoryID == gifts)
+        let saved = try await rules.rules()
+        #expect(saved.count == 3 && Set(saved).isSuperset(of: [first, second]))
+        #expect(RuleCategorizer(rules: saved).suggest(for: purchase)?.categoryID == gifts)
+        for item in history {
+            let kept = try await stored(item)
+            #expect(kept.categoryLocked && kept.categoryID == item.categoryID)
+        }
+    }
+
     @Test("Сохранённое уточнение видно в подсказках после перехода в другой месяц")
     func earlierMonthHints() async throws {
         let account = try await cardAccount()

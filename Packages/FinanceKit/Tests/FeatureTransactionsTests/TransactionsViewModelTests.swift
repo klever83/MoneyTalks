@@ -241,10 +241,22 @@ struct TransactionsViewModelTests {
         try await rules.save(first)
         try await rules.save(second)
         let currentSnapshot = try await stored(current)
-        var edited = currentSnapshot
-        edited.categoryID = gifts
+        let observing = Task { await model.observe() }
+        defer { observing.cancel() }
+        try await waitUntil { model.review.count == 2 && !model.categories.isEmpty }
+        let editor = TransactionDetailView(model: model, transactionID: current.id)
+        var draft = TransactionDetailView.Draft(currentSnapshot, account: account)
+        let picker = editor.categoryPicker(
+            for: .init(get: { draft }, set: { draft = $0 }), side: model.review.side(of: currentSnapshot)
+        )
+        #expect(picker.selection == nil && Set(picker.items.map(\.category.id)).isSuperset(of: [groceries, gifts]))
+        picker.selection = gifts
+        let edited = try #require(draft.applied())
         let offer = try #require(try await model.save(edited, original: currentSnapshot, account: account))
         #expect(offer.past.map(\.id) == [past.id])
+        #expect(try await stored(current).categoryLocked)
+        #expect(try await stored(past).categoryID == nil)
+        #expect(Set(try await rules.rules()) == [first, second])
         await model.acceptAlways(offer, applyToPast: true)
         let saved = try await rules.rules()
         #expect(saved.count == 3 && Set(saved) == [first, second, offer.rule])
@@ -254,6 +266,42 @@ struct TransactionsViewModelTests {
         try await rules.delete(offer.id)
         let remaining = try await rules.rules()
         #expect(RuleCategorizer(rules: remaining + BuiltInRules.all).suggest(for: next) == nil)
+    }
+
+    @Test("В группе разовый выбор оставляет конфликт, «Всегда так» разрешает его только для покупок и возвратов",
+          arguments: [false, true])
+    func groupConflictResolution(always: Bool) async throws {
+        let account = try await cardAccount()
+        let purchase = imported("LUNA", account: account)
+        let refund = imported("Возврат LUNA", account: account, minor: 500)
+        let income = imported("LUNA", account: account, minor: 700)
+        let fee = imported("Комиссия: LUNA", account: account, minor: -50)
+        let first = try #require(AlwaysRule.make(for: purchase, categoryID: groceries, existing: []))
+        let second = try #require(AlwaysRule.make(for: purchase, categoryID: gifts, existing: []))
+        try await rules.save(first)
+        try await rules.save(second)
+        try await transactions.save([purchase, refund, income, fee])
+        let observing = Task { await model.observe() }
+        defer { observing.cancel() }
+        try await waitUntil { model.review.count == 4 && !model.categories.isEmpty }
+        let group = try #require(model.review.merchants.first { $0.isExpense })
+        #expect(Set(group.transactions.map(\.id)) == [purchase.id, refund.id])
+        let side = group.transactions.first.flatMap { model.review.side(of: $0) }
+        let options = model.pickerCategories(kind: side).map(\.category.id)
+        #expect(side == .expense && Set(options).isSuperset(of: [groceries, gifts]))
+        #expect(await model.review.assign(group, to: groceries, always: always))
+        for item in [purchase, refund] {
+            let saved = try await stored(item)
+            #expect(saved.categoryID == groceries && saved.categoryLocked == !always)
+        }
+        #expect(try await stored(income).categoryID == nil)
+        #expect(try await stored(fee).categoryID == nil)
+        let saved = try await rules.rules()
+        #expect(saved.count == (always ? 3 : 2) && Set(saved).isSuperset(of: [first, second]))
+        let engine = RuleCategorizer(rules: saved)
+        #expect(engine.suggest(for: purchase)?.categoryID == (always ? groceries : nil))
+        #expect(engine.suggest(for: refund)?.categoryID == (always ? groceries : nil))
+        #expect(engine.suggest(for: income) == nil && engine.suggest(for: fee) == nil)
     }
 
     @Test("Правка без смены категории не предлагает правило; смена знака меняет тип")
