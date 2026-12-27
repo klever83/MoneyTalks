@@ -329,12 +329,16 @@ public enum ImportDeduplicator {
                     guard !displaced.isEmpty else { break }
                     try checkCancellation?()
                     let later = fingerprint(for: rows[first], accountID: accountID, occurrence: indices.count + offset)
-                    guard let hold = live[later] else {
+                    // У отменённого холда тоже мог измениться номер повтора.
+                    // Возвращаем его архивный номер только при совпадении MCC.
+                    let archived = history.archivedByKey[later]
+                    guard let hold = live[later] ?? archived else {
                         // Архивный отпечаток зарезервирован, даже когда активной строки уже нет.
                         if !existing.contains(later), live[String(later.dropFirst())] == nil { unused.append(later) }
                         continue
                     }
                     guard hold.isPending, let index = match(hold, code: hold.mcc) else { continue }
+                    if archived != nil, hold.mcc == nil || rows[index].mcc != hold.mcc { continue }
                     result[index] = later
                     remaining.remove(index)
                     available.remove(displaced.removeLast())

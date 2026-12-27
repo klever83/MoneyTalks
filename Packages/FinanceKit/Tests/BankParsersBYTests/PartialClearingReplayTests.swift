@@ -134,6 +134,25 @@ struct PartialClearingReplayTests {
         #expect(balance == -500)
     }
 
+    @Test("Отменённая блокировка могла иметь другой номер повтора", arguments: [false, true], [5812, 5541])
+    func shiftedArchive(reverse: Bool, code: Int) async throws {
+        let a = shop(5411, pending: true)
+        let b = shop(5812, pending: true)
+        let paid = [shop(5411), shop(5999)]
+        let old = reverse ? [b, a] : [a, b]
+        let file = paid + [shop(code, pending: true)]
+        let (plans, active) = try await run([old, paid, file, file], days: 31)
+        try #require(plans[1].replacedHolds.compactMap(\.mcc) == [5411])
+        try #require(plans[1].cancelledHolds.compactMap(\.mcc) == [5812])
+        let repeated = plans[2].newTransactions.compactMap(\.mcc)
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        let expected = code == 5812 ? [] : [code]
+        let amount: Int64 = code == 5812 ? -1000 : -1500
+        #expect(repeated == expected)
+        #expect(balance == amount)
+        #expect(!plans[3].hasChanges)
+    }
+
     @Test("Другой MCC после отмены остаётся новой покупкой")
     func differentAfterCancellation() async throws {
         let payment = shop(5411)
