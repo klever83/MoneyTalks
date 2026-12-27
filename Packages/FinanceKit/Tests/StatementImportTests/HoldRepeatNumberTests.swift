@@ -33,13 +33,21 @@ extension ImportPlannerTests {
         let first = shop(13, 5411, pending: true)
         let second = shop(13, 5812, pending: true)
         let posted = shop(13, 5812)
-        let recent = plan([posted], saved: []).newTransactions
-        let older = plan(reverse ? [second, first] : [first, second], saved: recent)
-        #expect(older.newTransactions.map(\.mcc) == [5411])
-        let combined = recent + older.newTransactions
-        let overlap = plan([first, posted], saved: combined)
-        #expect(!overlap.hasChanges && overlap.duplicates == 2)
-        #expect(!plan([first, second], saved: combined).hasChanges)
+        for paidCount in 1...3 {
+            for heldCount in 1...3 {
+                let paid = Array(repeating: posted, count: paidCount)
+                let held = Array(repeating: first, count: heldCount)
+                let all = held + Array(repeating: second, count: paidCount)
+                let old = reverse ? Array(all.reversed()) : all
+                let recent = plan(paid, saved: []).newTransactions
+                let older = plan(old, saved: recent)
+                #expect(older.newTransactions.map(\.mcc) == held.map(\.mcc))
+                let combined = recent + older.newTransactions
+                let overlap = plan(held + paid, saved: combined)
+                #expect(!overlap.hasChanges && overlap.duplicates == all.count)
+                #expect(!plan(old, saved: combined).hasChanges)
+            }
+        }
 
         let pending = [shop(10, 5411, pending: true), shop(12, 5411, pending: true)]
         let holds = plan(pending, saved: []).newTransactions

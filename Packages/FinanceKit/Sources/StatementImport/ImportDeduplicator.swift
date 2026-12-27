@@ -228,9 +228,9 @@ public enum ImportDeduplicator {
             // Иначе при перестановке строк его может занять покупка с другим MCC.
             let known = indices.filter { live[keys[$0]] != nil || history.deleted[keys[$0]] != nil }
             let free = indices.filter { live[keys[$0]] == nil && history.deleted[keys[$0]] == nil }
-            // В старой выписке два холда могли занимать номера 0 и 1.
-            // Когда рядом с оставшимся холдом банк показывает проведение 0,
-            // ищем его прежний номер 1 только при подтверждении обеих строк.
+            // Если сначала пришли проведения, в старой выписке они уже занимали
+            // первые номера холдов. При совместном показе пропускаем все такие
+            // номера, подтверждённые и выпиской, и историей. Курсор общий для группы.
             var next = indices.count
             for slot in known + free {
                 try checkCancellation?()
@@ -240,9 +240,17 @@ public enum ImportDeduplicator {
                 var savedKey = key
                 if key.hasPrefix("ph:"), shown.contains(other), live[other] != nil,
                    live[key] == nil, history.deleted[key] == nil {
-                    let later = fingerprint(for: rows[slot], accountID: accountID, occurrence: next)
-                    if live[later]?.isPending == true { savedKey = later }
-                    next += 1
+                    while true {
+                        try checkCancellation?()
+                        let later = fingerprint(for: rows[slot], accountID: accountID, occurrence: next)
+                        next += 1
+                        if live[later]?.isPending == true {
+                            savedKey = later
+                            break
+                        }
+                        let posted = String(later.dropFirst())
+                        guard shown.contains(posted), live[posted] != nil else { break }
+                    }
                 }
                 guard let item = live[savedKey] ?? history.deleted[key] ?? counterpart else { continue }
                 // MCC в проведении может появиться позже. Если холд и
