@@ -28,6 +28,19 @@ extension ImportPlannerTests {
                 accountTransactions: saved, walletName: "Наличные"
             )
         }
+        // В старой выписке два холда одной секунды, один из них уже проведён.
+        // В следующей выписке проведение показано рядом с оставшимся холдом.
+        let first = shop(13, 5411, pending: true)
+        let second = shop(13, 5812, pending: true)
+        let posted = shop(13, 5812)
+        let recent = plan([posted], saved: []).newTransactions
+        let older = plan(reverse ? [second, first] : [first, second], saved: recent)
+        #expect(older.newTransactions.map(\.mcc) == [5411])
+        let combined = recent + older.newTransactions
+        let overlap = plan([first, posted], saved: combined)
+        #expect(!overlap.hasChanges && overlap.duplicates == 2)
+        #expect(!plan([first, second], saved: combined).hasChanges)
+
         let pending = [shop(10, 5411, pending: true), shop(12, 5411, pending: true)]
         let holds = plan(pending, saved: []).newTransactions
         try #require(holds.count == 2)

@@ -218,7 +218,7 @@ public enum ImportDeduplicator {
         }
         var result = keys
         let shown = Set(keys)
-        for indices in groups.values where indices.count > 1 {
+        for indices in groups.values where indices.count > 1 || rows[indices[0]].isPending {
             guard indices.contains(where: { rows[$0].previousPageDescription != nil || rows[$0].pageDetail != nil })
             else { continue }
             var available = Set(indices)
@@ -228,12 +228,23 @@ public enum ImportDeduplicator {
             // Иначе при перестановке строк его может занять покупка с другим MCC.
             let known = indices.filter { live[keys[$0]] != nil || history.deleted[keys[$0]] != nil }
             let free = indices.filter { live[keys[$0]] == nil && history.deleted[keys[$0]] == nil }
+            // В старой выписке два холда могли занимать номера 0 и 1.
+            // Когда рядом с оставшимся холдом банк показывает проведение 0,
+            // ищем его прежний номер 1 только при подтверждении обеих строк.
+            var next = indices.count
             for slot in known + free {
                 try checkCancellation?()
                 let key = keys[slot]
                 let other = rows[slot].isPending ? String(key.dropFirst()) : "p" + key
                 let counterpart = shown.contains(other) || rows[slot].bankReference != nil ? nil : live[other]
-                guard let item = live[key] ?? history.deleted[key] ?? counterpart else { continue }
+                var savedKey = key
+                if key.hasPrefix("ph:"), shown.contains(other), live[other] != nil,
+                   live[key] == nil, history.deleted[key] == nil {
+                    let later = fingerprint(for: rows[slot], accountID: accountID, occurrence: next)
+                    if live[later]?.isPending == true { savedKey = later }
+                    next += 1
+                }
+                guard let item = live[savedKey] ?? history.deleted[key] ?? counterpart else { continue }
                 // MCC в проведении может появиться позже. Если холд и
                 // его замена в этой партии однозначны, для сверки можно
                 // взять код холда. Само проведение и его MCC не меняются.
@@ -274,7 +285,7 @@ public enum ImportDeduplicator {
                 guard let winner = matches.min(), matches.allSatisfy({
                     rows[$0].mcc == rows[winner].mcc && rows[$0].originalAmount == rows[winner].originalAmount
                 }) else { continue }
-                result[winner] = keys[slot]
+                result[winner] = savedKey
                 remaining.remove(winner)
                 available.remove(slot)
             }
