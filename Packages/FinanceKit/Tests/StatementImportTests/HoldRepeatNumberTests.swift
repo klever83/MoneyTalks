@@ -3,36 +3,115 @@ import Foundation
 import StatementImport
 import Testing
 
-extension ImportPlannerTests {
-    @Test("БНБ. Отсрочка проведения не оставляет пропуск перед отдельной покупкой в ту же секунду",
-          arguments: [false, true])
-    func holdRepeatNumber(reverse: Bool) throws {
-        let bnb = BankInfo(id: "by.bnb", name: "БНБ-Банк", country: "BY")
-        let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: bnb.id)
-        let day = DateComponents(calendar: Calendar(identifier: .gregorian), timeZone: ExchangeRateKey.minsk,
-                                 year: 2026, month: 10, day: 2).date!
-        func shop(_ hour: Int, _ mcc: Int, pending: Bool = false) -> ParsedRow {
-            var item = ParsedRow(bookedAt: day.addingTimeInterval(TimeInterval(hour * 3_600)),
-                                 amount: Money(minorUnits: -500, currency: .byn), description: "SHOP",
-                                 mcc: mcc, isPending: pending)
-            item.pageDetail = item.description
-            return item
+@Suite("БНБ. Повторы при смене статуса одной из одинаковых покупок")
+struct HoldRepeatNumberTests {
+    let bnb = BankInfo(id: "by.bnb", name: "БНБ-Банк", country: "BY")
+    let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "by.bnb")
+    let day = DateComponents(calendar: Calendar(identifier: .gregorian), timeZone: ExchangeRateKey.minsk,
+                             year: 2026, month: 10, day: 2).date!
+
+    private func shop(_ hour: Int, _ mcc: Int, pending: Bool = false) -> ParsedRow {
+        var item = ParsedRow(bookedAt: day.addingTimeInterval(TimeInterval(hour * 3_600)),
+                             amount: Money(minorUnits: -500, currency: .byn), description: "SHOP",
+                             mcc: mcc, isPending: pending)
+        item.pageDetail = item.description
+        return item
+    }
+
+    private func plan(_ rows: [ParsedRow], saved: [FinanceTransaction], incomplete: Bool = false) -> ImportPlan {
+        let input = ParsedStatement(accountHint: AccountHint(currency: .byn),
+                                    period: DateInterval(start: day, duration: 86_400), rows: rows,
+                                    warnings: incomplete ? [.init(reason: .uncertainText(words: 1))] : [])
+        return ImportPlanner.plan(
+            statement: input, bank: bnb, account: card, isNewAccount: false,
+            existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: [card],
+            earliestTransactionDate: saved.map(\.bookedAt).min(), recentTransactions: saved,
+            accountTransactions: saved, walletName: "Наличные"
+        )
+    }
+
+    @Test("При частичном проведении остаются соседние холды и отдельная новая покупка", arguments: [false, true])
+    func partialClearing(reverse: Bool) throws {
+        let first = shop(13, 5411, pending: true)
+        let second = shop(13, 5812, pending: true)
+        // Два разных MCC в одну секунду. Банк провёл первую покупку,
+        // оставив остальные в обработке. Номер оставшейся строки мог измениться.
+        for count in 1...3 {
+            let pending = Array(repeating: second, count: count)
+            let old = [first] + pending
+            var saved = plan(reverse ? Array(old.reversed()) : old, saved: []).newTransactions
+            let i = try #require(saved.firstIndex { $0.mcc == 5411 })
+            saved[i].note = "Только продукты"
+            let purchase = shop(13, 5411)
+            for extra in [[], [shop(13, 5999, pending: true)]] {
+                let rows = reverse ? [purchase] + pending + extra : extra + pending + [purchase]
+                let partial = plan(rows, saved: saved)
+                #expect(partial.supersededHolds == [saved[i].id])
+                let expectedCodes = [5411] + extra.compactMap(\.mcc)
+                #expect(partial.newTransactions.compactMap(\.mcc).sorted() == expectedCodes)
+                #expect(partial.newTransactions.first { $0.mcc == 5411 }?.note == saved[i].note)
+                var current = saved.filter { !partial.supersededHolds.contains($0.id) }
+                current += partial.transactionsToSave
+                #expect(current.filter(\.isPending).count == count + extra.count)
+                let balance = current.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+                let expectedBalance = -500 * Int64(count + 1 + extra.count)
+                #expect(balance == expectedBalance)
+                #expect(!plan(rows, saved: current).hasChanges)
+            }
         }
-        func plan(_ rows: [ParsedRow], saved: [FinanceTransaction]) -> ImportPlan {
-            let input = ParsedStatement(accountHint: AccountHint(currency: .byn),
-                                        period: DateInterval(start: day, duration: 86_400), rows: rows)
-            return ImportPlanner.plan(
-                statement: input, bank: bnb, account: card, isNewAccount: false,
-                existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: [card],
-                earliestTransactionDate: saved.map(\.bookedAt).min(), recentTransactions: saved,
-                accountTransactions: saved, walletName: "Наличные"
-            )
+    }
+
+    @Test("В повторной выписке у холда исчезла сумма в валюте покупки или MCC", arguments: [false, true])
+    func missingDetails(currency: Bool) {
+        let payment = shop(13, 5411)
+        let first = shop(13, 5411, pending: true)
+        var second = shop(13, 5812, pending: true)
+        var updated = second
+        if currency {
+            second.originalAmount = Money(minorUnits: -150, currency: Currency(code: "USD"))
+        } else {
+            updated.mcc = nil
         }
-        // В старой выписке два холда одной секунды, один из них уже проведён.
-        // В следующей выписке проведение показано рядом с оставшимся холдом.
+        let recent = plan([payment], saved: []).newTransactions
+        let older = plan([first, second], saved: recent)
+        let replay = plan([payment, updated], saved: recent + older.transactionsToSave)
+        #expect(!replay.hasChanges && replay.duplicates == 2)
+    }
+
+    @Test("После отката первой партии холд из неполной выписки остаётся в единственном числе")
+    func rollbackEarlierHold() {
+        let saved = plan([shop(13, 5411, pending: true)], saved: []).newTransactions
+        let rows = [shop(13, 5411), shop(13, 5812, pending: true)]
+        let partial = plan(rows, saved: saved, incomplete: true)
+        #expect(partial.newTransactions.map(\.mcc) == [5812])
+        // После отката первой партии осталась только вторая блокировка.
+        let full = plan(rows, saved: partial.transactionsToSave)
+        #expect(full.newTransactions.map(\.mcc) == [5411])
+        #expect(full.duplicates == 1)
+    }
+
+    @Test("Порядок проведений не меняет номер оставшегося холда", arguments: [false, true])
+    func mixedStatusOrder(reverse: Bool) {
+        let first = shop(13, 5411, pending: true)
+        let second = shop(13, 5812, pending: true)
+        let third = shop(13, 5999, pending: true)
+        let paid = shop(13, 5812)
+        let old = plan([first, second, third], saved: []).newTransactions
+        let middle = plan([paid, first, third], saved: old)
+        let saved = old.filter { !middle.supersededHolds.contains($0.id) } + middle.transactionsToSave
+        let purchase = shop(13, 5411)
+        let last = plan(reverse ? [paid, purchase, third] : [purchase, paid, third], saved: saved)
+        #expect(last.newTransactions.map(\.mcc) == [5411])
+        #expect(last.supersededHolds.count == 1)
+        #expect(last.duplicates == 2)
+    }
+
+    @Test("Обратный импорт нескольких проведений и оставшихся блокировок", arguments: [false, true])
+    func previousHolds(reverse: Bool) {
         let first = shop(13, 5411, pending: true)
         let second = shop(13, 5812, pending: true)
         let posted = shop(13, 5812)
+        // Обратный порядок импорта. Сначала загружены проведения, затем старые холды.
         for paidCount in 1...3 {
             for heldCount in 1...3 {
                 let paid = Array(repeating: posted, count: paidCount)
@@ -48,7 +127,11 @@ extension ImportPlannerTests {
                 #expect(!plan(old, saved: combined).hasChanges)
             }
         }
+    }
 
+    @Test("БНБ. Отсрочка проведения не оставляет пропуск перед отдельной покупкой в ту же секунду",
+          arguments: [false, true])
+    func holdRepeatNumber(reverse: Bool) throws {
         let pending = [shop(10, 5411, pending: true), shop(12, 5411, pending: true)]
         let holds = plan(pending, saved: []).newTransactions
         try #require(holds.count == 2)
