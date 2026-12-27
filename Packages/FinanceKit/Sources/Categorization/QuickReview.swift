@@ -150,13 +150,8 @@ public enum QuickReview {
         }
     }
 
-    /// Варианты ответа для мерчанта, лучшие первыми, не больше `limit`:
-    /// При наличии кода сначала предлагаем сохранённый ответ по названию и категорию кода.
-    /// 1. категория, которую тот же мерчант уже получил в другой операции (например, по MCC в выписке
-    ///    другого банка, где код есть);
-    /// 2. категория по MCC, если он есть у какой-то операции мерчанта;
-    /// 3. самые частые категории пользователя того же типа.
-    /// - Parameter categories: категории, которые можно предлагать (видимые, нужного типа).
+    /// Сначала предлагаем видимые ответы самых точных правил пользователя и категорию MCC.
+    /// Оставшиеся места заполняем по истории мерчанта и частоте категорий той же стороны.
     public static func suggestions(
         for group: UncategorizedReview.Group,
         index: SuggestionIndex,
@@ -164,7 +159,9 @@ public enum QuickReview {
         rules: RuleCategorizer? = nil,
         limit: Int = 3
     ) -> [FinanceCategory.ID] {
-        let allowed = Set(categories.map(\.id))
+        let side: FinanceCategory.Kind = group.isExpense ? .expense : .income
+        let visible = FinanceCategory.visible(categories).filter { $0.kind == side && $0.deletedAt == nil }
+        let allowed = Set(visible.map(\.id))
         var result: [FinanceCategory.ID] = []
         func add(_ id: FinanceCategory.ID?) {
             guard let id, allowed.contains(id), !result.contains(id), result.count < limit else { return }
@@ -177,12 +174,27 @@ public enum QuickReview {
             return result
         }
         let sameMerchant = index.byMerchant[group.isExpense ? .merchant(key) : .income(key)] ?? []
-        // При конфликте оба варианта должны остаться на виду, даже если на других
-        // счетах по этому названию уже встречалось много разных категорий.
+        if let engine = rules, !engine.rules.isEmpty {
+            // У покупок в группе могут быть разные счета. Ответ для одного счёта
+            // не должен вытеснить спорные варианты другого.
+            var disputed = Set<FinanceCategory.ID>()
+            var saved = Set<FinanceCategory.ID>()
+            for item in group.transactions {
+                guard let match = engine.leadingRules(for: item, side: side, visibleHints: allowed),
+                      match.first.origin == .user else { continue }
+                if match.alternatives.isEmpty {
+                    saved.insert(match.first.categoryID)
+                } else {
+                    disputed.insert(match.first.categoryID)
+                    disputed.formUnion(match.alternatives)
+                }
+            }
+            // Порядок каталога не зависит от времени создания и UUID правил.
+            for category in visible where disputed.contains(category.id) { add(category.id) }
+            for category in visible where saved.contains(category.id) { add(category.id) }
+        }
         if group.mcc != nil, let sample = group.transactions.first {
-            // Сохранённое правило может пережить удаление исходной выписки.
-            add(rules?.matchingRule(for: sample, side: .expense, visibleHints: allowed)?.categoryID)
-            add(BuiltInRules.byMCC.matchingRule(for: sample, side: .expense)?.categoryID)
+            add(BuiltInRules.byMCC.matchingRule(for: sample, side: side)?.categoryID)
         }
         // 1. Тот же мерчант уже разложен в другой операции.
         let known = Dictionary(grouping: sameMerchant.compactMap(\.categoryID)) { $0 }
@@ -195,8 +207,7 @@ public enum QuickReview {
         frequent.forEach(add)
         if group.isExpense {
             for key in ["groceries", "cafes", "transport"] { add(FinanceCategory.systemID(for: key)) }
-            // Базовые категории могли скрыть. Список для выбора уже отфильтрован экраном.
-            categories.filter { $0.kind == .expense }.forEach { add($0.id) }
+            visible.forEach { add($0.id) }
         }
         return result
     }

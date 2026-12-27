@@ -52,6 +52,63 @@ struct QuickReviewTests {
         #expect(Array(visible.prefix(2)) == [gifts.id, cafes])
     }
 
+    @Test("Совпавшие старые ключи без MCC дают оба варианта, пока нет уточнения для этого счёта")
+    func legacyConflictHints() throws {
+        let purchase = transaction("SPAR")
+        let group = try #require(UncategorizedReview.groups([purchase]).first)
+        let old = [cafes, groceries].map { CategoryRule(conditions: [.merchantKey("spar")], categoryID: $0, origin: .user) }
+        let catalog = [category("taxi"), category("cafes"), category("groceries")]
+        func hints(for account: Account.ID) -> [FinanceCategory.ID] {
+            let specific = CategoryRule(conditions: [.merchantKey("spar"), .account(account)], categoryID: taxi, origin: .user)
+            return QuickReview.suggestions(
+                for: group, index: .init([]), categories: catalog, rules: RuleCategorizer(rules: old + [specific]), limit: 2
+            )
+        }
+        #expect(hints(for: otherBank) == [cafes, groceries])
+        #expect(hints(for: card).first == taxi)
+    }
+
+    @Test("В общей группе спор на одном счёте виден раньше ответа для более свежей покупки с другого")
+    func conflictAcrossAccounts() throws {
+        let older = transaction("LUNA") { $0.bookedAt = self.now.addingTimeInterval(-60) }
+        let newer = transaction("LUNA", account: otherBank)
+        let group = try #require(UncategorizedReview.groups([older, newer]).first)
+        let rules = [cafes, groceries, taxi].map { id in
+            CategoryRule(conditions: [.merchantKey("luna"), .account(id == taxi ? otherBank : card)],
+                         categoryID: id, origin: .user)
+        }
+        let catalog = [category("taxi"), category("cafes"), category("groceries"), category("transport")]
+        let hints = QuickReview.suggestions(
+            for: group, index: .init([]), categories: catalog, rules: RuleCategorizer(rules: rules)
+        )
+        #expect(hints == [cafes, groceries, taxi])
+    }
+
+    @Test("В споре за MCC видны только доступные лидеры, затем код банка")
+    func visibleConflictHints() throws {
+        let purchase = transaction("LUNA", mcc: 5812)
+        let group = try #require(UncategorizedReview.groups([purchase]).first)
+        let gifts = category("gifts")
+        var hidden = category("health")
+        hidden.isHidden = true
+        var child = category("travel")
+        child.parentID = hidden.id
+        let salary = category("salary", kind: .income)
+        let general = try #require(AlwaysRule.make(for: transaction("LUNA"), categoryID: taxi, existing: []))
+        let catalog = [category("taxi"), hidden, child, salary, gifts, category("groceries"), category("cafes")]
+        let exact = try [groceries, gifts.id, hidden.id, child.id, salary.id].map { id in
+            try #require(AlwaysRule.make(for: purchase, categoryID: id, existing: []))
+        }
+        let rules = [general] + exact
+        for order in [rules, Array(rules.reversed())] {
+            let engine = RuleCategorizer(rules: order)
+            let hints = QuickReview.suggestions(for: group, index: .init([]), categories: catalog, rules: engine)
+            #expect(hints == [gifts.id, groceries, cafes])
+            let limited = QuickReview.suggestions(for: group, index: .init([]), categories: catalog, rules: engine, limit: 1)
+            #expect(limited == [gifts.id])
+        }
+    }
+
     @Test("Очередь: только расходы, частые первыми, без отложенных и не длиннее лимита")
     func queue() {
         let items = [

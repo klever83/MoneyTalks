@@ -71,12 +71,18 @@ public struct RuleCategorizer: Categorizer {
         )
     }
 
-    /// Анкета показывает и тот вариант, который нельзя применить без уточнения.
-    /// При подборе сохраняем код операции, в том числе для распознавания наличных.
-    func matchingRule(
+    /// Совпадения одной точности можно применить автоматически только при едином ответе.
+    func matchingRule(for transaction: FinanceTransaction, side: FinanceCategory.Kind?) -> CategoryRule? {
+        guard let match = leadingRules(for: transaction, side: side), match.alternatives.isEmpty else { return nil }
+        return match.first
+    }
+
+    /// За один проход находим первое подходящее правило и другие категории того же ранга.
+    /// Несколько правил с одной категорией не требуют уточнения в анкете.
+    func leadingRules(
         for transaction: FinanceTransaction, side: FinanceCategory.Kind?,
         visibleHints: Set<FinanceCategory.ID>? = nil
-    ) -> CategoryRule? {
+    ) -> (first: CategoryRule, alternatives: Set<FinanceCategory.ID>)? {
         guard let side, transaction.kind != .transfer, !BankOperation.isCashOperation(transaction) else { return nil }
         let fee = BankOperation.isSeparateFee(transaction)
         var cachedKey: String?
@@ -96,6 +102,7 @@ public struct RuleCategorizer: Categorizer {
         // Даже правило «всегда так» для магазина не распространяется на отдельную
         // комиссию за покупку. Если категорию комиссий скрыли, оставляем выбор человеку.
         var best: Int?
+        var alternatives = Set<FinanceCategory.ID>()
         for (index, candidate) in rules.enumerated() {
             if let best, ranks[index] != ranks[best] { break }
             // Только в подсказках скрытое уточнение уступает видимому варианту.
@@ -103,7 +110,7 @@ public struct RuleCategorizer: Categorizer {
             if fee && (candidate.origin != .builtIn || candidate.categoryID != Self.fees) { continue }
             guard candidate.matches(transaction, merchantKey: merchantKey, scopedKey: scopedKey, side: side) else { continue }
             if let best {
-                if candidate.categoryID != rules[best].categoryID { return nil }
+                if candidate.categoryID != rules[best].categoryID { alternatives.insert(candidate.categoryID) }
             } else {
                 best = index
             }
@@ -119,7 +126,7 @@ public struct RuleCategorizer: Categorizer {
             }
             if conflict { return nil }
         }
-        return rule
+        return (rule, alternatives)
     }
 }
 
