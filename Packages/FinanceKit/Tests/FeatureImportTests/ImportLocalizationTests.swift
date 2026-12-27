@@ -302,6 +302,7 @@ extension ImportModelTests {
             (.blockedAmounts(count: 3, periodEnd: date), "starting on 10/31/2026"),
             (.pendingTransactions(count: 4, earliest: date), "pending: 4"),
             (.deferredHolds(count: 5), "deferred (5)"),
+            (.ambiguousHolds(count: 3), "deferred (3). It’s unclear which charges match the holds."),
             (.unassignedFragment(page: 4), "Page 4."),
             (.unassignedAmount(page: 2), "The adjacent rows were skipped."),
             (.deferredTransactions(count: 2), "deferred (2)"),

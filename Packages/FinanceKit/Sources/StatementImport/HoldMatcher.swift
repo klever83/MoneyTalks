@@ -22,7 +22,7 @@ public enum HoldMatcher {
         public var cancelled: [FinanceTransaction] = []
         /// Новые холды, которые уже сохранены проведёнными (выписка старше уже загруженной).
         public var alreadyPosted: Set<FinanceTransaction.ID> = []
-        /// Возможные проведения в неполном документе, включая неоднозначные пары.
+        /// Новые строки, для которых из-за пропусков или конкуренции нельзя подтвердить пару.
         package var deferred: Set<FinanceTransaction.ID> = []
 
         /// Переносит решения только на проведение, найденное при сопоставлении.
@@ -126,8 +126,9 @@ public enum HoldMatcher {
         }
         let holds = existing.filter { $0.isPending && $0.deletedAt == nil && !inStatement($0) }
         let posted = new.filter { !$0.isPending }
+        var disputedHolds = Set<FinanceTransaction.ID>()
         if incomplete {
-            // Отсутствующая строка может изменить выбор ближайшей пары.
+            // Отсутствующая строка может изменить состав кандидатов.
             // Отложим все возможные проведения, не выбирая победителя.
             for item in posted {
                 let possible = try holds.contains { hold in
@@ -137,7 +138,15 @@ public enum HoldMatcher {
                 if possible { resolution.deferred.insert(item.id) }
             }
         } else {
-            for (hold, transaction) in try pairs(holds, posted, exactOnly: exactOnly, checkCancellation: checkCancellation) {
+            let selected = try pairs(
+                holds, posted, exactOnly: exactOnly,
+                onAmbiguity: { hold, transaction in
+                    disputedHolds.insert(hold.id)
+                    resolution.deferred.insert(transaction.id)
+                },
+                checkCancellation: checkCancellation
+            )
+            for (hold, transaction) in selected {
                 resolution.replaced[transaction.id] = hold
             }
         }
@@ -145,7 +154,7 @@ public enum HoldMatcher {
         let replacedIDs = Set(resolution.replaced.values.map(\.id))
         if !incomplete, let period {
             resolution.cancelled = holds.filter { hold in
-                !replacedIDs.contains(hold.id)
+                !replacedIDs.contains(hold.id) && !disputedHolds.contains(hold.id)
                     && period.contains(hold.bookedAt)
                     && period.end.timeIntervalSince(hold.bookedAt) >= expiry
             }
@@ -157,24 +166,29 @@ public enum HoldMatcher {
             !$0.isPending && $0.deletedAt == nil && $0.source == .imported && !inStatement($0)
         }
         let newHolds = new.filter(\.isPending)
-        let prior = try pairs(newHolds, savedPosted, exactOnly: exactOnly, checkCancellation: checkCancellation)
+        let prior = try pairs(
+            newHolds, savedPosted, exactOnly: exactOnly,
+            onAmbiguity: { hold, _ in resolution.deferred.insert(hold.id) },
+            checkCancellation: checkCancellation
+        )
         resolution.alreadyPosted = Set(prior.map(\.hold.id))
         return resolution
     }
 
-    /// Точное совпадение отпечатков (без признака холда) учитывает кратность
-    /// одинаковых покупок. Затем берём ближайшие по времени пары. При равном
-    /// расстоянии не переносим данные на произвольно выбранную строку.
+    /// Сначала закрепляем однозначные пары по отпечатку с номером повтора.
+    /// Среди оставшихся строк нужна единственная пара с обеих сторон. Близость
+    /// дат не исключает других кандидатов, поэтому откладываем всех участников спора.
     /// Отмену проверяем и для неподходящих кандидатов, пока список пар ещё пуст.
     static func pairs(
         _ holds: [FinanceTransaction], _ posted: [FinanceTransaction],
         exactOnly: Set<FinanceTransaction.ID> = [],
+        onAmbiguity: (FinanceTransaction, FinanceTransaction) -> Void = { _, _ in },
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [(hold: FinanceTransaction, posted: FinanceTransaction)] {
         struct Edge {
-            var hold: Int
-            var posted: Int
-            var distance: TimeInterval
+            let hold: Int
+            let posted: Int
+            let exact: Bool
         }
         var edges: [Edge] = []
         for (h, hold) in holds.enumerated() {
@@ -182,27 +196,31 @@ public enum HoldMatcher {
                 if p.isMultiple(of: 64) { try checkCancellation?() }
                 guard matches(hold: hold, posted: transaction, exactOnly: exactOnly) else { continue }
                 let exact = transaction.fingerprint.map { hold.fingerprint == "p" + $0 } ?? false
-                let distance = exact ? -1 : abs(transaction.bookedAt.timeIntervalSince(hold.bookedAt))
-                edges.append(Edge(hold: h, posted: p, distance: distance))
+                edges.append(Edge(hold: h, posted: p, exact: exact))
             }
         }
         var usedHolds = Set<Int>()
         var usedPosted = Set<Int>()
         var result: [(FinanceTransaction, FinanceTransaction)] = []
-        try checkCancellation?()
-        let groups = Dictionary(grouping: edges, by: \.distance)
-        for distance in groups.keys.sorted() {
+        for exactPass in [true, false] {
             try checkCancellation?()
-            let available = (groups[distance] ?? []).filter {
-                !usedHolds.contains($0.hold) && !usedPosted.contains($0.posted)
+            let available = edges.filter {
+                (!exactPass || $0.exact) && !usedHolds.contains($0.hold) && !usedPosted.contains($0.posted)
             }
-            let left = Dictionary(grouping: available, by: \.hold)
-            let right = Dictionary(grouping: available, by: \.posted)
+            var holdCounts = Array(repeating: 0, count: holds.count)
+            var postedCounts = Array(repeating: 0, count: posted.count)
             for edge in available {
-                usedHolds.insert(edge.hold)
-                usedPosted.insert(edge.posted)
-                if left[edge.hold]?.count == 1, right[edge.posted]?.count == 1 {
+                holdCounts[edge.hold] += 1
+                postedCounts[edge.posted] += 1
+            }
+            for (index, edge) in available.enumerated() {
+                if index.isMultiple(of: 64) { try checkCancellation?() }
+                if holdCounts[edge.hold] == 1, postedCounts[edge.posted] == 1 {
+                    usedHolds.insert(edge.hold)
+                    usedPosted.insert(edge.posted)
                     result.append((holds[edge.hold], posted[edge.posted]))
+                } else if !exactPass {
+                    onAmbiguity(holds[edge.hold], posted[edge.posted])
                 }
             }
         }

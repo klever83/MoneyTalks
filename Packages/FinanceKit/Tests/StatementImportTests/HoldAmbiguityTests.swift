@@ -1,0 +1,128 @@
+import Domain
+import Foundation
+import StatementImport
+import Testing
+
+extension ImportPlannerTests {
+    private func holdPlan(_ input: ParsedStatement, on account: Account, saved: [FinanceTransaction]) -> ImportPlan {
+        ImportPlanner.plan(
+            statement: input, bank: bank, account: account, isNewAccount: false,
+            existingFingerprints: Set(saved.compactMap(\.fingerprint)), existingAccounts: [account],
+            earliestTransactionDate: saved.map(\.bookedAt).min(), recentTransactions: saved,
+            accountTransactions: saved, walletName: "Наличные"
+        )
+    }
+
+    @Test("Полная выписка не добавляет третье списание при двух подходящих холдах",
+          arguments: [11.0, 13.0], [false, true])
+    func competingHoldsInFullStatement(hour: Double, reverse: Bool) {
+        let account = Account(name: "Карта", kind: .card, currency: .byn)
+        let holds = [10.0, 12.0].map { hour in
+            var pending = row(-500, "SHOP", hours: hour)
+            pending.isPending = true
+            return FinanceTransaction(
+                accountID: account.id, bookedAt: pending.bookedAt, amount: pending.amount,
+                merchantRaw: pending.description, source: .imported,
+                fingerprint: ImportDeduplicator.fingerprint(for: pending, accountID: account.id, occurrence: 0),
+                isPending: true
+            )
+        }
+        let input = ParsedStatement(accountHint: AccountHint(currency: .byn),
+                                    period: DateInterval(start: start, duration: 86_400),
+                                    rows: [row(-500, "SHOP", hours: hour)])
+        let plan = holdPlan(input, on: account, saved: reverse ? holds.reversed() : holds)
+        let active = holds.filter { !plan.supersededHolds.contains($0.id) } + plan.transactionsToSave
+        #expect(active.reduce(0) { $0 + $1.amount.minorUnits } == -1_000)
+        #expect(plan.transactionsToSave.count == 0)
+        #expect(plan.supersededHolds.isEmpty && plan.duplicates == 0)
+        #expect(plan.snapshot.supersededHolds.isEmpty)
+        #expect(plan.statement.warnings == [ParseWarning(reason: .ambiguousHolds(count: 1))])
+        #expect(!plan.hasChanges)
+    }
+
+    @Test("Спорные снятия не создают кошелёк, после записи отдельной покупки спор сохраняется",
+          arguments: [false, true])
+    func competingPostingsOnRepeat(reverse: Bool) throws {
+        let account = Account(name: "Карта", kind: .card, currency: .byn)
+        let hint = AccountHint(currency: .byn)
+        var pending = row(-500, "ATM SHOP", mcc: 6011)
+        pending.isPending = true
+        let first = holdPlan(ParsedStatement(accountHint: hint, rows: [pending]), on: account, saved: [])
+        var hold = try #require(first.newTransactions.first)
+        hold.note = "Только этот холд"
+        hold.categoryLocked = true
+        hold.categoryID = FinanceCategory.ID()
+        hold.transferDeclined = true
+        let rows = [row(-500, "ATM SHOP", hours: 24), row(-300, "CAFE"), row(-500, "ATM SHOP", hours: 48)]
+        let input = ParsedStatement(accountHint: hint, period: DateInterval(start: start, duration: 40 * 86_400),
+                                    openingBalance: Money(minorUnits: 2_000, currency: .byn),
+                                    rows: reverse ? rows.reversed() : rows)
+        let plan = holdPlan(input, on: account, saved: [hold])
+        #expect(plan.newTransactions.map(\.merchantRaw) == ["CAFE"])
+        #expect(plan.duplicates == 0)
+        let purchase = try #require(plan.newTransactions.first)
+        #expect(purchase.note.isEmpty && !purchase.categoryLocked && !purchase.transferDeclined)
+        let repeated = holdPlan(input, on: account, saved: [hold, purchase])
+        #expect(repeated.duplicates == 1 && !repeated.hasChanges)
+        for result in [plan, repeated] {
+            #expect(result.statement.warnings == [ParseWarning(reason: .ambiguousHolds(count: 2))])
+            #expect(result.supersededHolds.isEmpty && result.snapshot.supersededHolds.isEmpty)
+            #expect(result.walletTransactions.isEmpty && result.newWallets.isEmpty && result.links.isEmpty)
+            #expect(!result.updatesOpeningBalance && result.proposedOpeningBalance == nil)
+        }
+    }
+}
+
+extension HoldMatcherTests {
+    @Test("Срок отмены не разрешает спор. В неполной выписке защищён и посторонний холд",
+          arguments: [false, true])
+    func competingHoldsAtExpiry(incomplete: Bool) {
+        let a = transaction(-500, "SHOP", pending: true)
+        let b = transaction(-500, "SHOP", days: 1, pending: true)
+        let other = transaction(-500, "CAFE", pending: true)
+        let payment = transaction(-500, "SHOP", days: 2)
+        let result = HoldMatcher.resolve(
+            new: [payment], existing: [a, other, b], statementFingerprints: [],
+            period: DateInterval(start: start, duration: 40 * day), incomplete: incomplete
+        )
+        #expect(result.deferred == [payment.id] && result.replaced.isEmpty)
+        #expect(result.cancelled == (incomplete ? [] : [other]))
+    }
+
+    @Test("При обратном импорте спорные холды не добавляются поверх уже проведённых покупок",
+          arguments: [false, true])
+    func competingHoldsInOlderStatement(reverse: Bool) {
+        let a = transaction(-500, "SHOP", pending: true)
+        let b = transaction(-500, "SHOP", days: 1, pending: true)
+        let one = transaction(-500, "SHOP", days: 2)
+        let two = transaction(-500, "SHOP", days: 3)
+        let independent = transaction(-500, "CAFE", pending: true)
+        let manyHolds = HoldMatcher.resolve(
+            new: reverse ? [b, independent, a] : [a, independent, b], existing: [one],
+            statementFingerprints: [], period: nil
+        )
+        #expect(manyHolds.deferred == [a.id, b.id] && manyHolds.alreadyPosted.isEmpty)
+        let manyPostings = HoldMatcher.resolve(
+            new: [a, independent], existing: reverse ? [two, one] : [one, two],
+            statementFingerprints: [], period: nil
+        )
+        #expect(manyPostings.deferred == [a.id] && manyPostings.alreadyPosted.isEmpty)
+    }
+
+    @Test("Точный отпечаток освобождает соседнюю покупку и сохраняет пару в обоих порядках импорта",
+          arguments: [false, true])
+    func exactBeforeCompetition(reverse: Bool) {
+        let hold = transaction(-500, "SHOP", pending: true, fingerprint: "ph:one")
+        let exact = transaction(-500, "SHOP", fingerprint: "h:one")
+        let neighbor = transaction(-500, "SHOP", days: 1, fingerprint: "h:two")
+        let rows = reverse ? [neighbor, exact] : [exact, neighbor]
+        let forward = HoldMatcher.resolve(new: rows, existing: [hold], statementFingerprints: [], period: nil)
+        #expect(forward.replaced == [exact.id: hold] && forward.deferred.isEmpty)
+        let older = HoldMatcher.resolve(new: [hold], existing: rows, statementFingerprints: [], period: nil)
+        #expect(older.alreadyPosted == [hold.id] && older.deferred.isEmpty)
+        let partial = HoldMatcher.resolve(
+            new: rows, existing: [hold], statementFingerprints: [], period: nil, incomplete: true
+        )
+        #expect(partial.replaced.isEmpty && partial.deferred == [exact.id, neighbor.id])
+    }
+}
