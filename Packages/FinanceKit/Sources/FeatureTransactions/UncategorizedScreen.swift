@@ -42,7 +42,7 @@ final class UncategorizedViewModel {
         self.defaults = defaults
     }
 
-    /// Мерчанты, отложенные кнопкой «Не знаю»: ключ → до какого момента не спрашивать.
+    /// Мерчанты, отложенные в анкете: ключ → до какого момента не спрашивать.
     var snoozedUntil: [String: Date] {
         (defaults.dictionary(forKey: Self.snoozeKey) as? [String: Double] ?? [:])
             .mapValues(Date.init(timeIntervalSince1970:))
@@ -126,7 +126,7 @@ final class UncategorizedViewModel {
         QuickReview.suggestions(for: group, index: suggestionIndex, categories: categories, rules: sessionRules)
     }
 
-    /// «Не знаю»: мерчант не попадёт в анкету 30 дней. Просроченные отметки заодно чистятся.
+    /// После отсрочки мерчант не попадёт в анкету 30 дней. Просроченные отметки заодно чистятся.
     func snooze(_ group: UncategorizedReview.Group, now: Date = .now) {
         guard group.isExpense, let key = group.reviewKey else { return }
         var stored = (defaults.dictionary(forKey: Self.snoozeKey) as? [String: Double] ?? [:])

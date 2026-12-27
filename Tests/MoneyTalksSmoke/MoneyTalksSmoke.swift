@@ -34,6 +34,15 @@ final class MoneyTalksSmoke: XCTestCase {
         tap(confirm)
         tap(app.buttons["Разложить по категориям"].firstMatch)
         tap(app.buttons["Начать"].firstMatch)
+        // Дата и сумма должны быть в одной строке VoiceOver, а итог — отдельно.
+        checkReviewRow("26 октября", "-6,00 BYN")
+        checkReviewRow("25 октября", "-5,00 BYN")
+        checkReviewRow("Итого", "-11,00 BYN")
+        XCTAssertTrue(app.buttons["Отложить на 30 дней"].exists)
+        capture("Покупки магазина")
+        tap(app.buttons["Другая категория"].firstMatch)
+        tap(app.buttons["Отмена"].firstMatch)
+        checkReviewRow("26 октября", "-6,00 BYN")
         tap(app.buttons["Продукты"].firstMatch)
         XCTAssertTrue(app.staticTexts["-8,00 BYN"].waitForExistence(timeout: 8))
         tap(app.buttons["Пропустить"].firstMatch)
@@ -82,6 +91,13 @@ final class MoneyTalksSmoke: XCTestCase {
         XCTAssertTrue(element.waitForExistence(timeout: 10))
         XCTAssertTrue(element.isEnabled)
         element.tap()
+    }
+
+    private func checkReviewRow(_ title: String, _ amount: String) {
+        let row = app.staticTexts.matching(NSPredicate(
+            format: "label CONTAINS %@ AND label CONTAINS %@", title, amount
+        )).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 8), "Не найдена строка \(title) с суммой \(amount)")
     }
 
     private func checkEntry(_ name: String, _ category: String, _ amount: String) {

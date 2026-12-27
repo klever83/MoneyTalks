@@ -1,12 +1,12 @@
 {
   "sourceLanguage": "ru",
   "strings": {
-    "Выбор касается расходов и возвратов этого магазина за выбранный месяц на всех счетах.": {
+    "Расходы и возвраты за выбранный месяц на всех счетах.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Your choice applies to purchases and refunds at this store for the selected month across all accounts."
+            "value": "Purchases and refunds for the selected month across all accounts."
           }
         }
       }
@@ -71,12 +71,12 @@
         }
       }
     },
-    "Вернёмся к этому магазину через 30 дней.": {
+    "Расходы и возвраты за всё время на всех счетах.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "We’ll ask about this store again in 30 days."
+            "value": "All purchases and refunds across all accounts."
           }
         }
       }
@@ -111,12 +111,12 @@
         }
       }
     },
-    "Другая": {
+    "Другая категория": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Other"
+            "value": "Other category"
           }
         }
       }
@@ -3102,32 +3102,42 @@
         }
       }
     },
-    "Что это за место?": {
+    "Все операции (%lld)": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "What kind of place is this?"
+            "value": "All transactions (%lld)"
           }
         }
       }
     },
-    "Не знаю": {
+    "Отложить на 30 дней": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Not sure"
+            "value": "Snooze for 30 days"
           }
         }
       }
     },
-    "Ответ запомнится для следующих выписок.": {
+    "Запомним выбор для следующих выписок.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "MoneyTalks will remember your choice for future statements."
+            "value": "We’ll remember your choice for future statements."
+          }
+        }
+      }
+    },
+    "Запомним для этого магазина с MCC %@ в следующих выписках.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "We’ll remember this store with MCC %@ for future statements."
           }
         }
       }

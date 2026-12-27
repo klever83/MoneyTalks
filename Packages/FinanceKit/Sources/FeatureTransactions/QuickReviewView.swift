@@ -24,10 +24,14 @@ struct QuickReviewView: View {
                 } else if let session {
                     if let question = session.current {
                         VStack(alignment: .leading, spacing: 12) {
-                            ProgressView(value: Double(session.index), total: Double(session.questions.count))
-                            Text("\(session.index + 1) из \(session.questions.count)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            HStack(spacing: 12) {
+                                ProgressView(value: Double(session.index), total: Double(session.questions.count))
+                                    .accessibilityHidden(true)
+                                Text("\(session.index + 1) из \(session.questions.count)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
                             card(question, session: session)
                                 .id(question.id)
                         }
@@ -112,58 +116,40 @@ struct QuickReviewView: View {
             let categories = model.pickerCategories(isExpense: true)
             let visible = categories.map(\.category)
             let suggestions = review.suggestions(for: group, categories: visible)
-            let chips = suggestions.compactMap { id in visible.first { $0.id == id } }
+            let choices = suggestions.compactMap { id in visible.first { $0.id == id } }
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    ReviewHeader(
-                        title: group.merchantKey?.capitalized ?? group.title,
-                        count: group.transactions.count, totals: group.currencyTotals
-                    )
-                    ForEach(group.transactions.prefix(2)) { item in
-                        Text(item.merchantRaw)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
-                    Text("Что это за место?")
-                        .font(.headline)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150))], spacing: 8) {
-                        ForEach(chips) { category in
-                            Button {
-                                Task { await session.answerMerchant(question.id, categoryID: category.id) }
-                            } label: {
-                                Label(category.displayName, systemImage: category.systemImage)
-                                    .frame(maxWidth: .infinity, minHeight: 36)
+                VStack(alignment: .leading, spacing: 20) {
+                    MerchantPurchases(group: group)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Категория").font(.headline)
+                        VStack(spacing: 0) {
+                            ForEach(choices) { category in
+                                Button {
+                                    Task { await session.answerMerchant(question.id, categoryID: category.id) }
+                                } label: {
+                                    choiceRow(Text(category.displayName), icon: category.systemImage)
+                                }
+                                Divider().padding(.leading, 50)
                             }
-                            .buttonStyle(.bordered)
+                            Button { pickingCategory = true } label: {
+                                choiceRow(Text("Другая категория"), icon: "square.grid.2x2", opensList: true)
+                            }
+                            .disabled(categories.isEmpty)
                         }
+                        .buttonStyle(.plain)
+                        .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 16))
+                        scope(for: group, monthly: session.month != nil)
                     }
-                    Button("Другая") { pickingCategory = true }
-                        .disabled(categories.isEmpty)
-                    Group {
-                        if session.month == nil {
-                            Text(FinanceCategory.Kind.expense.ruleScope(group.transactions.count))
-                        } else {
-                            Text("Выбор касается расходов и возвратов этого магазина за выбранный месяц на всех счетах.")
-                        }
+                    Button { session.skip() } label: {
+                        Label("Отложить на 30 дней", systemImage: "clock")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    .font(.footnote)
+                    .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
-                    if let mcc = group.mcc {
-                        Text("Ответ запомнится для этого магазина с кодом MCC \(String(mcc)).")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text("Ответ запомнится для следующих выписок.")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    Button("Не знаю") { session.skip() }
-                        .foregroundStyle(.secondary)
-                    Text("Вернёмся к этому магазину через 30 дней.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
+                .padding(.bottom)
             }
             .sheet(isPresented: $pickingCategory, onDismiss: {
                 guard let categoryID = picked else { return }
@@ -175,6 +161,45 @@ struct QuickReviewView: View {
         case .channel(let channel), .payment(let channel, _):
             QuickReviewChannelCard(model: model, session: session, channel: channel, questionID: question.id)
         }
+    }
+
+    private func choiceRow(_ title: Text, icon: String, opensList: Bool = false) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 18))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 24)
+                .accessibilityHidden(true)
+            title.multilineTextAlignment(.leading)
+            Spacer(minLength: 0)
+            if opensList {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(minHeight: 48)
+        .contentShape(Rectangle())
+    }
+
+    private func scope(for group: UncategorizedReview.Group, monthly: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if monthly {
+                Text("Расходы и возвраты за выбранный месяц на всех счетах.")
+            } else {
+                Text("Расходы и возвраты за всё время на всех счетах.")
+            }
+            if let mcc = group.mcc {
+                Text("Запомним для этого магазина с MCC \(String(mcc)) в следующих выписках.")
+            } else {
+                Text("Запомним выбор для следующих выписок.")
+            }
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
     }
 }
 
@@ -211,7 +236,7 @@ extension ReviewTotal {
     var reviewAmount: String { formattedReviewAmount(decimalValue, in: currency) }
 }
 
-/// Видимые категории расходов для кнопок «Другая» и «Оплата».
+/// Видимые категории расходов для кнопок «Другая категория» и «Оплата».
 struct CategoryListSheet: View {
     @Environment(\.dismiss) private var dismiss
     let categories: [(category: FinanceCategory, depth: Int)]

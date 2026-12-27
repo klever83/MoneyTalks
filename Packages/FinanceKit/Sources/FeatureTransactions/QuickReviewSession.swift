@@ -30,7 +30,7 @@ final class QuickReviewSession {
         questions.indices.contains(index) ? questions[index] : nil
     }
 
-    /// «Не знаю» откладывает магазин. Пропущенный канал возвращается после свежих вопросов.
+    /// Отсрочка скрывает магазин на 30 дней. Пропущенный канал возвращается после свежих вопросов.
     func skip() {
         guard !saving, let current else { return }
         switch current {
