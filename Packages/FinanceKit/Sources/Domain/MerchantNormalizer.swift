@@ -71,15 +71,21 @@ public enum MerchantNormalizer {
     /// В самом имени получателя тот же маркер может отличать банк от магазина.
     static func bankInPaymentHeaderOnly(_ raw: String) -> Bool {
         let words = tokens(raw)
-        guard words.count(where: { $0.text == "BANK" }) == 1 else { return false }
-        let name = withoutPlace(words).map(\.text)
-        for header in [["BANK", "CARD", "PAYMENT"], ["PAYMENT", "BY", "BANK", "CARD"]] {
-            guard let start = name.firstIndex(of: header[0]),
-                  name[..<start].allSatisfy(isServiceToken),
-                  name[start...].starts(with: header) else { continue }
-            return name.dropFirst(start + header.count).contains { !isServiceToken($0) }
+        guard words.count(where: { $0.text == "BANK" }) == 1,
+              !words.contains(where: { $0.text == "БАНК" }) else { return false }
+        // При пропущенном городе «Retail BLR BANK CARD PAYMENT …» первое
+        // слово заголовка может исчезнуть вместе с местом. Проверяем и исходную строку.
+        func hasHeader(_ tokens: [Token]) -> Bool {
+            let name = tokens.map(\.text)
+            for header in [["BANK", "CARD", "PAYMENT"], ["PAYMENT", "BY", "BANK", "CARD"]] {
+                guard let start = name.firstIndex(of: header[0]),
+                      name[..<start].allSatisfy(isServiceToken),
+                      name[start...].starts(with: header) else { continue }
+                return name.dropFirst(start + header.count).contains { !isServiceToken($0) }
+            }
+            return false
         }
-        return false
+        return hasHeader(words) || hasHeader(withoutPlace(words))
     }
 
     /// Сохранённый ключ без служебных слов текущей версии, без разбора места: для миграций,

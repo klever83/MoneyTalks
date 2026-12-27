@@ -45,9 +45,12 @@ extension CategoryImportTests {
             .init("BANK CARD PAYMENT BISTRO LIME", -402, "gifts"),
             .init(reverse ? "YANDEX.EDA" : "Яндекс Еда", -403, "gifts"),
             .init("YANDEX GO", -404, "taxi"), .init("YANDEX PLUS", -405, "subscriptions"),
-            .init("MOBILE BANK", -406, nil)
+            .init("MOBILE BANK", -406, nil),
+            .init("Retail BLR BANK CARD PAYMENT BISTRO LIME", -407, "gifts"),
+            .init("REFUND: BANK CARD PAYMENT BISTRO LIME", 408, "gifts"),
+            .init("Возврат покупки PAYMENT BY BANK CARD BISTRO LIME", 409, "gifts")
         ])
-        #expect(next.filter { $0.categoryEvidence?.reason == .user }.count == 2)
+        #expect(next.filter { $0.categoryEvidence?.reason == .user }.count == 5)
         let history = try await run.transactions.transactions(TransactionQuery())
         #expect(first.allSatisfy(history.contains))
     }

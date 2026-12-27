@@ -9,11 +9,15 @@ extension BuiltInRulesTests {
         ("Bank-card payment: BISTRO LIME BANK", false), ("BISTRO LIME BANK CARD PAYMENT", false),
         ("Retail BLR MINSK BANK CARD PAYMENT BISTRO LIME", true),
         ("PAYMENT BY BANK CARD BISTRO LIME", true), ("Bank-card payment: BISTRO LIME", true),
+        ("Retail BLR BANK CARD PAYMENT BISTRO LIME", true),
         ("BANK CARD PAYMENT LUNA", true)
     ])
     func merchantIdentityBank(_ raw: String, _ shop: Bool) throws {
         let payment = transaction(raw)
         let key = raw.hasSuffix("LUNA") ? "luna" : "bistro lime"
+        if key == "bistro lime" {
+            #expect(categorizer.suggest(for: payment)?.categoryID == (shop ? FinanceCategory.systemID(for: "cafes") : nil))
+        }
         let gifts = FinanceCategory.systemID(for: "gifts")
         let current = try #require(AlwaysRule.make(for: transaction(key), categoryID: gifts, existing: []))
         let legacy = CategoryRule(conditions: [.merchantKey(key)], categoryID: gifts, origin: .user)
@@ -23,6 +27,26 @@ extension BuiltInRulesTests {
             let result = RuleCategorizer(rules: [rule] + BuiltInRules.all).suggest(for: payment)
             #expect(result?.ruleID == (shop ? rule.id : nil))
             #expect(AlwaysRule.affected(by: rule, in: [payment]).count == (shop ? 1 : 0))
+        }
+    }
+
+    @Test("Заголовок не отменяет проверку комиссии, перевода и признака возврата")
+    func merchantIdentityPaymentPurpose() throws {
+        let gifts = FinanceCategory.systemID(for: "gifts")
+        let current = try #require(AlwaysRule.make(for: transaction("BISTRO LIME"), categoryID: gifts, existing: []))
+        let legacy = CategoryRule(conditions: [.merchantKey("bistro lime")], categoryID: gifts, origin: .user)
+        for raw in ["BANK CARD PAYMENT FEE BISTRO LIME", "BANK CARD PAYMENT P2P BISTRO LIME"] {
+            let item = transaction(raw)
+            for rule in [legacy, current] {
+                #expect(!rule.matches(item))
+                #expect(AlwaysRule.affected(by: rule, in: [item]).isEmpty)
+                #expect(RuleCategorizer(rules: [rule]).suggest(for: item) == nil)
+            }
+        }
+        for raw in ["REFUND: BANK CARD PAYMENT BISTRO LIME", "Возврат покупки PAYMENT BY BANK CARD BISTRO LIME"] {
+            let refund = transaction(raw, minor: 500)
+            #expect(current.matches(refund))
+            #expect(!legacy.matches(refund))
         }
     }
 

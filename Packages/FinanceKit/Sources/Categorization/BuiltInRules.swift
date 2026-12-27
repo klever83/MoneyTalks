@@ -259,8 +259,8 @@ public enum BuiltInRules {
               case .merchantWord(let word)? = rule.conditions.first else { return false }
         // Нормализатор убирает номера терминалов и может соединить два разрозненных слова.
         let raw = transaction.merchantRaw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        return !raw.localizedCaseInsensitiveContains(word) || transaction.hasBankWord
-            || AlwaysRule.merchantKey(for: transaction) == nil
+        // Ключ уже отличает название банка от служебного заголовка оплаты картой.
+        return !raw.localizedCaseInsensitiveContains(word) || AlwaysRule.merchantKey(for: transaction) == nil
     }
 
     // MARK: -
