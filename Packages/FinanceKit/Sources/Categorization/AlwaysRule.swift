@@ -20,8 +20,8 @@ public enum AlwaysRule {
     ) -> CategoryRule? {
         var conditions: [CategoryRule.Condition] = [.merchantKey(key), .merchantSide(side)]
         if side == .expense, let mcc { conditions.append(.mccRange(mcc...mcc)) }
-        let scope = Set(conditions)
-        let matching = existing.filter { $0.origin == .user && Set($0.conditions) == scope }
+        let scope = CategoryRule.scope(conditions)
+        let matching = existing.filter { $0.origin == .user && CategoryRule.scope($0.conditions) == scope }
         var priority = matching.map(\.priority).max() ?? 0
         let leaders = matching.filter { $0.priority == priority }
         if leaders.count == 1, var previous = leaders.first {

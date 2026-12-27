@@ -15,8 +15,9 @@ package extension FinanceTransaction {
     }
 
     var hasBankWord: Bool {
-        CategoryRule.Condition.merchantWord("BANK").matches(self)
-            || CategoryRule.Condition.merchantWord("БАНК").matches(self)
+        CategoryRule.Condition.merchantWord("БАНК").matches(self)
+            || (CategoryRule.Condition.merchantWord("BANK").matches(self)
+                && !MerchantNormalizer.bankInPaymentHeaderOnly(merchantRaw))
     }
 
     var hasPayByCard: Bool {
@@ -34,11 +35,10 @@ package extension FinanceTransaction {
         }
         let name = ruleMerchantName
         let key = MerchantNormalizer.key(name)
-        // После удаления BANK остаётся одно слово, например BISTRO.
-        // Его недостаточно, чтобы применить ответ для одноимённого кафе.
-        let viaCard = hasPayByCard
-        if (viaCard || !key.contains(" ")) && hasBankWord { return "" }
-        guard viaCard else { return key }
+        // Нормализатор удаляет BANK и у составных названий. Иначе ответ для
+        // BISTRO LIME распространялся бы на BISTRO LIME BANK.
+        if hasBankWord { return "" }
+        guard hasPayByCard else { return key }
         // Место отсекаем только для проверки, сохраняя ключи известных получателей.
         let text = name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         let channel = text.firstMatch(of: /(?i)\bpay[ .-]*bycard(?:\.by)?(?=[\s>]+[gг][.\s])/)

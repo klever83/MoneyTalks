@@ -58,6 +58,30 @@ public enum MerchantNormalizer {
             .lowercased()
     }
 
+    /// Проверенные варианты целого названия только для подтверждённого правила.
+    /// Исходные ключи, группы операций и отпечатки импорта сохраняем без изменений.
+    static func confirmedKey(_ key: String) -> String {
+        switch key {
+        case "яндекс еда", "yandexeda": "yandex eda"
+        default: key
+        }
+    }
+
+    /// BANK в заголовке карточной покупки относится к способу оплаты.
+    /// В самом имени получателя тот же маркер может отличать банк от магазина.
+    static func bankInPaymentHeaderOnly(_ raw: String) -> Bool {
+        let words = tokens(raw)
+        guard words.count(where: { $0.text == "BANK" }) == 1 else { return false }
+        let name = withoutPlace(words).map(\.text)
+        for header in [["BANK", "CARD", "PAYMENT"], ["PAYMENT", "BY", "BANK", "CARD"]] {
+            guard let start = name.firstIndex(of: header[0]),
+                  name[..<start].allSatisfy(isServiceToken),
+                  name[start...].starts(with: header) else { continue }
+            return name.dropFirst(start + header.count).contains { !isServiceToken($0) }
+        }
+        return false
+    }
+
     /// Сохранённый ключ без служебных слов текущей версии, без разбора места: для миграций,
     /// когда операций с этим ключом не осталось. Полный `key` на ключе не идемпотентен:
     /// в `super tur` он принял бы `TUR` за код страны.
