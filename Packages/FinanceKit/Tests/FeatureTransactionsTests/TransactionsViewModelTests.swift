@@ -292,8 +292,13 @@ struct TransactionsViewModelTests {
         #expect(Set(uncertain.map(\.category.kind)) == [.expense, .income])
 
         let group = try #require(model.review.merchants.first)
-        await model.review.assign(group, to: gifts, always: true)
-        try await waitUntil { model.review.count == 1 }
+        var remembered: Bool?
+        await model.review.assign(group, to: gifts, always: true) { ruleSaved in
+            remembered = ruleSaved
+            #expect(model.review.merchants.isEmpty)
+            #expect(model.review.count == 1)
+        }
+        #expect(remembered == true)
 
         let saved = try await transactions.transactions(TransactionQuery())
         #expect(Set(saved.filter { $0.categoryID == gifts }.map(\.id)) == [first.id, second.id])
@@ -405,12 +410,42 @@ struct TransactionsViewModelTests {
         #expect(refund.categoryEvidence?.ruleID == rule.id)
     }
 
+    @Test("Разовый ответ подтверждается после обновления списка и не убирает другой MCC")
+    func manualCategoryConfirmation() async throws {
+        let account = try await cardAccount()
+        var shop = imported("LUNA", account: account)
+        shop.mcc = 5411
+        var cafe = imported("LUNA", account: account)
+        cafe.mcc = 5812
+        try await transactions.save([shop, cafe])
+        let review = model.review
+        // Без активной подписки список должен обновиться до закрытия формы.
+        let original = try await transactions.transactions(TransactionQuery())
+        review.receive(original)
+        let group = try #require(review.merchants.first { $0.mcc == 5411 })
+        var remembered: Bool?
+        let saved = await review.assign(group, to: groceries, always: false) { ruleSaved in
+            remembered = ruleSaved
+            #expect(review.merchants.map(\.mcc) == [5812])
+            #expect(review.count == 1)
+        }
+        #expect(saved && remembered == false)
+        review.receive(original)
+        #expect(review.merchants.map(\.mcc) == [5812])
+        let last = try #require(review.merchants.first)
+        #expect(await review.assign(last, to: gifts, always: false))
+        #expect(review.count == 0 && review.groups.isEmpty)
+        #expect(try await rules.rules().isEmpty)
+    }
+
     @Test("Если операции нет в базе, ответ не создаёт правило и операцию")
     func missingMerchantAnswer() async throws {
         let missingAccount = Account(name: "Карта", kind: .card, currency: .byn)
         let item = imported("KOFEMANIYA", account: missingAccount)
         let group = try #require(UncategorizedReview.groups([item]).first)
-        let saved = await model.review.assign(group, to: gifts, always: true)
+        let saved = await model.review.assign(group, to: gifts, always: true) { _ in
+            Issue.record("При отказе базы подтверждения быть не должно")
+        }
         #expect(!saved)
         #expect(model.review.errorMessage != nil)
         #expect(try await rules.rules().isEmpty)
