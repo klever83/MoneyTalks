@@ -7,6 +7,7 @@ import Testing
 @MainActor
 @Suite("Категории: view model")
 struct CategoriesViewModelTests {
+    let repository: GRDBCategoryRepository
     let rules: GRDBCategoryRuleRepository
     let model: CategoriesViewModel
     let groceries = FinanceCategory.systemID(for: "groceries")
@@ -14,7 +15,8 @@ struct CategoriesViewModelTests {
     init() throws {
         let database = try AppDatabase.inMemory()
         rules = GRDBCategoryRuleRepository(database: database)
-        model = CategoriesViewModel(repository: GRDBCategoryRepository(database: database), rules: rules)
+        repository = GRDBCategoryRepository(database: database)
+        model = CategoriesViewModel(repository: repository, rules: rules)
     }
 
     /// Ждёт, пока поток `observe` доставит нужное состояние.
@@ -48,6 +50,24 @@ struct CategoriesViewModelTests {
         #expect(await model.save(pets))
         try await waitUntil { category(named: "Питомцы") != nil }
         #expect(model.errorMessage == nil)
+    }
+
+    @Test("Создание из разбора учитывает порядок скрытых категорий, но не предлагает их в родители")
+    func categoryCreationParents() {
+        let parent = model.newCategory(kind: .expense)
+        var child = model.newCategory(kind: .expense)
+        child.parentID = parent.id
+        var hidden = model.newCategory(kind: .expense)
+        hidden.isHidden = true
+        hidden.sortOrder = 20
+        let form = CategoryCreation(
+            kind: .expense, categories: [parent, child, hidden, model.newCategory(kind: .income)],
+            repository: repository, rules: rules
+        )
+
+        #expect(form.parents.map(\.id) == [parent.id])
+        #expect(form.draft.sortOrder == 21)
+        #expect(form.draft.parentID == nil)
     }
 
     @Test("Подкатегории: дерево, кандидаты в родители, скрытие вместе с родителем, неверный родитель")
