@@ -188,7 +188,7 @@ final class TransactionsViewModel {
     /// После записи возвращает предложение «Всегда так» или nil. Сбой подбора
     /// правила сообщаем отдельно, чтобы не предлагать повторную запись платежа.
     func save(
-        _ edited: FinanceTransaction, original: FinanceTransaction, account: Account
+        _ edited: FinanceTransaction, original: FinanceTransaction, account: Account, oneOffRefund: Bool = false
     ) async throws -> AlwaysOffer? {
         var edited = edited
         let categoryChanged = edited.categoryID != original.categoryID
@@ -198,15 +198,18 @@ final class TransactionsViewModel {
         }
         try await transactionRepository.saveFromForm(edited, replacing: original, in: account)
         do {
-            guard categoryChanged, let categoryID = edited.categoryID,
+            // За время записи у разового возврата может появиться подходящая покупка.
+            guard !oneOffRefund, categoryChanged, let categoryID = edited.categoryID,
                   let key = AlwaysRule.merchantKey(for: edited) else { return nil }
-            let rules = try await ruleRepository.rules()
+            // Подписка может ещё не знать о создании или скрытии категории.
+            let catalog = try await categoryRepository.categories()
+            guard let category = FinanceCategory.visible(catalog).first(where: { $0.id == categoryID }) else { return nil }
             let all = try await transactionRepository.transactions(TransactionQuery())
-            let category = categories.first { $0.id == categoryID }
-            guard let side = MerchantSides(all).side(of: edited),
-                  category == nil || category?.kind == side,
-                  let rule = AlwaysRule.make(key: key, side: side, mcc: edited.mcc,
-                                             categoryID: categoryID, existing: rules) else { return nil }
+            guard let side = MerchantSides(all).side(of: edited), category.kind == side else { return nil }
+            let rules = try await ruleRepository.rules()
+            guard let rule = AlwaysRule.make(
+                key: key, side: side, mcc: edited.mcc, categoryID: categoryID, existing: rules
+            ) else { return nil }
             let past = AlwaysRule.affected(by: rule, in: all, existing: rules)
             return AlwaysOffer(
                 rule: rule,

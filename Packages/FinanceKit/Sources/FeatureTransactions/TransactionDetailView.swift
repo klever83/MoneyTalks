@@ -9,7 +9,7 @@ struct AlwaysOffer: Identifiable {
     /// Мерчант для показа: `Evroopt`.
     let merchant: String
     let side: FinanceCategory.Kind
-    let category: FinanceCategory?
+    let category: FinanceCategory
     /// Прошлые операции мерчанта, которым правило поменяет категорию.
     let past: [FinanceTransaction]
 }
@@ -97,7 +97,8 @@ struct TransactionDetailView: View {
         let isTransfer = transaction.kind == .transfer
         let item = edited ?? transaction
         let side = model.review.side(of: item)
-        let isRefund = !item.amount.isNegative && side == .expense
+        let picker = categoryPicker(for: binding, side: side)
+        let isRefund = !item.amount.isNegative && (side == .expense || picker.isOneOffRefund)
 
         Form {
             if stale && !save.isSaving {
@@ -146,10 +147,16 @@ struct TransactionDetailView: View {
                 if isTransfer {
                     LabeledContent("Категория", value: String(localized: "Перевод между счетами"))
                 } else {
-                    categoryPicker(for: binding, side: side)
+                    picker
                 }
                 DatePicker("Дата", selection: binding.date)
                 TextField("Заметка", text: binding.note, axis: .vertical)
+            } footer: {
+                if picker.isOneOffRefund, let edited {
+                    Text("Возврат уменьшает расходы на \(edited.amount.reviewAmount). В доходы эта сумма не входит.")
+                } else if picker.showsOneOffRefunds && binding.categoryID.wrappedValue == nil {
+                    Text("Чтобы учесть разовый возврат, выберите категорию расхода.")
+                }
             }
 
             if isTransfer, transaction.transferPairID == nil {
@@ -187,9 +194,12 @@ struct TransactionDetailView: View {
                     let current = binding.wrappedValue
                     guard !stale, let edited = current.applied(), edited != current.original,
                           save.begin() else { return }
+                    let oneOff = categoryPicker(for: binding, side: model.review.side(of: edited)).isOneOffRefund
                     Task {
                         do {
-                            if let result = try await model.save(edited, original: current.original, account: current.account) {
+                            if let result = try await model.save(
+                                edited, original: current.original, account: current.account, oneOffRefund: oneOff
+                            ) {
                                 offer = result
                             } else {
                                 dismiss()
@@ -233,15 +243,24 @@ struct TransactionDetailView: View {
     /// Привязка и список используют один выбор черновика. При смене стороны
     /// действующая категория сохраняет своё название, а удалённая требует замены или снятия.
     func categoryPicker(for binding: Binding<Draft>, side: FinanceCategory.Kind?) -> TransactionCategoryPicker {
-        TransactionCategoryPicker(
+        let draft = binding.wrappedValue
+        let original = draft.original
+        // Смена знака покупки не открывает разовый возврат. Для зачисления из выписки
+        // ждём полный снимок, иначе можно пропустить пару за пределами ленты.
+        let allowRefund = original.amount.minorUnits > 0 && !draft.isExpense
+            && original.kind == .income && original.transferPairID == nil && !original.isPending
+            && side != .expense && (original.importBatchID == nil || model.review.isLoaded)
+            && (original.categoryID == nil || model.category(for: original)?.kind == .expense)
+        return TransactionCategoryPicker(
             selection: binding.categoryID,
-            items: model.pickerCategories(kind: side, current: binding.categoryID.wrappedValue)
+            items: model.pickerCategories(kind: allowRefund ? nil : side, current: draft.categoryID),
+            showsOneOffRefunds: allowRefund
         )
     }
 
     private var alwaysTitle: String {
         guard let offer else { return "" }
-        let category = offer.category?.displayName ?? String(localized: "Без категории")
+        let category = offer.category.displayName
         return String(localized: "Всегда относить «\(offer.merchant)» к «\(category)»?")
     }
 
