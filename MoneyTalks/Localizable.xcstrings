@@ -5177,6 +5177,26 @@
           }
         }
       }
+    },
+    "Запомнили категорию «%@» для этого места": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved “%@” for this merchant"
+          }
+        }
+      }
+    },
+    "Назначили категорию «%@»": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Assigned “%@”"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

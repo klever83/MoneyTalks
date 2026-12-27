@@ -233,7 +233,10 @@ final class UncategorizedViewModel {
 
     /// Сохраняет ответ по группе и обновляет итог до перехода к следующей карточке.
     @discardableResult
-    func assign(_ group: UncategorizedReview.Group, to categoryID: FinanceCategory.ID, always: Bool) async -> Bool {
+    func assign(
+        _ group: UncategorizedReview.Group, to categoryID: FinanceCategory.ID, always: Bool,
+        onSaved: (_ ruleSaved: Bool) -> Void = { _ in }
+    ) async -> Bool {
         do {
             let rules = try await ruleRepository.rules()
             let assignment = UncategorizedReview.assign(group, to: categoryID, always: always, rules: rules)
@@ -241,11 +244,13 @@ final class UncategorizedViewModel {
                 assignment.updated, replacing: group.transactions,
                 rule: assignment.rule, checking: group.supportingPurchases
             )
-            if saved, let rule = assignment.rule {
+            guard saved else { return false }
+            if let rule = assignment.rule {
                 // При смене месяца анкета использует тот же снимок подсказок.
                 sessionRules = RuleCategorizer(rules: rules.filter { $0.id != rule.id } + [rule])
             }
-            return saved
+            onSaved(assignment.rule != nil)
+            return true
         } catch {
             errorMessage = String(localized: "Не удалось загрузить правила категорий.")
             return false
@@ -257,25 +262,29 @@ final class UncategorizedViewModel {
 struct UncategorizedScreen: View {
     let model: TransactionsViewModel
     @State private var selected: UncategorizedReview.Group?
+    @State private var confirmation: String?
     @State private var isQuickReviewPresented = false
 
     private var review: UncategorizedViewModel { model.review }
 
     var body: some View {
+        // Обе секции и пустое состояние читают один снимок при каждом обновлении экрана.
+        let merchants = review.merchants
+        let singles = review.singles
         List {
-            if !review.merchants.isEmpty {
+            if !merchants.isEmpty {
                 Section {
-                    ForEach(review.merchants) { group in
-                        Button { selected = group } label: { UncategorizedGroupRow(group: group) }
+                    ForEach(merchants) { group in
+                        row(group)
                     }
                 } header: {
                     Text("По мерчантам")
                 }
             }
-            if !review.singles.isEmpty {
+            if !singles.isEmpty {
                 Section {
-                    ForEach(review.singles) { group in
-                        Button { selected = group } label: { UncategorizedGroupRow(group: group) }
+                    ForEach(singles) { group in
+                        row(group)
                     }
                 } header: {
                     Text("Без названия мерчанта")
@@ -286,7 +295,7 @@ struct UncategorizedScreen: View {
         }
         .buttonStyle(.plain)
         .overlay {
-            if review.groups.isEmpty {
+            if merchants.isEmpty && singles.isEmpty {
                 FinanceEmptyState(
                     Text("Всё разложено"),
                     systemImage: "checkmark.circle",
@@ -294,11 +303,29 @@ struct UncategorizedScreen: View {
                 )
             }
         }
+        .safeAreaInset(edge: .bottom) {
+            if selected == nil, let confirmation {
+                Label(confirmation, systemImage: "checkmark.circle.fill")
+                    .font(.subheadline.weight(.medium))
+                    .padding()
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .padding(.horizontal)
+                    .padding(.bottom, 8)
+                    .task(id: confirmation) {
+                        AccessibilityNotification.Announcement(confirmation).post()
+                        do { try await Task.sleep(for: .seconds(4)) } catch { return }
+                        self.confirmation = nil
+                    }
+            }
+        }
         .navigationTitle("Без категории")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button("По одному") { isQuickReviewPresented = true }
-                    .disabled(!review.merchants.contains(where: \.isExpense) && review.channels.isEmpty)
+                Button("По одному") {
+                    confirmation = nil
+                    isQuickReviewPresented = true
+                }
+                .disabled(!merchants.contains(where: \.isExpense) && review.channels.isEmpty)
             }
         }
         .sheet(isPresented: $isQuickReviewPresented) {
@@ -306,14 +333,28 @@ struct UncategorizedScreen: View {
         }
         .sheet(item: $selected) { group in
             let side = group.transactions.first.flatMap { review.side(of: $0) }
-            AssignCategorySheet(group: group, categories: model.pickerCategories(kind: side)) { categoryID, always in
-                Task { await review.assign(group, to: categoryID, always: always) }
+            AssignCategorySheet(group: group, categories: model.pickerCategories(kind: side)) { category, always in
+                await review.assign(group, to: category.id, always: always) { ruleSaved in
+                    confirmation = ruleSaved
+                        ? String(localized: "Запомнили категорию «\(category.displayName)» для этого места")
+                        : String(localized: "Назначили категорию «\(category.displayName)»")
+                }
             }
+            .errorAlert(Binding(get: { review.errorMessage }, set: { review.errorMessage = $0 }))
         }
         .errorAlert(Binding(
-            get: { isQuickReviewPresented ? nil : review.errorMessage },
+            get: { isQuickReviewPresented || selected != nil ? nil : review.errorMessage },
             set: { review.errorMessage = $0 }
         ))
+    }
+
+    private func row(_ group: UncategorizedReview.Group) -> some View {
+        Button {
+            confirmation = nil
+            selected = group
+        } label: {
+            UncategorizedGroupRow(group: group)
+        }
     }
 }
 
@@ -341,12 +382,14 @@ private struct UncategorizedGroupRow: View {
     }
 }
 
-/// Выбор категории для группы. Касание категории сразу применяет её и закрывает лист.
+/// Лист закрывается только после записи и обновления группы. При ошибке можно
+/// повторить действие с тем же значением «Всегда так».
 private struct AssignCategorySheet: View {
     @Environment(\.dismiss) private var dismiss
     let group: UncategorizedReview.Group
     let categories: [(category: FinanceCategory, depth: Int)]
-    let onAssign: (FinanceCategory.ID, Bool) -> Void
+    let onAssign: (FinanceCategory, Bool) async -> Bool
+    @State private var saving = false
     @State private var always = true
 
     private let preview = 3
@@ -392,8 +435,16 @@ private struct AssignCategorySheet: View {
                 Section("Категория") {
                     ForEach(categories, id: \.category.id) { item in
                         Button {
-                            onAssign(item.category.id, always && group.canCreateRule)
-                            dismiss()
+                            guard !saving else { return }
+                            saving = true
+                            let remember = always && group.canCreateRule
+                            Task {
+                                if await onAssign(item.category, remember) {
+                                    dismiss()
+                                } else {
+                                    saving = false
+                                }
+                            }
                         } label: {
                             CategoryPickerLabel(category: item.category, depth: item.depth)
                                 .foregroundStyle(.primary)
@@ -401,15 +452,20 @@ private struct AssignCategorySheet: View {
                     }
                 }
             }
+            .disabled(saving)
             .navigationTitle(group.title)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Отмена") { dismiss() }
+                    Button("Отмена") { dismiss() }.disabled(saving)
+                }
+                if saving {
+                    ToolbarItem(placement: .primaryAction) { ProgressView() }
                 }
             }
         }
+        .interactiveDismissDisabled(saving)
     }
 }
