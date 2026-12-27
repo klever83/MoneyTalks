@@ -10,6 +10,10 @@ extension BuiltInRulesTests {
         ("Retail BLR MINSK BANK CARD PAYMENT BISTRO LIME", true),
         ("PAYMENT BY BANK CARD BISTRO LIME", true), ("Bank-card payment: BISTRO LIME", true),
         ("Retail BLR BANK CARD PAYMENT BISTRO LIME", true),
+        ("Retail RUS BANK CARD PAYMENT BISTRO LIME", true),
+        ("Retail GEO PAYMENT BY BANK CARD BISTRO LIME", true),
+        ("Retail NLD BANK CARD PAYMENT BISTRO LIME", true),
+        ("Retail GEO TBILISI PAYMENT BY BANK CARD BISTRO LIME", true),
         ("BANK CARD PAYMENT LUNA", true)
     ])
     func merchantIdentityBank(_ raw: String, _ shop: Bool) throws {

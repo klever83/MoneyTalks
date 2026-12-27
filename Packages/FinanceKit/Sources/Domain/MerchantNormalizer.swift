@@ -79,8 +79,11 @@ public enum MerchantNormalizer {
             let name = tokens.map(\.text)
             for header in [["BANK", "CARD", "PAYMENT"], ["PAYMENT", "BY", "BANK", "CARD"]] {
                 guard let start = name.firstIndex(of: header[0]),
-                      name[..<start].allSatisfy(isServiceToken),
                       name[start...].starts(with: header) else { continue }
+                // В «Retail GEO PAYMENT …» город тоже может отсутствовать.
+                let hasCountry = start > 1 && countryCodes.contains(name[start - 1])
+                let prefix = name[..<start].dropLast(hasCountry ? 1 : 0)
+                guard prefix.allSatisfy(isServiceToken) else { continue }
                 return name.dropFirst(start + header.count).contains { !isServiceToken($0) }
             }
             return false

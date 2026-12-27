@@ -48,9 +48,12 @@ extension CategoryImportTests {
             .init("MOBILE BANK", -406, nil),
             .init("Retail BLR BANK CARD PAYMENT BISTRO LIME", -407, "gifts"),
             .init("REFUND: BANK CARD PAYMENT BISTRO LIME", 408, "gifts"),
-            .init("Возврат покупки PAYMENT BY BANK CARD BISTRO LIME", 409, "gifts")
+            .init("Возврат покупки PAYMENT BY BANK CARD BISTRO LIME", 409, "gifts"),
+            .init("Retail RUS BANK CARD PAYMENT BISTRO LIME", -410, "gifts"),
+            .init("Retail GEO PAYMENT BY BANK CARD BISTRO LIME", -411, "gifts"),
+            .init("Retail NLD BANK CARD PAYMENT BISTRO LIME", -412, "gifts")
         ])
-        #expect(next.filter { $0.categoryEvidence?.reason == .user }.count == 5)
+        #expect(next.filter { $0.categoryEvidence?.reason == .user }.count == 8)
         let history = try await run.transactions.transactions(TransactionQuery())
         #expect(first.allSatisfy(history.contains))
     }
