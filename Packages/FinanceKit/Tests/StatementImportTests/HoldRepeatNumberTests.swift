@@ -49,6 +49,19 @@ extension ImportPlannerTests {
         #expect(last.duplicates == 3)
         #expect(last.supersededHolds.isEmpty)
 
+        // Кафе могло быть холдом той же секунды. Его отпечаток уже вернул
+        // проведению номер 0, даже если банк показал эту строку второй.
+        var priorCafe = try #require(plan([shop(13, 5812, pending: true)], saved: []).newTransactions.first)
+        let settled = plan(reverse ? rows.reversed() : rows, saved: holds + [priorCafe])
+        #expect(settled.supersededHolds == [priorCafe.id])
+        #expect(settled.newTransactions.first?.fingerprint == ImportDeduplicator.fingerprint(
+            for: payment, accountID: card.id, occurrence: 0
+        ))
+        priorCafe.deletedAt = .now
+        priorCafe.supersededByBatchID = settled.batchID
+        let again = plan(pending + [payment], saved: holds + settled.newTransactions + [priorCafe])
+        #expect(again.duplicates == 3 && again.newTransactions.isEmpty)
+
         // Два свободных номера подряд. Подтверждённая замена и личная заметка
         // остаются у подходящей покупки, даже если изменился её номер в превью.
         var cafe = try #require(plan([shop(9, 5812, pending: true)], saved: []).newTransactions.first)

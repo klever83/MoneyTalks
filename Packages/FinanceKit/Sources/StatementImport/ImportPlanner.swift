@@ -322,7 +322,7 @@ public enum ImportPlanner {
             exactOnly: exactOnly, checkCancellation: checkCancellation
         )
         try checkCancellation?()
-        try holds.removeSkipped(from: &imported, rows: split, checkCancellation: checkCancellation)
+        try holds.removeSkipped(from: &imported, rows: split, ordered: ordered, checkCancellation: checkCancellation)
         var statement = statement
         let deferredCount = holds.deferred.count + split.deferredCount
         if deferredCount > 0 {

@@ -29,7 +29,7 @@ public enum HoldMatcher {
         /// Иначе более короткая выписка получит для той же покупки другой отпечаток.
         /// Берём номера только из новых строк той же группы, не меняя сохранённые.
         mutating func removeSkipped(
-            from items: inout [FinanceTransaction], rows: ImportDeduplicator.Match,
+            from items: inout [FinanceTransaction], rows: ImportDeduplicator.Match, ordered: [String],
             checkCancellation: (() throws -> Void)?
         ) rethrows {
             // Уже проведённый холд занимает свой номер. Без него в старой
@@ -47,9 +47,14 @@ public enum HoldMatcher {
             }
             let original = items
             let removed = Set(candidates.filter { deferred.contains(items[$0].id) })
-            for group in groups.values where group.count > 1 {
-                let kept = group.filter { !removed.contains($0) }
-                for (index, slot) in zip(kept, group) where index != slot {
+            // Сверка с историей могла уже переставить ключи. Номера слотов
+            // берём по исходным отпечаткам, а не по позиции покупки в файле.
+            let position = Dictionary(ordered.enumerated().map { ($1, $0) }, uniquingKeysWith: min)
+            func order(_ i: Int) -> Int { position[rows.new[i].fingerprint] ?? Int.max }
+            for group in groups.values where group.count > 1 && group.contains(where: removed.contains) {
+                let slots = group.sorted { order($0) < order($1) }
+                let kept = slots.filter { !removed.contains($0) }
+                for (index, slot) in zip(kept, slots) where index != slot {
                     // ID превью зависит от отпечатка. Пару с холдом переносим вместе с ним.
                     let oldID = items[index].id
                     items[index].id = original[slot].id
