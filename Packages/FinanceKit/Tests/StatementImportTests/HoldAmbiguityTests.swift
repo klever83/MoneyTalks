@@ -13,6 +13,29 @@ extension ImportPlannerTests {
         )
     }
 
+    @Test("Превью сообщает только о холдах, которые будут добавлены",
+          arguments: [false, true])
+    func plannedHoldWarning(addCafe: Bool) {
+        let account = Account(name: "Карта", kind: .card, currency: .byn)
+        let hint = AccountHint(currency: .byn)
+        let posted = ParsedStatement(accountHint: hint, rows: [row(-500, "SHOP", hours: 11)])
+        let saved = holdPlan(posted, on: account, saved: []).newTransactions
+        var rows = [row(-500, "SHOP", hours: 10), row(-500, "SHOP", hours: 12)]
+        let cafe = row(-400, "CAFE", hours: 14)
+        if addCafe { rows.append(cafe) }
+        for index in rows.indices { rows[index].isPending = true }
+        let info = ParseWarning(
+            reason: .pendingTransactions(count: rows.count, earliest: rows[0].bookedAt), isInformational: true
+        )
+        let input = ParsedStatement(accountHint: hint, rows: rows, warnings: [info])
+        let plan = holdPlan(input, on: account, saved: saved)
+        #expect(plan.newHoldCount == (addCafe ? 1 : 0))
+        #expect(plan.statement.warnings.contains(ParseWarning(reason: .ambiguousHolds(count: 2))))
+        let expected = ParseWarning(reason: .pendingTransactions(count: 1, earliest: cafe.bookedAt),
+                                    isInformational: true)
+        #expect(plan.statement.warnings.filter(\.isInformational) == (addCafe ? [expected] : []))
+    }
+
     @Test("Полная выписка не добавляет третье списание при двух подходящих холдах",
           arguments: [11.0, 13.0], [false, true])
     func competingHoldsInFullStatement(hour: Double, reverse: Bool) {

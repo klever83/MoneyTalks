@@ -25,6 +25,36 @@ public enum HoldMatcher {
         /// Новые строки, для которых из-за пропусков или конкуренции нельзя подтвердить пару.
         package var deferred: Set<FinanceTransaction.ID> = []
 
+        /// Пропущенная строка не должна занимать первый свободный номер повтора.
+        /// Иначе более короткая выписка получит для той же покупки другой отпечаток.
+        /// Берём номера только из новых строк той же группы, не меняя сохранённые.
+        mutating func removeSkipped(
+            from items: inout [FinanceTransaction], rows: ImportDeduplicator.Match,
+            checkCancellation: (() throws -> Void)?
+        ) rethrows {
+            let skipped = deferred.union(alreadyPosted)
+            guard !skipped.isEmpty else { return }
+            let groups = try Dictionary(grouping: items.indices) { index in
+                try checkCancellation?()
+                return ImportDeduplicator.fingerprint(
+                    for: rows.new[index].row, accountID: items[index].accountID, occurrence: 0
+                )
+            }
+            let original = items
+            let removed = Set(items.indices.filter { skipped.contains(items[$0].id) })
+            for group in groups.values where group.count > 1 {
+                let kept = group.filter { !removed.contains($0) }
+                for (index, slot) in zip(kept, group) where index != slot {
+                    // ID превью зависит от отпечатка. Пару с холдом переносим вместе с ним.
+                    let oldID = items[index].id
+                    items[index].id = original[slot].id
+                    items[index].fingerprint = original[slot].fingerprint
+                    replaced[items[index].id] = replaced.removeValue(forKey: oldID)
+                }
+            }
+            items = items.indices.compactMap { removed.contains($0) ? nil : items[$0] }
+        }
+
         /// Переносит решения только на проведение, найденное при сопоставлении.
         /// Автоматические правила не делают холд переводом. Перевод без пары у холда
         /// означает явный выбор пользователя. Отказ от него тоже сохраняется.
