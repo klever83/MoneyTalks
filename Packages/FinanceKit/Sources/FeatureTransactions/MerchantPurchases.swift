@@ -39,7 +39,7 @@ struct MerchantPurchases: View {
                 Divider()
                 amounts(Text("Итого")) {
                     ForEach(group.currencyTotals, id: \.currency) { total in
-                        Text(total.reviewAmount)
+                        Text(total.merchantAmount)
                     }
                 }
                 .font(.headline)
@@ -52,7 +52,7 @@ struct MerchantPurchases: View {
     private func purchase(_ item: FinanceTransaction, showDescription: Bool) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             amounts(Text(item.bookedAt, format: .dateTime.day().month(.wide).year())) {
-                Text(item.amount.reviewAmount)
+                Text(item.amount.merchantAmount)
                     .foregroundStyle(item.amount.minorUnits > 0 ? Color.income : .primary)
             }
             if item.isPending {
@@ -82,4 +82,13 @@ struct MerchantPurchases: View {
             .fixedSize(horizontal: false, vertical: true)
         }
     }
+}
+
+/// В группе расходов возврат должен отличаться от списания и без цветовой подсказки.
+extension Money {
+    var merchantAmount: String { minorUnits > 0 ? "+" + reviewAmount : reviewAmount }
+}
+
+extension ReviewTotal {
+    var merchantAmount: String { minorUnits > 0 ? "+" + reviewAmount : reviewAmount }
 }
