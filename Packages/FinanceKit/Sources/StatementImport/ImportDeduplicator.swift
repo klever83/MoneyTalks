@@ -89,10 +89,13 @@ public enum ImportDeduplicator {
         // Выделяем точные совпадения до поиска старых переносов. При перестановке
         // одинаковых покупок номер 0 может оказаться у строки с другим MCC.
         // В этом случае прямой повтор может занимать второе место в документе.
-        if !existing.isEmpty, !keys.allSatisfy(existing.contains),
+        // Номер холда может принадлежать архиву. Даже при полном совпадении
+        // ключей сверяем смешанные статусы, чтобы не отменить видимый холд.
+        let mixed = rows.contains(where: \.isPending) && rows.contains { !$0.isPending }
+        if !existing.isEmpty, mixed || !keys.allSatisfy(existing.contains),
            let accountHistory, rows.contains(where: { $0.pageDetail != nil }) {
             keys = try alignRepeats(
-                rows, keys: keys, accountID: accountID,
+                rows, keys: keys, accountID: accountID, existing: existing,
                 history: PageExchange.History(accountHistory, accountID: accountID, existing: existing),
                 checkCancellation: checkCancellation
             )
@@ -207,7 +210,8 @@ public enum ImportDeduplicator {
     /// сохраняет номер, подтверждённый MCC и валютной суммой. Переставляем
     /// номера внутри одной группы, учитывая оба статуса, не меняя сами операции.
     private static func alignRepeats(
-        _ rows: [ParsedRow], keys: [String], accountID: Account.ID, history: PageExchange.History,
+        _ rows: [ParsedRow], keys: [String], accountID: Account.ID,
+        existing: Set<String>, history: PageExchange.History,
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [String] {
         let live = history.saved
@@ -305,7 +309,9 @@ public enum ImportDeduplicator {
                         guard let code = hold.mcc, !HoldMatcher.isChannel(hold.merchantRaw),
                               remaining.allSatisfy({ rows[$0].mcc != nil && rows[$0].mcc != code }),
                               let index = payments.firstIndex(where: {
-                                  rows[$0].mcc == code && rows[$0].originalAmount == hold.originalAmount
+                                  let row = rows[$0]
+                                  return row.mcc == code && (row.originalAmount == nil || hold.originalAmount == nil
+                                      || row.originalAmount == hold.originalAmount)
                               }) else { continue }
                         payments.remove(at: index)
                     } else if history.deleted[key] != nil {
@@ -319,7 +325,8 @@ public enum ImportDeduplicator {
                     try checkCancellation?()
                     let later = fingerprint(for: rows[first], accountID: accountID, occurrence: indices.count + offset)
                     guard let hold = live[later] else {
-                        if history.deleted[later] == nil, live[String(later.dropFirst())] == nil { unused.append(later) }
+                        // Архивный отпечаток зарезервирован, даже когда активной строки уже нет.
+                        if !existing.contains(later), live[String(later.dropFirst())] == nil { unused.append(later) }
                         continue
                     }
                     guard hold.isPending, let index = match(hold, code: hold.mcc) else { continue }
@@ -357,7 +364,8 @@ public enum ImportDeduplicator {
         func ordered(_ items: [ParsedRow], keys: [String]? = nil) throws -> [String] {
             let keys = try keys ?? fingerprints(for: items, accountID: accountID, checkCancellation: checkCancellation)
             return try alignRepeats(
-                items, keys: keys, accountID: accountID, history: history, checkCancellation: checkCancellation
+                items, keys: keys, accountID: accountID, existing: existing,
+                history: history, checkCancellation: checkCancellation
             )
         }
         let current = try ordered(rows, keys: initial)

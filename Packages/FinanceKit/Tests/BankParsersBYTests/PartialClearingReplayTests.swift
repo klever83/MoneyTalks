@@ -1,0 +1,93 @@
+import BankParsersBY
+import Domain
+import Foundation
+import Persistence
+import StatementImport
+import Testing
+
+@Suite("БНБ. Контрольный повтор и архивные отпечатки")
+struct PartialClearingReplayTests {
+    let day = Date(timeIntervalSince1970: 1790000000)
+    let bank = BankParsersBY.bnb
+    let card = Account(name: "Карта", kind: .card, currency: .byn, bankID: "by.bnb")
+
+    func shop(_ code: Int, pending: Bool = false) -> ParsedRow {
+        var row = ParsedRow(bookedAt: day, amount: Money(minorUnits: -500, currency: .byn),
+                            description: "SHOP", mcc: code, isPending: pending)
+        row.pageDetail = row.description
+        row.pageOptionalPrefix = "Безналичная оплата"
+        return row
+    }
+
+    private func run(_ steps: [[ParsedRow]], days: Int = 1) async throws -> ([ImportPlan], [FinanceTransaction]) {
+        let db = try AppDatabase.inMemory()
+        let tx = GRDBTransactionRepository(database: db)
+        let repo = GRDBImportRepository(database: db)
+        let accounts = GRDBAccountRepository(database: db)
+        try await accounts.save(card)
+        var plans: [ImportPlan] = []
+        for rows in steps {
+            var query = TransactionQuery(accountID: card.id)
+            query.includeSupersededHolds = true
+            query.includeDeletedForPageComparison = true
+            let history = try await tx.transactions(query)
+            var observer = accounts.observeAccounts().makeAsyncIterator()
+            let account = try #require(try await observer.next()?.first)
+            let input = ParsedStatement(accountHint: AccountHint(currency: .byn),
+                        period: DateInterval(start: day, duration: TimeInterval(days * 86400)), rows: rows)
+            let plan = ImportPlanner.plan(
+                statement: input, bank: bank, account: account, isNewAccount: false,
+                existingFingerprints: try await tx.fingerprints(accountID: card.id),
+                existingAccounts: [account], earliestTransactionDate: try await tx.earliestBookedAt(accountID: card.id),
+                recentTransactions: history.filter { $0.deletedAt == nil }, accountTransactions: history,
+                walletName: "Наличные")
+            plans.append(plan)
+            guard plan.hasChanges else { continue }
+            let batch = ImportBatch(id: plan.batchID, accountID: card.id, bankName: bank.name,
+                                    fileName: "sample.pdf", transactionCount: plan.newTransactions.count,
+                                    duplicateCount: plan.duplicates, createdAccount: false)
+            try await repo.commitImport(batch: batch, accounts: plan.accountsToSave, transactions: plan.transactionsToSave,
+                                        links: plan.transferLinks, supersededHolds: plan.supersededHolds, snapshot: plan.snapshot)
+        }
+        let visible = try await tx.transactions(TransactionQuery(accountID: card.id))
+        return (plans, visible)
+    }
+
+    @Test("Повтор той же выписки не отменяет явно показанный холд", arguments: [1, 31])
+    func repeatedVisibleHold(days: Int) async throws {
+        let initial = [shop(5411, pending: true), shop(5812, pending: true)]
+        let file = [shop(5411), shop(5812, pending: true)]
+        let (plans, active) = try await run([initial, file, file], days: days)
+        let cancelled = plans[2].cancelledHolds.compactMap(\.mcc)
+        #expect(cancelled.isEmpty)
+        #expect(!plans[2].hasChanges)
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(balance == -1000)
+    }
+
+    @Test("После частичного проведения новый холд не должен получить архивный отпечаток", arguments: [false, true])
+    func newHoldAfterClearing(reverse: Bool) async throws {
+        let first = shop(5411, pending: true)
+        let second = shop(5812, pending: true)
+        let paid = reverse ? [shop(5812), shop(5411)] : [shop(5411), shop(5812)]
+        let (plans, active) = try await run([[first, second], [shop(5812), first], paid + [shop(5999, pending: true)]])
+        let pending = active.filter(\.isPending).compactMap(\.mcc)
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(plans[2].duplicates == 1)
+        #expect(pending == [5999])
+        #expect(balance == -1500)
+    }
+
+    @Test("Отсутствие валютной суммы у проведения при известных разных MCC", arguments: [false, true])
+    func omittedCurrencyOnPosted(reverse: Bool) async throws {
+        var first = shop(5411, pending: true)
+        first.originalAmount = Money(minorUnits: -150, currency: Currency(code: "USD"))
+        let second = shop(5812, pending: true)
+        let old = reverse ? [second, first] : [first, second]
+        let (plans, active) = try await run([old, [shop(5411), second]])
+        let replaced = plans[1].replacedHolds.compactMap(\.mcc)
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(replaced == [5411])
+        #expect(balance == -1000)
+    }
+}
