@@ -217,14 +217,23 @@ public enum ImportDeduplicator {
             return fingerprint(for: rows[index], accountID: accountID, occurrence: 0)
         }
         var result = keys
+        let shown = Set(keys)
         for indices in groups.values where indices.count > 1 {
             guard indices.contains(where: { rows[$0].previousPageDescription != nil || rows[$0].pageDetail != nil })
             else { continue }
             var available = Set(indices)
             var remaining = Set(indices)
-            for slot in indices {
+            // Сначала возвращаем номера сохранённым повторам. Среди остальных
+            // учитываем номер подходящего холда (в обратном порядке — проведения).
+            // Иначе при перестановке строк его может занять покупка с другим MCC.
+            let known = indices.filter { live[keys[$0]] != nil || history.deleted[keys[$0]] != nil }
+            let free = indices.filter { live[keys[$0]] == nil && history.deleted[keys[$0]] == nil }
+            for slot in known + free {
                 try checkCancellation?()
-                guard let item = live[keys[slot]] ?? history.deleted[keys[slot]] else { continue }
+                let key = keys[slot]
+                let other = rows[slot].isPending ? String(key.dropFirst()) : "p" + key
+                let counterpart = shown.contains(other) || rows[slot].bankReference != nil ? nil : live[other]
+                guard let item = live[key] ?? history.deleted[key] ?? counterpart else { continue }
                 // MCC в проведении может появиться позже. Если холд и
                 // его замена в этой партии однозначны, для сверки можно
                 // взять код холда. Само проведение и его MCC не меняются.

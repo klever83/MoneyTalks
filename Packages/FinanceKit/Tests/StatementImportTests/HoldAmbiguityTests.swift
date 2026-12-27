@@ -78,6 +78,35 @@ extension ImportPlannerTests {
         #expect(holdPlan(posted, on: card, saved: active).duplicates == 3)
     }
 
+    @Test("Порядок проведений не меняет число покупок с пропуском MCC и одинаковыми повторами",
+          arguments: [false, true])
+    func repeatedShopWithMissingOrRepeatedCode(missing: Bool) {
+        let card = Account(name: "Карта", kind: .card, currency: .byn)
+        let hint = AccountHint(currency: .byn)
+        var pending = row(-500, "SHOP", hours: 10, mcc: 5411)
+        pending.pageDetail = pending.description
+        pending.isPending = true
+        let saved = holdPlan(ParsedStatement(accountHint: hint, rows: [pending]), on: card, saved: []).newTransactions
+        var a = pending
+        a.isPending = false
+        var b = a
+        b.mcc = 5812
+        var last = a
+        if missing {
+            a.mcc = nil
+            last.bookedAt = start.addingTimeInterval(11 * 3_600)
+        }
+        let orders = [[a, b, last], [b, a, last], [last, a, b], [b, last, a]]
+        for order in orders {
+            let input = ParsedStatement(accountHint: hint, rows: order)
+            let result = holdPlan(input, on: card, saved: saved)
+            #expect(result.supersededHolds == saved.map(\.id))
+            #expect(result.newTransactions.count == 3)
+            let replay = holdPlan(input, on: card, saved: result.newTransactions)
+            #expect(replay.duplicates == 3 && !replay.hasChanges)
+        }
+    }
+
     @Test("Полная выписка не добавляет третье списание при двух подходящих холдах",
           arguments: [11.0, 13.0], [false, true])
     func competingHoldsInFullStatement(hour: Double, reverse: Bool) {
