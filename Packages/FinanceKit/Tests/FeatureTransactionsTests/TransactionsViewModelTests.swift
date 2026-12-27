@@ -300,7 +300,7 @@ struct TransactionsViewModelTests {
         #expect(try await rules.rules().map(\.conditions) == [[.merchantKey("kofemaniya"), .merchantSide(.expense)]])
     }
 
-    @Test("Анкета: очередь мерчантов, «Не знаю» откладывает, MOBILE BANK становится переводами")
+    @Test("Анкета: очередь мерчантов, отсрочка на 30 дней, MOBILE BANK становится переводами")
     func quickReview() async throws {
         let defaults = try #require(UserDefaults(suiteName: "QuickReviewTests-\(UUID())"))
         let review = UncategorizedViewModel(transactions: transactions, rules: rules, defaults: defaults)

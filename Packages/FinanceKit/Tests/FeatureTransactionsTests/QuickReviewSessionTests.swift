@@ -255,7 +255,7 @@ extension TransactionsViewModelTests {
         #expect(visible.allSatisfy { $0.kind == .expense && !$0.isHidden })
     }
 
-    @Test("«Не знаю» по возврату оставляет отдельный счётчик при полностью разобранных расходах")
+    @Test("Отсрочка по возврату оставляет отдельный счётчик при полностью разобранных расходах")
     func skippedRefundSummary() async throws {
         let account = try await cardAccount()
         let defaults = try #require(UserDefaults(suiteName: "QuickReviewTests-\(UUID())"))
