@@ -3878,6 +3878,36 @@
         }
       }
     },
+    "Создать категорию": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create category"
+          }
+        }
+      }
+    },
+    "Категория создана": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Category created"
+          }
+        }
+      }
+    },
+    "Назначить «%@»": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Assign “%@”"
+          }
+        }
+      }
+    },
     "Категория доходов": {
       "localizations": {
         "en": {

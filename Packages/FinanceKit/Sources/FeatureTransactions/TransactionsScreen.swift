@@ -1,6 +1,7 @@
 import Categorization
 import DesignSystem
 import Domain
+import FeatureCategories
 import SwiftUI
 
 /// Состояние одной открытой формы. Успешная запись остаётся заблокированной
@@ -80,6 +81,17 @@ final class TransactionsViewModel {
 
     func category(for transaction: FinanceTransaction) -> FinanceCategory? {
         categories.first { $0.id == transaction.categoryID }
+    }
+
+    func newCategory(kind: FinanceCategory.Kind) -> CategoryCreation {
+        CategoryCreation(kind: kind, categories: categories, repository: categoryRepository, rules: ruleRepository)
+    }
+
+    /// Лист выбора может вернуться раньше, чем подписка доставит новую категорию.
+    func didCreateCategory(_ category: FinanceCategory) {
+        if !categories.contains(where: { $0.id == category.id }) {
+            categories.append(category)
+        }
     }
 
     /// Видимые категории расходов или доходов деревом: для выбора категории.

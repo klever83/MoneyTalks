@@ -12,9 +12,10 @@ final class CategoriesViewModel {
     private let repository: any CategoryRepository
     private let ruleRepository: any CategoryRuleRepository
 
-    init(repository: any CategoryRepository, rules: any CategoryRuleRepository) {
+    init(repository: any CategoryRepository, rules: any CategoryRuleRepository, categories: [FinanceCategory] = []) {
         self.repository = repository
         ruleRepository = rules
+        self.categories = categories
     }
 
     func rules(for category: FinanceCategory) -> [CategoryRule] {
@@ -81,12 +82,13 @@ final class CategoriesViewModel {
     }
 
     @discardableResult
-    func save(_ category: FinanceCategory) async -> Bool {
+    func save(_ category: FinanceCategory, onSaved: (FinanceCategory) -> Void = { _ in }) async -> Bool {
         var category = category
         category.name = category.name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !category.name.isEmpty else { return false }
         do {
             try await repository.save(category)
+            onSaved(category)
             return true
         } catch {
             errorMessage = Self.message(for: error)

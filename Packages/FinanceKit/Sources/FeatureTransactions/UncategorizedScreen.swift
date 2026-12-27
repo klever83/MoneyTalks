@@ -1,6 +1,7 @@
 import Categorization
 import DesignSystem
 import Domain
+import FeatureCategories
 import Foundation
 import SwiftUI
 
@@ -58,15 +59,13 @@ final class UncategorizedViewModel {
     func startSession(now: Date = .now, allHistory: Bool = false) async -> QuickReviewSession? {
         do {
             let items = try await transactionRepository.transactions(TransactionQuery())
-            // Правила нужны только для подсказок к вопросам с кодом продавца.
-            // Сбой чтения подсказок не мешает разобрать банковские платежи.
-            sessionRules = nil
-            if items.contains(where: { $0.mcc != nil && UncategorizedReview.isPending($0) }),
-               let rules = try? await ruleRepository.rules() {
-                sessionRules = RuleCategorizer(rules: rules)
-            }
             try Task.checkCancellation()
             if !isLoaded || !confirmed.isEmpty || items != observed { receive(items) }
+            // Равные правила встречаются и без MCC. При сбое чтения анкета доступна без этих подсказок.
+            let hasMerchants = groups.contains { $0.isExpense && $0.canCreateRule }
+            let rules = hasMerchants ? try? await ruleRepository.rules() : nil
+            try Task.checkCancellation()
+            sessionRules = rules.map(RuleCategorizer.init(rules:))
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = ExchangeRateKey.minsk
             let stores = QuickReview.queue(groups, snoozedUntil: snoozedUntil, now: now, limit: .max)
@@ -333,7 +332,7 @@ struct UncategorizedScreen: View {
         }
         .sheet(item: $selected) { group in
             let side = group.transactions.first.flatMap { review.side(of: $0) }
-            AssignCategorySheet(group: group, categories: model.pickerCategories(kind: side)) { category, always in
+            AssignCategorySheet(group: group, model: model, side: side) { category, always in
                 await review.assign(group, to: category.id, always: always) { ruleSaved in
                     confirmation = ruleSaved
                         ? String(localized: "Запомнили категорию «\(category.displayName)» для этого места")
@@ -387,14 +386,18 @@ private struct UncategorizedGroupRow: View {
 private struct AssignCategorySheet: View {
     @Environment(\.dismiss) private var dismiss
     let group: UncategorizedReview.Group
-    let categories: [(category: FinanceCategory, depth: Int)]
+    let model: TransactionsViewModel
+    let side: FinanceCategory.Kind?
     let onAssign: (FinanceCategory, Bool) async -> Bool
     @State private var saving = false
     @State private var always = true
+    @State private var creation: CategoryCreation?
+    @State private var createdID: FinanceCategory.ID?
 
     private let preview = 3
 
     var body: some View {
+        let categories = model.pickerCategories(kind: side)
         NavigationStack {
             List {
                 Section {
@@ -433,19 +436,20 @@ private struct AssignCategorySheet: View {
                     }
                 }
                 Section("Категория") {
-                    ForEach(categories, id: \.category.id) { item in
-                        Button {
-                            guard !saving else { return }
-                            saving = true
-                            let remember = always && group.canCreateRule
-                            Task {
-                                if await onAssign(item.category, remember) {
-                                    dismiss()
-                                } else {
-                                    saving = false
-                                }
-                            }
-                        } label: {
+                    if let createdID, let created = categories.first(where: { $0.category.id == createdID })?.category {
+                        Label("Категория создана", systemImage: "checkmark.circle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button { assign(created) } label: {
+                            Label("Назначить «\(created.displayName)»", systemImage: created.systemImage)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    createCategory
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(categories.filter { $0.category.id != createdID }, id: \.category.id) { item in
+                        Button { assign(item.category) } label: {
                             CategoryPickerLabel(category: item.category, depth: item.depth)
                                 .foregroundStyle(.primary)
                         }
@@ -467,5 +471,42 @@ private struct AssignCategorySheet: View {
             }
         }
         .interactiveDismissDisabled(saving)
+        .sheet(item: $creation) { form in
+            form.editor { category in
+                // Пока записана только категория. Повтор назначения использует тот же ID
+                // и текущее «Всегда так», не вызывая редактор повторно.
+                model.didCreateCategory(category)
+                createdID = category.id
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var createCategory: some View {
+        if let side {
+            Button("Создать категорию", systemImage: "plus.circle") {
+                creation = model.newCategory(kind: side)
+            }
+        } else {
+            Menu {
+                Button("Категория расходов") { creation = model.newCategory(kind: .expense) }
+                Button("Категория доходов") { creation = model.newCategory(kind: .income) }
+            } label: {
+                Label("Создать категорию", systemImage: "plus.circle")
+            }
+        }
+    }
+
+    private func assign(_ category: FinanceCategory) {
+        guard !saving else { return }
+        saving = true
+        let remember = always && group.canCreateRule
+        Task {
+            if await onAssign(category, remember) {
+                dismiss()
+            } else {
+                saving = false
+            }
+        }
     }
 }

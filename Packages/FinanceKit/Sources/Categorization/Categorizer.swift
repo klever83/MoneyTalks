@@ -55,13 +55,6 @@ public struct RuleCategorizer: Categorizer {
 
     func suggest(for transaction: FinanceTransaction, side: FinanceCategory.Kind?) -> CategorySuggestion? {
         guard let rule = matchingRule(for: transaction, side: side) else { return nil }
-        // Общее правило по названию могло относиться к другому продавцу.
-        // Оба варианта оставляем для анкеты, если код противоречит выбору.
-        if side == .expense, transaction.mcc != nil, rule.isGeneralMerchantRule,
-           let bank = BuiltInRules.byMCC.matchingRule(for: transaction, side: side),
-           bank.categoryID != rule.categoryID {
-            return nil
-        }
         return CategorySuggestion(
             categoryID: rule.categoryID,
             ruleID: rule.id,
@@ -71,12 +64,18 @@ public struct RuleCategorizer: Categorizer {
         )
     }
 
-    /// Анкета показывает и тот вариант, который нельзя применить без уточнения.
-    /// При подборе сохраняем код операции, в том числе для распознавания наличных.
-    func matchingRule(
+    /// Автоматически применяем только однозначный ответ без конфликта с MCC.
+    func matchingRule(for transaction: FinanceTransaction, side: FinanceCategory.Kind?) -> CategoryRule? {
+        guard let match = leadingRules(for: transaction, side: side),
+              match.alternatives.isEmpty, match.conflictingMCC == nil else { return nil }
+        return match.first
+    }
+
+    /// Находим первое правило, другие категории того же ранга и спорную категорию по MCC.
+    func leadingRules(
         for transaction: FinanceTransaction, side: FinanceCategory.Kind?,
         visibleHints: Set<FinanceCategory.ID>? = nil
-    ) -> CategoryRule? {
+    ) -> (first: CategoryRule, alternatives: Set<FinanceCategory.ID>, conflictingMCC: FinanceCategory.ID?)? {
         guard let side, transaction.kind != .transfer, !BankOperation.isCashOperation(transaction) else { return nil }
         let fee = BankOperation.isSeparateFee(transaction)
         var cachedKey: String?
@@ -96,14 +95,19 @@ public struct RuleCategorizer: Categorizer {
         // Даже правило «всегда так» для магазина не распространяется на отдельную
         // комиссию за покупку. Если категорию комиссий скрыли, оставляем выбор человеку.
         var best: Int?
+        var alternatives = Set<FinanceCategory.ID>()
+        var hasGeneralHint = false
         for (index, candidate) in rules.enumerated() {
             if let best, ranks[index] != ranks[best] { break }
             // Только в подсказках скрытое уточнение уступает видимому варианту.
             if let visibleHints, !visibleHints.contains(candidate.categoryID) { continue }
             if fee && (candidate.origin != .builtIn || candidate.categoryID != Self.fees) { continue }
             guard candidate.matches(transaction, merchantKey: merchantKey, scopedKey: scopedKey, side: side) else { continue }
+            // UUID не задаёт приоритет в анкете. Учитываем общее правило
+            // среди всех видимых лидеров, даже если первым идёт правило счёта.
+            if visibleHints != nil && candidate.isGeneralMerchantRule { hasGeneralHint = true }
             if let best {
-                if candidate.categoryID != rules[best].categoryID { return nil }
+                if candidate.categoryID != rules[best].categoryID { alternatives.insert(candidate.categoryID) }
             } else {
                 best = index
             }
@@ -119,7 +123,15 @@ public struct RuleCategorizer: Categorizer {
             }
             if conflict { return nil }
         }
-        return rule
+        // Общее правило по названию могло относиться к другому продавцу.
+        // Оба варианта оставляем для анкеты, если код противоречит выбору.
+        var conflictingMCC: FinanceCategory.ID?
+        if side == .expense, transaction.mcc != nil, rule.isGeneralMerchantRule || hasGeneralHint,
+           let bank = BuiltInRules.byMCC.matchingRule(for: transaction, side: side),
+           bank.categoryID != rule.categoryID {
+            conflictingMCC = bank.categoryID
+        }
+        return (rule, alternatives, conflictingMCC)
     }
 }
 
