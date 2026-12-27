@@ -96,12 +96,16 @@ public struct RuleCategorizer: Categorizer {
         // комиссию за покупку. Если категорию комиссий скрыли, оставляем выбор человеку.
         var best: Int?
         var alternatives = Set<FinanceCategory.ID>()
+        var hasGeneralHint = false
         for (index, candidate) in rules.enumerated() {
             if let best, ranks[index] != ranks[best] { break }
             // Только в подсказках скрытое уточнение уступает видимому варианту.
             if let visibleHints, !visibleHints.contains(candidate.categoryID) { continue }
             if fee && (candidate.origin != .builtIn || candidate.categoryID != Self.fees) { continue }
             guard candidate.matches(transaction, merchantKey: merchantKey, scopedKey: scopedKey, side: side) else { continue }
+            // UUID не задаёт приоритет в анкете. Учитываем общее правило
+            // среди всех видимых лидеров, даже если первым идёт правило счёта.
+            if visibleHints != nil && candidate.isGeneralMerchantRule { hasGeneralHint = true }
             if let best {
                 if candidate.categoryID != rules[best].categoryID { alternatives.insert(candidate.categoryID) }
             } else {
@@ -122,7 +126,7 @@ public struct RuleCategorizer: Categorizer {
         // Общее правило по названию могло относиться к другому продавцу.
         // Оба варианта оставляем для анкеты, если код противоречит выбору.
         var conflictingMCC: FinanceCategory.ID?
-        if side == .expense, transaction.mcc != nil, rule.isGeneralMerchantRule,
+        if side == .expense, transaction.mcc != nil, rule.isGeneralMerchantRule || hasGeneralHint,
            let bank = BuiltInRules.byMCC.matchingRule(for: transaction, side: side),
            bank.categoryID != rule.categoryID {
             conflictingMCC = bank.categoryID
