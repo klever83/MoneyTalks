@@ -175,4 +175,24 @@ struct PartialClearingReplayTests {
         #expect(!plans[2].hasChanges)
         #expect(active.compactMap(\.mcc).sorted() == [5411,5812])
     }
+
+    @Test("Отменённая и новая блокировки в одной выписке", arguments: [false, true], [false, true])
+    func oldAndNew(reverse: Bool, flip: Bool) async throws {
+        let a = shop(5411, pending: true)
+        let b = shop(5812, pending: true)
+        let d = shop(5541, pending: true)
+        let paid = [shop(5411), shop(5999)]
+        let old = reverse ? [b, a] : [a, b]
+        let file = paid + (flip ? [d, b] : [b, d])
+        let (plans, active) = try await run([old, paid, file, file], days: 31)
+        try #require(plans[1].replacedHolds.compactMap(\.mcc) == [5411])
+        try #require(plans[1].cancelledHolds.compactMap(\.mcc) == [5812])
+        let added = plans[2].newTransactions.compactMap(\.mcc)
+        let pending = active.filter(\.isPending).compactMap(\.mcc)
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(added == [5541])
+        #expect(!plans[3].hasChanges)
+        #expect(pending == [5541])
+        #expect(balance == -1500)
+    }
 }

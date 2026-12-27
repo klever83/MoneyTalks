@@ -298,6 +298,23 @@ public enum ImportDeduplicator {
             let first = indices[0]
             if !remaining.isEmpty, keys[first].hasPrefix("ph:"),
                let posted = groups[String(keys[first].dropFirst())] {
+                // Удалённая вручную и отменённая банком блокировки одинаково
+                // резервируют свой номер. Другой известный MCC означает новую покупку.
+                func archivedHold(_ key: String) -> FinanceTransaction? {
+                    history.archivedByKey[key] ?? history.deleted[key]
+                }
+                // Назначаем архивные номера до поиска свободных. Иначе при
+                // одновременном повторе старого холда и появлении нового результат
+                // зависел бы от порядка строк в документе.
+                for slot in available.sorted() {
+                    try checkCancellation?()
+                    let key = keys[slot]
+                    guard let hold = archivedHold(key), let code = hold.mcc,
+                          let index = match(hold, code: code), rows[index].mcc == code else { continue }
+                    result[index] = key
+                    remaining.remove(index)
+                    available.remove(slot)
+                }
                 var payments = posted.filter { live[result[$0]] == nil }
                 var displaced: [Int] = []
                 for slot in available.sorted() {
@@ -317,8 +334,8 @@ public enum ImportDeduplicator {
                     } else if existing.contains(key) {
                         // Повтор старой выписки не должен воскрешать отменённый холд.
                         // Освобождаем место для новой покупки только при доказанном
-                        // различии MCC. Ручное удаление и неизвестный код сохраняем.
-                        guard let code = history.archivedByKey[key]?.mcc,
+                        // различии MCC. Неизвестный код сохраняем.
+                        guard let code = archivedHold(key)?.mcc,
                               remaining.allSatisfy({ rows[$0].mcc != nil && rows[$0].mcc != code })
                         else { continue }
                     }
@@ -331,7 +348,7 @@ public enum ImportDeduplicator {
                     let later = fingerprint(for: rows[first], accountID: accountID, occurrence: indices.count + offset)
                     // У отменённого холда тоже мог измениться номер повтора.
                     // Возвращаем его архивный номер только при совпадении MCC.
-                    let archived = history.archivedByKey[later]
+                    let archived = archivedHold(later)
                     guard let hold = live[later] ?? archived else {
                         // Архивный отпечаток зарезервирован, даже когда активной строки уже нет.
                         if !existing.contains(later), live[String(later.dropFirst())] == nil { unused.append(later) }
