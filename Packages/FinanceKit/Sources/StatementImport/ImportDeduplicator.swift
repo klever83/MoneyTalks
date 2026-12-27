@@ -207,10 +207,9 @@ public enum ImportDeduplicator {
 
     // В отпечатке нет пробелов. Банк может склеить MOBILE BANK в MOBILEBANK,
     // а при проведении разделить слова. Нормализатор удаляет отдельное слово BANK.
-    private static let compactChannels = Set(MerchantNormalizer.channelKeys.flatMap { key in
-        let compact = key.filter { !$0.isWhitespace }
-        return [compact, compact + "bank"]
-    })
+    private static let compactChannels = MerchantNormalizer.channelKeys.map { key in
+        key.filter { !$0.isWhitespace }
+    }
 
     /// После исправления переноса две разные покупки могут получить одно
     /// описание. Если банк поменял их местами, уже проведённая покупка
@@ -324,20 +323,9 @@ public enum ImportDeduplicator {
             }
             // При частичном проведении номера холдов начинаются с нуля заново.
             if !remaining.isEmpty, pending {
-                var displaced: [Int] = []
-                for slot in available.sorted() {
-                    try checkCancellation?()
-                    let key = keys[slot]
-                    // Даже если провели соседний холд, номер занятой строки
-                    // можно освободить только при заведомо ином MCC.
-                    if existing.contains(key) || live[key] != nil {
-                        guard let hold = knownItem(key), let code = hold.mcc,
-                              live[key] == nil || !HoldMatcher.isChannel(hold.merchantRaw),
-                              remaining.allSatisfy({ rows[$0].mcc != nil && rows[$0].mcc != code })
-                        else { continue }
-                    }
-                    displaced.append(slot)
-                }
+                // Отсутствие MCC у архивной строки не мешает вернуть видимому
+                // холду его собственный номер. Для новой покупки ниже нужен код.
+                var displaced = available.sorted()
                 // Старые номера сохраняются и после отмены. Если они заняты,
                 // просматриваем группу до конца, даже когда в новой выписке
                 // банк оставил только одно проведение и один холд.
@@ -370,15 +358,24 @@ public enum ImportDeduplicator {
                 // Если у всех обычных номеров есть владельцы, новой покупке
                 // выделяем отдельный ключ. Ключи сохранённых строк не меняются.
                 var next = 1
-                for slot in displaced where posted != nil && existing.contains(keys[slot]) {
-                    guard let index = remaining.min() else { break }
+                for slot in displaced where existing.contains(keys[slot]) {
+                    guard let posted, let index = remaining.min() else { break }
+                    // В более ранней выписке уже сохранённое проведение может
+                    // быть холдом. Сокращение числа проведений не доказывает
+                    // появление ещё одной покупки.
+                    let following = postedFingerprint(for: rows[first], accountID: accountID, occurrence: posted.count)
+                    guard live[following] == nil else { break }
+                    guard let previous = knownItem(keys[slot]), let code = previous.mcc,
+                          remaining.allSatisfy({ rows[$0].mcc != nil && rows[$0].mcc != code })
+                    else { continue }
                     // У канала или пустого ключа заменить холд можно только
                     // по точному номеру. Дополнительный номер такому описанию
                     // не выдаём, иначе проведение оставит второе списание.
                     let name = rows[index].description
                     let merchant = MerchantNormalizer.key(name)
-                    guard !merchant.isEmpty, !compactChannels.contains(merchant.filter { !$0.isWhitespace })
-                    else { break }
+                    let compact = name.lowercased().filter { !$0.isWhitespace }
+                    guard !merchant.isEmpty, !HoldMatcher.isChannel(name, key: merchant),
+                          !compactChannels.contains(where: { compact.contains($0) }) else { break }
                     var key: String
                     repeat {
                         try checkCancellation?()

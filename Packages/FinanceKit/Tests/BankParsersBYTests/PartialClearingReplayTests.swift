@@ -21,7 +21,7 @@ struct PartialClearingReplayTests {
 
     private func run(
         _ steps: [[ParsedRow]], days: Int = 1, rollbackFirst: Bool = false,
-        editTime: Bool = false, deleteLast: Bool = false
+        editTime: Bool = false, deleteLast: Bool = false, longLastOnly: Bool = false
     ) async throws -> ([ImportPlan], [FinanceTransaction]) {
         let db = try AppDatabase.inMemory()
         let tx = GRDBTransactionRepository(database: db)
@@ -37,8 +37,9 @@ struct PartialClearingReplayTests {
             let history = try await tx.transactions(query)
             var observer = accounts.observeAccounts().makeAsyncIterator()
             let account = try #require(try await observer.next()?.first)
+            let length = longLastOnly && i < steps.count - 1 ? 1 : days
             let input = ParsedStatement(accountHint: AccountHint(currency: .byn),
-                        period: DateInterval(start: day, duration: TimeInterval(days * 86400)), rows: rows)
+                        period: DateInterval(start: day, duration: TimeInterval(length * 86400)), rows: rows)
             let plan = ImportPlanner.plan(
                 statement: input, bank: bank, account: account, isNewAccount: false,
                 existingFingerprints: try await tx.fingerprints(accountID: card.id),
@@ -388,7 +389,11 @@ struct PartialClearingReplayTests {
         #expect(!plans[4].hasChanges)
     }
 
-    @Test("В трёх ранних выписках нет пробелов в названии канала", arguments: ["MOBILE BANK", "INTERNET BANK", "SMS BANK", "Мобильный банк", "SHOP 123", "Оплата услуг"], [false, true])
+    @Test("В трёх ранних выписках нет пробелов в названии канала", arguments: [
+        "MOBILE BANK", "INTERNET BANK", "SMS BANK", "Мобильный банк", "SHOP 123", "Оплата услуг",
+        "MOBILE BANK 123", "MOBILE BANK BY", "MOBILE BANK MINSK BY", "Retail MOBILE BANK",
+        "SMS BANK 1", "Мобильный банк 12", MerchantNormalizer.bsbDescription
+    ], [false, true])
     func allCompact(name: String, reverse: Bool) async throws {
         func row(_ mcc: Int, pending: Bool = false, compact: Bool = true) -> ParsedRow {
             var r = shop(mcc, pending: pending)
@@ -428,5 +433,59 @@ struct PartialClearingReplayTests {
         #expect(pending == [5541, 5999])
         #expect(balance == -2000)
         #expect(!plans[4].hasChanges)
+    }
+
+    @Test("Сокращение числа проведений при обратной загрузке", arguments: [0, 1, 2], [false, true])
+    func previousMixed(mode: Int, reverse: Bool) async throws {
+        let a = shop(5411, pending: true)
+        let b = shop(5812, pending: true)
+        let c = shop(5999, pending: true)
+        let payA = shop(5411)
+        let payB = shop(5812)
+        let payC = shop(5999)
+        let steps: [[ParsedRow]]
+        switch mode {
+        case 0:
+            let newer = [payA, payB, c]
+            let older = reverse ? [a, payB] : [payB, a]
+            steps = [newer, older, older]
+        case 1:
+            let newer = reverse ? [payC, payB, a] : [payB, payC, a]
+            let older = [payB, a, c]
+            steps = [[a, b], newer, older, older]
+        default:
+            let paid = reverse ? [payC, payB, payA] : [payA, payB, payC]
+            let older = [payA, payB, c]
+            steps = [[payA, b], paid, older, older]
+        }
+        let (plans, active) = try await run(steps)
+        let pending = active.filter(\.isPending).compactMap(\.mcc).sorted()
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(!plans[plans.count - 2].hasChanges)
+        #expect(!plans[plans.count - 1].hasChanges)
+        let expected = [[5999], [5411], []][mode]
+        #expect(pending == expected)
+        #expect(balance == -1500)
+    }
+
+    @Test("Старое проведение и видимый холд в длинной выписке", arguments: ["без кода в архиве", "без кода у остатка", "без пропусков"], [false, true])
+    func visible(mode: String, reverse: Bool) async throws {
+        let a = shop(5411, pending: true)
+        let b = shop(5812, pending: true)
+        let payment = shop(5411)
+        var first = a
+        var shown = b
+        if mode == "без кода в архиве" { first.mcc = nil }
+        if mode == "без кода у остатка" { shown.mcc = nil }
+        let other = shop(5999)
+        let file = reverse ? [shown, other, payment] : [payment, other, shown]
+        let (plans, active) = try await run([[first, b], [payment], file], days: 31, longLastOnly: true)
+        try #require(plans[1].replacedHolds.count == 1)
+        let removed = plans[2].cancelledHolds.compactMap(\.mcc)
+        let pending = active.filter(\.isPending).compactMap(\.mcc)
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(removed.isEmpty)
+        #expect(pending == [5812])
+        #expect(balance == -1500)
     }
 }
