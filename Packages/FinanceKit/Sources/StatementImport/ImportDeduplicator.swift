@@ -226,6 +226,22 @@ public enum ImportDeduplicator {
         // их номера. Порядок обхода словаря не должен влиять на остаток по счёту.
         let postedGroups = groups.values.filter { $0.count > 1 && !rows[$0[0]].isPending }
         let pendingGroups = groups.values.filter { rows[$0[0]].isPending }
+        // После отката первой партии номера следующих холдов могут начинаться
+        // с любого места. Ищем их по исходным полям группы, а не до первого
+        // пропуска в нумерации. Для записи сохраняем исходный отпечаток целиком.
+        var otherHolds: [String: [String]] = [:]
+        if !pendingGroups.isEmpty {
+            for source in [live, history.archivedByKey, history.deleted] {
+                for (key, hold) in source {
+                    try checkCancellation?()
+                    guard hold.isPending, key.hasPrefix("ph:"), !shown.contains(key) else { continue }
+                    let row = ParsedRow(bookedAt: hold.bookedAt, amount: hold.amount,
+                                        description: hold.merchantRaw, isPending: true)
+                    let group = fingerprint(for: row, accountID: accountID, occurrence: 0)
+                    if groups[group] != nil { otherHolds[group, default: []].append(key) }
+                }
+            }
+        }
         for indices in postedGroups + pendingGroups {
             guard indices.contains(where: { rows[$0].previousPageDescription != nil || rows[$0].pageDetail != nil })
             else { continue }
@@ -260,14 +276,11 @@ public enum ImportDeduplicator {
             // учитываем номер подходящего холда (в обратном порядке — проведения).
             // Иначе при перестановке строк его может занять покупка с другим MCC.
             let first = indices[0]
-            let posted = keys[first].hasPrefix("ph:") ? groups[String(keys[first].dropFirst())] : nil
+            let mixed = keys[first].hasPrefix("ph:") && groups[String(keys[first].dropFirst())] != nil
             // В смешанной группе прежний номер холда важнее номера соседнего
             // проведения. Это относится и к отмене банком, и к ручному удалению.
-            func archivedHold(_ key: String) -> FinanceTransaction? {
-                history.deleted[key] ?? (posted == nil ? nil : history.archivedByKey[key])
-            }
             func knownItem(_ key: String) -> FinanceTransaction? {
-                live[key] ?? archivedHold(key)
+                live[key] ?? history.deleted[key] ?? (mixed ? history.archivedByKey[key] : nil)
             }
             let known = indices.filter { knownItem(keys[$0]) != nil }
             let free = indices.filter { knownItem(keys[$0]) == nil }
@@ -305,62 +318,45 @@ public enum ImportDeduplicator {
                 available.remove(slot)
             }
             // При частичном проведении номера холдов начинаются с нуля заново.
-            if !remaining.isEmpty, let posted {
-                var payments = posted.filter { live[result[$0]] == nil }
+            if !remaining.isEmpty, mixed {
                 var displaced: [Int] = []
                 for slot in available.sorted() {
                     try checkCancellation?()
                     let key = keys[slot]
-                    if let hold = live[key] {
-                        // Номер нужен проведению с тем же известным MCC. Остаток
-                        // нельзя приписать ему, даже если у покупок одна сумма.
-                        guard let code = hold.mcc, !HoldMatcher.isChannel(hold.merchantRaw),
-                              remaining.allSatisfy({ rows[$0].mcc != nil && rows[$0].mcc != code }),
-                              let index = payments.firstIndex(where: {
-                                  let row = rows[$0]
-                                  return row.mcc == code && (row.originalAmount == nil || hold.originalAmount == nil
-                                      || row.originalAmount == hold.originalAmount)
-                              }) else { continue }
-                        payments.remove(at: index)
-                    } else if existing.contains(key) {
-                        // Повтор старой выписки не должен воскрешать отменённый холд.
-                        // Освобождаем место для новой покупки только при доказанном
-                        // различии MCC. Неизвестный код сохраняем.
-                        guard let code = archivedHold(key)?.mcc,
+                    // Даже если провели соседний холд, номер занятой строки
+                    // можно освободить только при заведомо ином MCC.
+                    if existing.contains(key) || live[key] != nil {
+                        guard let hold = knownItem(key), let code = hold.mcc,
+                              live[key] == nil || !HoldMatcher.isChannel(hold.merchantRaw),
                               remaining.allSatisfy({ rows[$0].mcc != nil && rows[$0].mcc != code })
                         else { continue }
                     }
                     displaced.append(slot)
                 }
-                var unused: [String] = []
-                // Архивные номера не считаются свободными местами. Ищем
-                // до первого свободного номера на каждое проведение, чтобы
-                // при повторе найти и новый холд после нескольких отмен.
-                var occurrence = indices.count
-                while !displaced.isEmpty, unused.count < posted.count {
+                let later = otherHolds[keys[first], default: []].sorted { left, right in
+                    if (live[left] == nil) != (live[right] == nil) { return live[left] != nil }
+                    return left < right
+                }
+                for key in later {
+                    guard !displaced.isEmpty else { break }
                     try checkCancellation?()
-                    let later = fingerprint(for: rows[first], accountID: accountID, occurrence: occurrence)
-                    occurrence += 1
-                    // У отменённого холда тоже мог измениться номер повтора.
-                    // Возвращаем его архивный номер только при совпадении MCC.
-                    let archived = archivedHold(later)
-                    guard let hold = live[later] ?? archived else {
-                        // Архивный отпечаток зарезервирован, даже когда активной строки уже нет.
-                        if !existing.contains(later), live[String(later.dropFirst())] == nil { unused.append(later) }
-                        continue
-                    }
-                    guard hold.isPending, let index = match(hold, code: hold.mcc) else { continue }
-                    if archived != nil, hold.mcc == nil || rows[index].mcc != hold.mcc { continue }
-                    result[index] = later
+                    guard let hold = knownItem(key), let index = match(hold, code: hold.mcc) else { continue }
+                    if live[key] == nil, hold.mcc == nil || rows[index].mcc != hold.mcc { continue }
+                    result[index] = key
                     remaining.remove(index)
                     available.remove(displaced.removeLast())
                 }
-                // Пока проводилась одна покупка, могла добавиться другая.
-                // Зарезервированы и активные, и архивные номера. Иначе при
-                // перестановке строк новая покупка получит номер из архива.
-                let reserved = displaced.filter { existing.contains(keys[$0]) }
-                for (slot, key) in zip(reserved, unused) {
+                // На каждую отдельную новую покупку нужен свой свободный номер,
+                // независимо от того, сколько строк банк уже успел провести.
+                var occurrence = indices.count
+                for slot in displaced where existing.contains(keys[slot]) {
                     guard let index = remaining.min() else { break }
+                    var key: String
+                    repeat {
+                        try checkCancellation?()
+                        key = fingerprint(for: rows[first], accountID: accountID, occurrence: occurrence)
+                        occurrence += 1
+                    } while existing.contains(key) || knownItem(key) != nil || live[String(key.dropFirst())] != nil
                     result[index] = key
                     remaining.remove(index)
                     available.remove(slot)

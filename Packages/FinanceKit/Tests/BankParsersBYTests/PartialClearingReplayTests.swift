@@ -19,14 +19,15 @@ struct PartialClearingReplayTests {
         return row
     }
 
-    private func run(_ steps: [[ParsedRow]], days: Int = 1) async throws -> ([ImportPlan], [FinanceTransaction]) {
+    private func run(_ steps: [[ParsedRow]], days: Int = 1, rollbackFirst: Bool = false) async throws -> ([ImportPlan], [FinanceTransaction]) {
         let db = try AppDatabase.inMemory()
         let tx = GRDBTransactionRepository(database: db)
         let repo = GRDBImportRepository(database: db)
         let accounts = GRDBAccountRepository(database: db)
         try await accounts.save(card)
         var plans: [ImportPlan] = []
-        for rows in steps {
+        for (i, rows) in steps.enumerated() {
+            if rollbackFirst && i == steps.count - 1 { try await repo.rollback(plans[0].batchID) }
             var query = TransactionQuery(accountID: card.id)
             query.includeSupersededHolds = true
             query.includeDeletedForPageComparison = true
@@ -229,5 +230,41 @@ struct PartialClearingReplayTests {
         #expect(added == [5541])
         #expect(!plans[3].hasChanges)
         #expect(balance == -1000)
+    }
+
+    @Test("Откат первой партии не дублирует оставшийся холд при повторе второй",
+          arguments: [false, true], [(false, 1), (true, 1), (false, 31), (true, 31)])
+    func previousRollback(reverse: Bool, mode: (Bool, Int)) async throws {
+        let (separate, days) = mode
+        let a = shop(5411, pending: true)
+        let b = shop(5812, pending: true)
+        let first = reverse ? [b, a] : [a, b]
+        let payment = shop(5411)
+        let file = [payment, shop(5541, pending: true)]
+        let steps = separate ? [first, [payment], file, file] : [first, file, file]
+        let (plans, active) = try await run(steps, days: days, rollbackFirst: true)
+        let again = try #require(plans.last)
+        let pending = active.filter(\.isPending).compactMap(\.mcc)
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(!again.hasChanges)
+        #expect(pending == [5541])
+        #expect(balance == -1000)
+    }
+
+    @Test("Две новые покупки после отмены и проведения", arguments: [false, true])
+    func twoFresh(reverse: Bool) async throws {
+        let first = [shop(5411, pending: true), shop(5812, pending: true)]
+        let payment = shop(5411)
+        let c = shop(5541, pending: true)
+        let d = shop(5999, pending: true)
+        let file = reverse ? [payment, d, c] : [payment, c, d]
+        let (plans, active) = try await run([first, [payment], file, file], days: 31)
+        try #require(plans[1].replacedHolds.compactMap(\.mcc) == [5411])
+        try #require(plans[1].cancelledHolds.compactMap(\.mcc) == [5812])
+        let added = plans[2].newTransactions.compactMap(\.mcc).sorted()
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(added == [5541, 5999])
+        #expect(!plans[3].hasChanges)
+        #expect(balance == -1500)
     }
 }
