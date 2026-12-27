@@ -60,6 +60,8 @@ struct PageExchange {
     struct History {
         let saved: [String: FinanceTransaction]
         var archived: [UUID: [FinanceTransaction]] = [:]
+        /// По номеру повтора отличаем новую покупку от старого холда после отмены.
+        var archivedByKey: [String: FinanceTransaction] = [:]
         /// Отпечаток вручную удалённой покупки нужен при распределении номеров
         /// повторов. Он не подтверждает наличие действующей операции или холда.
         var deleted: [String: FinanceTransaction] = [:]
@@ -72,6 +74,7 @@ struct PageExchange {
                     active[key] = item
                 } else if item.isPending, let batch = item.supersededByBatchID, existing.contains(key) {
                     archived[batch, default: []].append(item)
+                    archivedByKey[key] = item
                 } else if item.supersededByBatchID == nil, existing.contains(key) {
                     deleted[key] = item
                 }

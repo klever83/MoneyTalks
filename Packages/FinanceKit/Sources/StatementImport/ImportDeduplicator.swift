@@ -314,8 +314,13 @@ public enum ImportDeduplicator {
                                       || row.originalAmount == hold.originalAmount)
                               }) else { continue }
                         payments.remove(at: index)
-                    } else if history.deleted[key] != nil {
-                        continue
+                    } else if existing.contains(key) {
+                        // Повтор старой выписки не должен воскрешать отменённый холд.
+                        // Освобождаем место для новой покупки только при доказанном
+                        // различии MCC. Ручное удаление и неизвестный код сохраняем.
+                        guard let code = history.archivedByKey[key]?.mcc,
+                              remaining.allSatisfy({ rows[$0].mcc != nil && rows[$0].mcc != code })
+                        else { continue }
                     }
                     displaced.append(slot)
                 }

@@ -119,4 +119,41 @@ struct PartialClearingReplayTests {
         #expect(pending == [5812])
         #expect(total == -1000)
     }
+
+    @Test("Повтор исходной выписки после отмены банком", arguments: [false, true])
+    func cancelledHoldDoesNotReturn(reverse: Bool) async throws {
+        let payment = shop(5411)
+        let hold = shop(5812, pending: true)
+        let initial = reverse ? [hold, payment] : [payment, hold]
+        let (plans, active) = try await run([initial, [payment], initial], days: 31)
+        try #require(plans[1].cancelledHolds.compactMap(\.mcc) == [5812])
+        let repeated = plans[2].newTransactions.compactMap(\.mcc)
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(repeated.isEmpty)
+        #expect(!plans[2].hasChanges)
+        #expect(balance == -500)
+    }
+
+    @Test("Другой MCC после отмены остаётся новой покупкой")
+    func differentAfterCancellation() async throws {
+        let payment = shop(5411)
+        let hold = shop(5812, pending: true)
+        let other = shop(5999, pending: true)
+        let (plans, active) = try await run([[payment, hold], [payment], [payment, other]], days: 31)
+        try #require(plans[1].cancelledHolds.compactMap(\.mcc) == [5812])
+        #expect(plans[2].newTransactions.compactMap(\.mcc) == [5999])
+        #expect(active.compactMap(\.mcc).sorted() == [5411,5999])
+    }
+
+    @Test("Проведение на следующий день не порождает новый холд при повторе")
+    func movedPayment() async throws {
+        let payment = shop(5411)
+        let hold = shop(5812, pending: true)
+        var paid = shop(5812)
+        paid.bookedAt.addTimeInterval(86400)
+        let (plans, active) = try await run([[payment, hold], [payment, paid], [payment, hold]], days: 2)
+        try #require(plans[1].replacedHolds.compactMap(\.mcc) == [5812])
+        #expect(!plans[2].hasChanges)
+        #expect(active.compactMap(\.mcc).sorted() == [5411,5812])
+    }
 }
