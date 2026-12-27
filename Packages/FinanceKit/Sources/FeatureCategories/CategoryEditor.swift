@@ -18,6 +18,40 @@ enum CategoryAppearance {
     ]
 }
 
+/// Создание из списка выбора. У открытой формы свой черновик и свои ошибки,
+/// а порядок, оформление и проверка имени такие же, как в настройках.
+@MainActor
+package struct CategoryCreation: Identifiable {
+    private let model: CategoriesViewModel
+    package let draft: FinanceCategory
+    package nonisolated var id: FinanceCategory.ID { draft.id }
+
+    package init(
+        kind: FinanceCategory.Kind, categories: [FinanceCategory],
+        repository: any CategoryRepository, rules: any CategoryRuleRepository
+    ) {
+        model = CategoriesViewModel(repository: repository, rules: rules, categories: categories)
+        draft = model.newCategory(kind: kind)
+    }
+
+    /// Подкатегория скрытого родителя тоже скрыта и недоступна для назначения.
+    var parents: [FinanceCategory] {
+        model.parentCandidates(for: draft).filter { !$0.isHidden }
+    }
+
+    package func save(_ edited: FinanceCategory, onCreated: (FinanceCategory) -> Void) async -> Bool {
+        await model.save(edited, onSaved: onCreated)
+    }
+
+    package func editor(onCreated: @escaping (FinanceCategory) -> Void) -> some View {
+        @Bindable var model = model
+        return CategoryEditor(category: draft, isNew: true, parents: parents) { edited in
+            await save(edited, onCreated: onCreated)
+        }
+        .errorAlert($model.errorMessage)
+    }
+}
+
 /// Создание и правка категории: название, родитель, иконка и цвет.
 struct CategoryEditor: View {
     @Environment(\.dismiss) private var dismiss
@@ -140,27 +174,30 @@ struct CategoryEditor: View {
                     .padding(.vertical, 4)
                 }
             }
+            .disabled(isSaving)
             .navigationTitle(isNew ? "Новая категория" : "Категория")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Отмена") { dismiss() }
+                    Button("Отмена") { dismiss() }.disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Сохранить") {
+                        guard canSave else { return }
                         isSaving = true
                         Task {
-                            let saved = await onSave(category)
-                            if saved {
-                                for rule in removedRules { await onDeleteRule(rule) }
+                            guard await onSave(category) else {
+                                isSaving = false
+                                return
                             }
-                            isSaving = false
-                            if saved { dismiss() }
+                            for rule in removedRules { await onDeleteRule(rule) }
+                            dismiss()
                         }
                     }
                     .disabled(!canSave)
                 }
             }
         }
+        .interactiveDismissDisabled(isSaving)
     }
 
     /// Иконка системной категории может быть не из набора: тогда она идёт первой.

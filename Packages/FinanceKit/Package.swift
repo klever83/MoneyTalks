@@ -25,7 +25,7 @@ let package = Package(
         .target(name: "DesignSystem", dependencies: ["Domain"]),
 
         // Фичи: экраны + view model.
-        .target(name: "FeatureTransactions", dependencies: ["Domain", "DesignSystem", "Categorization"]),
+        .target(name: "FeatureTransactions", dependencies: ["Domain", "DesignSystem", "Categorization", "FeatureCategories"]),
         .target(name: "FeatureImport", dependencies: ["Domain", "DesignSystem", "StatementImport"]),
         .target(name: "FeatureAnalytics", dependencies: ["Domain", "DesignSystem", "Analytics"]),
         .target(name: "FeatureAccounts", dependencies: ["Domain", "DesignSystem"]),
