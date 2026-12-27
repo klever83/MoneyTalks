@@ -52,7 +52,9 @@ extension ImportPlannerTests {
         let saved = posted + first.newTransactions
         let second = holdPlan(older, on: card, saved: saved)
         #expect(second.duplicates == 2 && !second.hasChanges)
-        #expect((saved + second.transactionsToSave).reduce(0) { $0 + $1.amount.minorUnits } == -1_000)
+        let active = saved + second.transactionsToSave
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(balance == -1_000)
     }
 
     @Test("Проведение холда при разных MCC в одну секунду не зависит от порядка строк",
@@ -126,7 +128,8 @@ extension ImportPlannerTests {
                                     rows: [row(-500, "SHOP", hours: hour)])
         let plan = holdPlan(input, on: account, saved: reverse ? holds.reversed() : holds)
         let active = holds.filter { !plan.supersededHolds.contains($0.id) } + plan.transactionsToSave
-        #expect(active.reduce(0) { $0 + $1.amount.minorUnits } == -1_000)
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(balance == -1_000)
         #expect(plan.transactionsToSave.count == 0)
         #expect(plan.supersededHolds.isEmpty && plan.duplicates == 0)
         #expect(plan.snapshot.supersededHolds.isEmpty)
