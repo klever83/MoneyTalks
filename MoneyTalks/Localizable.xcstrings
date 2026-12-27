@@ -4908,12 +4908,12 @@
         }
       }
     },
-    "График недоступен. Сумма за один из прошлых месяцев выходит за допустимый диапазон.": {
+    "График недоступен. Сумма за один из месяцев выходит за допустимый диапазон.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The chart is unavailable. An amount for a previous month is outside the supported range."
+            "value": "The chart is unavailable. An amount for one of the months is outside the supported range."
           }
         }
       }
@@ -4938,12 +4938,12 @@
         }
       }
     },
-    "Итоги за прошлые месяцы неполные. Суммы в %@ выходят за допустимый диапазон.": {
+    "Итоги за другие месяцы неполные. Суммы в %@ выходят за допустимый диапазон.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Totals for earlier months are incomplete. Amounts in %@ are outside the supported range."
+            "value": "Totals for other months are incomplete. Amounts in %@ are outside the supported range."
           }
         }
       }
@@ -4958,12 +4958,22 @@
         }
       }
     },
-    "Итоги за прошлые месяцы неполные. Не хватает курсов %@.": {
+    "Итоги за другие месяцы неполные. Не хватает курсов %@.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Totals for earlier months are incomplete. Rates for %@ are missing."
+            "value": "Totals for other months are incomplete. Rates for %@ are missing."
+          }
+        }
+      }
+    },
+    "Неполный итог · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Partial total · %@"
           }
         }
       }

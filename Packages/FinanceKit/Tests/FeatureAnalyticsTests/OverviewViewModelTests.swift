@@ -68,6 +68,118 @@ struct OverviewViewModelTests {
         ])
     }
 
+    @Test("Выбор декабря совпадает с кнопкой из января, повторный тап не сдвигает окно")
+    func selectDecember() async throws {
+        model.month = try #require(Calendar.current.date(from: DateComponents(year: 2026, month: 1, day: 15)))
+        let anchor = model.historyEnd
+        let months = Totals.months(endingAt: anchor, count: 6).map(\.start)
+        let december = months[4]
+        let january = months[5]
+        try await GRDBAccountRepository(database: database).save(account)
+        let groceries = FinanceCategory.systemID(for: "groceries")
+        try await transactions.save([
+            FinanceTransaction(
+                accountID: account.id, bookedAt: december, amount: Money(minorUnits: -175, currency: .byn),
+                merchantRaw: "Тест", categoryID: groceries, source: .manual
+            ),
+        ])
+        try await spend(200, .byn, at: months[3])
+        try await spend(125, .byn, at: december)
+        try await spend(450, .byn, at: january)
+        let observing = Task { await model.observeSummaries() }
+        defer { observing.cancel() }
+        try await waitUntil { model.current != nil }
+
+        model.selectMonth(december)
+        model.selectMonth(december)
+        #expect(model.month == december && model.historyEnd == anchor)
+        #expect(model.history?.map(\.month) == months)
+        #expect(model.totals?.expense.minorUnits == 300 && model.expenseChange == 0.5)
+        #expect(model.breakdown?.slices.first?.categoryID == groceries)
+        let totals = model.totals
+        let slices = model.breakdown?.slices
+        let previous = model.previous
+
+        model.selectMonth(january)
+        #expect(model.month == january && model.historyEnd == anchor)
+        #expect(model.totals?.expense.minorUnits == 450 && model.previous?.interval.start == december)
+        observing.cancel()
+        model.shiftMonth(by: -1)
+        #expect(model.current == nil && model.summaries.isEmpty)
+        let shifted = Task { await model.observeSummaries() }
+        defer { shifted.cancel() }
+        try await waitUntil { model.current != nil }
+        #expect(model.history?.last?.month == december)
+        #expect(model.totals == totals && model.previous == previous)
+        #expect(model.breakdown?.slices == slices && model.expenseChange == 0.5)
+    }
+
+    @Test("Первый столбец сравнивается со скрытым месяцем, его валюты не входят в выбор")
+    func firstMonthAndCurrencies() async throws {
+        model.mode = .perCurrency
+        model.selectedCurrency = .usd
+        let months = Totals.months(endingAt: model.month, count: 7).map(\.start)
+        try await GRDBAccountRepository(database: database).save(account)
+        try await spend(50, .eur, at: months[0])
+        try await spend(100, .usd, at: months[0])
+        try await spend(125, .usd, at: months[1])
+        try await spend(1, .usd, at: months[2])
+        try await spend(300, .byn, at: months[6])
+        let observing = Task { await model.observeSummaries() }
+        defer { observing.cancel() }
+        try await waitUntil { model.current != nil }
+        #expect(model.currencies == [.byn, .usd])
+        #expect(model.history?.map(\.expense.minorUnits) == [125, 1, 0, 0, 0, 0])
+
+        model.selectMonth(months[1])
+        #expect(model.previous?.interval.start == months[0] && model.expenseChange == 0.25)
+        model.selectMonth(months[0])
+        #expect(model.month == months[1] && model.currencies == [.byn, .usd])
+        model.selectMonth(months[2])
+        #expect(model.totals?.expense == Money(minorUnits: 1, currency: .usd))
+        model.selectMonth(months[3])
+        #expect(model.isMonthEmpty && model.totals?.expense == .zero(.usd))
+        #expect(model.breakdown?.slices.isEmpty == true)
+        #expect(model.history?.map(\.month) == Array(months.dropFirst()))
+        #expect(model.mode == .perCurrency && model.currency == .usd && model.selectedCurrency == .usd)
+        #expect(await requests.calls.isEmpty)
+
+        model.shiftMonth(by: 1)
+        #expect(model.month == months[4] && model.historyEnd == months[4])
+    }
+
+    @Test("Курс скрытого месяца нужен только при выборе первого столбца, неполный итог отмечен отдельно")
+    func selectionWithMissingRates() async throws {
+        let months = Totals.months(endingAt: model.month, count: 7).map(\.start)
+        try await GRDBAccountRepository(database: database).save(account)
+        try await spend(100, .eur, at: months[0])
+        try await spend(450, .byn, at: months[1])
+        try await spend(100, .usd, at: months[4])
+        try await spend(175, .byn, at: months[4])
+        let hidden = ExchangeRateKey(currency: .eur, date: months[0])
+        let visible = ExchangeRateKey(currency: .usd, date: months[4])
+        let observing = Task { await model.observeSummaries() }
+        defer { observing.cancel() }
+        try await waitUntil { model.current != nil && !model.isLoadingRates }
+        #expect(model.missingRates == [visible] && model.unconvertedHistory == [.usd])
+        #expect(model.history?[3].isIncomplete == true)
+        model.selectMonth(months[4])
+        #expect(model.isMonthIncomplete && model.unconvertedCurrencies == [.usd])
+        #expect(model.unconvertedHistory.isEmpty && model.expenseChange == nil)
+        #expect(model.totals?.expense == Money(minorUnits: 175, currency: .byn))
+        #expect(await requests.calls == [[visible]])
+
+        await requests.respond(with: [hidden: 3])
+        model.selectMonth(months[1])
+        model.selectMonth(months[1])
+        #expect(model.expenseChange == nil && !model.isMonthIncomplete)
+        #expect(model.unconvertedCurrencies.isEmpty && model.unconvertedHistory == [.usd])
+        try await waitUntil { model.expenseChange == 0.5 }
+        #expect(model.mode == .converted(to: .byn) && model.currencies == [.byn])
+        #expect(model.month == months[1] && model.history?.first?.month == months[1])
+        #expect(await requests.calls == [[visible], [hidden]])
+    }
+
     @Test("Итоги по каждой валюте: по умолчанию BYN, выбранная валюта переключает итоги")
     func perCurrency() async throws {
         try await GRDBAccountRepository(database: database).save(account)
@@ -214,6 +326,12 @@ struct OverviewViewModelTests {
         #expect(!model.isMonthIncomplete && model.previous?.isIncomplete == true)
         #expect(model.totals?.expense.minorUnits == 150 && model.expenseChange == nil)
         #expect(!model.hasHistoryOverflow && model.history?.count == OverviewViewModel.historyLength)
+        let last = try #require(model.current?.interval.start)
+        model.selectMonth(try #require(model.previous?.interval.start))
+        #expect(model.overflowCurrencies == [.usd] && model.overflowHistory.isEmpty)
+        #expect(model.totals?.expense.minorUnits == 100 && model.isMonthIncomplete)
+        model.selectMonth(last)
+        #expect(model.overflowHistory == [.usd] && !model.isMonthIncomplete)
         model.selectedCurrency = .usd
         #expect(model.hasHistoryOverflow && model.history == nil)
         model.selectedCurrency = .byn
@@ -284,6 +402,7 @@ struct OverviewViewModelTests {
         #expect(model.currencies == [.byn])
         #expect(model.isMonthIncomplete && !model.isMonthEmpty)
         #expect(model.breakdown == nil)
+        #expect(model.history == nil)
         #expect(model.totals == nil)
         let key = ExchangeRateKey(currency: .usd, date: day)
         #expect(await requests.calls == [[key]])
