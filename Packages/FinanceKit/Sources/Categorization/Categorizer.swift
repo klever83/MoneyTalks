@@ -154,7 +154,7 @@ private extension CategoryRule {
     /// Повтор условия не сужает правило. Встроенный словарь сохраняет
     /// свой порядок по приоритету и длине совпадения.
     var rank: RuleRank {
-        let unique = Set(conditions)
+        let unique = CategoryRule.scope(conditions)
         var length = 0
         var precision = 0
         var width = Int.max

@@ -59,11 +59,21 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
         matches(transaction, merchantKey: merchantKey, scopedKey: { transaction.ruleMerchantKey }, side: transaction.merchantSide)
     }
 
-    private var usesMerchantSide: Bool {
+    private static func usesMerchantSide(_ conditions: [Condition]) -> Bool {
         conditions.contains { condition in
             if case .merchantSide = condition { return true }
             return false
         }
+    }
+
+    /// Равнозначные варианты имеют одну область и одинаковую точность независимо
+    /// от длины написания. У старых правил без стороны остаётся исходная область.
+    package static func scope(_ conditions: [Condition]) -> Set<Condition> {
+        guard usesMerchantSide(conditions) else { return Set(conditions) }
+        return Set(conditions.map { condition in
+            guard case .merchantKey(let key) = condition else { return condition }
+            return .merchantKey(MerchantNormalizer.confirmedKey(key.lowercased()))
+        })
     }
 
     /// У старых правил ключ содержит исходные слова «refund» или «покупки».
@@ -76,6 +86,7 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
             // До появления сторон «ключ + плюс» означал правило для поступлений.
             return false
         }
+        let usesMerchantSide = Self.usesMerchantSide(conditions)
         return !conditions.isEmpty && conditions.allSatisfy { condition in
             // Прежний ключ «paybycard» сохраняет силу только для той поездки,
             // где нормализатор принял TRANSPORT за город после кода страны.
@@ -83,8 +94,11 @@ public struct CategoryRule: Identifiable, Hashable, Codable, Sendable {
                 guard side == .expense, scopedKey() == "transport paybycard" else { return false }
                 return (usesMerchantSide ? MerchantNormalizer.key(transaction.ruleMerchantName) : merchantKey()) == "paybycard"
             }
+            if case .merchantKey(let saved) = condition, usesMerchantSide {
+                let key = scopedKey()
+                return !key.isEmpty && MerchantNormalizer.confirmedKey(key) == MerchantNormalizer.confirmedKey(saved.lowercased())
+            }
             return condition.matches(transaction, merchantKey: {
-                if usesMerchantSide { return scopedKey() }
                 if (transaction.hasPayByCard || transaction.hasBankWord) && scopedKey().isEmpty { return "" }
                 return merchantKey()
             }, side: side)
