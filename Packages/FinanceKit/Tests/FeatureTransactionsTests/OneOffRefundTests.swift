@@ -3,6 +3,7 @@ import Domain
 @testable import FeatureTransactions
 import Foundation
 import Persistence
+import SwiftUI
 import Testing
 
 extension TransactionsViewModelTests {
@@ -28,14 +29,13 @@ extension TransactionsViewModelTests {
             )
             try #require(picker.showsOneOffRefunds)
             #expect(picker.isOneOffRefund == (original.categoryID != nil))
+            #expect(!draft.oneOffRefund)
             let available = Set(picker.items.map(\.category.id))
             #expect(available.isSuperset(of: [groceries, gifts, FinanceCategory.systemID(for: "salary")]))
             picker.selection = choice
             #expect(picker.isOneOffRefund == (choice != nil))
             let edited = try #require(draft.applied())
-            #expect(try await model.save(
-                edited, original: original, account: account, oneOffRefund: picker.isOneOffRefund
-            ) == nil)
+            #expect(try await editor.saveChanges(edited, from: draft) == nil)
 
             let saved = try await stored(credit)
             #expect(saved.amount == credit.amount && saved.kind == .income)
@@ -87,22 +87,63 @@ extension TransactionsViewModelTests {
         #expect(!picker(transfer).showsOneOffRefunds)
     }
 
+    @Test("Снятие категории, выбор дохода или переход к расходу отменяют разовый возврат")
+    func oneOffRefundCancelled() async throws {
+        let account = try await cardAccount()
+        let credit = imported("LUNA", account: account, minor: 500)
+        for category in try await GRDBCategoryRepository(database: database).categories() {
+            model.didCreateCategory(category)
+        }
+        let editor = TransactionDetailView(model: model, transactionID: credit.id)
+        var draft = TransactionDetailView.Draft(credit, account: account)
+        let picker = editor.categoryPicker(
+            for: .init(get: { draft }, set: { draft = $0 }), side: .income
+        )
+        for choice in [nil, FinanceCategory.systemID(for: "salary")] {
+            picker.selection = gifts
+            try #require(draft.oneOffRefund)
+            picker.selection = choice
+            #expect(!draft.oneOffRefund)
+        }
+        picker.selection = gifts
+        draft.isExpense = true
+        #expect(!draft.oneOffRefund)
+    }
+
     @Test("Покупка появилась после выбора разового возврата. Правило не предлагаем")
     func oneOffRefundLatePurchase() async throws {
         let account = try await cardAccount()
         var credit = imported("LUNA", account: account, minor: 500)
         credit.importBatchID = UUID()
         try await transactions.save([credit])
-        let original = try await stored(credit)
-        var edited = original
-        edited.categoryID = gifts
+        let observing = Task { await model.observe() }
+        defer { observing.cancel() }
+        try await waitUntil {
+            model.review.isLoaded && model.transaction(id: credit.id) != nil
+                && model.account(for: credit) == account && model.categories.contains { $0.id == gifts }
+        }
+        let original = try #require(model.transaction(id: credit.id))
+        let editor = TransactionDetailView(model: model, transactionID: credit.id)
+        var draft = TransactionDetailView.Draft(original, account: account)
+        let binding = Binding(get: { draft }, set: { draft = $0 })
+        let picker = editor.categoryPicker(for: binding, side: model.review.side(of: original))
+        try #require(picker.showsOneOffRefunds)
+        picker.selection = gifts
+        try #require(picker.isOneOffRefund)
 
-        var purchase = imported("LUNA", account: account)
+        var purchase = imported("LUNA", account: account, minor: -1000)
         purchase.importBatchID = credit.importBatchID
         purchase.bookedAt = credit.bookedAt.addingTimeInterval(-3600)
         try await transactions.save([purchase])
-        #expect(MerchantSides([purchase, original]).side(of: original) == .expense)
-        #expect(try await model.save(edited, original: original, account: account, oneOffRefund: true) == nil)
+        try await waitUntil {
+            model.review.side(of: original) == .expense && model.transactions.count == 2
+        }
+        let current = binding.wrappedValue
+        let edited = try #require(current.applied())
+        try #require(model.transaction(id: credit.id) == original && model.account(for: original) == account)
+        let updated = editor.categoryPicker(for: binding, side: model.review.side(of: edited))
+        #expect(!updated.showsOneOffRefunds && updated.isOneOffRefund)
+        #expect(try await editor.saveChanges(edited, from: current) == nil)
         #expect(try await stored(purchase).categoryID == nil)
         #expect(try await stored(credit).categoryID == gifts)
         #expect(try await rules.rules().isEmpty)

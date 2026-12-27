@@ -33,7 +33,13 @@ struct TransactionDetailView: View {
         let original: FinanceTransaction
         let account: Account
         var amountText: String
-        var isExpense: Bool
+        var isExpense: Bool {
+            didSet {
+                if isExpense { oneOffRefund = false }
+            }
+        }
+        // Запоминаем явный выбор до сохранения, даже если подписка найдёт покупку.
+        var oneOffRefund = false
         var title: String
         var categoryID: FinanceCategory.ID?
         var date: Date
@@ -194,12 +200,9 @@ struct TransactionDetailView: View {
                     let current = binding.wrappedValue
                     guard !stale, let edited = current.applied(), edited != current.original,
                           save.begin() else { return }
-                    let oneOff = categoryPicker(for: binding, side: model.review.side(of: edited)).isOneOffRefund
                     Task {
                         do {
-                            if let result = try await model.save(
-                                edited, original: current.original, account: current.account, oneOffRefund: oneOff
-                            ) {
+                            if let result = try await saveChanges(edited, from: current) {
                                 offer = result
                             } else {
                                 dismiss()
@@ -240,6 +243,12 @@ struct TransactionDetailView: View {
         }
     }
 
+    func saveChanges(_ edited: FinanceTransaction, from draft: Draft) async throws -> AlwaysOffer? {
+        try await model.save(
+            edited, original: draft.original, account: draft.account, oneOffRefund: draft.oneOffRefund
+        )
+    }
+
     /// Привязка и список используют один выбор черновика. При смене стороны
     /// действующая категория сохраняет своё название, а удалённая требует замены или снятия.
     func categoryPicker(for binding: Binding<Draft>, side: FinanceCategory.Kind?) -> TransactionCategoryPicker {
@@ -251,10 +260,21 @@ struct TransactionDetailView: View {
             && original.kind == .income && original.transferPairID == nil && !original.isPending
             && side != .expense && (original.importBatchID == nil || model.review.isLoaded)
             && (original.categoryID == nil || model.category(for: original)?.kind == .expense)
+        let items = model.pickerCategories(kind: allowRefund ? nil : side, current: draft.categoryID)
+        let selection = Binding<FinanceCategory.ID?>(
+            get: { binding.wrappedValue.categoryID },
+            set: { id in
+                var current = binding.wrappedValue
+                current.categoryID = id
+                current.oneOffRefund = allowRefund && !current.isExpense && items.contains {
+                    $0.category.id == id && $0.category.kind == .expense
+                }
+                binding.wrappedValue = current
+            }
+        )
         return TransactionCategoryPicker(
-            selection: binding.categoryID,
-            items: model.pickerCategories(kind: allowRefund ? nil : side, current: draft.categoryID),
-            showsOneOffRefunds: allowRefund
+            selection: selection, items: items, showsOneOffRefunds: allowRefund,
+            selectedRefundID: draft.oneOffRefund ? draft.categoryID : nil
         )
     }
 

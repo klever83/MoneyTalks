@@ -140,9 +140,10 @@ struct TransactionCategoryPicker: View {
     @Binding var selection: FinanceCategory.ID?
     let items: [(category: FinanceCategory, depth: Int)]
     var showsOneOffRefunds = false
+    var selectedRefundID: FinanceCategory.ID?
 
     var isOneOffRefund: Bool {
-        guard showsOneOffRefunds, let selection else { return false }
+        guard let selection, showsOneOffRefunds || selection == selectedRefundID else { return false }
         return items.contains { $0.category.id == selection && $0.category.kind == .expense }
     }
 
