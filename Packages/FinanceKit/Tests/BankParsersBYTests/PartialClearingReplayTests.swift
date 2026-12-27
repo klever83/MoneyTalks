@@ -90,4 +90,33 @@ struct PartialClearingReplayTests {
         #expect(replaced == [5411])
         #expect(balance == -1000)
     }
+
+    @Test("Порядок первых холдов не должен влиять на сохранение новой покупки", arguments: [false, true], [false, true])
+    func archivePosition(reverse: Bool, paySecond: Bool) async throws {
+        let a = shop(5411, pending: true)
+        let b = shop(5812, pending: true)
+        let old = reverse ? [b, a] : [a, b]
+        let middle = [shop(5411), b]
+        let recent = [shop(5411), paySecond ? shop(5812) : b, shop(5999, pending: true)]
+        let (plans, active) = try await run([old, middle, recent, recent])
+        let pending = active.filter(\.isPending).compactMap(\.mcc).sorted()
+        let total = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        let expected = paySecond ? [5999] : [5812, 5999]
+        let added = plans[2].newTransactions.filter(\.isPending).compactMap(\.mcc)
+        #expect(added == [5999])
+        #expect(pending == expected)
+        #expect(total == -1500)
+        #expect(!plans[3].hasChanges)
+    }
+
+    @Test("Выписка с новым холдом после полного проведения предыдущего")
+    func newHoldOnly() async throws {
+        let a = shop(5411, pending: true)
+        let b = shop(5812, pending: true)
+        let (_, active) = try await run([[a], [shop(5411)], [shop(5411), b]])
+        let pending = active.filter(\.isPending).compactMap(\.mcc)
+        let total = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(pending == [5812])
+        #expect(total == -1000)
+    }
 }

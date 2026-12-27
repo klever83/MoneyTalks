@@ -335,8 +335,10 @@ public enum ImportDeduplicator {
                     available.remove(displaced.removeLast())
                 }
                 // Пока проводилась одна покупка, могла добавиться другая.
-                // Не отдаём ей старый отпечаток уже проведённого холда.
-                for (slot, key) in zip(displaced.filter({ live[keys[$0]] != nil }), unused) {
+                // Зарезервированы и активные, и архивные номера. Иначе при
+                // перестановке строк новая покупка получит номер из архива.
+                let reserved = displaced.filter { existing.contains(keys[$0]) }
+                for (slot, key) in zip(reserved, unused) {
                     guard let index = remaining.min() else { break }
                     result[index] = key
                     remaining.remove(index)
