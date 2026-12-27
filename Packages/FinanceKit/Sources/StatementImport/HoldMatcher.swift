@@ -22,8 +22,48 @@ public enum HoldMatcher {
         public var cancelled: [FinanceTransaction] = []
         /// Новые холды, которые уже сохранены проведёнными (выписка старше уже загруженной).
         public var alreadyPosted: Set<FinanceTransaction.ID> = []
-        /// Возможные проведения в неполном документе, включая неоднозначные пары.
+        /// Новые строки, для которых из-за пропусков или конкуренции нельзя подтвердить пару.
         package var deferred: Set<FinanceTransaction.ID> = []
+
+        /// Пропущенная строка не должна занимать первый свободный номер повтора.
+        /// Иначе более короткая выписка получит для той же покупки другой отпечаток.
+        /// Берём номера только из новых строк той же группы, не меняя сохранённые.
+        mutating func removeSkipped(
+            from items: inout [FinanceTransaction], rows: ImportDeduplicator.Match, ordered: [String],
+            checkCancellation: (() throws -> Void)?
+        ) rethrows {
+            // Уже проведённый холд занимает свой номер. Без него в старой
+            // выписке две одинаковые строки канала станут тремя при повторе.
+            guard !deferred.isEmpty else {
+                items.removeAll { alreadyPosted.contains($0.id) }
+                return
+            }
+            let candidates = items.indices.filter { !alreadyPosted.contains(items[$0].id) }
+            let groups = try Dictionary(grouping: candidates) { index in
+                try checkCancellation?()
+                return ImportDeduplicator.fingerprint(
+                    for: rows.new[index].row, accountID: items[index].accountID, occurrence: 0
+                )
+            }
+            let original = items
+            let removed = Set(candidates.filter { deferred.contains(items[$0].id) })
+            // Сверка с историей могла уже переставить ключи. Номера слотов
+            // берём по исходным отпечаткам, а не по позиции покупки в файле.
+            let position = Dictionary(ordered.enumerated().map { ($1, $0) }, uniquingKeysWith: min)
+            func order(_ i: Int) -> Int { position[rows.new[i].fingerprint] ?? Int.max }
+            for group in groups.values where group.count > 1 && group.contains(where: removed.contains) {
+                let slots = group.sorted { order($0) < order($1) }
+                let kept = slots.filter { !removed.contains($0) }
+                for (index, slot) in zip(kept, slots) where index != slot {
+                    // ID превью зависит от отпечатка. Пару с холдом переносим вместе с ним.
+                    let oldID = items[index].id
+                    items[index].id = original[slot].id
+                    items[index].fingerprint = original[slot].fingerprint
+                    replaced[items[index].id] = replaced.removeValue(forKey: oldID)
+                }
+            }
+            items = candidates.compactMap { removed.contains($0) ? nil : items[$0] }
+        }
 
         /// Переносит решения только на проведение, найденное при сопоставлении.
         /// Автоматические правила не делают холд переводом. Перевод без пары у холда
@@ -126,8 +166,9 @@ public enum HoldMatcher {
         }
         let holds = existing.filter { $0.isPending && $0.deletedAt == nil && !inStatement($0) }
         let posted = new.filter { !$0.isPending }
+        var disputedHolds = Set<FinanceTransaction.ID>()
         if incomplete {
-            // Отсутствующая строка может изменить выбор ближайшей пары.
+            // Отсутствующая строка может изменить состав кандидатов.
             // Отложим все возможные проведения, не выбирая победителя.
             for item in posted {
                 let possible = try holds.contains { hold in
@@ -137,7 +178,15 @@ public enum HoldMatcher {
                 if possible { resolution.deferred.insert(item.id) }
             }
         } else {
-            for (hold, transaction) in try pairs(holds, posted, exactOnly: exactOnly, checkCancellation: checkCancellation) {
+            let selected = try pairs(
+                holds, posted, exactOnly: exactOnly,
+                onAmbiguity: { hold, transaction in
+                    disputedHolds.insert(hold.id)
+                    resolution.deferred.insert(transaction.id)
+                },
+                checkCancellation: checkCancellation
+            )
+            for (hold, transaction) in selected {
                 resolution.replaced[transaction.id] = hold
             }
         }
@@ -145,7 +194,7 @@ public enum HoldMatcher {
         let replacedIDs = Set(resolution.replaced.values.map(\.id))
         if !incomplete, let period {
             resolution.cancelled = holds.filter { hold in
-                !replacedIDs.contains(hold.id)
+                !replacedIDs.contains(hold.id) && !disputedHolds.contains(hold.id)
                     && period.contains(hold.bookedAt)
                     && period.end.timeIntervalSince(hold.bookedAt) >= expiry
             }
@@ -157,24 +206,32 @@ public enum HoldMatcher {
             !$0.isPending && $0.deletedAt == nil && $0.source == .imported && !inStatement($0)
         }
         let newHolds = new.filter(\.isPending)
-        let prior = try pairs(newHolds, savedPosted, exactOnly: exactOnly, checkCancellation: checkCancellation)
+        let prior = try pairs(
+            newHolds, savedPosted, exactOnly: exactOnly,
+            onAmbiguity: { hold, _ in resolution.deferred.insert(hold.id) },
+            checkCancellation: checkCancellation
+        )
         resolution.alreadyPosted = Set(prior.map(\.hold.id))
         return resolution
     }
 
-    /// Точное совпадение отпечатков (без признака холда) учитывает кратность
-    /// одинаковых покупок. Затем берём ближайшие по времени пары. При равном
-    /// расстоянии не переносим данные на произвольно выбранную строку.
+    /// Сначала закрепляем однозначные пары по отпечатку с номером повтора.
+    /// Среди оставшихся строк нужна единственная пара с обеих сторон. Близость
+    /// дат не исключает других кандидатов, поэтому откладываем всех участников спора.
     /// Отмену проверяем и для неподходящих кандидатов, пока список пар ещё пуст.
     static func pairs(
         _ holds: [FinanceTransaction], _ posted: [FinanceTransaction],
         exactOnly: Set<FinanceTransaction.ID> = [],
+        onAmbiguity: (FinanceTransaction, FinanceTransaction) -> Void = { _, _ in },
         checkCancellation: (() throws -> Void)? = nil
     ) rethrows -> [(hold: FinanceTransaction, posted: FinanceTransaction)] {
+        enum MatchRank: Int, CaseIterable {
+            case fingerprint, sameFieldsAndMCC, other
+        }
         struct Edge {
-            var hold: Int
-            var posted: Int
-            var distance: TimeInterval
+            let hold: Int
+            let posted: Int
+            let rank: MatchRank
         }
         var edges: [Edge] = []
         for (h, hold) in holds.enumerated() {
@@ -182,27 +239,39 @@ public enum HoldMatcher {
                 if p.isMultiple(of: 64) { try checkCancellation?() }
                 guard matches(hold: hold, posted: transaction, exactOnly: exactOnly) else { continue }
                 let exact = transaction.fingerprint.map { hold.fingerprint == "p" + $0 } ?? false
-                let distance = exact ? -1 : abs(transaction.bookedAt.timeIntervalSince(hold.bookedAt))
-                edges.append(Edge(hold: h, posted: p, distance: distance))
+                // Порядковый номер среди одинаковых строк не учитывает MCC.
+                // Банк может поменять соседей местами. После точных пар сверяем
+                // все поля хешируемого ключа и явный MCC без номера повтора.
+                let samePurchase = hold.fingerprint?.hasPrefix("ph:") == true
+                    && transaction.fingerprint?.hasPrefix("h:") == true
+                    && hold.bookedAt == transaction.bookedAt && hold.amount == transaction.amount
+                    && hold.mcc != nil && hold.mcc == transaction.mcc
+                let rank: MatchRank = exact ? .fingerprint : (samePurchase ? .sameFieldsAndMCC : .other)
+                edges.append(Edge(hold: h, posted: p, rank: rank))
             }
         }
         var usedHolds = Set<Int>()
         var usedPosted = Set<Int>()
         var result: [(FinanceTransaction, FinanceTransaction)] = []
-        try checkCancellation?()
-        let groups = Dictionary(grouping: edges, by: \.distance)
-        for distance in groups.keys.sorted() {
+        for rank in MatchRank.allCases {
             try checkCancellation?()
-            let available = (groups[distance] ?? []).filter {
-                !usedHolds.contains($0.hold) && !usedPosted.contains($0.posted)
+            let available = edges.filter {
+                $0.rank.rawValue <= rank.rawValue && !usedHolds.contains($0.hold) && !usedPosted.contains($0.posted)
             }
-            let left = Dictionary(grouping: available, by: \.hold)
-            let right = Dictionary(grouping: available, by: \.posted)
+            var holdCounts = Array(repeating: 0, count: holds.count)
+            var postedCounts = Array(repeating: 0, count: posted.count)
             for edge in available {
-                usedHolds.insert(edge.hold)
-                usedPosted.insert(edge.posted)
-                if left[edge.hold]?.count == 1, right[edge.posted]?.count == 1 {
+                holdCounts[edge.hold] += 1
+                postedCounts[edge.posted] += 1
+            }
+            for (index, edge) in available.enumerated() {
+                if index.isMultiple(of: 64) { try checkCancellation?() }
+                if holdCounts[edge.hold] == 1, postedCounts[edge.posted] == 1 {
+                    usedHolds.insert(edge.hold)
+                    usedPosted.insert(edge.posted)
                     result.append((holds[edge.hold], posted[edge.posted]))
+                } else if rank == .other {
+                    onAmbiguity(holds[edge.hold], posted[edge.posted])
                 }
             }
         }

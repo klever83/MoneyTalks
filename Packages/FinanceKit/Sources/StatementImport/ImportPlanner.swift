@@ -82,6 +82,18 @@ public struct ImportPlan: Sendable {
     public var cancelledHolds: [FinanceTransaction] = []
     /// Холды новых строк выписки.
     public var newHoldCount: Int { newTransactions.filter(\.isPending).count }
+    /// В превью считаем только новые холды. При повторной сверке нужен исходный отчёт парсера.
+    package var previewWarnings: [ParseWarning] {
+        statement.warnings.compactMap { warning in
+            guard warning.isInformational, case .pendingTransactions = warning.reason else { return warning }
+            let pending = newTransactions.filter(\.isPending)
+            guard let earliest = pending.map(\.bookedAt).min() else { return nil }
+            var info = warning
+            info.reason = .pendingTransactions(count: pending.count, earliest: earliest)
+            return info
+        }
+    }
+
     /// Холды, которые удаляет импорт: откат партии их вернёт.
     public var supersededHolds: [FinanceTransaction.ID] { (replacedHolds + cancelledHolds).map(\.id) }
 
@@ -301,7 +313,7 @@ public enum ImportPlanner {
         })
         // Если строка могла пропасть, соседняя покупка на ту же сумму не доказывает
         // проведение холда. Не снимаем его ни по совпадению, ни по давности.
-        let holds = try HoldMatcher.resolve(
+        var holds = try HoldMatcher.resolve(
             new: split.previousStatus.isEmpty ? imported : imported.map(split.forHoldMatching),
             existing: accountHistory,
             statementFingerprints: split.fingerprints,
@@ -310,16 +322,20 @@ public enum ImportPlanner {
             exactOnly: exactOnly, checkCancellation: checkCancellation
         )
         try checkCancellation?()
-        imported.removeAll { holds.alreadyPosted.contains($0.id) }
+        try holds.removeSkipped(from: &imported, rows: split, ordered: ordered, checkCancellation: checkCancellation)
         var statement = statement
         let deferredCount = holds.deferred.count + split.deferredCount
         if deferredCount > 0 {
-            // До полной выписки не списываем сумму второй раз и не удаляем старый холд.
+            // До однозначного сопоставления не списываем сумму второй раз и не снимаем спорный холд.
             // Отложенные строки не получают отпечатка и доступны при повторном импорте.
-            imported.removeAll { holds.deferred.contains($0.id) }
-            let reason: ParseWarning.Reason = split.deferredCount > 0
-                ? .deferredTransactions(count: deferredCount)
-                : .deferredHolds(count: deferredCount)
+            let reason: ParseWarning.Reason
+            if split.deferredCount > 0 {
+                reason = .deferredTransactions(count: deferredCount)
+            } else if incomplete {
+                reason = .deferredHolds(count: deferredCount)
+            } else {
+                reason = .ambiguousHolds(count: deferredCount)
+            }
             statement.warnings.append(ParseWarning(reason: reason))
             account.openingBalance = originalOpeningBalance
             updatesOpeningBalance = false

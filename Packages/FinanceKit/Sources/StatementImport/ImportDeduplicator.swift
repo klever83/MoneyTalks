@@ -217,14 +217,42 @@ public enum ImportDeduplicator {
             return fingerprint(for: rows[index], accountID: accountID, occurrence: 0)
         }
         var result = keys
-        for indices in groups.values where indices.count > 1 {
+        let shown = Set(keys)
+        for indices in groups.values where indices.count > 1 || rows[indices[0]].isPending {
             guard indices.contains(where: { rows[$0].previousPageDescription != nil || rows[$0].pageDetail != nil })
             else { continue }
             var available = Set(indices)
             var remaining = Set(indices)
-            for slot in indices {
+            // Сначала возвращаем номера сохранённым повторам. Среди остальных
+            // учитываем номер подходящего холда (в обратном порядке — проведения).
+            // Иначе при перестановке строк его может занять покупка с другим MCC.
+            let known = indices.filter { live[keys[$0]] != nil || history.deleted[keys[$0]] != nil }
+            let free = indices.filter { live[keys[$0]] == nil && history.deleted[keys[$0]] == nil }
+            // Если сначала пришли проведения, в старой выписке они уже занимали
+            // первые номера холдов. При совместном показе пропускаем все такие
+            // номера, подтверждённые и выпиской, и историей. Курсор общий для группы.
+            var next = indices.count
+            for slot in known + free {
                 try checkCancellation?()
-                guard let item = live[keys[slot]] ?? history.deleted[keys[slot]] else { continue }
+                let key = keys[slot]
+                let other = rows[slot].isPending ? String(key.dropFirst()) : "p" + key
+                let counterpart = shown.contains(other) || rows[slot].bankReference != nil ? nil : live[other]
+                var savedKey = key
+                if key.hasPrefix("ph:"), shown.contains(other), live[other] != nil,
+                   live[key] == nil, history.deleted[key] == nil {
+                    while true {
+                        try checkCancellation?()
+                        let later = fingerprint(for: rows[slot], accountID: accountID, occurrence: next)
+                        next += 1
+                        if live[later]?.isPending == true {
+                            savedKey = later
+                            break
+                        }
+                        let posted = String(later.dropFirst())
+                        guard shown.contains(posted), live[posted] != nil else { break }
+                    }
+                }
+                guard let item = live[savedKey] ?? history.deleted[key] ?? counterpart else { continue }
                 // MCC в проведении может появиться позже. Если холд и
                 // его замена в этой партии однозначны, для сверки можно
                 // взять код холда. Само проведение и его MCC не меняются.
@@ -265,7 +293,7 @@ public enum ImportDeduplicator {
                 guard let winner = matches.min(), matches.allSatisfy({
                     rows[$0].mcc == rows[winner].mcc && rows[$0].originalAmount == rows[winner].originalAmount
                 }) else { continue }
-                result[winner] = keys[slot]
+                result[winner] = savedKey
                 remaining.remove(winner)
                 available.remove(slot)
             }

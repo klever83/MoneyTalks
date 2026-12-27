@@ -2252,6 +2252,16 @@
         }
       }
     },
+    "Отложено операций (%lld). Неясно, какие списания соответствуют холдам. Эти операции пропущены, чтобы не учесть сумму дважды.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transactions deferred (%lld). It’s unclear which charges match the holds. These transactions were skipped to avoid counting the same amount twice."
+          }
+        }
+      }
+    },
     "Отложены операции, похожие на сохранённые холды (%lld). Импортируйте полную выписку без ошибок.": {
       "localizations": {
         "en": {
