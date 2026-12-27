@@ -176,6 +176,9 @@ final class UncategorizedViewModel {
             }
             refresh(afterSave: true)
             return true
+        } catch CategoryError.unavailable {
+            errorMessage = String(localized: "Эта категория больше недоступна. Выберите другую категорию.")
+            return false
         } catch TransactionReviewError.changed {
             errorMessage = String(localized: "Операции изменились. Откройте список заново.")
             return false

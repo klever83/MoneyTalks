@@ -161,7 +161,8 @@ public protocol TransactionRepository: Sendable {
     /// - Throws: ``TransactionReviewError/changed``, если состав или порядок ID различается
     ///   либо исходная операция или зависимость изменилась с момента показа.
     ///   При недопустимой сумме операции или остатке счёта бросает `MoneyError.outOfRange`.
-    ///   В обоих случаях ни правило, ни операции не сохраняются.
+    ///   При удалённой или отсутствующей категории нового назначения или правила
+    ///   бросает `CategoryError.unavailable`. При ошибке ни правило, ни операции не сохраняются.
     func saveReview(
         _ transactions: [FinanceTransaction], replacing originals: [FinanceTransaction],
         rule: CategoryRule?, checking dependencies: [FinanceTransaction]

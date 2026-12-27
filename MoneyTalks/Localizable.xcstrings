@@ -2612,6 +2612,16 @@
         }
       }
     },
+    "Эта категория больше недоступна. Выберите другую категорию.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This category is no longer available. Choose another category."
+          }
+        }
+      }
+    },
     "Эта категория больше недоступна. Выберите другую или «Без категории» и повторите попытку.": {
       "localizations": {
         "en": {

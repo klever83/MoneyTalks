@@ -269,6 +269,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
         }
         guard records.allSatisfy(\.hasValidAmounts) else { throw MoneyError.outOfRange }
         try await database.write { db in
+            var selectedCategories = Set<UUID>()
             if let account {
                 guard account.deletedAt == nil,
                       try AccountRecord.fetchOne(db, key: account.id.rawValue)?.domain == account
@@ -276,6 +277,7 @@ public struct GRDBTransactionRepository: TransactionRepository {
                 if originals == nil, let record = records.first, try TransactionRecord.exists(db, key: record.id) {
                     throw TransactionReviewError.changed
                 }
+                if let id = records.first?.categoryID { selectedCategories.insert(id) }
             }
             if let originals {
                 guard originals.elementsEqual(transactions, by: { $0.id == $1.id }) else {
@@ -286,12 +288,18 @@ public struct GRDBTransactionRepository: TransactionRepository {
                           try TransactionRecord.fetchOne(db, key: before.id.rawValue)?.domain == before
                     else { throw TransactionReviewError.changed }
                 }
+                // В разборе проверяем только новые назначения и правило. Старая ссылка
+                // в истории или опорной покупке не мешает снять или заменить категорию.
+                for (before, after) in zip(originals, transactions) {
+                    if let id = after.categoryID, id != before.categoryID { selectedCategories.insert(id.rawValue) }
+                }
+                if let rule { selectedCategories.insert(rule.categoryID.rawValue) }
             }
-            // У старой операции уже может быть ссылка на удалённую категорию.
-            // Проверяем выбор формы после правки, чтобы можно было исправить такую строку.
-            if account != nil, let categoryID = records.first?.categoryID,
-               try CategoryRecord.filter(key: categoryID).filter(deletedAt == nil).isEmpty(db) {
-                throw CategoryError.unavailable
+            // Внешний ключ допускает мягко удалённую категорию. Сверяем до первой записи.
+            for id in selectedCategories {
+                if try CategoryRecord.filter(key: id).filter(deletedAt == nil).isEmpty(db) {
+                    throw CategoryError.unavailable
+                }
             }
             if let rule { try saveCategoryRule(rule, at: now, in: db) }
             let affected = try saveTransactions(records, in: db)
