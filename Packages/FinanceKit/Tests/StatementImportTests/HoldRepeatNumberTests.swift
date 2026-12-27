@@ -28,11 +28,33 @@ extension ImportPlannerTests {
                 accountTransactions: saved, walletName: "Наличные"
             )
         }
-        // В старой выписке два холда одной секунды, один из них уже проведён.
-        // В следующей выписке проведение показано рядом с оставшимся холдом.
         let first = shop(13, 5411, pending: true)
         let second = shop(13, 5812, pending: true)
         let posted = shop(13, 5812)
+        // Два разных MCC в одну секунду. Банк провёл первую покупку,
+        // оставив остальные в обработке. Номер оставшейся строки мог измениться.
+        for count in 1...3 {
+            let pending = Array(repeating: second, count: count)
+            let old = [first] + pending
+            var saved = plan(reverse ? Array(old.reversed()) : old, saved: []).newTransactions
+            let i = try #require(saved.firstIndex { $0.mcc == 5411 })
+            saved[i].note = "Только продукты"
+            let purchase = shop(13, 5411)
+            for extra in [[], [shop(13, 5999, pending: true)]] {
+                let rows = reverse ? [purchase] + pending + extra : extra + pending + [purchase]
+                let partial = plan(rows, saved: saved)
+                #expect(partial.supersededHolds == [saved[i].id])
+                #expect(partial.newTransactions.compactMap(\.mcc).sorted() == [5411] + extra.compactMap(\.mcc))
+                #expect(partial.newTransactions.first { $0.mcc == 5411 }?.note == saved[i].note)
+                var current = saved.filter { !partial.supersededHolds.contains($0.id) }
+                current += partial.transactionsToSave
+                #expect(current.filter(\.isPending).count == count + extra.count)
+                #expect(current.reduce(0) { $0 + $1.amount.minorUnits } == -500 * Int64(count + 1 + extra.count))
+                #expect(!plan(rows, saved: current).hasChanges)
+            }
+        }
+
+        // Обратный порядок импорта. Сначала загружены проведения, затем старые холды.
         for paidCount in 1...3 {
             for heldCount in 1...3 {
                 let paid = Array(repeating: posted, count: paidCount)

@@ -205,7 +205,7 @@ public enum ImportDeduplicator {
     /// После исправления переноса две разные покупки могут получить одно
     /// описание. Если банк поменял их местами, уже проведённая покупка
     /// сохраняет номер, подтверждённый MCC и валютной суммой. Переставляем
-    /// только имеющиеся номера внутри одной группы, не меняя сами операции.
+    /// номера внутри одной группы, учитывая оба статуса, не меняя сами операции.
     private static func alignRepeats(
         _ rows: [ParsedRow], keys: [String], accountID: Account.ID, history: PageExchange.History,
         checkCancellation: (() throws -> Void)? = nil
@@ -228,31 +228,12 @@ public enum ImportDeduplicator {
             // Иначе при перестановке строк его может занять покупка с другим MCC.
             let known = indices.filter { live[keys[$0]] != nil || history.deleted[keys[$0]] != nil }
             let free = indices.filter { live[keys[$0]] == nil && history.deleted[keys[$0]] == nil }
-            // Если сначала пришли проведения, в старой выписке они уже занимали
-            // первые номера холдов. При совместном показе пропускаем все такие
-            // номера, подтверждённые и выпиской, и историей. Курсор общий для группы.
-            var next = indices.count
             for slot in known + free {
                 try checkCancellation?()
                 let key = keys[slot]
                 let other = rows[slot].isPending ? String(key.dropFirst()) : "p" + key
                 let counterpart = shown.contains(other) || rows[slot].bankReference != nil ? nil : live[other]
-                var savedKey = key
-                if key.hasPrefix("ph:"), shown.contains(other), live[other] != nil,
-                   live[key] == nil, history.deleted[key] == nil {
-                    while true {
-                        try checkCancellation?()
-                        let later = fingerprint(for: rows[slot], accountID: accountID, occurrence: next)
-                        next += 1
-                        if live[later]?.isPending == true {
-                            savedKey = later
-                            break
-                        }
-                        let posted = String(later.dropFirst())
-                        guard shown.contains(posted), live[posted] != nil else { break }
-                    }
-                }
-                guard let item = live[savedKey] ?? history.deleted[key] ?? counterpart else { continue }
+                guard let item = live[key] ?? history.deleted[key] ?? counterpart else { continue }
                 // MCC в проведении может появиться позже. Если холд и
                 // его замена в этой партии однозначны, для сверки можно
                 // взять код холда. Само проведение и его MCC не меняются.
@@ -293,9 +274,61 @@ public enum ImportDeduplicator {
                 guard let winner = matches.min(), matches.allSatisfy({
                     rows[$0].mcc == rows[winner].mcc && rows[$0].originalAmount == rows[winner].originalAmount
                 }) else { continue }
-                result[winner] = savedKey
+                result[winner] = key
                 remaining.remove(winner)
                 available.remove(slot)
+            }
+            // При частичном проведении номера холдов начинаются с нуля заново.
+            // Проверяем прежние номера в пределах общего числа строк обоих статусов.
+            let first = indices[0]
+            if !remaining.isEmpty, keys[first].hasPrefix("ph:"),
+               let posted = groups[String(keys[first].dropFirst())] {
+                var payments = posted.filter { live[keys[$0]] == nil }
+                var savedPayments = posted.count - payments.count
+                var displaced: [Int] = []
+                for slot in available.sorted() {
+                    try checkCancellation?()
+                    let key = keys[slot]
+                    if let hold = live[key] {
+                        // Номер нужен проведению с тем же известным MCC. Остаток
+                        // нельзя приписать ему, даже если у покупок одна сумма.
+                        guard let code = hold.mcc, !HoldMatcher.isChannel(hold.merchantRaw),
+                              remaining.allSatisfy({ rows[$0].mcc != nil && rows[$0].mcc != code }),
+                              let index = payments.firstIndex(where: {
+                                  rows[$0].mcc == code && rows[$0].originalAmount == hold.originalAmount
+                              }) else { continue }
+                        payments.remove(at: index)
+                    } else {
+                        // При обратном импорте проведение уже заняло этот номер.
+                        guard history.deleted[key] == nil, savedPayments > 0 else { continue }
+                        savedPayments -= 1
+                    }
+                    displaced.append(slot)
+                }
+                var unused: [String] = []
+                for offset in posted.indices {
+                    guard !displaced.isEmpty else { break }
+                    try checkCancellation?()
+                    let later = fingerprint(for: rows[first], accountID: accountID, occurrence: indices.count + offset)
+                    guard let hold = live[later] else {
+                        if history.deleted[later] == nil, live[String(later.dropFirst())] == nil { unused.append(later) }
+                        continue
+                    }
+                    guard hold.isPending, let index = remaining.filter({
+                        rows[$0].mcc == hold.mcc && rows[$0].originalAmount == hold.originalAmount
+                    }).min() else { continue }
+                    result[index] = later
+                    remaining.remove(index)
+                    available.remove(displaced.removeLast())
+                }
+                // Пока проводилась одна покупка, могла добавиться другая.
+                // Не отдаём ей старый отпечаток уже проведённого холда.
+                for (slot, key) in zip(displaced.filter({ live[keys[$0]] != nil }), unused) {
+                    guard let index = remaining.min() else { break }
+                    result[index] = key
+                    remaining.remove(index)
+                    available.remove(slot)
+                }
             }
             for (index, slot) in zip(remaining.sorted(), available.sorted()) {
                 result[index] = keys[slot]
