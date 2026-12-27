@@ -259,14 +259,24 @@ public enum ImportDeduplicator {
             // Сначала возвращаем номера сохранённым повторам. Среди остальных
             // учитываем номер подходящего холда (в обратном порядке — проведения).
             // Иначе при перестановке строк его может занять покупка с другим MCC.
-            let known = indices.filter { live[keys[$0]] != nil || history.deleted[keys[$0]] != nil }
-            let free = indices.filter { live[keys[$0]] == nil && history.deleted[keys[$0]] == nil }
+            let first = indices[0]
+            let posted = keys[first].hasPrefix("ph:") ? groups[String(keys[first].dropFirst())] : nil
+            // В смешанной группе прежний номер холда важнее номера соседнего
+            // проведения. Это относится и к отмене банком, и к ручному удалению.
+            func archivedHold(_ key: String) -> FinanceTransaction? {
+                history.deleted[key] ?? (posted == nil ? nil : history.archivedByKey[key])
+            }
+            func knownItem(_ key: String) -> FinanceTransaction? {
+                live[key] ?? archivedHold(key)
+            }
+            let known = indices.filter { knownItem(keys[$0]) != nil }
+            let free = indices.filter { knownItem(keys[$0]) == nil }
             for slot in known + free {
                 try checkCancellation?()
                 let key = keys[slot]
                 let other = rows[slot].isPending ? String(key.dropFirst()) : "p" + key
                 let counterpart = shown.contains(other) || rows[slot].bankReference != nil ? nil : live[other]
-                guard let item = live[key] ?? history.deleted[key] ?? counterpart else { continue }
+                guard let item = knownItem(key) ?? counterpart else { continue }
                 // MCC в проведении может появиться позже. Если холд и
                 // его замена в этой партии однозначны, для сверки можно
                 // взять код холда. Само проведение и его MCC не меняются.
@@ -289,32 +299,13 @@ public enum ImportDeduplicator {
                     if candidates.count == 1 { code = candidates.first?.mcc }
                 }
                 guard let winner = match(item, code: code) else { continue }
+                if history.archivedByKey[key] != nil, code == nil || rows[winner].mcc != code { continue }
                 result[winner] = key
                 remaining.remove(winner)
                 available.remove(slot)
             }
             // При частичном проведении номера холдов начинаются с нуля заново.
-            // Проверяем прежние номера в пределах общего числа строк обоих статусов.
-            let first = indices[0]
-            if !remaining.isEmpty, keys[first].hasPrefix("ph:"),
-               let posted = groups[String(keys[first].dropFirst())] {
-                // Удалённая вручную и отменённая банком блокировки одинаково
-                // резервируют свой номер. Другой известный MCC означает новую покупку.
-                func archivedHold(_ key: String) -> FinanceTransaction? {
-                    history.archivedByKey[key] ?? history.deleted[key]
-                }
-                // Назначаем архивные номера до поиска свободных. Иначе при
-                // одновременном повторе старого холда и появлении нового результат
-                // зависел бы от порядка строк в документе.
-                for slot in available.sorted() {
-                    try checkCancellation?()
-                    let key = keys[slot]
-                    guard let hold = archivedHold(key), let code = hold.mcc,
-                          let index = match(hold, code: code), rows[index].mcc == code else { continue }
-                    result[index] = key
-                    remaining.remove(index)
-                    available.remove(slot)
-                }
+            if !remaining.isEmpty, let posted {
                 var payments = posted.filter { live[result[$0]] == nil }
                 var displaced: [Int] = []
                 for slot in available.sorted() {
@@ -342,10 +333,14 @@ public enum ImportDeduplicator {
                     displaced.append(slot)
                 }
                 var unused: [String] = []
-                for offset in posted.indices {
-                    guard !displaced.isEmpty else { break }
+                // Архивные номера не считаются свободными местами. Ищем
+                // до первого свободного номера на каждое проведение, чтобы
+                // при повторе найти и новый холд после нескольких отмен.
+                var occurrence = indices.count
+                while !displaced.isEmpty, unused.count < posted.count {
                     try checkCancellation?()
-                    let later = fingerprint(for: rows[first], accountID: accountID, occurrence: indices.count + offset)
+                    let later = fingerprint(for: rows[first], accountID: accountID, occurrence: occurrence)
+                    occurrence += 1
                     // У отменённого холда тоже мог измениться номер повтора.
                     // Возвращаем его архивный номер только при совпадении MCC.
                     let archived = archivedHold(later)

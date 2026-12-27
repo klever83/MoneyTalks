@@ -195,4 +195,39 @@ struct PartialClearingReplayTests {
         #expect(pending == [5541])
         #expect(balance == -1500)
     }
+
+    @Test("Возврат к первому файлу после проведения и отмены разных блокировок", arguments: [false, true], [false, true])
+    func replayFirst(reverse: Bool, flip: Bool) async throws {
+        let a = shop(5411)
+        let b = shop(5812, pending: true)
+        let c = shop(5999, pending: true)
+        let first = reverse ? [a, c, b] : [a, b, c]
+        let paid = [a, shop(5812)]
+        let replay = flip ? [a, c, b] : [a, b, c]
+        let (plans, active) = try await run([first, paid, replay], days: 31)
+        try #require(plans[1].replacedHolds.compactMap(\.mcc) == [5812])
+        try #require(plans[1].cancelledHolds.compactMap(\.mcc) == [5999])
+        let repeated = plans[2].newTransactions.compactMap(\.mcc)
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(!plans[2].hasChanges)
+        #expect(repeated.isEmpty)
+        #expect(balance == -1000)
+    }
+
+    @Test("Отдельная покупка после отмены и проведения без свободного номера", arguments: [false, true])
+    func newAfterTwoArchived(reverse: Bool) async throws {
+        let a = shop(5411, pending: true)
+        let b = shop(5812, pending: true)
+        let first = reverse ? [b, a] : [a, b]
+        let paid = [shop(5411)]
+        let file = paid + [shop(5541, pending: true)]
+        let (plans, active) = try await run([first, paid, file, file], days: 31)
+        try #require(plans[1].replacedHolds.compactMap(\.mcc) == [5411])
+        try #require(plans[1].cancelledHolds.compactMap(\.mcc) == [5812])
+        let added = plans[2].newTransactions.compactMap(\.mcc)
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(added == [5541])
+        #expect(!plans[3].hasChanges)
+        #expect(balance == -1000)
+    }
 }
