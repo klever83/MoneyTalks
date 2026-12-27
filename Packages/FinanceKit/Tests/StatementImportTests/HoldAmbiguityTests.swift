@@ -30,10 +30,11 @@ extension ImportPlannerTests {
         let input = ParsedStatement(accountHint: hint, rows: rows, warnings: [info])
         let plan = holdPlan(input, on: account, saved: saved)
         #expect(plan.newHoldCount == (addCafe ? 1 : 0))
-        #expect(plan.statement.warnings.contains(ParseWarning(reason: .ambiguousHolds(count: 2))))
+        #expect(plan.statement.warnings.filter(\.isInformational) == [info])
+        #expect(plan.previewWarnings.contains(ParseWarning(reason: .ambiguousHolds(count: 2))))
         let expected = ParseWarning(reason: .pendingTransactions(count: 1, earliest: cafe.bookedAt),
                                     isInformational: true)
-        #expect(plan.statement.warnings.filter(\.isInformational) == (addCafe ? [expected] : []))
+        #expect(plan.previewWarnings.filter(\.isInformational) == (addCafe ? [expected] : []))
     }
 
     @Test("Полная выписка не добавляет третье списание при двух подходящих холдах",

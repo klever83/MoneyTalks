@@ -82,6 +82,18 @@ public struct ImportPlan: Sendable {
     public var cancelledHolds: [FinanceTransaction] = []
     /// Холды новых строк выписки.
     public var newHoldCount: Int { newTransactions.filter(\.isPending).count }
+    /// В превью считаем только новые холды. При повторной сверке нужен исходный отчёт парсера.
+    package var previewWarnings: [ParseWarning] {
+        statement.warnings.compactMap { warning in
+            guard warning.isInformational, case .pendingTransactions = warning.reason else { return warning }
+            let pending = newTransactions.filter(\.isPending)
+            guard let earliest = pending.map(\.bookedAt).min() else { return nil }
+            var info = warning
+            info.reason = .pendingTransactions(count: pending.count, earliest: earliest)
+            return info
+        }
+    }
+
     /// Холды, которые удаляет импорт: откат партии их вернёт.
     public var supersededHolds: [FinanceTransaction.ID] { (replacedHolds + cancelledHolds).map(\.id) }
 
@@ -506,15 +518,6 @@ public enum ImportPlanner {
             )
         }
 
-        // Парсер считает все холды выписки. В превью показываем только новые.
-        statement.warnings = statement.warnings.compactMap { warning in
-            guard warning.isInformational, case .pendingTransactions = warning.reason else { return warning }
-            let pending = newTransactions.filter(\.isPending)
-            guard let earliest = pending.map(\.bookedAt).min() else { return nil }
-            var info = warning
-            info.reason = .pendingTransactions(count: pending.count, earliest: earliest)
-            return info
-        }
         return ImportPlan(
             statement: statement,
             bank: bank,

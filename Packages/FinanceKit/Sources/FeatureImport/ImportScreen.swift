@@ -423,7 +423,7 @@ struct ImportPreviewView: View {
             }
 
             if model.target != .choose { review(titles: titles) }
-            ImportWarnings(warnings: plan.statement.warnings)
+            ImportWarnings(warnings: plan.previewWarnings)
             if model.target != .choose { operations(titles: titles) }
         }
         .task(id: model.postingQuery) { await model.observePostingMatches() }
