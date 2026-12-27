@@ -266,7 +266,9 @@ struct TransactionDetailView: View {
             set: { id in
                 var current = binding.wrappedValue
                 current.categoryID = id
-                current.oneOffRefund = allowRefund && !current.isExpense && items.contains {
+                // Новая покупка из подписки не меняет разовый выбор при смене расходной категории.
+                let oneOff = allowRefund || current.oneOffRefund
+                current.oneOffRefund = oneOff && !current.isExpense && items.contains {
                     $0.category.id == id && $0.category.kind == .expense
                 }
                 binding.wrappedValue = current

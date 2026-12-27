@@ -110,8 +110,9 @@ extension TransactionsViewModelTests {
         #expect(!draft.oneOffRefund)
     }
 
-    @Test("Покупка появилась после выбора разового возврата. Правило не предлагаем")
-    func oneOffRefundLatePurchase() async throws {
+    @Test("При поздней покупке даже смена категории возврата не создаёт предложения правила",
+          arguments: [false, true])
+    func oneOffRefundLatePurchase(changeCategory: Bool) async throws {
         let account = try await cardAccount()
         var credit = imported("LUNA", account: account, minor: 500)
         credit.importBatchID = UUID()
@@ -138,14 +139,17 @@ extension TransactionsViewModelTests {
         try await waitUntil {
             model.review.side(of: original) == .expense && model.transactions.count == 2
         }
+        let updated = editor.categoryPicker(for: binding, side: model.review.side(of: original))
+        #expect(!updated.showsOneOffRefunds && updated.isOneOffRefund)
+        if changeCategory { updated.selection = groceries }
         let current = binding.wrappedValue
         let edited = try #require(current.applied())
         try #require(model.transaction(id: credit.id) == original && model.account(for: original) == account)
-        let updated = editor.categoryPicker(for: binding, side: model.review.side(of: edited))
-        #expect(!updated.showsOneOffRefunds && updated.isOneOffRefund)
+        #expect(current.oneOffRefund)
         #expect(try await editor.saveChanges(edited, from: current) == nil)
         #expect(try await stored(purchase).categoryID == nil)
-        #expect(try await stored(credit).categoryID == gifts)
+        let expected = changeCategory ? groceries : gifts
+        #expect(try await stored(credit).categoryID == expected)
         #expect(try await rules.rules().isEmpty)
     }
 
