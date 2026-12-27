@@ -218,11 +218,40 @@ public enum ImportDeduplicator {
         }
         var result = keys
         let shown = Set(keys)
-        for indices in groups.values where indices.count > 1 || rows[indices[0]].isPending {
+        // Чтобы определить, какие проведения уже сохранены, сначала выравниваем
+        // их номера. Порядок обхода словаря не должен влиять на остаток по счёту.
+        let postedGroups = groups.values.filter { $0.count > 1 && !rows[$0[0]].isPending }
+        let pendingGroups = groups.values.filter { rows[$0[0]].isPending }
+        for indices in postedGroups + pendingGroups {
             guard indices.contains(where: { rows[$0].previousPageDescription != nil || rows[$0].pageDetail != nil })
             else { continue }
             var available = Set(indices)
             var remaining = Set(indices)
+            // При новом экспорте банк может убрать MCC или исходную сумму.
+            // Отсутствие значения допустимо, конфликт известных значений — нет.
+            func match(_ item: FinanceTransaction, code: Int?) -> Int? {
+                var matches = remaining.filter { index in
+                    let row = rows[index]
+                    return (row.mcc == nil || code == nil || row.mcc == code) && row.amount == item.amount &&
+                        (row.originalAmount == nil || item.originalAmount == nil || row.originalAmount == item.originalAmount)
+                }
+                // Две одинаковые подходящие покупки не дают права отдать номер
+                // третьей с иным MCC. Из равнозначных выбираем первую прямую
+                // строку, оставляя следующие номера восстановленным описаниям.
+                if matches.count > 1 {
+                    let exact = matches.filter { rows[$0].mcc == code }
+                    if !exact.isEmpty { matches = exact }
+                    let original = matches.filter { rows[$0].originalAmount == item.originalAmount }
+                    if !original.isEmpty { matches = original }
+                    let direct = matches.filter { rows[$0].previousPageDescription == nil }
+                    if !direct.isEmpty { matches = direct }
+                }
+                guard let winner = matches.min(), matches.allSatisfy({
+                    rows[$0].mcc == rows[winner].mcc && rows[$0].originalAmount == rows[winner].originalAmount
+                }) else { return nil }
+                return winner
+            }
+
             // Сначала возвращаем номера сохранённым повторам. Среди остальных
             // учитываем номер подходящего холда (в обратном порядке — проведения).
             // Иначе при перестановке строк его может занять покупка с другим MCC.
@@ -255,25 +284,7 @@ public enum ImportDeduplicator {
                     }
                     if candidates.count == 1 { code = candidates.first?.mcc }
                 }
-                var matches = remaining.filter { index in
-                    let row = rows[index]
-                    return (row.mcc == nil || code == nil || row.mcc == code) && row.amount == item.amount &&
-                        (row.originalAmount == nil || item.originalAmount == nil || row.originalAmount == item.originalAmount)
-                }
-                // Две одинаковые подходящие покупки не дают права отдать номер
-                // третьей с иным MCC. Из равнозначных выбираем первую прямую
-                // строку, оставляя следующие номера восстановленным описаниям.
-                if matches.count > 1 {
-                    let exact = matches.filter { rows[$0].mcc == code }
-                    if !exact.isEmpty { matches = exact }
-                    let original = matches.filter { rows[$0].originalAmount == item.originalAmount }
-                    if !original.isEmpty { matches = original }
-                    let direct = matches.filter { rows[$0].previousPageDescription == nil }
-                    if !direct.isEmpty { matches = direct }
-                }
-                guard let winner = matches.min(), matches.allSatisfy({
-                    rows[$0].mcc == rows[winner].mcc && rows[$0].originalAmount == rows[winner].originalAmount
-                }) else { continue }
+                guard let winner = match(item, code: code) else { continue }
                 result[winner] = key
                 remaining.remove(winner)
                 available.remove(slot)
@@ -283,8 +294,7 @@ public enum ImportDeduplicator {
             let first = indices[0]
             if !remaining.isEmpty, keys[first].hasPrefix("ph:"),
                let posted = groups[String(keys[first].dropFirst())] {
-                var payments = posted.filter { live[keys[$0]] == nil }
-                var savedPayments = posted.count - payments.count
+                var payments = posted.filter { live[result[$0]] == nil }
                 var displaced: [Int] = []
                 for slot in available.sorted() {
                     try checkCancellation?()
@@ -298,10 +308,8 @@ public enum ImportDeduplicator {
                                   rows[$0].mcc == code && rows[$0].originalAmount == hold.originalAmount
                               }) else { continue }
                         payments.remove(at: index)
-                    } else {
-                        // При обратном импорте проведение уже заняло этот номер.
-                        guard history.deleted[key] == nil, savedPayments > 0 else { continue }
-                        savedPayments -= 1
+                    } else if history.deleted[key] != nil {
+                        continue
                     }
                     displaced.append(slot)
                 }
@@ -314,9 +322,7 @@ public enum ImportDeduplicator {
                         if history.deleted[later] == nil, live[String(later.dropFirst())] == nil { unused.append(later) }
                         continue
                     }
-                    guard hold.isPending, let index = remaining.filter({
-                        rows[$0].mcc == hold.mcc && rows[$0].originalAmount == hold.originalAmount
-                    }).min() else { continue }
+                    guard hold.isPending, let index = match(hold, code: hold.mcc) else { continue }
                     result[index] = later
                     remaining.remove(index)
                     available.remove(displaced.removeLast())
