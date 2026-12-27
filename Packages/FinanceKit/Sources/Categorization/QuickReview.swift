@@ -178,19 +178,25 @@ public enum QuickReview {
             // У покупок в группе могут быть разные счета. Ответ для одного счёта
             // не должен вытеснить спорные варианты другого.
             var disputed = Set<FinanceCategory.ID>()
+            var disputedMCC = Set<FinanceCategory.ID>()
             var saved = Set<FinanceCategory.ID>()
             for item in group.transactions {
                 guard let match = engine.leadingRules(for: item, side: side, visibleHints: allowed),
                       match.first.origin == .user else { continue }
-                if match.alternatives.isEmpty {
-                    saved.insert(match.first.categoryID)
-                } else {
+                if !match.alternatives.isEmpty {
                     disputed.insert(match.first.categoryID)
                     disputed.formUnion(match.alternatives)
+                } else if let bank = match.conflictingMCC, allowed.contains(bank) {
+                    disputed.insert(match.first.categoryID)
+                    disputedMCC.insert(bank)
+                } else {
+                    saved.insert(match.first.categoryID)
                 }
             }
             // Порядок каталога не зависит от времени создания и UUID правил.
             for category in visible where disputed.contains(category.id) { add(category.id) }
+            // Спорный MCC идёт сразу за ответами пользователя, до бесспорных правил других счетов.
+            for category in visible where disputedMCC.contains(category.id) { add(category.id) }
             for category in visible where saved.contains(category.id) { add(category.id) }
         }
         if group.mcc != nil, let sample = group.transactions.first {

@@ -84,6 +84,28 @@ struct QuickReviewTests {
         #expect(hints == [cafes, groceries, taxi])
     }
 
+    @Test("После скрытия категории на третьем счёте спор общего правила с MCC остаётся в подсказках")
+    func disputedMCCAcrossAccounts() throws {
+        let third = Account.ID()
+        let purchases = [card, otherBank, third].map { transaction("LUNA", account: $0, mcc: 5812) }
+        let health = category("health")
+        let gifts = category("gifts")
+        var travel = category("travel")
+        let general = try #require(AlwaysRule.make(for: transaction("LUNA"), categoryID: gifts.id, existing: []))
+        let scoped = [(otherBank, health.id), (otherBank, gifts.id), (third, taxi), (third, travel.id)].map { account, id in
+            CategoryRule(conditions: general.conditions + [.account(account)], categoryID: id, origin: .user)
+        }
+        let engine = RuleCategorizer(rules: [general] + scoped + BuiltInRules.all)
+        let imported = engine.apply(to: purchases)
+        #expect(imported.allSatisfy { $0.categoryID == nil })
+        let group = try #require(UncategorizedReview.groups(imported).first)
+
+        travel.isHidden = true
+        let catalog = [category("taxi"), health, gifts, travel, category("cafes"), category("groceries")]
+        let hints = QuickReview.suggestions(for: group, index: .init(imported), categories: catalog, rules: engine)
+        #expect(hints == [health.id, gifts.id, cafes])
+    }
+
     @Test("В споре за MCC видны только доступные лидеры, затем код банка")
     func visibleConflictHints() throws {
         let purchase = transaction("LUNA", mcc: 5812)

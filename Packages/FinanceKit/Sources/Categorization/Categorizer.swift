@@ -55,13 +55,6 @@ public struct RuleCategorizer: Categorizer {
 
     func suggest(for transaction: FinanceTransaction, side: FinanceCategory.Kind?) -> CategorySuggestion? {
         guard let rule = matchingRule(for: transaction, side: side) else { return nil }
-        // Общее правило по названию могло относиться к другому продавцу.
-        // Оба варианта оставляем для анкеты, если код противоречит выбору.
-        if side == .expense, transaction.mcc != nil, rule.isGeneralMerchantRule,
-           let bank = BuiltInRules.byMCC.matchingRule(for: transaction, side: side),
-           bank.categoryID != rule.categoryID {
-            return nil
-        }
         return CategorySuggestion(
             categoryID: rule.categoryID,
             ruleID: rule.id,
@@ -71,18 +64,18 @@ public struct RuleCategorizer: Categorizer {
         )
     }
 
-    /// Совпадения одной точности можно применить автоматически только при едином ответе.
+    /// Автоматически применяем только однозначный ответ без конфликта с MCC.
     func matchingRule(for transaction: FinanceTransaction, side: FinanceCategory.Kind?) -> CategoryRule? {
-        guard let match = leadingRules(for: transaction, side: side), match.alternatives.isEmpty else { return nil }
+        guard let match = leadingRules(for: transaction, side: side),
+              match.alternatives.isEmpty, match.conflictingMCC == nil else { return nil }
         return match.first
     }
 
-    /// За один проход находим первое подходящее правило и другие категории того же ранга.
-    /// Несколько правил с одной категорией не требуют уточнения в анкете.
+    /// Находим первое правило, другие категории того же ранга и спорную категорию по MCC.
     func leadingRules(
         for transaction: FinanceTransaction, side: FinanceCategory.Kind?,
         visibleHints: Set<FinanceCategory.ID>? = nil
-    ) -> (first: CategoryRule, alternatives: Set<FinanceCategory.ID>)? {
+    ) -> (first: CategoryRule, alternatives: Set<FinanceCategory.ID>, conflictingMCC: FinanceCategory.ID?)? {
         guard let side, transaction.kind != .transfer, !BankOperation.isCashOperation(transaction) else { return nil }
         let fee = BankOperation.isSeparateFee(transaction)
         var cachedKey: String?
@@ -126,7 +119,15 @@ public struct RuleCategorizer: Categorizer {
             }
             if conflict { return nil }
         }
-        return (rule, alternatives)
+        // Общее правило по названию могло относиться к другому продавцу.
+        // Оба варианта оставляем для анкеты, если код противоречит выбору.
+        var conflictingMCC: FinanceCategory.ID?
+        if alternatives.isEmpty, side == .expense, transaction.mcc != nil, rule.isGeneralMerchantRule,
+           let bank = BuiltInRules.byMCC.matchingRule(for: transaction, side: side),
+           bank.categoryID != rule.categoryID {
+            conflictingMCC = bank.categoryID
+        }
+        return (rule, alternatives, conflictingMCC)
     }
 }
 
