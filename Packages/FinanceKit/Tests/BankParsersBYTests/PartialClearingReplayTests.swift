@@ -20,7 +20,8 @@ struct PartialClearingReplayTests {
     }
 
     private func run(
-        _ steps: [[ParsedRow]], days: Int = 1, rollbackFirst: Bool = false, editTime: Bool = false
+        _ steps: [[ParsedRow]], days: Int = 1, rollbackFirst: Bool = false,
+        editTime: Bool = false, deleteLast: Bool = false
     ) async throws -> ([ImportPlan], [FinanceTransaction]) {
         let db = try AppDatabase.inMemory()
         let tx = GRDBTransactionRepository(database: db)
@@ -51,6 +52,10 @@ struct PartialClearingReplayTests {
                                     duplicateCount: plan.duplicates, createdAccount: false)
             try await repo.commitImport(batch: batch, accounts: plan.accountsToSave, transactions: plan.transactionsToSave,
                                         links: plan.transferLinks, supersededHolds: plan.supersededHolds, snapshot: plan.snapshot)
+            if i == 0 && deleteLast {
+                let item = try #require(plan.newTransactions.first { $0.mcc == 5541 })
+                try await tx.delete(item.id)
+            }
             if i == 1 && editTime {
                 let stored = try await tx.transactions(TransactionQuery(accountID: card.id))
                 let original = try #require(stored.first { $0.isPending && $0.mcc == 5812 })
@@ -314,6 +319,49 @@ struct PartialClearingReplayTests {
         let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
         #expect(!plans[2].hasChanges)
         #expect(active.compactMap(\.mcc).sorted() == [5411, 5541])
+        #expect(balance == -1000)
+    }
+
+    @Test("Проведение дополнительной покупки сохраняет её историю", arguments: [false, true])
+    func settleAdditionalHold(reverse: Bool) async throws {
+        let a = shop(5411)
+        let d = shop(5541, pending: true)
+        let first = [shop(5411, pending: true), shop(5812, pending: true)]
+        let file = [a, d]
+        let paid = reverse ? [shop(5541), a] : [a, shop(5541)]
+        let (plans, active) = try await run([first, file, paid, file, paid], days: 31)
+        let added = try #require(plans[1].newTransactions.first { $0.isPending && $0.mcc == 5541 })
+        #expect(plans[2].supersededHolds == [added.id])
+        #expect(!plans[3].hasChanges)
+        #expect(!plans[4].hasChanges)
+        #expect(active.compactMap(\.mcc).sorted() == [5411, 5541])
+        let pending = active.filter(\.isPending)
+        #expect(pending.isEmpty)
+    }
+
+    @Test("Повтор отменённого или удалённого холда", arguments: [1, 2, 3, 4], [false, true])
+    func archive(slot: Int, byUser: Bool) async throws {
+        let prefix = [5411, 5812, 5999, 5912].prefix(slot).map { shop($0, pending: true) }
+        let d = shop(5541, pending: true)
+        let payment = shop(5411)
+        let (plans, active) = try await run([prefix + [d], [payment], [payment, d]], days: 31, deleteLast: byUser)
+        try #require(plans[1].replacedHolds.compactMap(\.mcc) == [5411])
+        if !byUser { try #require(plans[1].cancelledHolds.contains { $0.mcc == 5541 }) }
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(!plans[2].hasChanges)
+        #expect(balance == -500)
+    }
+
+    @Test("После отката оставшийся холд учитывается ровно один раз", arguments: [1, 2, 3, 4], [0, 1, 2])
+    func rollback(slot: Int, earlier: Int) async throws {
+        let first = [5411, 5812, 5999, 5912].prefix(slot).map { shop($0, pending: true) }
+        let d = shop(5541, pending: true)
+        let file = [shop(5411), d]
+        let replay = earlier == 0 ? file : (earlier == 1 ? [d] : [first[0], d])
+        let (_, active) = try await run([first, file, replay], rollbackFirst: true)
+        let count = active.filter { $0.isPending && $0.mcc == 5541 }.count
+        let balance = active.reduce(Int64.zero) { $0 + $1.amount.minorUnits }
+        #expect(count == 1)
         #expect(balance == -1000)
     }
 }

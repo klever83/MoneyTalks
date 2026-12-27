@@ -226,22 +226,16 @@ public enum ImportDeduplicator {
         // их номера. Порядок обхода словаря не должен влиять на остаток по счёту.
         let postedGroups = groups.values.filter { $0.count > 1 && !rows[$0[0]].isPending }
         let pendingGroups = groups.values.filter { rows[$0[0]].isPending }
-        // После отката первой партии номера следующих холдов могут начинаться
-        // с любого места. Ищем их по исходным полям группы, а не до первого
-        // пропуска в нумерации. Для записи сохраняем исходный отпечаток целиком.
-        var otherHolds: [String: [String]] = [:]
+        // Дополнительная покупка при занятом номере хранит исходный ключ
+        // группы и суффикс повтора. Даже после отката всей предыдущей партии
+        // для сверки не нужны отредактированная дата и число прежних строк.
+        var extraHolds: [String: [String]] = [:]
         if !pendingGroups.isEmpty {
             for source in [live, history.archivedByKey, history.deleted] {
-                for (key, hold) in source {
+                for key in source.keys {
                     try checkCancellation?()
-                    // Поля отредактированной операции не подтверждают её исходную
-                    // группу. Для неё ниже сверяем только исходные отпечатки.
-                    guard hold.isPending, hold.createdAt == hold.updatedAt,
-                          key.hasPrefix("ph:"), !shown.contains(key) else { continue }
-                    let row = ParsedRow(bookedAt: hold.bookedAt, amount: hold.amount,
-                                        description: hold.merchantRaw, isPending: true)
-                    let group = fingerprint(for: row, accountID: accountID, occurrence: 0)
-                    if groups[group] != nil { otherHolds[group, default: []].append(key) }
+                    guard key.hasPrefix("ph:"), let marker = key.firstIndex(of: "#") else { continue }
+                    extraHolds[String(key[..<marker]), default: []].append(key)
                 }
             }
         }
@@ -337,14 +331,18 @@ public enum ImportDeduplicator {
                     }
                     displaced.append(slot)
                 }
-                // При ручной правке времени отпечаток не меняется. Для номеров
-                // до частичного проведения используем поля самой выписки.
-                var candidates = Set(otherHolds[keys[first], default: []])
-                for offset in 0..<(indices.count + (posted?.count ?? 0)) {
+                // Старые номера сохраняются и после отмены. Если они заняты,
+                // просматриваем группу до конца, даже когда в новой выписке
+                // банк оставил только одно проведение и один холд.
+                var candidates = Set(extraHolds[keys[first], default: []])
+                var offset = 0
+                while true {
                     try checkCancellation?()
                     let original = fingerprint(for: rows[first], accountID: accountID,
                                                occurrence: indices.count + offset)
                     if knownItem(original) != nil { candidates.insert(original) }
+                    else if !existing.contains(original), offset >= (posted?.count ?? 0) { break }
+                    offset += 1
                 }
                 let later = candidates.sorted { left, right in
                     if (live[left] == nil) != (live[right] == nil) { return live[left] != nil }
@@ -359,17 +357,17 @@ public enum ImportDeduplicator {
                     remaining.remove(index)
                     available.remove(displaced.removeLast())
                 }
-                // На каждую отдельную новую покупку нужен свой свободный номер,
-                // независимо от того, сколько строк банк уже успел провести.
-                var occurrence = indices.count
+                // Если у всех обычных номеров есть владельцы, новой покупке
+                // выделяем отдельный ключ. Ключи сохранённых строк не меняются.
+                var next = 1
                 for slot in displaced where posted != nil && existing.contains(keys[slot]) {
                     guard let index = remaining.min() else { break }
                     var key: String
                     repeat {
                         try checkCancellation?()
-                        key = fingerprint(for: rows[first], accountID: accountID, occurrence: occurrence)
-                        occurrence += 1
-                    } while existing.contains(key) || knownItem(key) != nil || live[String(key.dropFirst())] != nil
+                        key = keys[first] + "#" + String(next)
+                        next += 1
+                    } while existing.contains(key) || knownItem(key) != nil
                     result[index] = key
                     remaining.remove(index)
                     available.remove(slot)
